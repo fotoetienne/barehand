@@ -1,7 +1,8 @@
 //! Single `bash` tool execution engine with process-group cleanup, file-backed stdio,
 //! seeked header stripping, 4 MB body read cap, and UTF-8 char-safe middle truncation.
 
-use std::fs::File;
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, HooksConfig};
 use crate::hooks::HookRunner;
-use crate::shellenv::filter_env;
+use crate::shellenv::filter_env_os;
 
 const MAX_READ_BODY_BYTES: u64 = 4_000_000;
 const HALF_READ_BODY_BYTES: usize = 2_000_000;
@@ -85,15 +86,52 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_in_parent_path(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
+/// Searches `path_var` for executable `bin`, resolving relative or empty entries
+/// against `parent_cwd` so the returned path is always absolute and cannot re-resolve
+/// under a different `current_dir()`.
+pub fn find_in_path_with_cwd(
+    bin: &str,
+    path_var: &OsStr,
+    parent_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        let candidate = if dir.is_absolute() {
+            dir.join(bin)
+        } else if let Some(cwd) = parent_cwd
+            && cwd.is_absolute()
+        {
+            cwd.join(&dir).join(bin)
+        } else {
+            continue;
+        };
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn find_in_parent_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let parent_cwd = std::env::current_dir().ok();
+    find_in_path_with_cwd(bin, &path_var, parent_cwd.as_deref())
+}
+
+fn create_private_output_file(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let file = opts.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)
+    }
 }
 
 /// Resolves the shell executable against the parent `PATH` so child environment
@@ -287,15 +325,15 @@ impl<'a> BashExecutor<'a> {
         }
 
         let header = format!("$ {}\n", parsed.command);
-        let mut outfile = File::create(&outfile_path)?;
+        let mut outfile = create_private_output_file(&outfile_path)?;
         outfile.write_all(header.as_bytes())?;
         outfile.flush()?;
         let out_fd = outfile.try_clone()?;
         let err_fd = outfile.try_clone()?;
         drop(outfile);
 
-        let env_map = filter_env(
-            std::env::vars(),
+        let env_map = filter_env_os(
+            std::env::vars_os(),
             self.cfg.shell_environment_policy.as_ref(),
             self.session_dir,
         );
@@ -372,6 +410,9 @@ impl<'a> BashExecutor<'a> {
             });
             HookRunner::run_observational(&self.hooks.post_bash, &event, &self.cfg.workdir, cancel)
                 .await;
+            if cancel.is_cancelled() {
+                return Err(BashError::Cancelled);
+            }
         }
 
         Ok(BashOutput {

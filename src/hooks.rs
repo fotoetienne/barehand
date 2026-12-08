@@ -45,8 +45,9 @@ impl HookRunner {
         Ok(())
     }
 
-    /// Runs observational hooks (`post_bash`, `post_turn`) sequentially, ignoring errors
-    /// and timeouts so hooks never fail a turn.
+    /// Runs observational hooks (`post_bash`, `post_turn`) sequentially, ignoring
+    /// non-zero exits and timeouts so hooks never fail a turn, while stopping early
+    /// if the cancellation token fires.
     pub async fn run_observational(
         hooks: &[HookSpec],
         event: &Value,
@@ -54,7 +55,14 @@ impl HookRunner {
         cancel: &CancellationToken,
     ) {
         for hook in hooks {
-            let _ = Self::run_one(hook, event, workdir, cancel).await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Err(blocked) = Self::run_one(hook, event, workdir, cancel).await
+                && blocked.cancelled
+            {
+                break;
+            }
         }
     }
 
