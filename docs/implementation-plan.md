@@ -4,10 +4,11 @@ This plan translates [docs/design-spec.md](design-spec.md) into concrete Rust ty
 
 ## 1. Scope and delivery phases
 
-Build `barehand` in two tiers so the core benchmark-ready harness lands cleanly before optional extras:
+Build `barehand` in three tiers so the core benchmark-ready harness lands cleanly before runtime extensions and terminal polish:
 
 - **Core v1 (Phases 0 through 6):** Static Rust binary (edition 2024, MSRV 1.89) supporting headless runs (`barehand -p`), container mode (`barehand --session /barehand`), interactive CLI with session resume, `/fork`, and `Ctrl-C` cancellation, API-key auth (`env` plus `0600` `auth.json`), all three model providers (`openai-responses`, `anthropic`, and `openai-chat`), cross-provider transcript conversion, editable `transcript.json` with two-stage `pending_tail` rollback and unified `path` image viewing across all providers, hardened 4-slot prompt caching, external lossless call traces, `shell_environment_policy`, timed user hooks, recorded real-API SSE fixtures, bare-container TLS test, and an `#[ignore]` live smoke suite.
-- **Optional extensions (Phase 7):** Opt-in rolling compaction (`compaction.enabled = false` by default), progress reminders, private git undo snapshots, CLI-bridged MCP client, OAuth and Google Cloud ADC auth (with 401 token refresh), and OpenAI WebSocket mid-turn steering.
+- **Runtime and protocol extensions (Phase 7):** Opt-in rolling compaction (`compaction.enabled = false` by default), progress reminders, private git undo snapshots (`/undo`), CLI-bridged MCP client (`barehand mcp`), OAuth and Google Cloud ADC auth (with 401 token refresh), OpenAI WebSocket mid-turn steering, and Tier 3 interactive caching benchmarks.
+- **Interactive UX polish and daily-driver ergonomics (Phase 8):** Terminal-only daily-driver improvements behind `#[cfg(feature = "cli")]` (multiline editor and history, type-ahead queueing, interactive image attachment, compact tool output and Markdown rendering, model presets, interactive session picker and background titling, `/skill-name`, `!cmd`, `/edit`, `/compact`, tab completion, and completion notifications).
 
 ## 2. Cargo workspace, lints, and static build targets
 
@@ -495,6 +496,18 @@ Implement behind modular structs so core headless runs stay untouched:
 4. `src/extensions/mcp.rs`: `barehand mcp tools|call` over stdio (with optional 0600 Unix-socket idle daemon) and streamable HTTP, `${VAR}` expansion, and `^[a-z0-9]{1,10}$` MIME extension sanitization.
 5. OAuth and Google Cloud ADC auth (with 401 token refresh and official-host guard) plus optional WebSocket mid-turn steering inside `src/providers/responses.rs` via `tokio-tungstenite` with automatic HTTPS SSE fallback.
 6. `bench/interactive_eval.py`: Tier 3 scripted multi-turn interactive caching benchmark (4K-token `AGENTS.md` prefix, pauses over 5 minutes, session resumes, and screenshot updates) comparing `barehand`, FreeHand, Pi, and Claude Code per [docs/benchmark-plan.md](benchmark-plan.md).
+
+### Phase 8: Interactive UX polish and daily-driver ergonomics (post-v1)
+
+Keep all Phase 8 crates and modules behind `#[cfg(feature = "cli")]` so library consumers (`--no-default-features`) and headless benchmark runs stay untouched:
+
+1. **Multiline prompt editor and persistent history:** Replace basic line input in `src/cli.rs` with a multiline editor supporting bracketed paste, `Shift+Enter` or `Ctrl+J` newlines, and persistent cross-session prompt history (using `reedline`, `rustyline`, or a lightweight `ratatui` input bar).
+2. **Concurrent type-ahead message queueing:** Read terminal input concurrently while streaming or running `bash`, feeding queued messages into the core loop's Step 2 drain (and `pending_tail.json` preservation when an edit is pending) so users can steer mid-turn without interrupting.
+3. **Interactive image attachment:** Support attaching local images via `@path/to/image.png` (or dropped paths) and clipboard paste (`Ctrl+V` or `/paste`) wired directly into `InputPart::Image` and `.state/images/` snapshotting.
+4. **Compact tool output and terminal rendering:** Render a single-line tool header (`$ cmd`, exit code, and duration) with a collapsed output preview and expand toggle, plus readable terminal Markdown rendering for assistant replies.
+5. **Model aliases and presets:** Support user-defined presets in `$BAREHAND_HOME/config.json` (for example `barehand -m sonnet` or `/model opus` expanding to `provider`, `model`, and `reasoning_effort`).
+6. **Session picker and isolated background titles:** Add an interactive `/resume` picker with fuzzy search showing session title, `cwd`, timestamp, and cost, plus optional non-polluting background session titling (isolated from `transcript.json` per Section 1 rule 4 of [docs/design-spec.md](design-spec.md)).
+7. **Workflow shortcuts, completion, and notifications:** Support human-invoked `/skill-name` commands (resolving user skills from `~/.agents/skills/*/SKILL.md` and `$BAREHAND_HOME/skills/*/SKILL.md`, plus trusted project skills), `@file` and `/command` tab completion, `!cmd` local shell passthrough (without spending a model turn, with an optional attach-to-context mode), `/edit` to open `transcript.json` in `$EDITOR`, on-demand `/compact` (delegating to Phase 7 compaction), and terminal bell or OSC 9 notifications when long turns finish.
 
 ## 6. Audit findings traceability matrix
 
