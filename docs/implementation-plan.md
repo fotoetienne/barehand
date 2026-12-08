@@ -471,18 +471,19 @@ Execute phases strictly in order. Do not advance until every test listed under t
   - Chat drops empty assistant turns, flattens array tool results on wire, preserves Gemini `thought_signature` and OpenRouter `reasoning_details`, retries once without `stream_options` on 400, blocks `length`-truncated tool calls, materializes `path` images, and yields byte-identical canonical wire prefixes even after a script shuffles JSON object key order inside `transcript.json` while keeping `tools` property order untouched.
   - Cross-provider conversion round-trips Responses, Anthropic, and Chat tool calls (verifying bijection ID remap on `call.1` + `call:1`), hoists `tool_result` images, maps `developer` to `user`, preserves `path` image blocks, and overwrites `last_good.json` on switch.
 
-### Phase 6: Interactive CLI, bare-container TLS test, and gated live smoke suite
+### Phase 6: Interactive CLI, bare-container TLS test, gated live smoke, and benchmarks
 
-- **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `tests/live_smoke.rs`.
+- **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `tests/live_smoke.rs`, `contrib/harbor/barehand_agent.py`, `bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`.
 - **Build:**
   - Interactive terminal loop with streaming output (handling `StreamEvent::Reset` cleanly on retries), `Ctrl-C` (`SIGINT`) wired to `CancellationToken` calling `agent.interrupted()` and returning to the prompt, `SIGTERM` calling `agent.interrupted()`, setting `status = SessionStatus::Interrupted`, saving state, and exiting `143`, slash commands (`/model`, `/new`, `/resume`, `/fork`, `/context`, `/cost`), folder trust prompt, and lock-guarded `sync(&mut self, &SessionLock)`.
   - `tests/live_smoke.rs` (`#[ignore]`, gated on `BAREHAND_LIVE_TESTS=1`): pads the initial prompt with a deterministic >4,500-token static context block (above OpenAI's 1,024 and Anthropic's 4,096 cache minimums) and validates real multi-turn streaming, reasoning and thinking round-trip, `path` image viewing, and non-zero `cached_tokens` on turn 2 against each configured provider.
   - Bare-container musl build verification script running the CI-built static `barehand` binary inside a minimal container with no `ca-certificates` package to prove `webpki-roots` fallback works end to end.
+  - Tier 1 deterministic microbenchmarks (`bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`) and thin Harbor adapter (`contrib/harbor/barehand_agent.py`) per [docs/benchmark-plan.md](benchmark-plan.md).
 - **Exit tests (`tests/phase6_interactive.rs`, `tests/live_smoke.rs`):**
   - `Ctrl-C` (`SIGINT`) calls `interrupted()`, closes open tool calls, returns to the interactive prompt, and leaves the session resumable; `SIGTERM` in interactive mode calls `interrupted()`, sets `status = "interrupted"`, saves state, and exits `143`.
   - Cross-process `sync(&mut self, &SessionLock)` reloads cleanly without logging a false edit.
   - Credential non-leakage check across `config.json`, `transcript.json`, `journal.jsonl`, `harness.log`, and external `trace/`.
-  - Container TLS test passes without `ca-certificates`; `BAREHAND_LIVE_TESTS=1 cargo test -- --ignored` passes before cutting v1.
+  - Container TLS test passes without `ca-certificates`; Tier 1 overhead and wire-replay cache checks pass; `BAREHAND_LIVE_TESTS=1 cargo test -- --ignored` and Tier 2 Harbor dev slice (20 to 30 tasks vs FreeHand) pass before cutting v1.
 
 ### Phase 7: Optional extensions (post-v1)
 
@@ -493,6 +494,7 @@ Implement behind modular structs so core headless runs stay untouched:
 3. `src/extensions/snapshots.rs`: Private shared git store per `workdir` borrowing project objects via `objects/info/alternates`, excluding `.gitignore`, >1 MB files, and cache dirs, running pre-turn checkpoints asynchronously behind `tools_gate`.
 4. `src/extensions/mcp.rs`: `barehand mcp tools|call` over stdio (with optional 0600 Unix-socket idle daemon) and streamable HTTP, `${VAR}` expansion, and `^[a-z0-9]{1,10}$` MIME extension sanitization.
 5. OAuth and Google Cloud ADC auth (with 401 token refresh and official-host guard) plus optional WebSocket mid-turn steering inside `src/providers/responses.rs` via `tokio-tungstenite` with automatic HTTPS SSE fallback.
+6. `bench/interactive_eval.py`: Tier 3 scripted multi-turn interactive caching benchmark (4K-token `AGENTS.md` prefix, pauses over 5 minutes, session resumes, and screenshot updates) comparing `barehand`, FreeHand, Pi, and Claude Code per [docs/benchmark-plan.md](benchmark-plan.md).
 
 ## 6. Audit findings traceability matrix
 
