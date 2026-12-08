@@ -135,6 +135,67 @@ mod tests {
             (3_000.0 * 3.0 + 4_000.0 * 0.30 + 2_000.0 * 3.75 + 1_000.0 * 6.0 + 500.0 * 15.0)
                 / 1_000_000.0;
         assert!((cost - expected).abs() < 1e-12);
+
+        // Only 5m populated (with cache_write_tokens omitted) still bills 5m and deducts from plain input
+        let only_5m = UsageTokens {
+            input_tokens: 5_000,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_5m_tokens: 2_000,
+            cache_write_1h_tokens: 0,
+            output_tokens: 0,
+        };
+        let c5 = compute_call_cost(&only_5m, &rate, CacheTtl::OneHour);
+        assert!((c5 - (3_000.0 * 3.0 + 2_000.0 * 3.75) / 1_000_000.0).abs() < 1e-12);
+
+        // Only 1h populated (even when configured TTL is 5m)
+        let only_1h = UsageTokens {
+            input_tokens: 5_000,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 2_000,
+            output_tokens: 0,
+        };
+        let c1 = compute_call_cost(&only_1h, &rate, CacheTtl::FiveMin);
+        assert!((c1 - (3_000.0 * 3.0 + 2_000.0 * 6.0) / 1_000_000.0).abs() < 1e-12);
+
+        // When cache_write_tokens is populated alongside split fields, plain_input deducts cache_write_tokens
+        let larger_total = UsageTokens {
+            input_tokens: 10_000,
+            cached_tokens: 0,
+            cache_write_tokens: 3_000,
+            cache_write_5m_tokens: 1_000,
+            cache_write_1h_tokens: 500,
+            output_tokens: 0,
+        };
+        let ct = compute_call_cost(&larger_total, &rate, CacheTtl::FiveMin);
+        assert!((ct - (7_000.0 * 3.0 + 1_000.0 * 3.75 + 500.0 * 6.0) / 1_000_000.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bills_fallback_ttl_and_default_write_multipliers() {
+        let rate = CostRates {
+            input: 3.0,
+            cached_input: 0.3,
+            cache_write: None,
+            cache_write_1h: None,
+            output: 10.0,
+            long: None,
+            long_above: None,
+        };
+        let usage = UsageTokens {
+            input_tokens: 10,
+            cached_tokens: 2,
+            cache_write_tokens: 3,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            output_tokens: 1,
+        };
+        let c5 = compute_call_cost(&usage, &rate, CacheTtl::FiveMin);
+        assert!((c5 - (5.0 * 3.0 + 2.0 * 0.3 + 3.0 * 3.0 + 10.0)).abs() < 1e-12);
+        let c1 = compute_call_cost(&usage, &rate, CacheTtl::OneHour);
+        assert!((c1 - (5.0 * 3.0 + 2.0 * 0.3 + 3.0 * 6.0 + 10.0)).abs() < 1e-12);
     }
 
     #[test]
@@ -326,7 +387,11 @@ mod proofs {
         let input: u64 = kani::any();
         let usage = UsageTokens {
             input_tokens: input,
-            ..UsageTokens::default()
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            output_tokens: 0,
         };
         let long_rate = CostRates {
             input: 2.0,
