@@ -222,13 +222,17 @@ impl Session {
                 retarget_transcript_path(&prompt, parent_dir, &new_dir.join("transcript.json"));
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
         }
-        let parent_last_good = parent_dir.join(".state").join("transcript.last_good.json");
-        if parent_last_good.exists() {
-            let bytes = std::fs::read(&parent_last_good)?;
-            write_bytes_atomic(
-                &new_dir.join(".state").join("transcript.last_good.json"),
-                &bytes,
-            )?;
+
+        // The child inherits the parent's `meta.json`, including `transcript_edit_pending`
+        // and the rollback flags, so it needs the rollback files those flags refer to.
+        // Without `pending_tail.json`, a Stage 1 rollback in the child would fall through
+        // to Stage 2 and drop the pending turn's tail.
+        for rel in ["transcript.last_good.json", "pending_tail.json"] {
+            let src = parent_dir.join(".state").join(rel);
+            if src.exists() {
+                let bytes = std::fs::read(&src)?;
+                write_bytes_atomic(&new_dir.join(".state").join(rel), &bytes)?;
+            }
         }
 
         let parent_images = parent_dir.join(".state").join("images");

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use barehand::auth::{auth_file_path, resolve_api_key, save_api_key};
 use barehand::config::{
-    BASE_PROMPT_TEMPLATE, CacheTtl, Config, ProviderKind, base_model, builtin_pricing,
-    estimate_call_cost, min_cache_tokens, render_prompt,
+    BASE_PROMPT_TEMPLATE, CacheTtl, Config, InterruptSignal, ProviderKind, SessionStatus,
+    base_model, builtin_pricing, estimate_call_cost, min_cache_tokens, render_prompt,
 };
 use barehand::core::pricing::UsageTokens;
 use barehand::session::{
@@ -65,6 +65,29 @@ fn atomic_write_preserves_prior_file_on_failure_and_auth_is_0600() {
     cfg.api_key_env = Some("BAREHAND_UNSET_TEST_KEY_PHASE0".to_string());
     let resolved = resolve_api_key(&cfg, &home).expect("resolve from auth.json");
     assert_eq!(resolved.as_deref(), Some("sk-test-secret"));
+
+    // A corrupt auth.json is an error and is left untouched, so other keys aren't lost.
+    std::fs::write(&saved, b"{not json").expect("corrupt auth.json");
+    assert!(save_api_key(&home, "openai", "sk-other").is_err());
+    assert_eq!(std::fs::read(&saved).expect("read auth.json"), b"{not json");
+}
+
+#[test]
+fn headless_exit_codes_follow_spec() {
+    use SessionStatus as S;
+    assert_eq!(S::Done.headless_exit_code(None), 0);
+    assert_eq!(S::Running.headless_exit_code(None), 1);
+    assert_eq!(S::Error.headless_exit_code(None), 1);
+    assert_eq!(S::StoppedMaxCost.headless_exit_code(None), 2);
+    assert_eq!(
+        S::Interrupted.headless_exit_code(Some(InterruptSignal::Int)),
+        130
+    );
+    assert_eq!(
+        S::Interrupted.headless_exit_code(Some(InterruptSignal::Term)),
+        143
+    );
+    assert_eq!(S::Interrupted.headless_exit_code(None), 130);
 }
 
 #[test]
@@ -84,7 +107,19 @@ fn session_lock_returns_busy_and_does_not_unlink_on_drop() {
         ".state/session.lock must not be unlinked on drop"
     );
 
-    let _lock2 = SessionLock::acquire(dir.path()).expect("lock reacquirable after drop");
+    // A child process forked by a concurrent test (the context-block test runs `git`)
+    // holds a copy of every open fd until it execs, which keeps the flock held for a
+    // moment after `drop`. Retry briefly so that race doesn't fail this test.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match SessionLock::acquire(dir.path()) {
+            Ok(_lock2) => break,
+            Err(SessionError::SessionBusy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => panic!("lock reacquirable after drop: {err:?}"),
+        }
+    }
 }
 
 #[test]
@@ -102,6 +137,10 @@ fn fork_creates_new_session_id_inherits_cache_key_and_copies_images() {
     let img_name = format!("{}.png", sha256_hex(img_bytes));
     write_bytes_atomic(&parent.images_dir().join(&img_name), img_bytes).expect("seed image");
 
+    // Seed a pending rollback tail; the child inherits meta.json, so it needs this too.
+    let tail = br#"[{"role":"user","content":"pending"}]"#;
+    write_bytes_atomic(&parent.pending_tail_path(), tail).expect("seed pending tail");
+
     let child = Session::fork(&parent.dir, &sessions_root).expect("fork child");
     assert_ne!(child.session_id, parent.session_id);
     assert_eq!(child.cache_key, parent.cache_key);
@@ -110,6 +149,10 @@ fn fork_creates_new_session_id_inherits_cache_key_and_copies_images() {
     assert_eq!(
         std::fs::read(child.images_dir().join(&img_name)).expect("copied image"),
         img_bytes
+    );
+    assert_eq!(
+        std::fs::read(child.pending_tail_path()).expect("copied pending tail"),
+        tail
     );
 
     // The child's prompt must point the model at the child's transcript, not the parent's.
@@ -259,6 +302,12 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
         builtin_pricing("gpt-5.4").expect("gpt-5").long_above,
         Some(272_000)
     );
+    // Smaller gpt-5 variants aren't in the table, so their cost is unknown rather than
+    // billed at full gpt-5 rates.
+    assert!(builtin_pricing("gpt-5").is_some());
+    assert!(builtin_pricing("gpt-5-mini").is_none());
+    assert!(builtin_pricing("gpt-5.4-nano").is_none());
+    assert!(builtin_pricing("openai/gpt-5-mini").is_none());
 
     // Unrounded f64 cost accumulation with separate 5m and 1h write counts
     let mut anth_cfg = Config::defaults(false);
