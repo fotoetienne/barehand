@@ -210,6 +210,11 @@ pub struct Meta {
     pub cache_anchors: Vec<usize>,
     #[serde(default)]
     pub prev_cache_anchors: Vec<usize>,
+    /// The exact `transcript.json` path rendered into `prompt.md`, so `/fork` can
+    /// rewrite it for the child even when the session was reached through a symlink or
+    /// a relative path. `None` for sessions created before this field existed.
+    #[serde(default)]
+    pub prompt_transcript_path: Option<String>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -251,6 +256,7 @@ impl Meta {
             rollback_tried_with_tail: false,
             cache_anchors: Vec::new(),
             prev_cache_anchors: Vec::new(),
+            prompt_transcript_path: None,
             session_id,
             cache_key,
             auth,

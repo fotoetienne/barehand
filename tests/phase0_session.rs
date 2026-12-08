@@ -169,6 +169,35 @@ fn fork_creates_new_session_id_inherits_cache_key_and_copies_images() {
     );
 }
 
+/// A session created through a symlinked root and forked through its canonical path
+/// must still have its rendered transcript path rewritten.
+#[cfg(unix)]
+#[test]
+fn fork_through_canonical_path_rewrites_symlinked_prompt_path() {
+    let dir = TempDir::new().expect("tempdir");
+    let real_root = dir.path().join("real");
+    std::fs::create_dir_all(&real_root).expect("real root");
+    let link_root = dir.path().join("link");
+    std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink");
+
+    let cfg = Config::defaults(false);
+    let parent = Session::create(&link_root, &cfg, false).expect("create through symlink");
+    let canonical_parent = std::fs::canonicalize(&parent.dir).expect("canonical parent");
+    let canonical_root = std::fs::canonicalize(&real_root).expect("canonical root");
+
+    let child = Session::fork(&canonical_parent, &canonical_root).expect("fork via canonical");
+    let child_prompt = std::fs::read_to_string(child.dir.join("prompt.md")).expect("child prompt");
+    assert!(child_prompt.contains(&child.transcript_path().to_string_lossy().to_string()));
+    assert!(
+        !child_prompt.contains(parent.session_id.as_str()),
+        "child prompt.md must not mention the parent session directory"
+    );
+    assert_eq!(
+        child.meta.prompt_transcript_path.as_deref(),
+        Some(child.transcript_path().to_string_lossy().as_ref())
+    );
+}
+
 #[test]
 fn sync_under_lock_reloads_other_process_commit_cleanly() {
     let dir = TempDir::new().expect("tempdir");
