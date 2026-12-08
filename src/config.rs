@@ -139,17 +139,35 @@ pub enum SessionStatus {
     StoppedUsageLimit,
 }
 
+/// The signal that interrupted a session, which decides the `interrupted` exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptSignal {
+    /// `SIGINT`, exit code `130`.
+    Int,
+    /// `SIGTERM`, exit code `143`.
+    Term,
+}
+
 impl SessionStatus {
-    pub fn headless_exit_code(self) -> i32 {
+    /// Returns the headless process exit code for a session that ended in `self`.
+    ///
+    /// `signal` is the signal that interrupted the session, if any. `Interrupted` maps to
+    /// `130` for `SIGINT` (and when no signal is given) and `143` for `SIGTERM`. A session
+    /// still marked `Running` at exit did not finish cleanly, so it maps to `1`.
+    pub fn headless_exit_code(self, signal: Option<InterruptSignal>) -> i32 {
         match self {
-            Self::Done | Self::Replied | Self::Idle | Self::Running => 0,
+            Self::Done | Self::Replied | Self::Idle => 0,
+            Self::Running => 1,
             Self::StoppedMaxTurns
             | Self::StoppedMaxCost
             | Self::StoppedRefusal
             | Self::StoppedIncomplete
             | Self::ContextFull => 2,
             Self::Error | Self::StoppedUsageLimit => 1,
-            Self::Interrupted => 130,
+            Self::Interrupted => match signal {
+                Some(InterruptSignal::Term) => 143,
+                Some(InterruptSignal::Int) | None => 130,
+            },
         }
     }
 }
@@ -192,6 +210,11 @@ pub struct Meta {
     pub cache_anchors: Vec<usize>,
     #[serde(default)]
     pub prev_cache_anchors: Vec<usize>,
+    /// The exact `transcript.json` path rendered into `prompt.md`, so `/fork` can
+    /// rewrite it for the child even when the session was reached through a symlink or
+    /// a relative path. `None` for sessions created before this field existed.
+    #[serde(default)]
+    pub prompt_transcript_path: Option<String>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -233,6 +256,7 @@ impl Meta {
             rollback_tried_with_tail: false,
             cache_anchors: Vec::new(),
             prev_cache_anchors: Vec::new(),
+            prompt_transcript_path: None,
             session_id,
             cache_key,
             auth,
@@ -606,7 +630,10 @@ pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
             long: None,
             long_above: None,
         })
-    } else if m.starts_with("gpt-5") {
+    } else if m.starts_with("gpt-5") && !m.contains("-mini") && !m.contains("-nano") {
+        // Smaller gpt-5 variants have their own, much lower prices that are not in this
+        // table. Returning `None` reports their cost as unknown instead of overstating it
+        // at full gpt-5 rates.
         Some(PricingRate {
             input: per_m(2.50),
             cached_input: per_m(0.25),

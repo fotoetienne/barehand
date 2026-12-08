@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use barehand_core::types::{CacheKey, SessionId};
-use chrono::Utc;
 use rand::Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -94,10 +93,37 @@ impl SessionLock {
 
 /// Generates a directory slug `YYYYMMDD-HHMMSS-<6hex>`.
 pub fn generate_session_id() -> SessionId {
-    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    let (y, mo, d, h, mi, sec) = utc_civil(unix_now_secs());
+    let ts = format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{sec:02}");
     let mut rng = rand::rng();
     let suffix: u32 = rng.random_range(0..=0xFF_FFFF);
     SessionId(format!("{ts}-{suffix:06x}"))
+}
+
+/// Seconds since the Unix epoch, or `0` if the clock is before 1970.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Converts Unix seconds to a UTC `(year, month, day, hour, minute, second)`, using the
+/// `civil_from_days` algorithm from Howard Hinnant's "chrono-Compatible Low-Level Date Algorithms".
+fn utc_civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day, hour, minute, second)
 }
 
 /// Generates a 32-hex UUID v4 cache routing key.
@@ -156,7 +182,9 @@ impl Session {
         std::fs::create_dir_all(dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(dir.join(".state").join("images"))?;
 
-        let now_ts = Utc::now().timestamp_millis() as f64 / 1000.0;
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_millis() as f64 / 1000.0);
         let mut meta = Meta::new(
             session_id.as_str().to_string(),
             cache_key.as_str().to_string(),
@@ -165,14 +193,16 @@ impl Session {
         );
 
         let transcript_path = dir.join("transcript.json");
+        let transcript_path_str = transcript_path.to_string_lossy().into_owned();
         let rendered_prompt = render_prompt(
             BASE_PROMPT_TEMPLATE,
-            &transcript_path.to_string_lossy(),
+            &transcript_path_str,
             cfg.provider,
             interactive,
             cfg.prompt_cache_hint,
         );
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
+        meta.prompt_transcript_path = Some(transcript_path_str);
         write_json_atomic(&dir.join("config.json"), cfg)?;
 
         let initial_transcript = b"{\n \"items\": []\n}\n";
@@ -204,20 +234,44 @@ impl Session {
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
-        for rel in ["config.json", "prompt.md", "transcript.json"] {
+        for rel in ["config.json", "transcript.json"] {
             let src = parent_dir.join(rel);
             if src.exists() {
                 let bytes = std::fs::read(&src)?;
                 write_bytes_atomic(&new_dir.join(rel), &bytes)?;
             }
         }
-        let parent_last_good = parent_dir.join(".state").join("transcript.last_good.json");
-        if parent_last_good.exists() {
-            let bytes = std::fs::read(&parent_last_good)?;
-            write_bytes_atomic(
-                &new_dir.join(".state").join("transcript.last_good.json"),
-                &bytes,
-            )?;
+
+        // `prompt.md` is rendered at creation with the `transcript.json` path baked in.
+        // Copying it verbatim would point the child's model at the parent's transcript,
+        // so rewrite the parent path to the child's path.
+        let child_transcript = new_dir
+            .join("transcript.json")
+            .to_string_lossy()
+            .into_owned();
+        let parent_prompt = parent_dir.join("prompt.md");
+        if parent_prompt.exists() {
+            let prompt = std::fs::read_to_string(&parent_prompt)?;
+            let prompt = retarget_transcript_path(
+                &prompt,
+                meta.prompt_transcript_path.as_deref(),
+                parent_dir,
+                &child_transcript,
+            );
+            write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
+        }
+        meta.prompt_transcript_path = Some(child_transcript);
+
+        // The child inherits the parent's `meta.json`, including `transcript_edit_pending`
+        // and the rollback flags, so it needs the rollback files those flags refer to.
+        // Without `pending_tail.json`, a Stage 1 rollback in the child would fall through
+        // to Stage 2 and drop the pending turn's tail.
+        for rel in ["transcript.last_good.json", "pending_tail.json"] {
+            let src = parent_dir.join(".state").join(rel);
+            if src.exists() {
+                let bytes = std::fs::read(&src)?;
+                write_bytes_atomic(&new_dir.join(".state").join(rel), &bytes)?;
+            }
         }
 
         let parent_images = parent_dir.join(".state").join("images");
@@ -272,6 +326,79 @@ impl Session {
     }
 }
 
+/// Rewrites the parent's `transcript.json` path in `prompt` to `child_transcript`.
+///
+/// `rendered` is the exact path `Session::create` rendered into the prompt, taken from
+/// `meta.prompt_transcript_path`. Sessions created before that field existed fall back
+/// to the absolute and canonical spellings of `parent_dir/transcript.json`, longest
+/// first. Matches must start and end on a path boundary, so a shorter spelling never
+/// rewrites only the tail of a longer path.
+fn retarget_transcript_path(
+    prompt: &str,
+    rendered: Option<&str>,
+    parent_dir: &Path,
+    child_transcript: &str,
+) -> String {
+    let mut candidates: Vec<String> = match rendered {
+        Some(path) => vec![path.to_string()],
+        None => {
+            let mut dirs = vec![parent_dir.to_path_buf()];
+            if let Ok(abs) = std::path::absolute(parent_dir) {
+                dirs.push(abs);
+            }
+            if let Ok(canonical) = std::fs::canonicalize(parent_dir) {
+                dirs.push(canonical);
+            }
+            dirs.iter()
+                .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
+                .collect()
+        }
+    };
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    candidates.dedup();
+
+    let mut out = prompt.to_string();
+    for candidate in candidates {
+        if candidate != child_transcript {
+            out = replace_whole_path(&out, &candidate, child_transcript);
+        }
+    }
+    out
+}
+
+/// Replaces occurrences of the path `needle` in `haystack` that are not part of a longer
+/// path: the character before a match cannot be a path character or `/`, and the
+/// character after cannot continue a file name (a trailing `.` ending a sentence is fine).
+fn replace_whole_path(haystack: &str, needle: &str, replacement: &str) -> String {
+    let continues_before =
+        |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
+    let continues_after = |c: char| c.is_alphanumeric() || matches!(c, '/' | '_' | '-');
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (start, _) in haystack.match_indices(needle) {
+        if start < last {
+            continue;
+        }
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !continues_before(c));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !continues_after(c));
+        if before_ok && after_ok {
+            out.push_str(&haystack[last..start]);
+            out.push_str(replacement);
+            last = end;
+        }
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
 #[derive(Debug, Clone)]
 struct SkillSummary {
     name: String,
@@ -295,7 +422,8 @@ pub fn build_context_block(
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let today = Utc::now().format("%Y-%m-%d");
+    let (y, mo, d, ..) = utc_civil(unix_now_secs());
+    let today = format!("{y:04}-{mo:02}-{d:02}");
     let git_root = detect_git_root(workdir);
 
     let mut env_lines = vec![
@@ -490,5 +618,47 @@ fn unquote_yaml_scalar(s: &str) -> String {
         s[1..s.len() - 1].to_string()
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_civil_matches_known_dates() {
+        assert_eq!(utc_civil(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_civil(951_782_400), (2000, 2, 29, 0, 0, 0));
+        assert_eq!(utc_civil(1_709_251_199), (2024, 2, 29, 23, 59, 59));
+        assert_eq!(utc_civil(1_735_689_599), (2024, 12, 31, 23, 59, 59));
+        assert_eq!(utc_civil(4_102_444_800), (2100, 1, 1, 0, 0, 0));
+        assert_eq!(utc_civil(4_107_542_400), (2100, 3, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn replace_whole_path_skips_path_suffixes() {
+        let prompt = "Edit /work/sessions/A/transcript.json or `sessions/A/transcript.json`.";
+        let out = replace_whole_path(
+            prompt,
+            "sessions/A/transcript.json",
+            "sessions/C/transcript.json",
+        );
+        assert_eq!(
+            out,
+            "Edit /work/sessions/A/transcript.json or `sessions/C/transcript.json`."
+        );
+    }
+
+    #[test]
+    fn retarget_prefers_rendered_path_and_handles_reverse_symlink_spelling() {
+        // Rendered through `/tmp`, forked through its canonical `/private/tmp` spelling.
+        let prompt = "Your transcript is /tmp/s/A/transcript.json.";
+        let out = retarget_transcript_path(
+            prompt,
+            Some("/tmp/s/A/transcript.json"),
+            Path::new("/private/tmp/s/A"),
+            "/private/tmp/s/C/transcript.json",
+        );
+        assert_eq!(out, "Your transcript is /private/tmp/s/C/transcript.json.");
     }
 }

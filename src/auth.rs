@@ -36,7 +36,9 @@ pub fn save_api_key(barehand_home: &Path, service: &str, key: &str) -> Result<Pa
     let target = auth_file_path(barehand_home);
     let mut auth = if target.exists() {
         let raw = std::fs::read_to_string(&target)?;
-        serde_json::from_str::<AuthFile>(&raw).unwrap_or_default()
+        // A corrupt store is an error, not an empty one: replacing it would silently
+        // drop every other saved key.
+        serde_json::from_str::<AuthFile>(&raw)?
     } else {
         AuthFile::default()
     };
