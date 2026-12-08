@@ -69,11 +69,24 @@ pub fn compute_call_cost(usage: &UsageTokens, rate: &CostRates, ttl: CacheTtl) -
     let write_5m_rate = active.cache_write.unwrap_or(active.input);
     let write_1h_rate = active.cache_write_1h.unwrap_or(active.input * 2.0);
 
-    (plain_input as f64) * active.input
-        + (usage.cached_tokens as f64) * active.cached_input
-        + (write_5m as f64) * write_5m_rate
-        + (write_1h as f64) * write_1h_rate
-        + (usage.output_tokens as f64) * active.output
+    bill(plain_input, active.input)
+        + bill(usage.cached_tokens, active.cached_input)
+        + bill(write_5m, write_5m_rate)
+        + bill(write_1h, write_1h_rate)
+        + bill(usage.output_tokens, active.output)
+}
+
+/// Bills `tokens` at `rate`, returning exactly `0.0` when no tokens were used.
+///
+/// A derived rate such as the default 1-hour write rate (`input * 2.0`) can overflow
+/// to infinity for very large finite rates, and `0.0 * inf` is `NaN`. Skipping the
+/// multiplication for zero tokens keeps an unused component from poisoning the total.
+fn bill(tokens: u64, rate: f64) -> f64 {
+    if tokens == 0 {
+        0.0
+    } else {
+        (tokens as f64) * rate
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +144,29 @@ mod tests {
         };
         let cost = compute_call_cost(&usage, &rate, CacheTtl::OneHour);
         assert!(cost.is_finite() && cost >= 0.0);
+    }
+
+    #[test]
+    fn unused_component_with_overflowing_default_rate_is_not_nan() {
+        // Counterexample shape from `verify_cost_non_negative_never_nan`: no 1h writes,
+        // no explicit 1h rate, and an input rate whose 2x default overflows to infinity.
+        let rate = CostRates {
+            input: f64::MAX,
+            cached_input: 0.0,
+            cache_write: Some(0.0),
+            cache_write_1h: None,
+            output: 0.0,
+            long: None,
+            long_above: None,
+        };
+        let usage = UsageTokens {
+            cache_write_tokens: 10,
+            input_tokens: 10,
+            ..Default::default()
+        };
+        let cost = compute_call_cost(&usage, &rate, CacheTtl::FiveMin);
+        assert!(!cost.is_nan());
+        assert!(cost >= 0.0);
     }
 
     #[test]

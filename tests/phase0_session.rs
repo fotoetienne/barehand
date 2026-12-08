@@ -111,6 +111,19 @@ fn fork_creates_new_session_id_inherits_cache_key_and_copies_images() {
         std::fs::read(child.images_dir().join(&img_name)).expect("copied image"),
         img_bytes
     );
+
+    // The child's prompt must point the model at the child's transcript, not the parent's.
+    let child_prompt = std::fs::read_to_string(child.dir.join("prompt.md")).expect("child prompt");
+    let child_tr = child.transcript_path().to_string_lossy().to_string();
+    let parent_tr = parent.transcript_path().to_string_lossy().to_string();
+    assert!(
+        child_prompt.contains(&child_tr),
+        "child prompt.md must reference the child's transcript.json"
+    );
+    assert!(
+        !child_prompt.contains(&parent_tr),
+        "child prompt.md must not reference the parent's transcript.json"
+    );
 }
 
 #[test]

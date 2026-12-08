@@ -204,12 +204,23 @@ impl Session {
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
-        for rel in ["config.json", "prompt.md", "transcript.json"] {
+        for rel in ["config.json", "transcript.json"] {
             let src = parent_dir.join(rel);
             if src.exists() {
                 let bytes = std::fs::read(&src)?;
                 write_bytes_atomic(&new_dir.join(rel), &bytes)?;
             }
+        }
+
+        // `prompt.md` is rendered at creation with the absolute `transcript.json` path
+        // baked in. Copying it verbatim would point the child's model at the parent's
+        // transcript, so rewrite the parent path to the child's path.
+        let parent_prompt = parent_dir.join("prompt.md");
+        if parent_prompt.exists() {
+            let prompt = std::fs::read_to_string(&parent_prompt)?;
+            let prompt =
+                retarget_transcript_path(&prompt, parent_dir, &new_dir.join("transcript.json"));
+            write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
         }
         let parent_last_good = parent_dir.join(".state").join("transcript.last_good.json");
         if parent_last_good.exists() {
@@ -270,6 +281,24 @@ impl Session {
         }
         Ok(false)
     }
+}
+
+/// Replaces every spelling of `parent_dir/transcript.json` in `prompt` (as given and
+/// canonicalized, since `/tmp` and `/private/tmp` differ on macOS) with `child_transcript`.
+fn retarget_transcript_path(prompt: &str, parent_dir: &Path, child_transcript: &Path) -> String {
+    let child = child_transcript.to_string_lossy();
+    let mut candidates = vec![parent_dir.join("transcript.json")];
+    if let Ok(canonical) = std::fs::canonicalize(parent_dir) {
+        candidates.push(canonical.join("transcript.json"));
+    }
+    let mut out = prompt.to_string();
+    for candidate in candidates {
+        let parent = candidate.to_string_lossy();
+        if parent != child {
+            out = out.replace(parent.as_ref(), child.as_ref());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
