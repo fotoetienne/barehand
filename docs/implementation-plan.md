@@ -9,11 +9,20 @@ Build `barehand` in two tiers so the core benchmark-ready harness lands cleanly 
 - **Core v1 (Phases 0 through 6):** Static Rust binary (edition 2024, MSRV 1.89) supporting headless runs (`barehand -p`), container mode (`barehand --session /barehand`), interactive CLI with session resume, `/fork`, and `Ctrl-C` cancellation, API-key auth (`env` plus `0600` `auth.json`), all three model providers (`openai-responses`, `anthropic`, and `openai-chat`), cross-provider transcript conversion, editable `transcript.json` with two-stage `pending_tail` rollback and unified `path` image viewing across all providers, hardened 4-slot prompt caching, external lossless call traces, `shell_environment_policy`, timed user hooks, recorded real-API SSE fixtures, bare-container TLS test, and an `#[ignore]` live smoke suite.
 - **Optional extensions (Phase 7):** Opt-in rolling compaction (`compaction.enabled = false` by default), progress reminders, private git undo snapshots, CLI-bridged MCP client, OAuth and Google Cloud ADC auth (with 401 token refresh), and OpenAI WebSocket mid-turn steering.
 
-## 2. Cargo configuration and static build targets
+## 2. Cargo workspace, lints, and static build targets
 
-Initialize a single Cargo crate at `~/prj/barehand`, separating `lib.rs` from `main.rs` so integration tests import the full runtime directly. Commit `Cargo.lock` immediately after `cargo generate-lockfile` so dependency versions stay pinned.
+Initialize a 2-crate Cargo workspace at `~/prj/barehand` (pinning MSRV `1.89` in `rust-toolchain.toml`):
+
+- **`crates/barehand-core`:** Zero-dependency (`std`-only) library for pure algorithms, newtypes (`TranscriptIdx`, `WireIdx`, `SessionId`, `CacheKey`), `EditState`, and `#[cfg(kani)]` proof harnesses. Keeping `barehand-core` dependency-free lets `cargo kani -p barehand-core` and `cargo mutants -p barehand-core` compile and run in seconds without pulling in `tokio`, `reqwest`, or `ring`.
+- **Root `barehand` crate:** Separates `lib.rs` from `main.rs` so integration tests import the full runtime directly, and depends on `barehand-core`. Commit `Cargo.lock` immediately after `cargo generate-lockfile` so dependency versions stay pinned.
 
 ```toml
+[workspace]
+members = [".", "crates/barehand-core"]
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [package]
 name = "barehand"
 version = "0.1.0"
@@ -21,7 +30,11 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [dependencies]
+barehand-core = { path = "crates/barehand-core" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -48,12 +61,15 @@ webpki-roots = "1"
 
 [dev-dependencies]
 axum = "0.8"
+proptest = "1.6"
 tokio-stream = "0.1"
 
 [profile.release]
 lto = "thin"
 strip = true
 ```
+
+In `crates/barehand-core/src/lib.rs`, enforce `#![forbid(unsafe_code)]`, `#![cfg_attr(not(any(test, kani)), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]`, and `#![cfg_attr(not(any(test, kani)), warn(clippy::indexing_slicing))]`. Add `deny.toml` (for `cargo-deny` license and advisory checks in CI) and a `justfile` exposing two commands: `just check` (fast inner loop: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -p barehand-core`) and `just verify` (full suite: `cargo test`, `cargo kani -p barehand-core`, `cargo mutants -p barehand-core`, and `/statechart` TLA+ checks).
 
 ### Build and lint invariants
 
@@ -111,7 +127,23 @@ pub enum SessionStatus {
     StoppedMaxTurns,
     StoppedMaxCost,
     StoppedRefusal,
+    StoppedIncomplete,
     StoppedUsageLimit,
+}
+
+/// Pure core types in `crates/barehand-core/src/types.rs` making illegal states unrepresentable:
+/// - `TranscriptIdx(usize)` vs `WireIdx(usize)` prevent coordinate-space confusion.
+/// - `SessionId(String)` vs `CacheKey(String)` prevent mixing directory slugs with cache UUIDs.
+/// - `CanonicalJson(serde_json::Value)` (in root crate) marks canonicalized wire items.
+/// - `EditState` replaces loose coupled rollback booleans in memory:
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditState {
+    Clean,
+    Pending {
+        grew_context: bool,
+        tried_with_tail: bool,
+        prev_cache_anchors: Vec<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +206,7 @@ pub struct TranscriptStore {
     pub path: PathBuf,
     pub last_good_path: PathBuf,
     pub pending_tail_path: PathBuf,
+    pub inflight_path: PathBuf,           // .state/inflight.json written atomically before spawning bash
     pub images_dir: PathBuf,              // .state/images/ for immutable <sha256>.<ext> snapshots
     pub items: Vec<serde_json::Value>,
     pub transcript_sha: String,
@@ -203,7 +236,7 @@ pub enum EditOutcome {
 
 Key behaviors in `TranscriptStore` (passing `&mut Meta` for `transcript_edit_pending`, `edit_grew_context`, `rollback_tried_with_tail`, `cache_anchors`, and `prev_cache_anchors` so rollback state lives in one place):
 
-1. `save(good: bool, meta: &Meta)` serializes `json!({ "items": self.items })` with 1-space indentation plus trailing newline, writes to a sibling `NamedTempFile`, calls `file.sync_all()`, atomically renames via `persist(&self.path)`, updates `transcript_sha`, `saved_len`, and `saved_bytes`, and copies to `last_good_path` only when `good && !meta.transcript_edit_pending`. Callers persist `meta.json` (with `transcript_edit_pending = true`) before calling `save()` whenever `meta.transcript_edit_pending` is true, and persist `meta.json` again afterward with the updated `transcript_sha`; on `start()`, if valid `transcript.json` differs from `meta.transcript_sha` and does not match `transcript.last_good.json`, set `meta.transcript_edit_pending = true` so a crash between atomic renames can never promote an unaccepted edit into `last_good_path`.
+1. `save(good: bool, meta: &Meta)` serializes `json!({ "items": self.items })` with 1-space indentation plus trailing newline, writes to a sibling `NamedTempFile`, calls `file.sync_all()`, atomically renames via `persist(&self.path)`, updates `transcript_sha`, `saved_len`, and `saved_bytes`, and promotes `last_good_path` via a second atomic temp-file + `sync_all()` + `rename` (never a plain `fs::copy`, so a crash can never truncate `last_good_path`) only when `good && !meta.transcript_edit_pending`. Callers persist `meta.json` (with `transcript_edit_pending = true`) before calling `save()` whenever `meta.transcript_edit_pending` is true, and persist `meta.json` again afterward with the updated `transcript_sha`; on `start()`, if valid `transcript.json` differs from `meta.transcript_sha` and does not match `transcript.last_good.json`, set `meta.transcript_edit_pending = true` so a crash between atomic renames can never promote an unaccepted edit into `last_good_path`. Also expose `write_inflight(&self, items: &[Value])` (atomic temp-file + `sync_all()` + `rename` to `.state/inflight.json` before spawning `bash`) and `clear_inflight(&self)` (called after Step 10 finishes saving).
 2. `load_if_edited(meta: &mut Meta, workdir: &Path, max_image_bytes: usize, when: &str)` checks SHA-256 of raw file bytes first. If changed, slices `tail = self.items[self.saved_len..].to_vec()`, parses either `{"items": [...]}` or bare `[...]` validating every element is a JSON object, and compares `parsed == self.items[..self.saved_len]`. Equal parsed items update `transcript_sha` and return `EditOutcome::NoOpReformat`. Otherwise compute `first_changed_idx`, snapshot `meta.prev_cache_anchors = meta.cache_anchors.clone()` only when `!meta.transcript_edit_pending` (preserving the pre-edit snapshot across consecutive unconfirmed edits), prune `meta.cache_anchors.retain(|&a| a <= first_changed_idx)`, snapshot any `{"type": "image", "path": p}` blocks where `block["snapshot"]["path"] != p` into `.state/images/<sha256>.<ext>` attaching `"snapshot": {"path": p, "sha256": "<64-hex>", "ext": "<ext>"}` (or `{"path": p, "error": "<reason>"}` on validation failure), append `tail` to existing `pending_tail_path` if `meta.transcript_edit_pending` is already true (rather than overwriting it with `[]`) or write `tail` atomically otherwise, adopt `parsed + tail`, compute `grew_context` (`tokens_after_est > tokens_before`, else `bytes_after > bytes_before`), set `meta.transcript_edit_pending = true`, `meta.edit_grew_context = grew_context`, and `meta.rollback_tried_with_tail = false`, compute `viewed_images()` (only when `when != "between turns"`, parsing PNG, JPEG, GIF, and WEBP dimensions), and compute `estimate_tokens()`. Also expose `append_pending_tail(item)` so interactive queued user messages appended while `meta.transcript_edit_pending == true` survive Stage 1 rollback.
 3. `rollback_pending(meta: &mut Meta)` implements the two-stage rollback: restore `meta.cache_anchors = meta.prev_cache_anchors.clone()`. If `!meta.rollback_tried_with_tail` and `pending_tail_path` holds a non-empty item list, restore `last_good + pending_tail`, set `meta.rollback_tried_with_tail = true`, and return `kept_tail = true`. Otherwise restore bare `last_good`, clear `meta.transcript_edit_pending`, `meta.edit_grew_context`, `meta.rollback_tried_with_tail`, and `meta.prev_cache_anchors`, delete `pending_tail_path`, and return `kept_tail = false`.
 4. `confirm_accepted(meta: &mut Meta)` clears `meta.transcript_edit_pending`, `meta.edit_grew_context`, `meta.rollback_tried_with_tail`, and `meta.prev_cache_anchors`, and removes `pending_tail_path`.
@@ -350,9 +383,9 @@ Use one `loop` with independent counters (`request_retries`, `stream_retries`, `
 
 Execute phases strictly in order. Do not advance until every test listed under the current phase passes with `cargo test` and `cargo clippy --all-targets -- -D warnings`.
 
-### Phase 0: Crate bootstrap, config, session storage, locking, and musl CI
+### Phase 0: Workspace bootstrap, pure core, config, session storage, locking, and musl CI
 
-- **Create:** `Cargo.toml`, `Cargo.lock`, `.gitignore`, `clippy.toml`, `.github/workflows/ci.yml`, `src/lib.rs`, `src/prompt.md`, `src/config.rs`, `src/auth.rs`, `src/session.rs`.
+- **Create:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.gitignore`, `clippy.toml`, `deny.toml`, `justfile`, `.github/workflows/ci.yml`, `crates/barehand-core/Cargo.toml`, `crates/barehand-core/src/{lib.rs,types.rs,pricing.rs}`, `src/lib.rs`, `src/prompt.md`, `src/config.rs`, `src/auth.rs`, `src/session.rs`.
 - **Build:**
   - Crash-safe `write_json_atomic()` (`NamedTempFile::new_in` + `sync_all()` + `persist()`), and atomic `0600` creation for `$BAREHAND_HOME/auth.json` (`OpenOptionsExt::mode(0o600)` on Unix before writing secrets).
   - `SessionLock` wrapping `std::fs::File::try_lock()` returning `SessionBusy` on `TryLockError::WouldBlock` (never unlinking `.state/session.lock` on `Drop`).
@@ -391,7 +424,7 @@ Execute phases strictly in order. Do not advance until every test listed under t
   - `TranscriptStore` with `preserve_order` on disk, SHA-256 + structural no-op detection, `first_changed_idx` calculation (snapshotting `meta.prev_cache_anchors` only when `!meta.transcript_edit_pending` and pruning `meta.cache_anchors > first_changed_idx`), mid-turn `tail = items[saved_len..]` preservation (appending to `.state/pending_tail.json` when `edited_pending` is already true so consecutive edits and queued user messages never wipe the tail), `edit_grew_context` tracking, two-stage rollback (`last_good + pending_tail` restoring `prev_cache_anchors`, fallback to bare `last_good`), `viewed_images()` classifier, and `estimate_tokens()`.
   - `CallTrace` writing outside `$BAREHAND_SESSION` (storing final post-`cache_control`, post-canonicalization wire blobs in `blobs.jsonl` + prefix-delta `requests.jsonl`), `TraceReader::body(n)`, `TraceReader::check(n)`, and `diff_without_cache_control(prev, curr)`.
 - **Exit tests (`tests/phase2_transcript.rs`):**
-  - Mid-turn edit persists `pending_tail.json` and preserves tail; a second edit before the API call (and a queued user message) appends to `pending_tail.json` without overwriting it; simulated crash between `transcript.json` and `meta.json` renames keeps `transcript_edit_pending == true` on resume without promoting an unaccepted edit into `last_good.json`; Stage 1 rollback restores `last_good + pending_tail` and `prev_cache_anchors`; Stage 2 rollback falls back to bare `last_good`.
+  - Mid-turn edit persists `pending_tail.json` and preserves tail; a second edit before the API call (and a queued user message) appends to `pending_tail.json` without overwriting it; atomic `transcript.last_good.json` writes and failpoint-injected crashes between `inflight.json`, `pending_tail.json`, `meta.json`, `transcript.json`, and `last_good.json` renames never truncate `last_good.json` or promote an unaccepted edit; model-based `proptest` state machine drives `TranscriptStore` on real temp directories; Stage 1 rollback restores `last_good + pending_tail` and `prev_cache_anchors`; Stage 2 rollback falls back to bare `last_good`.
   - Earlier edit prunes `cache_anchors > first_changed_idx` in transcript-item coordinates.
   - Snapshotting `{"type": "image", "path": "screen.png"}` copies bytes to `.state/images/<sha256>.png` and records `"snapshot": {"path", "sha256", "ext"}`; overwriting or deleting `screen.png` afterward still resolves the original bytes; copying that block and changing `"path"` to `"other.png"` (or removing `"snapshot"`) takes a fresh snapshot instead of reusing the old image; a failed path stores `snapshot.error`, emits the retry hint `(change path or remove the snapshot field to retry)`, and stays unsent even if the file is created later; deleting the cached `.state/images/<sha256>.png` falls back to `path`; switching to a provider with a tighter byte cap (5 MB on Anthropic) rejects an oversized snapshot cleanly on send.
   - Whitespace-only reformat returns `NoOpReformat`; invalid JSON warns once.
@@ -415,12 +448,13 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 ### Phase 4: Core ReAct loop, meter, self-healing cascade, and headless CLI
 
-- **Create:** `src/agent.rs`, `src/main.rs`.
+- **Create:** `src/agent.rs`, `src/main.rs`, `tests/fixtures/provider_errors.json`.
 - **Build:**
-  - `Agent::start()` (clearing pending rollback state when falling back to `last_good.json`, setting `transcript_edit_pending = true` when valid `transcript.json` differs from both `meta.transcript_sha` and `last_good.json`, and saving immediately after `repair_tool_pairs()`), `Agent::run_headless()`, `Agent::run_turn()` implementing the 11-step loop with a bounded inner recovery and empty-reply loop around `call_model()` (recording `sent_item_count = self.items.len()` before each attempt and never double-incrementing `meta.turn`), persisting `save_meta()` before `save_transcript(true)` whenever `meta.transcript_edit_pending` is true in Step 10, checking `tc.invalid_reason` before spawning `bash` in Step 9, snapshotting `(prev_call_ts, prev_context, prev_cached, prev_write)` and `was_mutated_turn` before `account(resp)` and clearing `transcript_edit_pending`, pushing `sent_item_count` into `meta.cache_anchors` in Step 5 before Step 9 appends the response, computing `expected_prefix_tokens = prev_cached + prev_write` with provider TTL windows for `unexpected_cache_miss`, running observational `post_turn` hooks on turn completion, and handling `SIGINT` and `SIGTERM` via `interrupted()` + setting `SessionStatus::Interrupted` + saving `transcript.json`, `meta.json`, and `log/result.md`.
+  - `Agent::start()` (clearing pending rollback state when falling back to `last_good.json`, setting `transcript_edit_pending = true` when valid `transcript.json` differs from both `meta.transcript_sha` and `last_good.json`, merging any missing items from `.state/inflight.json` into `self.items` and into `pending_tail.json` when pending before running `repair_tool_pairs()`, and saving immediately + removing `.state/inflight.json`), `Agent::run_headless()`, `Agent::run_turn()` implementing the 11-step loop with a bounded inner recovery and empty-reply loop around `call_model()` (recording `sent_item_count = self.items.len()` before each attempt and never double-incrementing `meta.turn`), persisting `.state/inflight.json` before spawning `bash` in Step 9 and deleting it after Step 10 saves, persisting `save_meta()` before `save_transcript(true)` whenever `meta.transcript_edit_pending` is true in Step 10, capping consecutive `status == "incomplete"` continuations without tool calls at 5 (`SessionStatus::StoppedIncomplete`, exit `2`), checking `tc.invalid_reason` before spawning `bash` in Step 9, runtime `debug_assert!` boundary checks before each API call (`open_calls(&items).is_empty()`, Anthropic `cache_control <= 4` and `1h` before `5m`), snapshotting `(prev_call_ts, prev_context, prev_cached, prev_write)` and `was_mutated_turn` before `account(resp)` and clearing `transcript_edit_pending`, pushing `sent_item_count` into `meta.cache_anchors` in Step 5 before Step 9 appends the response, computing `expected_prefix_tokens = prev_cached + prev_write` with provider TTL windows for `unexpected_cache_miss`, running observational `post_turn` hooks on turn completion, and handling `SIGINT` and `SIGTERM` via `interrupted()` + setting `SessionStatus::Interrupted` + saving `transcript.json`, `meta.json`, and `log/result.md`.
   - Hardened 8-step recovery cascade (structured `error.param` and leading-prefix non-history 400s, growth-aware context overflow, two-stage `edited_pending` rollback restoring `prev_cache_anchors`, unpaired calls, `strip_images`, `strip_reasoning`, quota, and generic error), `journal.jsonl` event writer, `log/result.md` writer, CLI exit codes (`0`, `1`, `2`, `130`, `143`), and per-turn cache meter.
 - **Exit tests (`tests/phase4_loop.rs`):**
-  - Multi-turn loop (`0`), bounded stops (`max_turns`, `max_cost_usd`, `stopped_refusal`, `context_full` exit `2`), `status == "incomplete"` blocks execution of truncated tool calls via `tc.invalid_reason` and continues for another turn with a cutoff note, recovery and empty-reply retries do not double-increment `meta.turn` or burn `max_turns` (1 or 2 empty replies recover, 3rd exits `1`), `post_turn` hook runs without failing turn, startup fallback to `last_good.json` clears `edited_pending` and saves after `repair_tool_pairs()`, and `SIGTERM` cancels, runs `interrupted()`, sets `status = "interrupted"`, persists `meta.json` and `log/result.md` (`# interrupted`), and exits `143`.
+  - Multi-turn loop (`0`), bounded stops (`max_turns`, `max_cost_usd`, `stopped_refusal`, `stopped_incomplete`, `context_full` exit `2`), `status == "incomplete"` blocks execution of truncated tool calls via `tc.invalid_reason`, continues up to 4 times with a cutoff note, and stops with `stopped_incomplete` on the 5th consecutive cutoff, crash mid-`bash` recovers started calls from `.state/inflight.json` and inserts synthetic tool results (even when `bash` edited `transcript.json` before crashing), recovery and empty-reply retries do not double-increment `meta.turn` or burn `max_turns` (1 or 2 empty replies recover, 3rd exits `1`), `post_turn` hook runs without failing turn, startup fallback to `last_good.json` clears `edited_pending` and saves after `repair_tool_pairs()`, and `SIGTERM` cancels, runs `interrupted()`, sets `status = "interrupted"`, persists `meta.json` and `log/result.md` (`# interrupted`), and exits `143`.
+  - Table-driven `tests/fixtures/provider_errors.json` checks real error bodies from OpenAI Responses, Anthropic, Chat Completions, and OpenRouter against their exact expected recovery cascade step (1 through 8).
   - Recovery cascade: Anthropic `invalid_request_error` about `messages.3.content` triggers rollback (not caught by Step 1); HTTP 400 `"this model does not support image input"` is not caught by Step 1 and reaches `strip_images` (or rollback when `edited_pending`); structured `error.param` `max_tokens` or `"invalid reasoning effort"` 400 fails fast in Step 1 (never triggers rollback or Step 6); context overflow after a growth edit (`edit_grew_context == true`) rolls back instead of stopping with `context_full`, while overflow after a shrink edit returns `context_full` (exit `2`); bad mid-turn edit restores `last_good + pending_tail` keeping earlier bash outputs visible and falls back to bare `last_good` only if tail fails; bad user-attached image strips in place.
   - Unexpected append-only cache miss catches Turn 2 misses (`prev_cached == 0`, `prev_write > 0`), skips firing after edited turns, rollbacks, strips, repairs, or provider switches, strips `cache_control` before diffing `(model, system/instructions, tools, messages[0..prev_len])`, and logs `wire_prefix_identical: true` or the exact first diverging index.
 
