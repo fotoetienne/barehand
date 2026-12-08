@@ -1,0 +1,100 @@
+//! API key resolution and atomic 0600 `$BAREHAND_HOME/auth.json` storage.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::config::Config;
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("I/O error accessing auth store: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid JSON in auth store: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("missing API key (set {env_var} or run `barehand login {service}`)")]
+    MissingKey { env_var: String, service: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuthFile {
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
+}
+
+pub fn auth_file_path(barehand_home: &Path) -> PathBuf {
+    barehand_home.join("auth.json")
+}
+
+/// Atomically writes `$BAREHAND_HOME/auth.json` creating the temporary file with
+/// mode `0600` on Unix before writing any secret bytes.
+pub fn save_api_key(barehand_home: &Path, service: &str, key: &str) -> Result<PathBuf, AuthError> {
+    std::fs::create_dir_all(barehand_home)?;
+    let target = auth_file_path(barehand_home);
+    let mut auth = if target.exists() {
+        let raw = std::fs::read_to_string(&target)?;
+        serde_json::from_str::<AuthFile>(&raw).unwrap_or_default()
+    } else {
+        AuthFile::default()
+    };
+    auth.keys.insert(service.to_string(), key.to_string());
+
+    let mut payload = serde_json::to_vec_pretty(&auth)?;
+    payload.push(b'\n');
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".auth.json.").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut tmp = builder.tempfile_in(barehand_home)?;
+    tmp.write_all(&payload)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target).map_err(|e| e.error)?;
+    Ok(target)
+}
+
+/// Resolves the active API key for `cfg`: returns `Ok(None)` when `cfg.auth == "none"`,
+/// checks `cfg.effective_api_key_env()` first, then `$BAREHAND_HOME/auth.json`.
+pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<String>, AuthError> {
+    if cfg.auth == "none" {
+        return Ok(None);
+    }
+    let env_var = cfg.effective_api_key_env();
+    if let Ok(val) = std::env::var(env_var)
+        && !val.trim().is_empty()
+    {
+        return Ok(Some(val));
+    }
+    let target = auth_file_path(barehand_home);
+    if target.exists() {
+        let raw = std::fs::read_to_string(&target)?;
+        let auth: AuthFile = serde_json::from_str(&raw)?;
+        if let Some(val) = auth
+            .keys
+            .get(env_var)
+            .or_else(|| auth.keys.get(provider_service_name(cfg)))
+            && !val.trim().is_empty()
+        {
+            return Ok(Some(val.clone()));
+        }
+    }
+    Err(AuthError::MissingKey {
+        env_var: env_var.to_string(),
+        service: provider_service_name(cfg).to_string(),
+    })
+}
+
+fn provider_service_name(cfg: &Config) -> &'static str {
+    match cfg.provider {
+        crate::config::ProviderKind::OpenaiResponses | crate::config::ProviderKind::OpenaiChat => {
+            "openai"
+        }
+        crate::config::ProviderKind::Anthropic => "anthropic",
+    }
+}

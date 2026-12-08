@@ -1,0 +1,12 @@
+[package]
+name = "barehand-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Zero-dependency pure core algorithms and invariants for barehand"
+
+[lints]
+workspace = true
+
+[dependencies]
