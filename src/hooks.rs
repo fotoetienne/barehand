@@ -72,6 +72,13 @@ impl HookRunner {
         workdir: &Path,
         cancel: &CancellationToken,
     ) -> Result<(), HookBlocked> {
+        if cancel.is_cancelled() {
+            return Err(HookBlocked {
+                message: "cancelled".to_string(),
+                cancelled: true,
+            });
+        }
+
         let timeout_s = hook
             .timeout_s
             .unwrap_or(DEFAULT_HOOK_TIMEOUT_S)
@@ -107,6 +114,16 @@ impl HookRunner {
         let mut pg_guard = ProcessGroupGuard::new(child.id());
 
         let (exit_code, timed_out) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                pg_guard.kill_group();
+                let _ = child.wait().await;
+                pg_guard.disarm();
+                return Err(HookBlocked {
+                    message: "cancelled".to_string(),
+                    cancelled: true,
+                });
+            }
             status_res = child.wait() => {
                 pg_guard.disarm();
                 let status = status_res.map_err(io_blocked)?;
@@ -117,15 +134,6 @@ impl HookRunner {
                 let _ = child.wait().await;
                 pg_guard.disarm();
                 (None, true)
-            }
-            () = cancel.cancelled() => {
-                pg_guard.kill_group();
-                let _ = child.wait().await;
-                pg_guard.disarm();
-                return Err(HookBlocked {
-                    message: "cancelled".to_string(),
-                    cancelled: true,
-                });
             }
         };
 

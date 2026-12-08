@@ -603,6 +603,51 @@ async fn cancellation_during_post_bash_hook_returns_cancelled_and_skips_remainin
     );
 }
 
+#[tokio::test]
+async fn precancelled_token_skips_file_creation_hooks_and_command_spawn() {
+    let dir = TempDir::new().expect("tempdir");
+    let session_dir = dir.path().join("sess");
+    let workdir = dir.path().join("never_created_work");
+    let hook_marker = dir.path().join("hook_ran");
+    let cmd_marker = dir.path().join("cmd_ran");
+
+    let mut cfg = Config::defaults(false);
+    cfg.workdir = workdir.clone();
+    cfg.hooks.pre_bash = vec![HookSpec {
+        command: format!("touch {}", hook_marker.display()),
+        timeout_s: Some(5),
+    }];
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let res = BashExecutor::new(&session_dir, &cfg)
+        .run(
+            &json!({"command": format!("touch {}", cmd_marker.display())}),
+            1,
+            1,
+            &cancel,
+        )
+        .await;
+    assert!(matches!(res, Err(BashError::Cancelled)));
+    assert!(!workdir.exists());
+    assert!(!session_dir.exists());
+    assert!(!hook_marker.exists());
+    assert!(!cmd_marker.exists());
+
+    // Direct HookRunner::run_blocking also respects pre-cancellation without spawning
+    let err = barehand::hooks::HookRunner::run_blocking(
+        &cfg.hooks.pre_bash,
+        &json!({"event": "pre_bash"}),
+        dir.path(),
+        &cancel,
+    )
+    .await
+    .expect_err("pre-cancelled hook must fail as cancelled");
+    assert!(err.cancelled);
+    assert!(!hook_marker.exists());
+}
+
 #[test]
 fn shellenv_scrubs_secrets_and_preserves_barehand_session() {
     let base = vec![

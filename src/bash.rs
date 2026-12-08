@@ -278,6 +278,10 @@ impl<'a> BashExecutor<'a> {
         call_idx: usize,
         cancel: &CancellationToken,
     ) -> Result<BashOutput, BashError> {
+        if cancel.is_cancelled() {
+            return Err(BashError::Cancelled);
+        }
+
         let outputs_dir = self.session_dir.join("log").join("outputs");
         std::fs::create_dir_all(&outputs_dir)?;
         let outfile_path = outputs_dir.join(format!("t{turn:03}_c{call_idx}.txt"));
@@ -324,6 +328,10 @@ impl<'a> BashExecutor<'a> {
             }
         }
 
+        if cancel.is_cancelled() {
+            return Err(BashError::Cancelled);
+        }
+
         let header = format!("$ {}\n", parsed.command);
         let mut outfile = create_private_output_file(&outfile_path)?;
         outfile.write_all(header.as_bytes())?;
@@ -357,6 +365,13 @@ impl<'a> BashExecutor<'a> {
 
         let timeout = Duration::from_secs(parsed.timeout_s);
         let (exit_code, killed) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                pg_guard.kill_group();
+                let _ = child.wait().await;
+                pg_guard.disarm();
+                return Err(BashError::Cancelled);
+            }
             status_res = child.wait() => {
                 pg_guard.disarm();
                 let status = status_res?;
@@ -367,12 +382,6 @@ impl<'a> BashExecutor<'a> {
                 let _ = child.wait().await;
                 pg_guard.disarm();
                 (None, true)
-            }
-            () = cancel.cancelled() => {
-                pg_guard.kill_group();
-                let _ = child.wait().await;
-                pg_guard.disarm();
-                return Err(BashError::Cancelled);
             }
         };
 
