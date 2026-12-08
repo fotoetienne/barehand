@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use barehand::bash::{BashExecutor, bash_tool_schema, read_and_truncate_output};
+use barehand::bash::{
+    BashError, BashExecutor, bash_tool_schema, find_in_path_with_cwd, read_and_truncate_output,
+};
 use barehand::config::{Config, HookSpec, ShellEnvironmentPolicy};
 use barehand::session::{SessionLock, write_bytes_atomic};
-use barehand::shellenv::filter_env;
+use barehand::shellenv::{filter_env, filter_env_os};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
@@ -437,6 +440,167 @@ fn byte_capped_output_places_omission_marker_at_split_point_even_when_chars_fit(
         "marker must sit between head and tail, not at EOF"
     );
     assert!(rendered.contains("0 chars truncated, 1000000 bytes skipped on read"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_output_logs_enforce_0600_on_create_and_reuse() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let session_dir = dir.path().join("sess");
+    let workdir = dir.path().join("work");
+    let mut cfg = Config::defaults(false);
+    cfg.workdir = workdir;
+    cfg.shell_environment_policy = Some(ShellEnvironmentPolicy {
+        inherit: Some("all".to_string()),
+        ignore_default_excludes: true,
+        exclude: vec![],
+        include_only: vec![],
+        set: BTreeMap::from([(
+            "HOME".to_string(),
+            dir.path().to_string_lossy().into_owned(),
+        )]),
+    });
+
+    let cancel = CancellationToken::new();
+    let out = BashExecutor::new(&session_dir, &cfg)
+        .run(&json!({"command": "echo first"}), 1, 1, &cancel)
+        .await
+        .expect("first run");
+    let mode = std::fs::metadata(&out.output_path)
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "newly created output log must be mode 0600");
+
+    // Loosen permissions to 0644 and reuse the same turn/call output log path
+    std::fs::set_permissions(&out.output_path, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644");
+    let out2 = BashExecutor::new(&session_dir, &cfg)
+        .run(&json!({"command": "echo second"}), 1, 1, &cancel)
+        .await
+        .expect("reused run");
+    let mode2 = std::fs::metadata(&out2.output_path)
+        .expect("meta2")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode2, 0o600, "reused output log must be tightened to 0600");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_in_path_resolves_relative_and_empty_entries_against_parent_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let rel_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&rel_bin).expect("mkdir bin");
+    let rel_bash = rel_bin.join("fake_bash");
+    std::fs::write(&rel_bash, "#!/bin/sh\n").expect("write");
+    std::fs::set_permissions(&rel_bash, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let resolved = find_in_path_with_cwd("fake_bash", OsStr::new("bin:/usr/bin"), Some(dir.path()))
+        .expect("must resolve relative PATH entry");
+    assert!(resolved.is_absolute());
+    assert_eq!(resolved, rel_bash);
+
+    // Empty PATH entry resolves against parent cwd (POSIX '.')
+    let cwd_bash = dir.path().join("cwd_bash");
+    std::fs::write(&cwd_bash, "#!/bin/sh\n").expect("write");
+    std::fs::set_permissions(&cwd_bash, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let resolved_empty =
+        find_in_path_with_cwd("cwd_bash", OsStr::new(":/usr/bin"), Some(dir.path()))
+            .expect("must resolve empty PATH entry against parent cwd");
+    assert!(resolved_empty.is_absolute());
+    assert_eq!(resolved_empty, cwd_bash);
+
+    // Without parent cwd, relative entries are skipped instead of returning a relative path
+    assert!(find_in_path_with_cwd("fake_bash", OsStr::new("bin"), None).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn filter_env_os_handles_non_utf8_values_and_scrubs_non_utf8_secrets() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let non_utf8_val = OsString::from_vec(vec![b'o', b'k', 0xff, 0xfe]);
+    let non_utf8_secret_key = OsString::from_vec(vec![
+        b'M', b'Y', b'_', 0xff, b'_', b'S', b'E', b'C', b'R', b'E', b'T',
+    ]);
+    let base = vec![
+        (OsString::from("RAW_DATA"), non_utf8_val.clone()),
+        (non_utf8_secret_key.clone(), OsString::from("top-secret")),
+    ];
+    let policy = ShellEnvironmentPolicy {
+        inherit: Some("all".to_string()),
+        ignore_default_excludes: false,
+        exclude: vec![],
+        include_only: vec![],
+        set: BTreeMap::new(),
+    };
+
+    let env = filter_env_os(base, Some(&policy), Path::new("/sess/dir"));
+    assert_eq!(env.get(OsStr::new("RAW_DATA")), Some(&non_utf8_val));
+    assert!(!env.contains_key(&non_utf8_secret_key));
+    assert_eq!(
+        env.get(OsStr::new("BAREHAND_SESSION")),
+        Some(&OsString::from("/sess/dir"))
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_post_bash_hook_returns_cancelled_and_skips_remaining_hooks() {
+    let dir = TempDir::new().expect("tempdir");
+    let session_dir = dir.path().join("sess");
+    let workdir = dir.path().join("work");
+    let second_marker = dir.path().join("second_hook_ran");
+
+    let mut cfg = Config::defaults(false);
+    cfg.workdir = workdir;
+    cfg.shell_environment_policy = Some(ShellEnvironmentPolicy {
+        inherit: Some("all".to_string()),
+        ignore_default_excludes: true,
+        exclude: vec![],
+        include_only: vec![],
+        set: BTreeMap::from([(
+            "HOME".to_string(),
+            dir.path().to_string_lossy().into_owned(),
+        )]),
+    });
+    cfg.hooks.post_bash = vec![
+        HookSpec {
+            command: "sleep 30".to_string(),
+            timeout_s: Some(30),
+        },
+        HookSpec {
+            command: format!("touch {}", second_marker.display()),
+            timeout_s: Some(5),
+        },
+    ];
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel_trigger.cancel();
+    });
+
+    let start = Instant::now();
+    let res = BashExecutor::new(&session_dir, &cfg)
+        .run(&json!({"command": "echo done"}), 1, 1, &cancel)
+        .await;
+    assert!(
+        matches!(res, Err(BashError::Cancelled)),
+        "cancellation during post_bash must return BashError::Cancelled, got {res:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        !second_marker.exists(),
+        "subsequent post_bash hook must not run after cancellation"
+    );
 }
 
 #[test]
