@@ -9,12 +9,13 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Covered code and sync record
 
-- **Status:** Phase 0 active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `26037b3` (all four harnesses pass, about 35 seconds total with Kani 0.68.0)
+- **Status:** Phase 1 active. CI runs `cargo kani -p barehand-core` on every push and pull request.
+- **sync_commit:** `26037b3` (update after committing rebased Phase 1)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
+  - `crates/barehand-core/src/truncate.rs`: `split_middle_utf8_bounds`, `split_middle_utf8`, `split_halves_utf8`, `middle_truncate_utf8` (`verify_bash_middle_truncate_utf8_bounds`, `verify_bash_middle_truncate_utf8`, `verify_split_halves_utf8`)
 
-Expand this coverage record as Phases 1, 2, 3, and 5 add `truncate.rs`, `images.rs`, `retry.rs`, and `cache_points.rs`.
+Expand this coverage record as Phases 2, 3, and 5 add `images.rs`, `retry.rs`, and `cache_points.rs`.
 
 ## Properties and harm
 
@@ -22,6 +23,11 @@ Expand this coverage record as Phases 1, 2, 3, and 5 add `truncate.rs`, `images.
 - **Property:** `compute_call_cost` never panics or underflows on `u64` subtraction, never returns `NaN` or negative cost for any `u64` usage counts and finite non-negative rates, stays finite for tokens up to `2^53` and rates up to `$1` per token, bills 5-minute and 1-hour cache writes without double-counting `cache_write_tokens`, and switches all rate components above `long_above`.
 - **Harm:** A malformed provider usage payload crashes the harness mid-turn on integer underflow or corrupts `meta.cost_usd` with `NaN`, bypassing `max_cost_usd`.
 - **Bounds and exclusions:** `verify_cost_non_negative_never_nan` is unbounded over `u64` counts; `verify_cost_finite_within_bounds` bounds token counts to `<= 2^53` and rates to `<= 1.0`. `verify_cost_long_tier_switch` proves the table choice in `active_rates` with concrete rates and `#[kani::unwind(3)]`, which bounds the recursive `Clone` and `Drop` of `Option<Box<CostRates>>`. That end-to-end comparison is not repeated with symbolic rates, because symbolic `f64` arithmetic plus unbounded recursion ran for over 10 minutes. Excludes model string prefix stripping (`base_model()` in `src/config.rs`, covered by integration tests).
+
+### Phase 1: UTF-8 middle truncation (`crates/barehand-core/src/truncate.rs`)
+- **Property:** `split_middle_utf8_bounds`, `split_middle_utf8`, and `split_halves_utf8` land exclusively on UTF-8 char boundaries, never panic, preserve input verbatim when `chars <= max_chars`, preserve the seam between pre-split head/tail halves, and preserve exact `head_chars + tail_chars == max_chars` when truncated.
+- **Harm:** Multi-byte CJK or emoji command output crossing the truncation limit crashes the harness mid-turn and loses tool output, or byte-capped output places its omission marker at EOF instead of the byte-skip seam.
+- **Bounds and exclusions:** `verify_bash_middle_truncate_utf8_bounds` checks all combinations of 0..=6 characters across 1-, 2-, 3-, and 4-byte UTF-8 widths (up to 24 bytes) with `max_chars <= 8`; `verify_bash_middle_truncate_utf8` checks `&str` slicing across empty, single-char, and mixed multi-byte literals with `max_chars <= 10`; `verify_split_halves_utf8` checks all pairs of representative halves with `max_chars <= 12`. Excludes the 4 MB file-seek I/O wrapper in `src/bash.rs` (covered by `tests/phase1_bash.rs`).
 
 ## How to run
 
@@ -33,7 +39,7 @@ cargo kani -p barehand-core
 cargo kani -p barehand-core --harness verify_cost_
 
 # Run automated mutation testing on barehand-core
-cargo mutants -p barehand-core
+just mutants
 
 # Fast unit tests and strict Clippy (with cfg(kani) allowed via workspace lints)
 just fmt-check && just lint && just test-core
