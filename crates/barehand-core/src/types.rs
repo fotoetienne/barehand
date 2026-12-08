@@ -56,3 +56,29 @@ impl EditState {
         matches!(self, Self::Pending { .. })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newtypes_and_edit_state_accessors() {
+        assert_eq!(
+            SessionId("20261207-000000-abcdef".into()).as_str(),
+            "20261207-000000-abcdef"
+        );
+        assert_eq!(
+            CacheKey("0123456789abcdef0123456789abcdef".into()).as_str(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert!(!EditState::Clean.is_pending());
+        assert!(
+            EditState::Pending {
+                grew_context: false,
+                tried_with_tail: false,
+                prev_cache_anchors: vec![1],
+            }
+            .is_pending()
+        );
+    }
+}
