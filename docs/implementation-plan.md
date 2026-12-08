@@ -37,10 +37,11 @@ workspace = true
 default = ["cli"]
 cli = ["dep:clap"]
 
-[[bin]]
-name = "barehand"
-path = "src/main.rs"
-required-features = ["cli"]
+# Added in Phase 4 alongside src/main.rs (omitted at Phase 0 so cargo test and clippy --all-targets succeed before main.rs exists):
+# [[bin]]
+# name = "barehand"
+# path = "src/main.rs"
+# required-features = ["cli"]
 
 [dependencies]
 barehand-core = { path = "crates/barehand-core" }
