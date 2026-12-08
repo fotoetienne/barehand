@@ -9,8 +9,8 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Covered code and sync record
 
-- **Status:** Phase 0 active (update `sync_commit` after committing Phase 0 and running `cargo kani -p barehand-core`).
-- **sync_commit:** `pending-phase0-commit`
+- **Status:** Phase 0 active. CI runs `cargo kani -p barehand-core` on every push and pull request.
+- **sync_commit:** `26037b3` (all four harnesses pass, about 35 seconds total with Kani 0.68.0)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
 
@@ -21,7 +21,7 @@ Expand this coverage record as Phases 1, 2, 3, and 5 add `truncate.rs`, `images.
 ### Phase 0: Cost accounting (`crates/barehand-core/src/pricing.rs`)
 - **Property:** `compute_call_cost` never panics or underflows on `u64` subtraction, never returns `NaN` or negative cost for any `u64` usage counts and finite non-negative rates, stays finite for tokens up to `2^53` and rates up to `$1` per token, bills 5-minute and 1-hour cache writes without double-counting `cache_write_tokens`, and switches all rate components above `long_above`.
 - **Harm:** A malformed provider usage payload crashes the harness mid-turn on integer underflow or corrupts `meta.cost_usd` with `NaN`, bypassing `max_cost_usd`.
-- **Bounds and exclusions:** `verify_cost_non_negative_never_nan` is unbounded over `u64` counts; `verify_cost_finite_within_bounds` bounds token counts to `<= 2^53` and rates to `<= 1.0`. Excludes model string prefix stripping (`base_model()` in `src/config.rs`, covered by integration tests).
+- **Bounds and exclusions:** `verify_cost_non_negative_never_nan` is unbounded over `u64` counts; `verify_cost_finite_within_bounds` bounds token counts to `<= 2^53` and rates to `<= 1.0`. `verify_cost_long_tier_switch` proves the table choice in `active_rates` with concrete rates and `#[kani::unwind(3)]`, which bounds the recursive `Clone` and `Drop` of `Option<Box<CostRates>>`. That end-to-end comparison is not repeated with symbolic rates, because symbolic `f64` arithmetic plus unbounded recursion ran for over 10 minutes. Excludes model string prefix stripping (`base_model()` in `src/config.rs`, covered by integration tests).
 
 ## How to run
 

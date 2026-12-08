@@ -36,14 +36,7 @@ pub struct CostRates {
 /// `cache_write_5m_tokens` or `cache_write_1h_tokens` is populated, those exact counts
 /// are billed directly without double-counting `cache_write_tokens`.
 pub fn compute_call_cost(usage: &UsageTokens, rate: &CostRates, ttl: CacheTtl) -> f64 {
-    let active = match rate.long.as_deref() {
-        Some(long_rate)
-            if usage.input_tokens > rate.long_above.unwrap_or(DEFAULT_LONG_CONTEXT_THRESHOLD) =>
-        {
-            long_rate
-        }
-        _ => rate,
-    };
+    let active = active_rates(usage, rate);
 
     let (write_5m, write_1h) = if usage.cache_write_5m_tokens > 0 || usage.cache_write_1h_tokens > 0
     {
@@ -69,11 +62,37 @@ pub fn compute_call_cost(usage: &UsageTokens, rate: &CostRates, ttl: CacheTtl) -
     let write_5m_rate = active.cache_write.unwrap_or(active.input);
     let write_1h_rate = active.cache_write_1h.unwrap_or(active.input * 2.0);
 
-    (plain_input as f64) * active.input
-        + (usage.cached_tokens as f64) * active.cached_input
-        + (write_5m as f64) * write_5m_rate
-        + (write_1h as f64) * write_1h_rate
-        + (usage.output_tokens as f64) * active.output
+    bill(plain_input, active.input)
+        + bill(usage.cached_tokens, active.cached_input)
+        + bill(write_5m, write_5m_rate)
+        + bill(write_1h, write_1h_rate)
+        + bill(usage.output_tokens, active.output)
+}
+
+/// Returns the rate table that bills every component of a call: `rate.long` when the
+/// call's input exceeds `rate.long_above` (or the default threshold), otherwise `rate`.
+fn active_rates<'a>(usage: &UsageTokens, rate: &'a CostRates) -> &'a CostRates {
+    match rate.long.as_deref() {
+        Some(long_rate)
+            if usage.input_tokens > rate.long_above.unwrap_or(DEFAULT_LONG_CONTEXT_THRESHOLD) =>
+        {
+            long_rate
+        }
+        _ => rate,
+    }
+}
+
+/// Bills `tokens` at `rate`, returning exactly `0.0` when no tokens were used.
+///
+/// A derived rate such as the default 1-hour write rate (`input * 2.0`) can overflow
+/// to infinity for very large finite rates, and `0.0 * inf` is `NaN`. Skipping the
+/// multiplication for zero tokens keeps an unused component from poisoning the total.
+fn bill(tokens: u64, rate: f64) -> f64 {
+    if tokens == 0 {
+        0.0
+    } else {
+        (tokens as f64) * rate
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +150,29 @@ mod tests {
         };
         let cost = compute_call_cost(&usage, &rate, CacheTtl::OneHour);
         assert!(cost.is_finite() && cost >= 0.0);
+    }
+
+    #[test]
+    fn unused_component_with_overflowing_default_rate_is_not_nan() {
+        // Counterexample shape from `verify_cost_non_negative_never_nan`: no 1h writes,
+        // no explicit 1h rate, and an input rate whose 2x default overflows to infinity.
+        let rate = CostRates {
+            input: f64::MAX,
+            cached_input: 0.0,
+            cache_write: Some(0.0),
+            cache_write_1h: None,
+            output: 0.0,
+            long: None,
+            long_above: None,
+        };
+        let usage = UsageTokens {
+            cache_write_tokens: 10,
+            input_tokens: 10,
+            ..Default::default()
+        };
+        let cost = compute_call_cost(&usage, &rate, CacheTtl::FiveMin);
+        assert!(!cost.is_nan());
+        assert!(cost >= 0.0);
     }
 
     #[test]
@@ -270,29 +312,58 @@ mod proofs {
         assert_eq!(cost_5m, (w5 as f64) * 1.25 + (w1 as f64) * 2.0);
     }
 
-    /// Fault class caught: forgetting to switch all rate components above `long_above`.
+    /// Fault class caught: selecting the wrong rate table at or around `long_above`
+    /// (for example `>=` instead of `>`, or ignoring `long_above`).
+    ///
+    /// `compute_call_cost` bills every component from the table `active_rates` returns,
+    /// so proving the selection proves all components switch together. Rates are
+    /// concrete because the property is about which table is chosen, and symbolic `f64`
+    /// arithmetic made the end-to-end version of this proof run for over 10 minutes.
     #[kani::proof]
+    #[kani::unwind(3)]
     fn verify_cost_long_tier_switch() {
-        let threshold: u64 = kani::any();
-        kani::assume(threshold < u64::MAX);
+        let long_above: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
         let input: u64 = kani::any();
-        kani::assume(input > threshold && input <= (1u64 << 53));
         let usage = UsageTokens {
             input_tokens: input,
-            cached_tokens: 0,
-            cache_write_tokens: 0,
-            cache_write_5m_tokens: 0,
-            cache_write_1h_tokens: 0,
-            output_tokens: 100,
+            ..UsageTokens::default()
         };
-        let long_rate = any_rates(Some(1.0));
-        let mut base = any_rates(Some(1.0));
-        base.long = Some(Box::new(long_rate.clone()));
-        base.long_above = Some(threshold);
+        let long_rate = CostRates {
+            input: 2.0,
+            cached_input: 0.2,
+            cache_write: Some(2.5),
+            cache_write_1h: Some(4.0),
+            output: 10.0,
+            long: None,
+            long_above: None,
+        };
+        let base = CostRates {
+            input: 1.0,
+            cached_input: 0.1,
+            cache_write: Some(1.25),
+            cache_write_1h: Some(2.0),
+            output: 5.0,
+            long: Some(Box::new(long_rate)),
+            long_above,
+        };
+        let threshold = long_above.unwrap_or(DEFAULT_LONG_CONTEXT_THRESHOLD);
+        let active = active_rates(&usage, &base);
+        let long_ref = base.long.as_deref().expect("long tier set");
+        if input > threshold {
+            assert!(core::ptr::eq(active, long_ref));
+        } else {
+            assert!(core::ptr::eq(active, &base));
+        }
 
-        let ttl = any_ttl();
-        let via_base = compute_call_cost(&usage, &base, ttl);
-        let via_long = compute_call_cost(&usage, &long_rate, ttl);
-        assert_eq!(via_base, via_long);
+        let flat = CostRates {
+            input: 1.0,
+            cached_input: 0.1,
+            cache_write: Some(1.25),
+            cache_write_1h: Some(2.0),
+            output: 5.0,
+            long: None,
+            long_above,
+        };
+        assert!(core::ptr::eq(active_rates(&usage, &flat), &flat));
     }
 }
