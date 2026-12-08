@@ -1,0 +1,54 @@
+---
+name: verify-transcript-and-recovery
+description: "Verify barehand's SessionLock mutual exclusion, five-file crash recovery (inflight.json, pending_tail.json, meta.json, transcript.json, transcript.last_good.json), two-stage rollback, cache anchor pruning, and 8-step ReAct error recovery cascade with TLA+. Use whenever editing src/transcript.rs, src/session.rs, src/agent.rs, src/providers/mod.rs error classifiers, or docs/design-spec.md Sections 2, 4, and 6."
+---
+
+# Verify transcript lifecycle and recovery cascade
+
+This skill checks two TLA+ models under `verification/tla/` against `barehand`'s transcript persistence, crash-recovery, locking, and error-recovery rules.
+
+## Covered code and sync record
+
+- **Status:** Pre-implementation design gate (anchored to `docs/design-spec.md` and `docs/implementation-plan.md` at `sync_commit: d051271`; update to the Rust commit SHA once Phases 2 and 4 land).
+- **Covered design sections:**
+  - `docs/design-spec.md` Section 2 (Persistence invariants, `SessionLock`, `.state/inflight.json`, atomic `transcript.last_good.json`)
+  - `docs/design-spec.md` Section 4 (Editable transcript lifecycle, `pending_tail.json` accumulation, two-stage rollback, `prev_cache_anchors`)
+  - `docs/design-spec.md` Section 6 (Turn lifecycle Steps 1 through 11, 6-iteration inner recovery loop, 8-step recovery cascade, `stopped_incomplete` cap of 5, and `start()` crash resume)
+- **Target Rust files and functions (anchor in Phases 2 and 4):**
+  - `src/transcript.rs`: `TranscriptStore::{save, write_inflight, clear_inflight, load_if_edited, rollback_pending, confirm_accepted}`
+  - `src/session.rs`: `SessionLock`, `Session::{start, sync}`
+  - `src/agent.rs`: `Agent::run_turn`, inner recovery loop, 8-step recovery cascade
+  - `src/providers/mod.rs`: `ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit}`
+
+If your change touches any of the files or functions above, or adds a new code path that writes `.state/meta.json`, `transcript.json`, `.state/transcript.last_good.json`, `.state/pending_tail.json`, or `.state/inflight.json`, run this skill before finishing.
+
+## Properties and harm
+
+### 1. `verification/tla/TranscriptLifecycle.tla` (config `TranscriptLifecycle.cfg`, view `TranscriptLifecycle.view.mjs`)
+- **Property:** `SessionLock` enforces mutual exclusion, unaccepted transcript edits never overwrite `.state/transcript.last_good.json`, every started `bash` call stays visible after a crash or Stage 1 rollback, cache anchors stay consistent across edits and rollbacks, and cross-process `sync()` never logs a false manual edit.
+- **Harm:** Breaking this leaves a session unrecoverable after a bad edit or hides executed `bash` side effects from the model, causing duplicate or destructive commands on retry.
+- **Rules checked (`INVARIANTS` + `NoDeadlock`):** `TypeOK`, `MutualExclusion`, `LastGoodAlwaysAccepted`, `StartedCallsVisibleAfterRestart`, `SideEffectsSurviveStage1`, `CleanTerminalState`, `NonHistoryErrorsPreserveEdit`, `SyncNoFalseEdit`, `AnchorsConsistent`.
+
+### 2. `verification/tla/RecoveryCascade.tla` (config `RecoveryCascade.cfg`, view `RecoveryCascade.view.mjs`)
+- **Property:** Every turn terminates within its configured budget without recovery cycles (including interactive mode with `max_turns = null`), honors exact recovery precedence, caps consecutive `status == "incomplete"` continuations at 5, and never retries or executes tools after a safety refusal.
+- **Harm:** Breaking this traps the agent in an unbounded paid API loop, reverts a valid transcript edit on non-growth overflow or config errors, or executes tool calls from a refused response.
+- **Rules checked (`INVARIANTS`, `PROPERTIES`, + `NoDeadlock`):** `TypeOK`, `RefusalIsTerminalAndPure`, `RecoveryPrecedence`, `EmptyReplyBound`, `IncompleteContinuationsBound`, `BudgetStopsLoop`, `RecoveryStrictlyDecreases` (action property), and `EventuallyTerminates` (liveness under weak fairness).
+
+## Bounds and exclusions
+
+- **TranscriptLifecycle:** 2 processes serialized by 1 `SessionLock`, 1 active turn with optional consecutive between-turn edits, and abstract transcript version tags. Assumes `std::fs::rename` after `sync_all()` is atomic per file and `File::try_lock()` enforces mutual exclusion. Excludes JSON syntax details and OS filesystem corruption.
+- **RecoveryCascade:** Bounded to `max_turns = 2` (headless) and `null` (interactive), `max_cost_usd = 2`, `tool_turns_left = 1` (for liveness), `MaxInnerRecoveries = 6`, `MaxEmptyRetries = 2`, and `MaxIncompleteContinuations = 5`. Excludes HTTP transport retries (covered by Kani in `crates/barehand-core/src/retry.rs`).
+
+## How to run
+
+Read every result using the pstack `/statechart` skill (located in `.agents/skills/statechart/SKILL.md`), pointing `--out` at a scratch directory outside the repo so generated charts stay out of the checkout:
+
+1. Check `verification/tla/TranscriptLifecycle.tla` with `verification/tla/TranscriptLifecycle.cfg` and `verification/tla/TranscriptLifecycle.view.mjs` via `/statechart`.
+2. Check `verification/tla/RecoveryCascade.tla` with `verification/tla/RecoveryCascade.cfg` and `verification/tla/RecoveryCascade.view.mjs` via `/statechart`.
+
+## Judging failures and updating the models
+
+1. **Never weaken a property or model to make a failing check pass.**
+2. **Tell a real bug from model drift:** Replay every counterexample step by step against the real Rust code (or design spec). If a step in the trace cannot happen in the code, the model is wrong: fix the model so each indivisible code step is one TLA+ action, then rerun. If every step can happen in the code, it is a real bug: report the shortest counterexample in the code's words and state the harm in one sentence.
+3. **Intended changes:** When a change intentionally alters behavior in covered files, update the affected TLA+ actions (and properties only if tests, docs, or commit messages confirm the promise changed on purpose). After updating, confirm the check still fails on a deliberate scratch break before trusting a pass.
+4. **Moving `sync_commit`:** Update `sync_commit` at the top of this skill only after confirming both models accurately describe the code at the new commit and both `/statechart` checks pass. Commit verification updates separately from product code fixes.

@@ -1,158 +1,171 @@
 # Verification plan: barehand
 
-This plan defines the formal verification and property-based testing layer for `barehand`, complementing the offline integration matrix in [docs/design-spec.md](design-spec.md) and the phased milestones in [docs/implementation-plan.md](implementation-plan.md). It follows the `pstack` formal verification workflow installed under `.agents/skills/`: use TLA+ (with TLC and `/statechart`) for multi-step state machines and crash interleavings, Kani for bounded symbolic proofs on pure Rust code, and `proptest` for JSON trees and arbitrary byte streams where symbolic execution is impractical.
+This plan defines the static-analysis, formal-verification, property-testing, mutation-testing, and runtime-assertion layers for `barehand`, complementing the offline integration matrix in [docs/design-spec.md](design-spec.md) and the phased milestones in [docs/implementation-plan.md](implementation-plan.md). It follows the `pstack` formal verification workflow installed under `.agents/skills/`: use TLA+ (with TLC and `/statechart`) for state-machine ordering and crash interleavings, Kani (`cargo kani -p barehand-core`) on a zero-dependency pure core crate, `proptest` and model-based tests for JSON trees, byte streams, and real files, `cargo-mutants` to automate mutation checks, and golden fixtures for provider error classification.
 
-## 1. Verification strategy and tool selection
+## 1. Layered defenses and tool selection
 
-Focus formal verification on promises where a failure harms users (corrupted transcripts, lost `bash` side effects, runaway API spend, silent cache busts, or harness panics) and where example-based tests rarely reach the breaking order or input. Start with the strongest target in the repository rather than the easiest one.
+Enforce promises at the cheapest layer that catches the fault, reserving formal methods for invariants where a bug harms users (corrupted transcripts, lost `bash` side effects, runaway API spend, silent cache busts, or harness panics) and where example-based tests rarely reach the breaking interleaving or input.
 
-| Tool | Target class | Repository location | Runs at |
+| Layer and tool | Target class | Repository location | Runs at |
 |---|---|---|---|
-| TLA+ (TLC via `/statechart`) | Event ordering, four-file crash recovery, two-stage rollback, cross-process sync, ReAct turn loop, and the 8-step recovery cascade | `verification/tla/*.tla`, `*.cfg`, `*.view.mjs` | Before Phase 0 (design check), anchored to Rust code in Phases 2 and 4 |
-| Kani (`cargo kani`) | Bounded symbolic checks on pure Rust code: cost accounting, header stripping, UTF-8 middle truncation, binary image parsers, unified retry decisions, and Anthropic 4-slot breakpoints | `#[cfg(kani)] mod proofs` inside each source module | Phases 0, 1, 2, 3, and 5 |
-| Proptest (`proptest` dev-dependency) | Generated-input checks on heap-heavy `serde_json::Value` trees and arbitrary byte streams: SSE framing, `pair_calls`, `canonicalize_json`, `CallTrace`, `convert()`, and `filter_env` | `tests/phase*_*.rs` | Phases 1, 2, 3, 5, and 7 |
+| Type system and workspace boundary | Zero-dependency `crates/barehand-core` crate, distinct newtypes (`TranscriptIdx`, `WireIdx`, `SessionId`, `CacheKey`, `CanonicalJson`), `EditState` enum, and `&SessionLock` capability tokens | `crates/barehand-core/src/types.rs`, `src/` | Every `cargo check` |
+| Static analysis | `#![forbid(unsafe_code)]`, panic-free Clippy denies (`unwrap_used`, `expect_used`, `panic`) in `barehand-core`, crate-wide `HashMap` ban, `unexpected_cfgs` for `cfg(kani)`, `rustfmt --check`, and `cargo-deny` | `Cargo.toml`, `clippy.toml`, `deny.toml`, `rust-toolchain.toml` | Every `just check` and CI |
+| TLA+ (TLC via `/statechart`) | `SessionLock` mutual exclusion, five-file crash recovery (`inflight.json`, `pending_tail.json`, `meta.json`, `transcript.json`, `transcript.last_good.json`), two-stage rollback, cross-process sync, ReAct turn loop, and the 8-step recovery cascade | `verification/tla/*.tla`, `*.cfg`, `*.view.mjs` | Before Phase 0 (design gate), anchored to Rust code in Phases 2 and 4 |
+| Kani (`cargo kani -p barehand-core`) | Bounded symbolic checks on pure zero-dependency Rust functions: cost accounting, UTF-8 middle truncation, binary image parsers, unified retry decisions, and Anthropic 4-slot breakpoints (including `transcript_to_wire` mapping) | `#[cfg(kani)] mod proofs` inside `crates/barehand-core/src/` | Phases 0, 1, 2, 3, and 5 |
+| Proptest, model-based tests, and golden tables | Generated-input checks on `serde_json::Value` trees and SSE byte streams (`LF` and `CRLF`), `proptest` state machine over real `TranscriptStore` files, crash failpoint injection between renames, and `tests/fixtures/provider_errors.json` error-classifier corpus | `tests/phase*_*.rs`, `tests/fixtures/provider_errors.json` | Phases 1, 2, 3, 4, 5, and 7 |
+| Mutation testing (`cargo mutants -p barehand-core`) | Automated scratch-break validation across every pure branch in `barehand-core` | `crates/barehand-core/` | Phase 0 through Phase 6 |
+| Runtime assertions and observability | `debug_assert!` boundary checks (`open_calls(&items).is_empty()`, Anthropic `cache_control <= 4` and `1h` before `5m`), lossless `CallTrace`, and `unexpected_cache_miss` wire diffing | `src/agent.rs`, `src/providers/`, `src/calltrace.rs` | Every debug and test run |
 | Integration and container tests (no formal model) | OS and FFI contracts (`ProcessGroupGuard`, `killpg`, `O_CLOEXEC`, `File::try_lock`, `sync_all` plus `rename`, `rustls-native-certs` fallback), CLI flags, and config merging | `tests/phase*_*.rs`, `tests/live_smoke.rs` | Phases 0 through 6 |
 
-### Why TLA+ with `/statechart`
+### Why TLA+ with `/statechart` and a 2-crate workspace
 
-TLA+ is the default choice for ordering and crash-interleaving models across languages, and it integrates directly with the project-local `/statechart` skill (`.agents/skills/statechart/SKILL.md`). On first run, `/statechart` installs TLC and Java via `mise`, runs TLC against the spec and config, prints the shortest counterexample path in plain words on failure, and renders a Mermaid statechart on pass (for models up to 500 states). Keeping state-machine verification in TLA+ removes the need for a separate Quint or Apalache toolchain while giving reviewers plain-language traces without reading TLA+ syntax.
+TLA+ is the default choice for ordering and crash-interleaving models across languages, and it integrates directly with the project-local `/statechart` skill (`.agents/skills/statechart/SKILL.md`). `/statechart` runs TLC (using `TLA2TOOLS` and `JAVA`, or installing them via `mise`), prints the shortest counterexample path in plain words on failure, and renders a Mermaid statechart on pass (for models up to 500 states).
+
+Separating pure algorithms into a zero-dependency `crates/barehand-core` workspace crate solves two problems at once: `cargo kani -p barehand-core` and `cargo mutants -p barehand-core` avoid compiling `tokio`, `reqwest`, and `ring`'s C assembly on Kani's pinned toolchain, and Cargo physically enforces that pure verified modules never pull in I/O or `HashMap`. Declare `[workspace.lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` in the root `Cargo.toml` so `cargo clippy --all-targets -- -D warnings` accepts `#[cfg(kani)]` modules without warning.
 
 ### Verification quality rules
 
 Every check and generated verify skill follows the seven criteria in `.agents/skills/create-formal-verification-skill/SKILL.md`:
 
-1. **True to the code.** Every TLA+ action and Kani harness points to named files and functions in `src/`. An indivisible step in a TLA+ model must be an indivisible step in the code (for example, each atomic file rename is its own action). Pre-Phase-0 TLA+ models check the design specification; once Phases 2 and 4 land, map every action 1-to-1 to the Rust implementation before recording a sync commit.
-2. **Able to fail.** Never accept a check that you have only seen pass. Before handing off a verify skill or advancing a phase gate, apply a scratch break to the real code (or design spec) that violates the property, follow the verify skill cold to confirm it catches the break, and revert the scratch break.
+1. **True to the code.** Every TLA+ action and Kani harness points to named files and functions in `crates/barehand-core/src/` or `src/`. An indivisible step in a TLA+ model must be an indivisible step in the code (every atomic file rename and every `SessionLock` acquire or release is its own action). Pre-Phase-0 TLA+ models verify the design specification; once Phases 2 and 4 land, map every action 1-to-1 to the Rust implementation before recording a sync commit.
+2. **Able to fail.** Never accept a check that you have only seen pass. Before handing off a verify skill or advancing a phase gate, apply a scratch break to the real code (or design model) that violates the property, follow the verify skill cold to confirm it catches the break, and revert the scratch break.
 3. **Findings stay findings.** Never weaken a property or model to make a failing check pass. When a TLA+ model reports a violation against real code, replay the counterexample step by step against the code. If a step cannot occur in the code, fix the model. If every step can occur, report the bug with the counterexample in the code's words, and land verification updates in a commit separate from any product fix.
 4. **Honest about scope.** State the exact property, the user harm, the bounds and assumptions, and what is excluded. A bounded pass proves the model or bound, not the whole system.
 5. **Readable without the tool.** State every property and harm in one plain sentence each. Pair every TLA+ spec with a `--view` module that labels states and transitions in operator terms rather than variable or action names.
-6. **Cheap to rerun.** Expose one reproducible command with a pinned tool version so agents run it on every change to covered files.
+6. **Cheap to rerun.** Expose fast tiered commands (`just check` under 5 seconds for inner loops; `just verify` for full verification) with pinned tool versions in `rust-toolchain.toml` and `Cargo.lock`.
 7. **Kept in step with the code.** Record covered files, covered functions, and the `sync_commit` SHA inside each generated verify skill. Move `sync_commit` forward only after confirming the verification describes the code at the new commit.
 
-## 2. Patched design gaps and open decision
+## 2. Patched design gaps kept as regression targets
 
-Four concrete edge cases identified during formal review are now patched in [docs/design-spec.md](design-spec.md) and [docs/implementation-plan.md](implementation-plan.md). Keep all four as explicit scratch-break regression cases in the Pre-0 TLA+ models, Phase 5 Kani harnesses, and `proptest` suites:
+Seven concrete edge cases identified during formal review are patched in [docs/design-spec.md](design-spec.md) and [docs/implementation-plan.md](implementation-plan.md). Keep all seven as explicit scratch-break regression cases in the Pre-0 TLA+ models, Kani harnesses, and `proptest` suites:
 
-1. **Four-file crash window between `transcript.json` and `meta.json` (patched).** Step 10 now persists `meta.json` (with `transcript_edit_pending = true`) before writing the edited `transcript.json`, and `start()` sets `transcript_edit_pending = true` whenever valid on-disk `transcript.json` differs from both `meta.transcript_sha` and `.state/transcript.last_good.json`.
-2. **Back-to-back edits overwriting `pending_tail.json` (patched).** Adopting an edit or appending a queued user message while `meta.transcript_edit_pending` is true now appends to `.state/pending_tail.json` instead of overwriting it with an empty array.
-3. **Anthropic breakpoint placement when `wire_messages.len() < 2` (patched).** Breakpoint selection now skips Slots 2 through 4 whenever `wire_messages.len() < 2` or `budget == 0`, and walks downward with `checked_sub(1)` so uncacheable prefixes never underflow `usize`.
-4. **Anthropic `pair_calls` on partial `tool_result` recovery (patched).** When the immediately following message after an `assistant` message with dangling `tool_use` blocks is already a `role: "user"` message containing partial `tool_result` blocks for that turn, `pair_calls` appends the missing synthetic `tool_result` blocks into that existing message instead of inserting a second `role: "user"` message.
-5. **Open decision: unbounded `status == "incomplete"` loop in interactive mode.** In [docs/design-spec.md](design-spec.md) Section 6 (step 11), a response with `status == "incomplete"` and zero tool calls continues the loop so the model can finish. Because interactive mode sets `max_turns = null`, a misconfigured `max_output_tokens` cap can spin indefinitely until the user interrupts. Decide before Phase 4 whether to cap consecutive `incomplete` continuations (for example, at 5) like `empty_replies` is capped at 2.
+1. **Crash during a `bash` command leaving no record of started calls (patched, verified in TLA+ and Phase 4).** Step 9 writes `new_items` atomically to `.state/inflight.json` before spawning any `bash` call, and Step 10 removes `.state/inflight.json` after saving `transcript.json` and `meta.json`. On `start()`, any missing calls from `.state/inflight.json` merge into `self.items` (and into `.state/pending_tail.json` when `meta.transcript_edit_pending` is true) before `repair_tool_pairs()` runs.
+2. **Non-atomic `transcript.last_good.json` updates (patched, verified in TLA+ and Phase 2 failpoints).** `transcript.last_good.json` and `.state/inflight.json` now use the same sibling-tempfile, `sync_all()`, and `rename` path as `transcript.json`, `meta.json`, `pending_tail.json`, and `config.json`, making `PromoteLastGood` indivisible on disk.
+3. **Four-file crash window between `transcript.json` and `meta.json` (patched, verified in TLA+ and Phase 2 failpoints).** Step 10 persists `meta.json` (with `transcript_edit_pending = true`) before writing the edited `transcript.json`, and `start()` sets `transcript_edit_pending = true` whenever valid on-disk `transcript.json` differs from both `meta.transcript_sha` and `.state/transcript.last_good.json`.
+4. **Back-to-back edits overwriting `pending_tail.json` (patched, verified in TLA+ and Phase 2).** Adopting an edit or appending a queued user message while `meta.transcript_edit_pending` is true appends to `.state/pending_tail.json` instead of overwriting it with an empty array.
+5. **Unbounded `status == "incomplete"` loop in interactive mode (patched, verified in `RecoveryCascade.tla` and Phase 4).** Consecutive `status == "incomplete"` responses without tool calls are capped at 5, terminating with `SessionStatus::StoppedIncomplete` (exit code `2`).
+6. **Anthropic breakpoint placement when `wire_messages.len() < 2` (patched, verified in Phase 5 Kani).** Breakpoint selection skips Slots 2 through 4 whenever `wire_messages.len() < 2` or `budget == 0`, and walks downward with `checked_sub(1)` so uncacheable prefixes never underflow `usize`.
+7. **Anthropic `pair_calls` on partial `tool_result` recovery (patched, verified in Phase 5 `proptest`).** When the immediately following message after an `assistant` message with dangling `tool_use` blocks is already a `role: "user"` message containing partial `tool_result` blocks for that turn, `pair_calls` appends the missing synthetic `tool_result` blocks into that existing message instead of inserting a second `role: "user"` message.
 
 ## 3. Primary target: TLA+ state-machine models
 
-The strongest verification target in `barehand` is the combined persistence, rollback, and error-recovery state machine. A bug here silently destroys user history, drops records of `bash` commands that already mutated disk, or traps the agent in a paid API loop.
+The strongest verification target in `barehand` is the combined locking, five-file persistence, rollback, and error-recovery state machine. A bug here silently destroys user history, loses track of started `bash` commands, corrupts `transcript.last_good.json`, or traps the agent in a paid API loop.
 
-Write both TLA+ models under `verification/tla/` before Phase 0. Follow the `/statechart` conventions in every spec: write `Next` as a disjunction of named actions (so TLC names every step), include a no-op terminal action (`Done == ... /\ UNCHANGED vars`) so valid end states satisfy `NoDeadlock`, keep constants small or add a `CONSTRAINT` (targeting at most 500 states when rendering a full statechart), and always pass a scratch `--out` directory outside the repository.
+Both models live under `verification/tla/` and follow `/statechart` conventions: `Next` is a disjunction of named actions, valid terminal states step via an explicit no-op `Done` action to satisfy `NoDeadlock`, state invariants sit under `INVARIANTS`, temporal action and liveness properties sit under `PROPERTIES` with fairness, and `--out` always writes to a scratch directory outside the repository.
 
-### 3.1 Transcript lifecycle, four-file crash recovery, and two-stage rollback
+### 3.1 Transcript lifecycle, locking, five-file crash recovery, and two-stage rollback
 
 - **Files:** `verification/tla/TranscriptLifecycle.tla`, `TranscriptLifecycle.cfg`, `TranscriptLifecycle.view.mjs`
-- **Covered Rust code (anchored in Phase 2 and Phase 4):** `src/transcript.rs` (`TranscriptStore::save`, `load_if_edited`, `rollback_pending`, `confirm_accepted`), `src/session.rs` (`Session::start`, `Session::sync`), and `src/agent.rs` (turn commit and rollback calls).
-- **Property:** Unaccepted transcript edits never overwrite `.state/transcript.last_good.json`, mid-turn `bash` side effects survive Stage 1 rollback across restarts and follow-up edits, and cross-process sync never logs a false manual edit.
-- **Harm:** Breaking this promise either leaves a session permanently unrecoverable after a bad edit or hides executed `bash` side effects from the model, causing duplicate or destructive commands on retry.
-- **Indivisible steps modeled:** Each atomic file write (`WritePendingTail`, `WriteMeta`, `WriteTranscript`, `PromoteLastGood`) is a separate TLA+ action so `CrashAndRestart` can fire between any two renames. Other actions cover `RunBashWithSideEffects`, `EditMidTurn`, `EditBetweenTurns` (valid, no-op reformat, invalid JSON), `SyncOtherProcess`, `ApiAccept`, `ApiRejectHistory`, `ApiRejectOverflow`, and `ApiRejectConfig`.
-- **Invariants:**
-  - `LastGoodAlwaysAccepted`: `disk_last_good` always equals the initial transcript or a transcript version accepted by `ApiAccept`.
-  - `SideEffectsSurviveStage1`: After a mid-turn edit with `bash` side effects, Stage 1 rollback restores `disk_last_good` plus that turn's `pending_tail`, even after a crash or an intervening between-turn edit.
-  - `RollbackAtMostTwoStages`: Stage 1 runs at most once per pending edit; a second history rejection restores bare `disk_last_good`, clears `edited_pending` and `rollback_tried_with_tail`, and removes `disk_pending_tail`.
-  - `NonHistoryErrorsPreserveEdit`: `ApiRejectConfig` and shrink-edit `ApiRejectOverflow` (`!edit_grew_context`) never revert `items` or clear `edited_pending`; growth-edit `ApiRejectOverflow` (`edited_pending && edit_grew_context`) routes into two-stage rollback and restores `prev_cache_anchors`.
-  - `SyncNoFalseEdit`: Process B running `SyncOtherProcess` after Process A commits never increments `transcript_edits` or sets `edited_pending`.
-  - `AnchorsPrunedPastEdit`: Every surviving anchor in `disk_meta.cache_anchors` is less than or equal to the earliest `first_changed_idx` since the last accepted call.
-- **Bounds and exclusions:** Bounded to 2 processes, 2 concurrent turns, and small abstract transcript IDs (3 to 4 versions). Assumes `std::fs::rename` plus `sync_all()` is atomic per file and `File::try_lock()` provides mutual exclusion. Does not model JSON parsing details or OS filesystem corruption.
-- **Scratch-break validation:** Swap `WriteTranscript` ahead of `WriteMeta` (confirm `CrashAndRestart` breaks `LastGoodAlwaysAccepted`), or let `EditBetweenTurns` overwrite `disk_pending_tail` with empty (confirm `SideEffectsSurviveStage1` fails).
+- **Covered Rust code (anchored in Phase 2 and Phase 4):** `src/transcript.rs` (`TranscriptStore::{save, write_inflight, clear_inflight, load_if_edited, rollback_pending, confirm_accepted}`), `src/session.rs` (`SessionLock`, `Session::{start, sync}`), and `src/agent.rs` (Step 9, Step 10, and recovery cascade Steps 2 and 3).
+- **Property:** `SessionLock` enforces mutual exclusion, unaccepted transcript edits never overwrite `.state/transcript.last_good.json`, every started `bash` call remains visible after a crash or Stage 1 rollback, and cross-process sync never logs a false manual edit.
+- **Harm:** Breaking this promise either leaves a session unrecoverable after a bad edit or hides executed `bash` commands from the model, causing duplicate or destructive retries.
+- **Indivisible steps modeled:** Explicit `AcquireLock` and `ReleaseLock` actions for Process A and Process B; separate atomic file actions (`WriteInflight`, `WritePendingTail`, `WritePendingMetaFirst`, `WritePendingTranscript`, `WritePendingMetaSha`, `WriteGoodTranscript`, `PromoteLastGood`, `WriteGoodMeta`, `ClearInflight`); `CrashMidTurn` (firing during `bash` or between any two atomic renames); `StartResume`; `SyncOtherProcess`; `BetweenTurnEdit`; `CorruptTranscriptBeforeCrash`; `ApiAccept`; `ApiRejectConfig`; `ApiRejectOverflowShrink`; `RollbackStage1`; and `RollbackStage2`.
+- **Invariants (`INVARIANTS`):**
+  - `MutualExclusion`: At most one process holds `SessionLock`, and Process B runs `SyncOtherProcess` only while holding `SessionLock` (never mid-save).
+  - `LastGoodAlwaysAccepted`: `d_lg` always equals the initial transcript or a harness-committed or API-accepted version, never an unaccepted edit or corrupt file.
+  - `StartedCallsVisibleAfterRestart`: Once `WriteInflight` commits before `bash` runs, any subsequent crash and `StartResume` surfaces that call (either with its result or repaired placeholder) and keeps it in `pending_tail` when an edit is pending.
+  - `SideEffectsSurviveStage1`: Any mid-turn `bash` turn that wrote `inflight.json` or `pending_tail.json` passes through Stage 1 rollback (`last_good + pending_tail`) before Stage 2 can drop the tail, even across restarts or consecutive between-turn edits.
+  - `CleanTerminalState`: Reaching `done` leaves `d_meta_pending`, `d_pt`, `d_inflight`, and `d_meta_tried_s1` all false.
+  - `NonHistoryErrorsPreserveEdit`: `ApiRejectConfig` and shrink-edit `ApiRejectOverflowShrink` (`!d_meta_grew`) leave `d_tr` and `d_meta_pending` unchanged; growth-edit overflow (`d_meta_pending && d_meta_grew`) routes into two-stage rollback and restores `prev_cache_anchors`.
+  - `SyncNoFalseEdit`: Process B running `SyncOtherProcess` after Process A commits never logs a false manual edit.
+  - `AnchorsConsistent`: Before rollback on a pending edit, `cache_anchors` is pruned and `prev_cache_anchors` preserves the pre-edit anchor across consecutive edits; after rollback, `cache_anchors` equals `prev_cache_anchors`.
+- **Bounds and exclusions:** Models 2 processes sharing 1 `SessionLock` (serialized by the lock, never overlapping turns), 1 active turn with optional consecutive between-turn edits, and abstract transcript version tags. Assumes `std::fs::rename` plus `sync_all()` is atomic per file and `File::try_lock()` enforces mutual exclusion. Excludes JSON parsing syntax and OS filesystem corruption.
+- **Scratch-break validation:** Drop `WriteInflight` before `bash` (breaks `StartedCallsVisibleAfterRestart`), overwrite `d_pt` with `FALSE` in `BetweenTurnEdit` (breaks `SideEffectsSurviveStage1`), clobber `mem_prev_anchor` on a second edit (breaks `AnchorsConsistent`), or promote `d_lg` inside `WritePendingTranscript` (breaks `LastGoodAlwaysAccepted`).
 
 ### 3.2 Core ReAct turn loop and 8-step recovery cascade
 
 - **Files:** `verification/tla/RecoveryCascade.tla`, `RecoveryCascade.cfg`, `RecoveryCascade.view.mjs`
-- **Covered Rust code (anchored in Phase 4):** `src/agent.rs` (`Agent::run_turn`, error recovery cascade) and `src/providers/mod.rs` (`ModelError::is_non_history_config_error`, `is_context_overflow`, `rejects_transcript_edit`).
-- **Property:** Every turn terminates within its configured budget without recovery cycles, honors exact recovery precedence, and never retries or executes tools after a safety refusal.
-- **Harm:** Breaking this promise traps the agent in an unbounded paid API loop, reverts a valid transcript edit on context overflow, or executes tool calls from a refused response.
-- **Invariants:**
+- **Covered Rust code (anchored in Phase 4):** `src/agent.rs` (`Agent::run_turn`, 6-iteration inner recovery loop, 8-step recovery cascade) and `src/providers/mod.rs` (`ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit}`).
+- **Property:** Every turn terminates within its configured budget without recovery cycles (including interactive mode with `max_turns = null`), honors exact recovery precedence, caps consecutive `incomplete` cutoffs at 5, and never retries or executes tools after a safety refusal.
+- **Harm:** Breaking this promise traps the agent in an unbounded paid API loop, reverts a valid transcript edit on non-growth overflow or config errors, or executes tool calls from a refused response.
+- **Invariants (`INVARIANTS`):**
   - `RefusalIsTerminalAndPure`: A refusal sets `status = "stopped_refusal"`, adds zero transcript items, runs zero tools, and performs zero retries.
-  - `RecoveryStrictlyDecreases`: Every recovery retry inside a single turn strictly decreases the lexicographic tuple `(edited_pending, !rollback_tried_with_tail, !compacted_this_turn, has_unpaired_calls, has_images, has_reasoning)`.
-  - `RecoveryPrecedence`: Top-level non-history 400 errors always fail fast without rollback; context overflow routes into `edited_pending` rollback when `edited_pending && edit_grew_context`, and otherwise compacts or stops without rollback; `edited_pending` rollback runs before `strip_images` when `edited_pending` is true; bad user-attached images (when `edited_pending` is false) reach `strip_images`; inner recovery retries cap at 6 iterations without double-incrementing `meta.turn`.
+  - `RecoveryPrecedence`: Top-level non-history 400 errors fail fast without rollback; context overflow routes into rollback only when `edited_pending && edit_grew_context`; `edited_pending` rollback runs before `strip_images` when pending; bad user-attached images reach `strip_images`; inner recovery retries never exceed 6 per turn and never double-increment `turn`.
   - `EmptyReplyBound`: Consecutive empty replies retry at most twice without appending assistant items; the third sets `status = "error"`.
-  - `BudgetStopsLoop`: No model call starts once `turn - start_turn >= max_turns` or `cost_usd >= max_cost_usd`.
-  - `InteractiveIncompleteCheck`: Checks liveness and termination when `max_turns` is unset and the model repeatedly returns `status == "incomplete"` with zero tool calls.
-- **Bounds and exclusions:** Bounded to `max_turns <= 3`, `max_cost_usd <= 3`, and abstract boolean flags for transcript contents. Does not model HTTP transport retries (covered by Kani in `src/providers/retry.rs`).
-- **Scratch-break validation:** Reorder `edited_pending` rollback ahead of `is_context_overflow` (confirm `RecoveryPrecedence` fails), or omit resetting `rollback_tried_with_tail` guard (confirm `RecoveryStrictlyDecreases` fails).
+  - `IncompleteContinuationsBound`: Consecutive `status == "incomplete"` responses with zero tool calls continue at most 4 times; the fifth sets `status = "stopped_incomplete"`.
+  - `BudgetStopsLoop`: No new model call starts once `turn - start_turn >= max_turns` (when bounded) or `cost_usd >= max_cost_usd`.
+- **Temporal properties (`PROPERTIES`, under `FairSpec == Spec /\ WF_vars(Next)`):**
+  - `RecoveryStrictlyDecreases`: Action property `[][RecoveryStep => RecoveryRank' < RecoveryRank]_vars` verifying that every recovery retry within a turn strictly decreases the recovery measure `(edited_pending, !rollback_tried_with_tail, !compacted_this_turn, has_unpaired_calls, has_images, has_reasoning)` and remaining inner-loop budget.
+  - `EventuallyTerminates`: Liveness property `<>(status \in TerminalStatuses)` proving termination even in interactive mode (`max_turns = null`) under repeated `incomplete`, `empty`, or recovery outcomes (excluding infinite productive tool-call turns via an explicit `max_tool_turns` bound for liveness).
+- **Bounds and exclusions:** Bounded to small turn and cost limits (`max_turns \in {0, 2}` where `0` models interactive `null`, `max_cost_usd = 2`, `max_tool_turns = 2`) and abstract boolean flags for transcript state. Excludes HTTP transport retries (verified by Kani in `crates/barehand-core/src/retry.rs`).
+- **Scratch-break validation:** Reorder `edited_pending` rollback ahead of `is_context_overflow` for shrink edits (breaks `RecoveryPrecedence`), remove the `incomplete_streak < 5` cap (breaks `IncompleteContinuationsBound` and `EventuallyTerminates`), or allow a recovery step without advancing its guard (breaks `RecoveryStrictlyDecreases`).
 
-## 4. Secondary targets: Kani proofs on pure Rust code
+## 4. Secondary targets: Kani proofs on `crates/barehand-core`
 
-Factor every algorithm below into a pure Rust function taking slices, integers, or small enums with no I/O, async runtime, or `serde_json::Value` allocations. Place proofs inside `#[cfg(kani)] mod proofs` in each module so normal `cargo test` builds stay fast and dependency-free.
+Every Kani target lives in the zero-dependency `crates/barehand-core` crate, guarded by `#[cfg(kani)] mod proofs`. Run all proofs with `cargo kani -p barehand-core` or target one phase via `--harness verify_<area>_`.
 
-### Phase 0: Cost accounting (`src/config.rs`)
+### Phase 0: Cost accounting (`crates/barehand-core/src/pricing.rs`)
 
-- **Pure function:** `compute_call_cost(usage: &Usage, rate: &PricingRate, ttl: CacheTtl) -> f64`
-- **Property:** Cost computation never panics, underflows, produces `NaN` or negative values, or double-counts 5-minute and 1-hour cache writes for any token counts.
-- **Harm:** A malformed provider usage payload crashes the harness mid-turn (`u64` subtraction panic) or corrupts `meta.cost_usd`, bypassing `max_cost_usd`.
-- **Harnesses (`cargo kani --harness verify_cost_`):**
-  - `verify_cost_no_underflow_or_nan`: Arbitrary `u64` token counts (including `cached_tokens + cache_write_tokens > input_tokens`) and finite non-negative rates yield finite cost `>= 0.0` with zero panics.
-  - `verify_cost_split_write_billing`: When `cache_write_5m_tokens` or `cache_write_1h_tokens` is set, `cache_write_tokens` is not billed a second time.
+- **Pure function:** `compute_call_cost(usage: &UsageTokens, rate: &PricingRate, ttl: CacheTtl) -> f64`
+- **Property:** Cost computation never panics or underflows on `u64` subtraction, never returns `NaN` or negative values for any `u64` inputs, stays finite over realistic token and rate bounds, and never double-counts 5-minute and 1-hour cache writes.
+- **Harm:** A malformed provider usage payload crashes the harness mid-turn (`u64` subtraction panic) or produces `NaN`, bypassing `max_cost_usd`.
+- **Harnesses (`cargo kani -p barehand-core --harness verify_cost_`):**
+  - `verify_cost_non_negative_never_nan`: For arbitrary `u64` token counts (including `cached_tokens + cache_write_tokens > input_tokens`) and finite non-negative rates, `compute_call_cost` never panics, never returns `NaN`, and always returns `>= 0.0`.
+  - `verify_cost_finite_within_bounds`: For `tokens <= (1u64 << 53)` and `0.0 <= rate <= 1.0` USD per token, `compute_call_cost` is strictly finite (`is_finite()`).
+  - `verify_cost_split_write_billing`: When `cache_write_5m_tokens` or `cache_write_1h_tokens` is populated, `cache_write_tokens` is not billed a second time.
   - `verify_cost_long_tier_switch`: Crossing `long_above` switches every rate component to `rate.long`.
-- **Bounds and exclusions:** Exhaustive over `u64` counts and symbolic finite non-negative `f64` rates; excludes string model-prefix stripping (`base_model()`, covered by unit tests).
-- **Scratch-break validation:** Replace `saturating_sub` with `-` in `plain_input` calculation and confirm `verify_cost_no_underflow_or_nan` fails.
+- **Bounds and exclusions:** `verify_cost_non_negative_never_nan` is unbounded over `u64`; `verify_cost_finite_within_bounds` bounds tokens to `<= 2^53` and rates to `<= $1/token`. Excludes model string prefix stripping (`base_model()`, covered by unit tests).
+- **Scratch-break validation:** Replace `saturating_sub` with `-` in `plain_input` and confirm `verify_cost_non_negative_never_nan` fails.
 
-### Phase 1: Command header strip and UTF-8 middle truncation (`src/bash.rs`)
+### Phase 1: UTF-8 middle truncation (`crates/barehand-core/src/truncate.rs`)
 
-- **Pure functions:** `strip_command_header(raw: &[u8], header_len: usize) -> &[u8]` and `middle_truncate_utf8(text: &str, max_chars: usize, marker: &str) -> String`
-- **Property:** Stripping the `$ {cmd}\n` prefix and middle-truncating tool output never panics on slice bounds or multi-byte UTF-8 char boundaries.
-- **Harm:** A multi-line command, empty output file, or CJK or emoji output at the 40 KB boundary crashes the agent mid-turn and loses the tool result.
-- **Harnesses (`cargo kani --harness verify_bash_`):**
-  - `verify_bash_header_strip_total`: Arbitrary slices up to 32 bytes and any `usize` `header_len` (including `header_len > raw.len()`) never panic and return a subslice of `raw`.
-  - `verify_bash_middle_truncate_utf8`: Valid UTF-8 sequences up to 24 bytes (1-, 2-, 3-, and 4-byte codepoints) and any `max_chars` (including `0` and `1`) never panic, preserve `text` unchanged when `chars <= max_chars`, and keep `head + tail == max_chars` when truncated.
-- **Bounds and exclusions:** Bounded to 32-byte raw slices and 24-byte UTF-8 strings; excludes the 4 MB file-seek I/O wrapper (covered by `tests/phase1_bash.rs`).
-- **Scratch-break validation:** Slice `text` by byte index `max_chars / 2` instead of char boundary and confirm `verify_bash_middle_truncate_utf8` catches the UTF-8 boundary panic.
+- **Pure function:** `middle_truncate_utf8(text: &str, max_chars: usize, marker: &str) -> String`
+- **Property:** Middle-truncating decoded tool output never panics on multi-byte UTF-8 char boundaries and keeps `head + tail == max_chars` when truncated.
+- **Harm:** CJK or emoji output crossing the 40 KB truncation limit crashes the agent mid-turn and loses the tool output.
+- **Harnesses (`cargo kani -p barehand-core --harness verify_bash_`):**
+  - `verify_bash_middle_truncate_utf8`: Valid UTF-8 sequences up to 24 bytes (covering 1-, 2-, 3-, and 4-byte codepoints) and any `max_chars` (including `0` and `1`) never panic, preserve `text` unchanged when `chars <= max_chars`, and preserve exact `head + tail == max_chars` when truncated.
+- **Bounds and exclusions:** Bounded to 24-byte UTF-8 strings; excludes the file-seek `header.len()` and 4 MB body-cap I/O wrapper in `src/bash.rs` (covered by `tests/phase1_bash.rs`).
+- **Scratch-break validation:** Slice `text` by byte index `max_chars / 2` instead of char boundary and confirm `verify_bash_middle_truncate_utf8` catches the panic.
 
-### Phase 2: Image header sniffing and dimension parsing (`src/images.rs`)
+### Phase 2: Image header sniffing and dimension parsing (`crates/barehand-core/src/images.rs`)
 
 - **Pure functions:** `sniff_image_mime(bytes: &[u8]) -> Option<ImageMime>` and `parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)>`
-- **Property:** Sniffing MIME types and parsing PNG, JPEG (excluding non-SOF markers `0xFFC4`, `0xFFC8`, and `0xFFCC`), GIF, and WEBP dimensions never panics, indexes out of bounds, overflows, or loops infinitely on any byte sequence.
-- **Harm:** A corrupt or crafted file referenced in `transcript.json` crashes or hangs the harness during wire preparation or edit classification.
-- **Harnesses (`cargo kani --harness verify_image_`):**
+- **Property:** Sniffing MIME types and parsing PNG, JPEG (excluding non-SOF markers `0xFFC4`, `0xFFC8`, and `0xFFCC`), GIF, and WEBP dimensions never panics, indexes out of bounds, overflows, or loops infinitely on any byte slice.
+- **Harm:** A corrupt or crafted image referenced in `transcript.json` crashes or hangs the harness during adoption or edit classification.
+- **Harnesses (`cargo kani -p barehand-core --harness verify_image_`):**
   - `verify_image_sniff_mime_total`: Total panic-freedom over arbitrary byte slices up to 16 bytes; returns `Some` only on exact PNG, JPEG, GIF, or WEBP signatures.
   - `verify_image_parse_png_gif_webp_total`: Total panic- and overflow-freedom over arbitrary slices up to 48 bytes for PNG `IHDR`, GIF `LSD`, and WEBP `VP8 `, `VP8L`, and `VP8X`.
-  - `verify_image_parse_jpeg_sof_terminates`: For arbitrary JPEG-prefixed slices up to 64 bytes with an explicit unwind bound, the TLV segment walker rejects segment lengths `< 2`, advances strictly forward, stays in bounds, and terminates.
-- **Bounds and exclusions:** Bounded to 16 to 64 bytes; excludes filesystem `metadata.is_file()` checks and base64 encoding (covered by `tests/phase2_transcript.rs`).
-- **Scratch-break validation:** Remove the `seg_len < 2` check in the JPEG walker and confirm `verify_image_parse_jpeg_sof_terminates` fails on unwinding or underflow.
+  - `verify_image_parse_jpeg_sof_terminates`: For arbitrary JPEG-prefixed slices up to 64 bytes with an explicit unwind bound, the TLV segment walker rejects segment lengths `< 2`, skips `0xFFC4`/`0xFFC8`/`0xFFCC`, advances strictly forward, stays in bounds, and terminates.
+- **Bounds and exclusions:** Bounded to 16 to 64 bytes; excludes filesystem `metadata.is_file()` checks, `.state/images/` snapshotting, and base64 encoding in `src/images.rs` (covered by `tests/phase2_transcript.rs`).
+- **Scratch-break validation:** Remove the `seg_len < 2` check in the JPEG walker and confirm `verify_image_parse_jpeg_sof_terminates` fails.
 
-### Phase 3: Unified retry decision state machine (`src/providers/retry.rs`)
+### Phase 3: Unified retry decision state machine (`crates/barehand-core/src/retry.rs`)
 
 - **Pure type:** `RetryState::on_error(&mut self, err: RetryErrorClass, response_started: bool, elapsed_ms: u64) -> RetryDecision`
 - **Property:** Finite retry classes stay independently bounded without multiplicative nesting, non-retryable errors fail on attempt 1, `StreamEvent::Reset` fires if and only if a started stream retries, and `retry_budget_s` bounds unbounded connection waits.
 - **Harm:** Retry bugs cause `4 * 5 = 25` request storms, duplicate streamed text in interactive UIs, or hang forever past `retry_budget_s`.
-- **Harnesses (`cargo kani --harness verify_retry_`):**
+- **Harnesses (`cargo kani -p barehand-core --harness verify_retry_`):**
   - `verify_retry_independent_bounds`: Over any error sequence, finite-class attempts never exceed `1 + request_max_retries + stream_max_retries + json_retries`.
-  - `verify_retry_localhost_and_fail_fast`: Localhost `ConnectionRefused` stops at 3 attempts; TLS certificate errors and non-retryable codes fail on attempt 1 with zero sleep.
+  - `verify_retry_localhost_and_fail_fast`: Localhost `ConnectionRefused` stops at 3 attempts; TLS certificate errors, `Retry-After > 600s`, and non-retryable codes fail on attempt 1 with zero sleep.
   - `verify_retry_reset_event_exact`: `RetryDecision::Retry { emit_reset, .. }` has `emit_reset == response_started` on every retry path; `RetryDecision::Fail` never emits a reset.
   - `verify_retry_backoff_and_budget`: `min(5_000 * 2^min(n, 4), 60_000)` never overflows for any `u32` counter, and `retry_budget_s = Some(b)` guarantees termination even when `unbounded_connection_retries` is true.
-- **Bounds and exclusions:** Bounded to small retry caps (for example `0..=5`) for symbolic loop unrolling; excludes HTTP header parsing (`httpdate`) and `tokio::select!` cancellation timing (covered by `tests/phase3_responses.rs`).
-- **Scratch-break validation:** Forget to set `emit_reset = response_started` on the `connection_retries` branch and confirm `verify_retry_reset_event_exact` fails.
+- **Bounds and exclusions:** Bounded to small retry caps (`0..=5`) for symbolic loop unrolling; excludes HTTP `Retry-After` header parsing and `tokio::select!` cancellation timing in `src/providers/retry.rs` (covered by `tests/phase3_responses.rs`).
+- **Scratch-break validation:** Omit `emit_reset = response_started` on the `connection_retries` branch and confirm `verify_retry_reset_event_exact` fails.
 
-### Phase 5: Anthropic 4-slot cache breakpoint selector (`src/providers/anthropic.rs`)
+### Phase 5: Anthropic 4-slot cache breakpoint selector (`crates/barehand-core/src/cache_points.rs`)
 
-- **Pure functions:** `select_cache_breakpoints(len: usize, cacheable: &[bool], existing_count: usize, sticky_eligible: bool, stride: usize, anchors: &[usize]) -> Vec<usize>`, `prune_cache_anchors(anchors: &mut Vec<usize>, first_changed_idx: usize)`, and `validate_ttl_order(slots: &[(usize, CacheTtl)]) -> bool`
-- **Property:** Total `cache_control` markers never exceed 4, every explicit breakpoint lands on a valid cacheable index strictly below `len - 1`, anchors past an edit are pruned, and 1-hour markers always precede 5-minute markers.
-- **Harm:** Exceeding 4 markers, marking a `thinking` block, or inverting TTL order causes HTTP 400 errors on every turn; stale anchors silently bust the Anthropic prompt cache.
-- **Harnesses (`cargo kani --harness verify_anthropic_`):**
-  - `verify_anthropic_breakpoint_budget_cap`: For `len` in `0..=64`, arbitrary `cacheable` masks, `existing_count` in `0..=8`, `stride` in `1..=64`, and arbitrary `anchors`, `1 + existing_count + selected.len() <= 4` whenever `existing_count <= 3`, and `selected` is empty when `existing_count >= 3`.
-  - `verify_anthropic_breakpoint_indices_valid`: `selected` is empty whenever `len < 2`; otherwise every `i` in `selected` satisfies `i < len - 1` and `cacheable[i] == true`, with strictly ascending unique indices and zero panics or underflows.
-  - `verify_anthropic_anchor_pruning_and_ttl_order`: Every surviving anchor satisfies `a <= first_changed_idx` in sorted unique order; `validate_ttl_order` returns true if and only if every `CacheTtl::OneHour` index is strictly less than every `CacheTtl::FiveMin` index.
-- **Bounds and exclusions:** Bounded to `len <= 64` messages; excludes recursive JSON walking to count `existing_count` (covered by `proptest` in `tests/phase5_providers.rs`).
-- **Scratch-break validation:** Remove the `len < 2` guard and confirm `verify_anthropic_breakpoint_indices_valid` fails at `len == 1`.
+- **Pure functions:** `select_cache_breakpoints(wire_len: usize, cacheable: &[bool], existing_count: usize, sticky_eligible: bool, stride: usize, anchors: &[usize], transcript_to_wire: &[Option<usize>]) -> Vec<WireIdx>`, `prune_cache_anchors(anchors: &mut Vec<usize>, first_changed_idx: TranscriptIdx)`, and `validate_ttl_order(slots: &[(WireIdx, CacheTtl)]) -> bool`
+- **Property:** Total `cache_control` markers never exceed 4, every explicit breakpoint maps transcript anchors through `transcript_to_wire` onto a valid cacheable wire index strictly below `wire_len - 1`, anchors past an edit are pruned, and 1-hour markers always precede 5-minute markers.
+- **Harm:** Exceeding 4 markers, misaligning transcript and wire indices when messages are dropped, marking a `thinking` block, or inverting TTL order causes HTTP 400 errors or silent cache busts.
+- **Harnesses (`cargo kani -p barehand-core --harness verify_anthropic_`):**
+  - `verify_anthropic_breakpoint_budget_cap`: For `wire_len` in `0..=64`, arbitrary `cacheable` masks, `existing_count` in `0..=8`, `stride` in `1..=64`, arbitrary `anchors`, and valid monotonic `transcript_to_wire` maps (including `None` holes for dropped messages), `(if existing_count < 4 { 1 } else { 0 }) + existing_count + selected.len() <= 4`, and `selected` is empty whenever `existing_count >= 3`.
+  - `verify_anthropic_breakpoint_indices_valid`: `selected` is empty whenever `wire_len < 2`; otherwise every `WireIdx(i)` in `selected` satisfies `i < wire_len - 1` and `cacheable[i] == true`, with strictly ascending unique indices and zero panics or underflows (including when `transcript_to_wire` contains all `None` entries or anchors exceed `transcript_to_wire.len()`).
+  - `verify_anthropic_anchor_pruning_and_ttl_order`: Every surviving anchor satisfies `a <= first_changed_idx.0` in sorted unique order; `validate_ttl_order` returns true if and only if every `CacheTtl::OneHour` index is strictly less than every `CacheTtl::FiveMin` index.
+- **Bounds and exclusions:** Bounded to `wire_len <= 64` and `transcript_to_wire.len() <= 64`; excludes recursive JSON stripping of pre-existing `cache_control` keys (covered by `proptest` in `tests/phase5_providers.rs`).
+- **Scratch-break validation:** Remove the `wire_len < 2` guard or index `wire_messages` directly with `anchor - 1` instead of walking `transcript_to_wire`, and confirm `verify_anthropic_breakpoint_indices_valid` fails.
 
-## 5. Property-based tests for JSON and byte streams (`proptest`)
+## 5. Property-based tests, model-based tests, failpoints, and golden tables
 
-Per `create-formal-verification-skill`, when a code-level formal verifier is impractical for heap-allocated JSON trees or arbitrary byte streams, test the real Rust functions with generated inputs rather than hand-modeling them. Add `proptest = "1.6"` to `[dev-dependencies]` in `Cargo.toml` and run these properties inside the existing phase test binaries.
+Test heap-heavy `serde_json::Value` trees, SSE byte streams, real filesystem crash points, and provider error text with `proptest`, failpoints, and golden fixtures inside `tests/`.
 
-| Phase and test file | Covered code | Property, harm, and scratch-break test |
+| Phase and test file | Covered code | Checks, harm, and scratch-break test |
 |---|---|---|
 | Phase 1 (`tests/phase1_bash.rs`) | `src/shellenv.rs` (`filter_env`) | Property: default secret patterns (`*KEY*`, `*SECRET*`, `*TOKEN*`, case-insensitive) never survive unless listed in `set`, and `BAREHAND_SESSION` is always present afterward. Harm: leaks API keys into subprocesses or breaks `bash` transcript path discovery. Scratch break: skip case-folding on `exclude` globs. |
-| Phase 2 (`tests/phase2_transcript.rs`) | `src/calltrace.rs`, `src/transcript.rs` | Property: `TraceReader::body(n)` reconstructs exact recorded SHA-256 across random append, edit, and truncate sequences; `diff_without_cache_control` ignores `cache_control` at any nesting depth; whitespace or key-order rewrites return `EditOutcome::NoOpReformat`. Harm: broken audit reconstruction or false cache-miss diagnostics. Scratch break: omit nested `tool_result.content` stripping in `diff_without_cache_control`. |
-| Phase 3 (`tests/phase3_responses.rs`) | `src/providers/sse.rs`, `src/providers/mod.rs`, `src/providers/responses.rs` | Property: splitting any generated SSE stream at arbitrary byte boundaries (including inside `\r\n` and multi-byte UTF-8) produces identical `Vec<SseFrame>` to single-chunk delivery; `canonicalize_json` is idempotent, key-permutation invariant, lossless for unknown fields, and leaves `tools` order untouched; `ResponsesProvider::pair_calls` yields `open_calls(&items).is_empty()`, preserves item order, and is idempotent. Harm: lost stream frames, silent prefix cache busts, or HTTP 400 unpaired tool calls after crashes. Scratch break: drop trailing buffer flush on EOF or sort keys inside `tools`. |
-| Phase 5 (`tests/phase5_providers.rs`) | `src/providers/anthropic.rs`, `src/providers/chat.rs`, `src/providers/convert.rs` | Property: `AnthropicProvider::pair_calls` (including partial `tool_result` recovery) and `ChatProvider::pair_calls` leave `open_calls(&items)` empty and are idempotent; Mistral 9-character ID remapping is collision-free and leaves no `user` message directly after a `tool` message; `convert(items, src, dst)` preserves `{"type": "image", "path": "..."}` blocks, produces valid collision-free destination IDs, and preserves closed pairing. Harm: unrecoverable sessions after crashes or mid-session provider switches. Scratch break: insert a second `user` message when a partial `tool_result` message already exists. |
-| Phase 7 (`tests/phase7_extensions.rs`) | `src/extensions/mcp.rs`, `src/extensions/compaction.rs` | Property: MCP MIME subtype sanitization never emits `/`, `\`, `..`, or extensions outside `^[a-z0-9]{1,10}$` or `bin`; compaction cut boundaries never split a tool-call and tool-result group. Harm: path traversal on binary MCP output or HTTP 400 broken tool pairs after compaction. Scratch break: relax the `..` check in the MIME sanitizer. |
+| Phase 2 (`tests/phase2_transcript.rs`) | `src/transcript.rs`, `src/calltrace.rs` | Model-based `proptest` state machine driving real `TranscriptStore` operations on temp directories (mid-turn edits, consecutive edits, rollbacks, corrupt files, `inflight.json`), plus failpoint-injected crashes between every atomic rename (`inflight`, `pending_tail`, `meta`, `transcript`, `last_good`). `CallTrace` `proptest`: `TraceReader::body(n)` matches recorded SHA-256 across random append, edit, and truncate sequences; `diff_without_cache_control` ignores `cache_control` at any nesting depth; whitespace or key-order rewrites return `EditOutcome::NoOpReformat`. Scratch break: swap `save_transcript` ahead of `save_meta` on pending edit or use `fs::copy` for `last_good`. |
+| Phase 3 (`tests/phase3_responses.rs`) | `src/providers/sse.rs`, `src/providers/mod.rs`, `src/providers/responses.rs` | Property: splitting any generated `LF` or `CRLF` SSE byte stream (excluding bare `CR`, which the parser intentionally does not support) at arbitrary byte boundaries (including inside `\r\n` and multi-byte UTF-8) yields identical `Vec<SseFrame>` to single-chunk delivery; `canonicalize_json` is idempotent, key-permutation invariant, and lossless for unknown vendor fields; Responses request builder preserves `tools[].parameters.properties` key order (golden wire snapshot); `ResponsesProvider::pair_calls` leaves `open_calls(&items)` empty, preserves item order, and is idempotent. Scratch break: drop EOF flush or canonicalize `tools`. |
+| Phase 4 (`tests/phase4_loop.rs`, `tests/fixtures/provider_errors.json`) | `src/providers/mod.rs` (error classifiers), `src/agent.rs` | Table-driven golden fixture (`tests/fixtures/provider_errors.json`) mapping real captured error bodies from OpenAI Responses, Anthropic, Chat Completions, and OpenRouter (including `"this model does not support image input"`, Anthropic `messages.3.content`, structured `error.param`, growth vs shrink overflow, and unpaired tool calls) to their exact expected recovery cascade step (1 through 8). Scratch break: revert Step 1 to match bare `"model"` anywhere in error text. |
+| Phase 5 (`tests/phase5_providers.rs`) | `src/providers/anthropic.rs`, `src/providers/chat.rs`, `src/providers/convert.rs` | Property: `AnthropicProvider::pair_calls` (including partial `tool_result` recovery) and `ChatProvider::pair_calls` leave `open_calls(&items)` empty and are idempotent; Anthropic and Chat request builders preserve `tools` key order (golden wire snapshots); Mistral 9-character ID remapping is collision-free and leaves no `user` message directly after a `tool` message; `convert(items, src, dst)` preserves `{"type": "image", "path": "..."}` blocks, produces valid collision-free destination IDs, hoists `tool_result` images, and preserves closed pairing. Scratch break: insert a second `user` message when a partial `tool_result` message already exists. |
+| Phase 7 (`tests/phase7_extensions.rs`) | `src/extensions/mcp.rs`, `src/extensions/compaction.rs` | Property: MCP MIME subtype sanitization never emits `/`, `\`, `..`, or extensions outside `^[a-z0-9]{1,10}$` or `bin`; compaction cut boundaries never split a tool-call and tool-result group. Scratch break: relax the `..` check in the MIME sanitizer. |
 
 ## 6. Generated project-local verify skills and maintenance workflow
 
@@ -167,8 +180,8 @@ The `pstack` skills are installed in `.agents/skills/`:
 Generate three focused project-local skills as their covered code lands, each written for an agent reading it cold mid-change:
 
 1. **`.agents/skills/verify-transcript-and-recovery/SKILL.md`** (generated Pre-0, anchored in Phase 2 and Phase 4): Covers `TranscriptLifecycle.tla` and `RecoveryCascade.tla`, lists the exact functions in `src/transcript.rs`, `src/session.rs`, and `src/agent.rs`, records `sync_commit`, states bounds and exclusions, and instructs the agent to inspect every TLA+ result with `/statechart` (referring to `/statechart` by name without copying its internal paths or options).
-2. **`.agents/skills/verify-pure-invariants/SKILL.md`** (created in Phase 0, expanded through Phase 5): Covers all `#[cfg(kani)]` proof harnesses across `src/config.rs`, `src/bash.rs`, `src/images.rs`, `src/providers/retry.rs`, and `src/providers/anthropic.rs`, with pinned `kani-verifier` version, per-module commands, bounds, and `sync_commit`.
-3. **`.agents/skills/verify-wire-and-pairing/SKILL.md`** (created in Phase 2, expanded through Phase 5): Covers the `proptest` suites for `src/shellenv.rs`, `src/calltrace.rs`, `src/providers/sse.rs`, `src/providers/mod.rs`, `src/providers/responses.rs`, `src/providers/anthropic.rs`, `src/providers/chat.rs`, and `src/providers/convert.rs`, with covered functions and `sync_commit`.
+2. **`.agents/skills/verify-pure-invariants/SKILL.md`** (created in Phase 0, expanded through Phase 5): Covers all `#[cfg(kani)]` proof harnesses and `cargo mutants -p barehand-core` across `crates/barehand-core/src/`, with pinned `kani-verifier` version, per-module commands, bounds, and `sync_commit`.
+3. **`.agents/skills/verify-wire-and-pairing/SKILL.md`** (created in Phase 2, expanded through Phase 5): Covers the `proptest` suites, model-based `TranscriptStore` tests, crash failpoints, and `tests/fixtures/provider_errors.json` golden table, with covered functions and `sync_commit`.
 
 ### Maintenance pass after merges or refactors
 
@@ -185,6 +198,9 @@ When commits modify covered files without running the verify skill, run `/mainta
 ### Repository layout
 
 ```text
+justfile                                     # just check (fast <5s), just verify (full gates)
+rust-toolchain.toml                          # Pinned MSRV 1.89+
+deny.toml                                    # cargo-deny license and advisory checks
 .agents/skills/
   create-formal-verification-skill/SKILL.md
   maintain-formal-verification-skill/SKILL.md
@@ -200,36 +216,40 @@ verification/
     RecoveryCascade.tla
     RecoveryCascade.cfg
     RecoveryCascade.view.mjs
-src/
-  config.rs                                  # #[cfg(kani)] mod proofs (verify_cost_*)
-  bash.rs                                    # #[cfg(kani)] mod proofs (verify_bash_*)
+crates/barehand-core/src/
+  lib.rs                                     # #![forbid(unsafe_code)], panic-free Clippy denies
+  types.rs                                   # TranscriptIdx, WireIdx, SessionId, CacheKey, EditState
+  pricing.rs                                 # #[cfg(kani)] mod proofs (verify_cost_*)
+  truncate.rs                                # #[cfg(kani)] mod proofs (verify_bash_*)
   images.rs                                  # #[cfg(kani)] mod proofs (verify_image_*)
-  providers/
-    retry.rs                                 # #[cfg(kani)] mod proofs (verify_retry_*)
-    anthropic.rs                             # #[cfg(kani)] mod proofs (verify_anthropic_*)
+  retry.rs                                   # #[cfg(kani)] mod proofs (verify_retry_*)
+  cache_points.rs                            # #[cfg(kani)] mod proofs (verify_anthropic_*)
+tests/fixtures/
+  provider_errors.json                       # Table-driven real provider error -> cascade step corpus
 ```
 
 ### One-time local toolchain setup
 
-- **TLA+ and TLC:** Run `/statechart` once against a `.tla` file (requires Node 22.18+ or Bun 1.1.5+ and network access on the first run to install TLC and Java via `mise`).
-- **Kani:** Pin and install the verifier once:
+- **TLA+ and TLC:** Run `/statechart` against a `.tla` file (requires Node 22.18 to 22.x, Node 23.6 or later, or Bun 1.1.5 or later; set `TLA2TOOLS` and `JAVA` for a local Java 11+ and `tla2tools.jar`, or let `/statechart` install them via `mise` on first run).
+- **Kani, mutation testing, and dependency audit:**
   ```bash
   cargo install --locked kani-verifier
   cargo kani setup
+  cargo install --locked cargo-mutants cargo-deny
   ```
 
 ### Per-phase verification gates
 
-Run each phase's gate alongside `cargo test` and `cargo clippy --all-targets -- -D warnings` before advancing.
+Run each phase's gate alongside `just check` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -p barehand-core`) before advancing.
 
 | Phase | Verification gate |
 |---|---|
-| Pre-0 (design gate) | Run `/statechart` on `TranscriptLifecycle.tla` and `RecoveryCascade.tla` (writing `--out` to a scratch directory outside the repo); confirm the Pre-0 design gaps fail before the fix and pass after; generate `.agents/skills/verify-transcript-and-recovery/SKILL.md` |
-| Phase 0 | `cargo kani --harness verify_cost_`; validate on scratch break; generate `.agents/skills/verify-pure-invariants/SKILL.md` |
-| Phase 1 | `cargo kani --harness verify_bash_` plus `cargo test --test phase1_bash` |
-| Phase 2 | `cargo kani --harness verify_image_` plus `cargo test --test phase2_transcript`; anchor `TranscriptLifecycle.tla` actions to `src/transcript.rs` and `src/session.rs` and record `sync_commit`; generate `.agents/skills/verify-wire-and-pairing/SKILL.md` |
-| Phase 3 | `cargo kani --harness verify_retry_` plus `cargo test --test phase3_responses` |
-| Phase 4 | Anchor `RecoveryCascade.tla` and `TranscriptLifecycle.tla` to `src/agent.rs`, run `/statechart` on both, validate each on a real-code scratch break, update `sync_commit`, plus `cargo test --test phase4_loop` |
-| Phase 5 | `cargo kani --harness verify_anthropic_` plus `cargo test --test phase5_providers`; validate `verify_anthropic_` on scratch break |
-| Phase 6 | Full `cargo kani`, full `cargo test`, `/maintain-formal-verification-skill` pass confirming all three verify skills are `in sync`, bare-container TLS test, and `BAREHAND_LIVE_TESTS=1 cargo test -- --ignored` |
+| Pre-0 (design gate) | Run `/statechart` on `TranscriptLifecycle.tla` and `RecoveryCascade.tla` (writing `--out` to a scratch directory outside the repo); confirm scratch breaks trip each target invariant and temporal property; generate `.agents/skills/verify-transcript-and-recovery/SKILL.md` |
+| Phase 0 | `cargo kani -p barehand-core --harness verify_cost_`, `cargo mutants -p barehand-core`, `cargo deny check`, `cargo test --test phase0_session`; generate `.agents/skills/verify-pure-invariants/SKILL.md` |
+| Phase 1 | `cargo kani -p barehand-core --harness verify_bash_`, `cargo mutants -p barehand-core`, plus `cargo test --test phase1_bash` |
+| Phase 2 | `cargo kani -p barehand-core --harness verify_image_`, `cargo mutants -p barehand-core`, `cargo test --test phase2_transcript` (including model-based `TranscriptStore` and crash failpoints); anchor `TranscriptLifecycle.tla` actions to `src/transcript.rs` and `src/session.rs` and record `sync_commit`; generate `.agents/skills/verify-wire-and-pairing/SKILL.md` |
+| Phase 3 | `cargo kani -p barehand-core --harness verify_retry_`, `cargo mutants -p barehand-core`, plus `cargo test --test phase3_responses` |
+| Phase 4 | Anchor `RecoveryCascade.tla` and `TranscriptLifecycle.tla` to `src/agent.rs`, run `/statechart` on both, validate each on a real-code scratch break, update `sync_commit`, plus `cargo test --test phase4_loop` (including `tests/fixtures/provider_errors.json`) |
+| Phase 5 | `cargo kani -p barehand-core --harness verify_anthropic_`, `cargo mutants -p barehand-core`, plus `cargo test --test phase5_providers` |
+| Phase 6 | `just verify` (full `cargo kani -p barehand-core`, `cargo mutants -p barehand-core`, full `cargo test`, `/statechart` on both TLA+ specs), `/maintain-formal-verification-skill` pass confirming all three verify skills are `in sync`, bare-container TLS test, and `BAREHAND_LIVE_TESTS=1 cargo test -- --ignored` |
 | Phase 7 | Add `proptest` suites for `mcp.rs` and `compaction.rs`; extend `RecoveryCascade.tla` with compaction transitions, run `/statechart`, and update `sync_commit` |
