@@ -1,0 +1,495 @@
+//! Single `bash` tool execution engine with process-group cleanup, file-backed stdio,
+//! seeked header stripping, 4 MB body read cap, and UTF-8 char-safe middle truncation.
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use barehand_core::truncate::{split_halves_utf8, split_middle_utf8};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, HooksConfig};
+use crate::hooks::HookRunner;
+use crate::shellenv::filter_env_os;
+
+const MAX_READ_BODY_BYTES: u64 = 4_000_000;
+const HALF_READ_BODY_BYTES: usize = 2_000_000;
+const MIN_TIMEOUT_S: u64 = 1;
+const MAX_TIMEOUT_S: u64 = 86_400;
+
+#[derive(Debug, Error)]
+pub enum BashError {
+    #[error("command cancelled")]
+    Cancelled,
+    #[error("I/O error running bash command: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Drop guard that sends `SIGKILL` to the child's process group (`-pid`) if the
+/// owning future is dropped before `disarm()` is called.
+#[derive(Debug)]
+pub struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    pub fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    pub fn kill_group(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid
+            && pid > 1
+            && let Ok(pgid) = libc::pid_t::try_from(pid)
+        {
+            // SAFETY: `pgid > 1` guarantees we never signal PID 0 or -1; the child
+            // was spawned with `.process_group(0)` so `pgid` owns its process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Searches `path_var` for executable `bin`, resolving relative or empty entries
+/// against `parent_cwd` so the returned path is always absolute and cannot re-resolve
+/// under a different `current_dir()`.
+pub fn find_in_path_with_cwd(
+    bin: &str,
+    path_var: &OsStr,
+    parent_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        let candidate = if dir.is_absolute() {
+            dir.join(bin)
+        } else if let Some(cwd) = parent_cwd
+            && cwd.is_absolute()
+        {
+            cwd.join(&dir).join(bin)
+        } else {
+            continue;
+        };
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_in_parent_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let parent_cwd = std::env::current_dir().ok();
+    find_in_path_with_cwd(bin, &path_var, parent_cwd.as_deref())
+}
+
+fn create_private_output_file(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let file = opts.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)
+    }
+}
+
+/// Resolves the shell executable against the parent `PATH` so child environment
+/// policies (`inherit: "none"` or custom `set.PATH`) cannot break shell spawning.
+///
+/// Returns `(display_name, executable_path, flag)`.
+pub fn detect_shell_resolved() -> (&'static str, PathBuf, &'static str) {
+    if let Some(bash_path) = find_in_parent_path("bash") {
+        return ("bash", bash_path, "-lc");
+    }
+    let sh_path = find_in_parent_path("sh")
+        .or_else(|| {
+            let fallback = PathBuf::from("/bin/sh");
+            is_executable_file(&fallback).then_some(fallback)
+        })
+        .unwrap_or_else(|| PathBuf::from("sh"));
+    ("sh", sh_path, "-c")
+}
+
+/// Detects `bash -lc` when `bash` is on `PATH`, falling back to `sh -c`.
+pub fn detect_shell() -> (&'static str, &'static str) {
+    let (name, _, flag) = detect_shell_resolved();
+    (name, flag)
+}
+
+/// Builds the single `bash` function tool schema with exact deterministic key order.
+///
+/// Omits `description` from both `properties` and `required` when `include_description`
+/// is false (headless runs).
+pub fn bash_tool_schema(user: &str, include_description: bool) -> Value {
+    let (shell_bin, shell_flag) = detect_shell();
+    let shell_desc = format!("{shell_bin} {shell_flag}");
+    let tool_desc = format!(
+        "Run a bash command ({shell_desc}) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+    );
+
+    let mut properties = Map::new();
+    properties.insert("command".to_string(), json!({ "type": "string" }));
+    properties.insert(
+        "timeout_s".to_string(),
+        json!({ "type": "integer", "description": "seconds before the command is killed" }),
+    );
+    let mut required = vec![Value::String("command".to_string())];
+    if include_description {
+        properties.insert(
+            "description".to_string(),
+            json!({
+                "type": "string",
+                "description": "Short active-voice plain-language description of what this command does for the UI."
+            }),
+        );
+        required.push(Value::String("description".to_string()));
+    }
+
+    let mut params = Map::new();
+    params.insert("type".to_string(), Value::String("object".to_string()));
+    params.insert("properties".to_string(), Value::Object(properties));
+    params.insert("required".to_string(), Value::Array(required));
+    params.insert("additionalProperties".to_string(), Value::Bool(false));
+
+    let mut tool = Map::new();
+    tool.insert("type".to_string(), Value::String("function".to_string()));
+    tool.insert("name".to_string(), Value::String("bash".to_string()));
+    tool.insert("description".to_string(), Value::String(tool_desc));
+    tool.insert("parameters".to_string(), Value::Object(params));
+    Value::Object(tool)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashArgs {
+    pub command: String,
+    pub timeout_s: u64,
+    pub description: Option<String>,
+}
+
+/// Validates JSON arguments for `bash` without crashing the agent loop.
+pub fn validate_bash_args(args: &Value, default_timeout_s: u64) -> Result<BashArgs, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "bash: invalid arguments: expected a JSON object".to_string())?;
+    let command = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "bash: invalid arguments: missing string field `command`".to_string())?
+        .to_string();
+
+    let timeout_s = match obj.get("timeout_s") {
+        None | Some(Value::Null) => default_timeout_s,
+        Some(v) => {
+            let parsed = v.as_i64().ok_or_else(|| {
+                "bash: invalid arguments: `timeout_s` must be an integer between 1 and 86400"
+                    .to_string()
+            })?;
+            if !(MIN_TIMEOUT_S as i64..=MAX_TIMEOUT_S as i64).contains(&parsed) {
+                return Err(format!(
+                    "bash: invalid arguments: `timeout_s` must be between {MIN_TIMEOUT_S} and {MAX_TIMEOUT_S}, got {parsed}"
+                ));
+            }
+            parsed as u64
+        }
+    };
+
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    Ok(BashArgs {
+        command,
+        timeout_s,
+        description,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct BashOutput {
+    pub text: String,
+    pub exit_code: Option<i32>,
+    pub killed: bool,
+    pub duration_s: f64,
+    pub output_path: PathBuf,
+}
+
+pub struct BashExecutor<'a> {
+    pub session_dir: &'a Path,
+    pub cfg: &'a Config,
+    pub hooks: &'a HooksConfig,
+}
+
+impl<'a> BashExecutor<'a> {
+    pub fn new(session_dir: &'a Path, cfg: &'a Config) -> Self {
+        Self {
+            session_dir,
+            cfg,
+            hooks: &cfg.hooks,
+        }
+    }
+
+    /// Executes one `bash` tool call (turn `turn`, call index `call_idx`).
+    pub async fn run(
+        &self,
+        args: &Value,
+        turn: u64,
+        call_idx: usize,
+        cancel: &CancellationToken,
+    ) -> Result<BashOutput, BashError> {
+        if cancel.is_cancelled() {
+            return Err(BashError::Cancelled);
+        }
+
+        let outputs_dir = self.session_dir.join("log").join("outputs");
+        std::fs::create_dir_all(&outputs_dir)?;
+        let outfile_path = outputs_dir.join(format!("t{turn:03}_c{call_idx}.txt"));
+
+        let parsed = match validate_bash_args(args, self.cfg.bash_timeout_s) {
+            Ok(a) => a,
+            Err(msg) => {
+                return Ok(BashOutput {
+                    text: msg,
+                    exit_code: None,
+                    killed: false,
+                    duration_s: 0.0,
+                    output_path: outfile_path,
+                });
+            }
+        };
+
+        // Ensure workdir exists before running pre_bash hooks so hooks never fail on
+        // a fresh nonexistent workdir.
+        std::fs::create_dir_all(&self.cfg.workdir)?;
+
+        // Run pre_bash hooks if configured
+        if !self.hooks.pre_bash.is_empty() {
+            let event = json!({
+                "event": "pre_bash",
+                "session": self.session_dir.to_string_lossy(),
+                "cwd": self.cfg.workdir.to_string_lossy(),
+                "command": parsed.command,
+            });
+            if let Err(blocked) =
+                HookRunner::run_blocking(&self.hooks.pre_bash, &event, &self.cfg.workdir, cancel)
+                    .await
+            {
+                if blocked.cancelled {
+                    return Err(BashError::Cancelled);
+                }
+                return Ok(BashOutput {
+                    text: format!("bash: blocked by hook: {}", blocked.message),
+                    exit_code: None,
+                    killed: false,
+                    duration_s: 0.0,
+                    output_path: outfile_path,
+                });
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(BashError::Cancelled);
+        }
+
+        let header = format!("$ {}\n", parsed.command);
+        let mut outfile = create_private_output_file(&outfile_path)?;
+        outfile.write_all(header.as_bytes())?;
+        outfile.flush()?;
+        let out_fd = outfile.try_clone()?;
+        let err_fd = outfile.try_clone()?;
+        drop(outfile);
+
+        let env_map = filter_env_os(
+            std::env::vars_os(),
+            self.cfg.shell_environment_policy.as_ref(),
+            self.session_dir,
+        );
+
+        let (_, shell_path, shell_flag) = detect_shell_resolved();
+        let mut cmd = Command::new(&shell_path);
+        cmd.arg(shell_flag)
+            .arg(&parsed.command)
+            .current_dir(&self.cfg.workdir)
+            .env_clear()
+            .envs(env_map)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_fd))
+            .stderr(Stdio::from(err_fd));
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let start = Instant::now();
+        let mut child = cmd.spawn()?;
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+        let timeout = Duration::from_secs(parsed.timeout_s);
+        let (exit_code, killed) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                pg_guard.kill_group();
+                let _ = child.wait().await;
+                pg_guard.disarm();
+                return Err(BashError::Cancelled);
+            }
+            status_res = child.wait() => {
+                pg_guard.disarm();
+                let status = status_res?;
+                (status.code(), false)
+            }
+            () = tokio::time::sleep(timeout) => {
+                pg_guard.kill_group();
+                let _ = child.wait().await;
+                pg_guard.disarm();
+                (None, true)
+            }
+        };
+
+        let duration_s = start.elapsed().as_secs_f64();
+        let body = read_and_truncate_output(
+            &outfile_path,
+            header.len() as u64,
+            self.cfg.tool_output_max_chars,
+        )?;
+
+        let trailer = if killed {
+            format!("[killed after {}s timeout]", parsed.timeout_s)
+        } else {
+            format!("[exit {}, {:.1}s]", exit_code.unwrap_or(-1), duration_s)
+        };
+
+        let text = if body.is_empty() {
+            trailer
+        } else if body.ends_with('\n') {
+            format!("{body}{trailer}")
+        } else {
+            format!("{body}\n{trailer}")
+        };
+
+        // Run observational post_bash hooks (never failing the turn)
+        if !self.hooks.post_bash.is_empty() {
+            let event = json!({
+                "event": "post_bash",
+                "session": self.session_dir.to_string_lossy(),
+                "cwd": self.cfg.workdir.to_string_lossy(),
+                "command": parsed.command,
+                "exit_code": exit_code,
+                "killed": killed,
+                "duration_s": duration_s,
+            });
+            HookRunner::run_observational(&self.hooks.post_bash, &event, &self.cfg.workdir, cancel)
+                .await;
+            if cancel.is_cancelled() {
+                return Err(BashError::Cancelled);
+            }
+        }
+
+        Ok(BashOutput {
+            text,
+            exit_code,
+            killed,
+            duration_s,
+            output_path: outfile_path,
+        })
+    }
+}
+
+/// Seeks directly past `header_len` bytes, enforces the 4 MB body read cap,
+/// lossy-decodes UTF-8, and applies UTF-8 char-safe middle truncation.
+pub fn read_and_truncate_output(
+    outfile_path: &Path,
+    header_len: u64,
+    max_chars: usize,
+) -> Result<String, std::io::Error> {
+    let mut reader = File::open(outfile_path)?;
+    let file_len = reader.metadata()?.len();
+    let seek_pos = header_len.min(file_len);
+    let body_len = file_len.saturating_sub(seek_pos);
+
+    if body_len > MAX_READ_BODY_BYTES {
+        reader.seek(SeekFrom::Start(seek_pos))?;
+        let mut head_buf = vec![0u8; HALF_READ_BODY_BYTES];
+        reader.read_exact(&mut head_buf)?;
+
+        let tail_offset = file_len.saturating_sub(HALF_READ_BODY_BYTES as u64);
+        reader.seek(SeekFrom::Start(tail_offset))?;
+        let mut tail_buf = vec![0u8; HALF_READ_BODY_BYTES];
+        reader.read_exact(&mut tail_buf)?;
+
+        let head_decoded = String::from_utf8_lossy(&head_buf);
+        let tail_decoded = String::from_utf8_lossy(&tail_buf);
+        let omitted_bytes = body_len - MAX_READ_BODY_BYTES;
+        let (head, tail, removed_chars) =
+            split_halves_utf8(&head_decoded, &tail_decoded, max_chars);
+
+        let marker = format!(
+            "\n…[{removed_chars} chars truncated, {omitted_bytes} bytes skipped on read; full output: {}]…\n",
+            outfile_path.display()
+        );
+        let mut out = String::with_capacity(head.len() + marker.len() + tail.len());
+        out.push_str(head);
+        out.push_str(&marker);
+        out.push_str(tail);
+        return Ok(out);
+    }
+
+    reader.seek(SeekFrom::Start(seek_pos))?;
+    let mut buf = Vec::with_capacity(body_len as usize);
+    reader.take(body_len).read_to_end(&mut buf)?;
+    let decoded = String::from_utf8_lossy(&buf).into_owned();
+
+    let (head, tail, removed_chars) = split_middle_utf8(&decoded, max_chars);
+    if removed_chars == 0 {
+        return Ok(decoded);
+    }
+
+    let marker = format!(
+        "\n…[{removed_chars} chars truncated; full output: {}]…\n",
+        outfile_path.display()
+    );
+    let mut out = String::with_capacity(head.len() + marker.len() + tail.len());
+    out.push_str(head);
+    out.push_str(&marker);
+    out.push_str(tail);
+    Ok(out)
+}

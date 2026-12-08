@@ -63,7 +63,7 @@ kani:
 
 # Run mutation testing on barehand-core (requires cargo-mutants)
 mutants:
-    cargo mutants -p barehand-core
+    cargo mutants -p barehand-core --exclude-re 'proofs::'
 
 # Run TLA+ state-machine checks via /statechart into scratch directories
 tla:
