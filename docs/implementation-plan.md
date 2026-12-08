@@ -14,7 +14,7 @@ Build `barehand` in two tiers so the core benchmark-ready harness lands cleanly 
 Initialize a 2-crate Cargo workspace at `~/prj/barehand` (pinning MSRV `1.89` in `rust-toolchain.toml`):
 
 - **`crates/barehand-core`:** Zero-dependency (`std`-only) library for pure algorithms, newtypes (`TranscriptIdx`, `WireIdx`, `SessionId`, `CacheKey`), `EditState`, and `#[cfg(kani)]` proof harnesses. Keeping `barehand-core` dependency-free lets `cargo kani -p barehand-core` and `cargo mutants -p barehand-core` compile and run in seconds without pulling in `tokio`, `reqwest`, or `ring`.
-- **Root `barehand` crate:** Separates `lib.rs` from `main.rs` so integration tests import the full runtime directly, and depends on `barehand-core`. Commit `Cargo.lock` immediately after `cargo generate-lockfile` so dependency versions stay pinned.
+- **Root `barehand` crate:** Separates `lib.rs` (runtime library with a clean public embedding facade) from `main.rs` (CLI entrypoint behind the default-on `cli` feature), and depends on `barehand-core`. Commit `Cargo.lock` immediately after `cargo generate-lockfile` so dependency versions stay pinned.
 
 ```toml
 [workspace]
@@ -33,11 +33,20 @@ license = "MIT"
 [lints]
 workspace = true
 
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[[bin]]
+name = "barehand"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [dependencies]
 barehand-core = { path = "crates/barehand-core" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive", "env"], optional = true }
 futures-util = "0.3"
 glob-match = "0.2"
 hex = "0.4"
@@ -78,6 +87,7 @@ In `crates/barehand-core/src/lib.rs`, enforce `#![forbid(unsafe_code)]`, `#![cfg
 - **Explicit User-Agent and loopback proxy bypass.** Build the `reqwest::Client` with `.user_agent(format!("barehand/{}", env!("CARGO_PKG_VERSION")))`. Call `.no_proxy()` only when `api_base` is a loopback host (`127.0.0.1`, `localhost`, `::1`, or `0.0.0.0`) so local gateways and offline mock servers bypass corporate proxies while external API hosts keep `reqwest`'s built-in env and OS `"system-proxy"` detection active (never use `Proxy::custom(...)`, which disables automatic env and system-proxy detection).
 - **Static musl cross-compilation tooling.** Because `rustls` uses `ring` (which requires a C compiler for musl targets), wire `cargo-zigbuild` (or `cross`) for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` plus a `.github/workflows/ci.yml` musl build job in Phase 0 so Phase 6's bare-container TLS test works from day one.
 - **Stdlib file locking and `rand 0.9` API.** Use `std::fs::File::try_lock()` (stable since Rust 1.89) instead of unmaintained `fs2`, and never unlink `.state/session.lock` on `Drop` (unlinking breaks POSIX advisory locking across concurrent processes). Note `rand 0.9` uses `rand::rng()` and `random_range(...)` rather than `thread_rng()` and `gen_range(...)`.
+- **Library-only builds without CLI deps.** Gate `clap`, `src/cli.rs`, and the `barehand` binary target behind the default-on `cli` feature (`required-features = ["cli"]`) starting in Phase 4, and check `cargo check --lib --no-default-features` in CI so external Rust embedders never pull CLI dependencies.
 
 ## 3. Core Rust types and contracts
 
@@ -452,7 +462,9 @@ Execute phases strictly in order. Do not advance until every test listed under t
 - **Build:**
   - `Agent::start()` (clearing pending rollback state when falling back to `last_good.json`, setting `transcript_edit_pending = true` when valid `transcript.json` differs from both `meta.transcript_sha` and `last_good.json`, merging any missing items from `.state/inflight.json` into `self.items` and into `pending_tail.json` when pending before running `repair_tool_pairs()`, and saving immediately + removing `.state/inflight.json`), `Agent::run_headless()`, `Agent::run_turn()` implementing the 11-step loop with a bounded inner recovery and empty-reply loop around `call_model()` (recording `sent_item_count = self.items.len()` before each attempt and never double-incrementing `meta.turn`), persisting `.state/inflight.json` before spawning `bash` in Step 9 and deleting it after Step 10 saves, persisting `save_meta()` before `save_transcript(true)` whenever `meta.transcript_edit_pending` is true in Step 10, capping consecutive `status == "incomplete"` continuations without tool calls at 5 (`SessionStatus::StoppedIncomplete`, exit `2`), checking `tc.invalid_reason` before spawning `bash` in Step 9, runtime `debug_assert!` boundary checks before each API call (`open_calls(&items).is_empty()`, Anthropic `cache_control <= 4` and `1h` before `5m`), snapshotting `(prev_call_ts, prev_context, prev_cached, prev_write)` and `was_mutated_turn` before `account(resp)` and clearing `transcript_edit_pending`, pushing `sent_item_count` into `meta.cache_anchors` in Step 5 before Step 9 appends the response, computing `expected_prefix_tokens = prev_cached + prev_write` with provider TTL windows for `unexpected_cache_miss`, running observational `post_turn` hooks on turn completion, and handling `SIGINT` and `SIGTERM` via `interrupted()` + setting `SessionStatus::Interrupted` + saving `transcript.json`, `meta.json`, and `log/result.md`.
   - Hardened 8-step recovery cascade (structured `error.param` and leading-prefix non-history 400s, growth-aware context overflow, two-stage `edited_pending` rollback restoring `prev_cache_anchors`, unpaired calls, `strip_images`, `strip_reasoning`, quota, and generic error), `journal.jsonl` event writer, `log/result.md` writer, CLI exit codes (`0`, `1`, `2`, `130`, `143`), and per-turn cache meter.
+  - Library embedding ergonomics: move `clap` behind `[features] default = ["cli"]` (`cli = ["dep:clap"]`) with `[[bin]] name = "barehand" required-features = ["cli"]` in `Cargo.toml`, add `cargo check --lib --no-default-features` to CI, and expose a top-level public facade in `src/lib.rs` re-exporting `Agent`, `AgentBuilder` (with `Agent::create` and `Agent::open`), `Config`, `Session`, `SessionLock`, `StreamEvent`, `SessionStatus`, `AnyProvider`, and `ModelError` so external Rust callers do not wire internal stores manually.
 - **Exit tests (`tests/phase4_loop.rs`):**
+  - `cargo check --lib --no-default-features` compiles cleanly without `clap` or `src/main.rs`.
   - Multi-turn loop (`0`), bounded stops (`max_turns`, `max_cost_usd`, `stopped_refusal`, `stopped_incomplete`, `context_full` exit `2`), `status == "incomplete"` blocks execution of truncated tool calls via `tc.invalid_reason`, continues up to 4 times with a cutoff note, and stops with `stopped_incomplete` on the 5th consecutive cutoff, crash mid-`bash` recovers started calls from `.state/inflight.json` and inserts synthetic tool results (even when `bash` edited `transcript.json` before crashing), recovery and empty-reply retries do not double-increment `meta.turn` or burn `max_turns` (1 or 2 empty replies recover, 3rd exits `1`), `post_turn` hook runs without failing turn, startup fallback to `last_good.json` clears `edited_pending` and saves after `repair_tool_pairs()`, and `SIGTERM` cancels, runs `interrupted()`, sets `status = "interrupted"`, persists `meta.json` and `log/result.md` (`# interrupted`), and exits `143`.
   - Table-driven `tests/fixtures/provider_errors.json` checks real error bodies from OpenAI Responses, Anthropic, Chat Completions, and OpenRouter against their exact expected recovery cascade step (1 through 8).
   - Recovery cascade: Anthropic `invalid_request_error` about `messages.3.content` triggers rollback (not caught by Step 1); HTTP 400 `"this model does not support image input"` is not caught by Step 1 and reaches `strip_images` (or rollback when `edited_pending`); structured `error.param` `max_tokens` or `"invalid reasoning effort"` 400 fails fast in Step 1 (never triggers rollback or Step 6); context overflow after a growth edit (`edit_grew_context == true`) rolls back instead of stopping with `context_full`, while overflow after a shrink edit returns `context_full` (exit `2`); bad mid-turn edit restores `last_good + pending_tail` keeping earlier bash outputs visible and falls back to bare `last_good` only if tail fails; bad user-attached image strips in place.
@@ -473,13 +485,15 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 ### Phase 6: Interactive CLI, bare-container TLS test, gated live smoke, and benchmarks
 
-- **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `tests/live_smoke.rs`, `contrib/harbor/barehand_agent.py`, `bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`.
+- **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `tests/library_api.rs`, `tests/live_smoke.rs`, `contrib/harbor/barehand_agent.py`, `bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`.
 - **Build:**
-  - Interactive terminal loop with streaming output (handling `StreamEvent::Reset` cleanly on retries), `Ctrl-C` (`SIGINT`) wired to `CancellationToken` calling `agent.interrupted()` and returning to the prompt, `SIGTERM` calling `agent.interrupted()`, setting `status = SessionStatus::Interrupted`, saving state, and exiting `143`, slash commands (`/model`, `/new`, `/resume`, `/fork`, `/context`, `/cost`), folder trust prompt, and lock-guarded `sync(&mut self, &SessionLock)`.
+  - Interactive terminal loop behind `#[cfg(feature = "cli")]` (including any future interactive terminal crates under the `cli` feature) with streaming output (handling `StreamEvent::Reset` cleanly on retries), `Ctrl-C` (`SIGINT`) wired to `CancellationToken` calling `agent.interrupted()` and returning to the prompt, `SIGTERM` calling `agent.interrupted()`, setting `status = SessionStatus::Interrupted`, saving state, and exiting `143`, slash commands (`/model`, `/new`, `/resume`, `/fork`, `/context`, `/cost`), folder trust prompt, and lock-guarded `sync(&mut self, &SessionLock)`.
+  - `tests/library_api.rs`: external-consumer smoke test proving a caller compiling with `--no-default-features` can create and open an `Agent` via the top-level `barehand` facade, drive a multi-turn session against a local mock server, subscribe to `StreamEvent`, and inspect `Meta` without pulling `clap` or the CLI binary.
   - `tests/live_smoke.rs` (`#[ignore]`, gated on `BAREHAND_LIVE_TESTS=1`): pads the initial prompt with a deterministic >4,500-token static context block (above OpenAI's 1,024 and Anthropic's 4,096 cache minimums) and validates real multi-turn streaming, reasoning and thinking round-trip, `path` image viewing, and non-zero `cached_tokens` on turn 2 against each configured provider.
   - Bare-container musl build verification script running the CI-built static `barehand` binary inside a minimal container with no `ca-certificates` package to prove `webpki-roots` fallback works end to end.
   - Tier 1 deterministic microbenchmarks (`bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`) and thin Harbor adapter (`contrib/harbor/barehand_agent.py`) per [docs/benchmark-plan.md](benchmark-plan.md).
-- **Exit tests (`tests/phase6_interactive.rs`, `tests/live_smoke.rs`):**
+- **Exit tests (`tests/phase6_interactive.rs`, `tests/library_api.rs`, `tests/live_smoke.rs`):**
+  - `cargo test --test library_api --no-default-features` passes without `clap` or `src/main.rs`.
   - `Ctrl-C` (`SIGINT`) calls `interrupted()`, closes open tool calls, returns to the interactive prompt, and leaves the session resumable; `SIGTERM` in interactive mode calls `interrupted()`, sets `status = "interrupted"`, saves state, and exits `143`.
   - Cross-process `sync(&mut self, &SessionLock)` reloads cleanly without logging a false edit.
   - Credential non-leakage check across `config.json`, `transcript.json`, `journal.jsonl`, `harness.log`, and external `trace/`.
