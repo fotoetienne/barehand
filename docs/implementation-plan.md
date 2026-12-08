@@ -44,7 +44,7 @@ thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "time", "signal", "fs", "io-util"] }
 tokio-util = "0.7"
 uuid = { version = "1.16", features = ["v4"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 
 [dev-dependencies]
 axum = "0.8"
@@ -58,8 +58,9 @@ strip = true
 ### Build and lint invariants
 
 - **Canonical wire JSON on transcript items only.** Enable `serde_json`'s `preserve_order` feature (`IndexMap`) so `transcript.json` stays human-readable on disk while holding arbitrary `serde_json::Value` items without dropping unknown vendor fields. Before recording to `CallTrace` and transmitting over HTTP, run a recursive `canonicalize_json(&Value)` helper that sorts object keys via `BTreeMap` inside the cloned transcript items (`input` or `messages`) only. Leave `tools` and `system` in their exact harness-defined key order so `tools[].parameters.properties` never shifts. Add a `clippy.toml` `disallowed-types` rule warning against `std::collections::HashMap` in `src/providers/` and `src/transcript.rs`.
-- **Native TLS roots with `webpki-roots` fallback.** Build the `rustls::RootCertStore` by calling `rustls_native_certs::load_native_certs()` first (which honors macOS Keychain, system Linux CA bundles, and `SSL_CERT_FILE` or `SSL_CERT_DIR`). If zero valid native roots load (for example inside a `scratch` or bare container with no `ca-certificates` package), load `webpki_roots::TLS_SERVER_ROOTS` as fallback so HTTPS calls still succeed.
+- **Native TLS roots with `webpki-roots` fallback and intentional HTTP/1.1.** Build the `rustls::RootCertStore` by calling `rustls_native_certs::load_native_certs()` first (which honors macOS Keychain, system Linux CA bundles, and `SSL_CERT_FILE` or `SSL_CERT_DIR`). If zero valid native roots load (for example inside a `scratch` or bare container with no `ca-certificates` package), load `webpki_roots::TLS_SERVER_ROOTS` as fallback so HTTPS calls still succeed. Setting `reqwest` to `default-features = false` intentionally disables HTTP/2 to avoid HTTP/2 multiplexing stalls on long-lived SSE streams.
 - **Explicit User-Agent and loopback proxy bypass.** Build the shared `reqwest::Client` with `.user_agent(format!("barehand/{}", env!("CARGO_PKG_VERSION")))` and `.no_proxy()` for `127.0.0.1`, `localhost`, and `::1` so local gateways (LiteLLM, Ollama) and offline mock servers never route through corporate proxies.
+- **Static musl cross-compilation tooling.** Because `rustls` uses `ring` (which requires a C compiler for musl targets), wire `cargo-zigbuild` (or `cross`) for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` plus a `.github/workflows/ci.yml` musl build job in Phase 0 so Phase 6's bare-container TLS test works from day one.
 - **Stdlib file locking.** Use `std::fs::File::try_lock()` (stable since Rust 1.89) instead of unmaintained `fs2`.
 
 ## 3. Core Rust types and contracts
@@ -97,12 +98,27 @@ pub struct PricingRate {
     pub long_above: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Running,
+    Idle,
+    Done,
+    Replied,
+    Error,
+    ContextFull,
+    StoppedMaxTurns,
+    StoppedMaxCost,
+    StoppedRefusal,
+    StoppedUsageLimit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub turn: u64,
     pub t0: f64,
     pub elapsed_s: f64,
-    pub status: String,
+    pub status: SessionStatus,
     pub finish_summary: Option<String>,
     pub model_calls: u64,
     pub input_tokens: u64,
@@ -127,8 +143,10 @@ pub struct Meta {
     pub crashes: u64,
     pub transcript_sha: String,
     pub transcript_edit_pending: bool,
-    pub rollback_tried_with_tail: bool,
-    pub cache_anchors: Vec<usize>,
+    pub edit_grew_context: bool,
+    pub rollback_tried_with_tail: bool,   // Stored in Meta only (single source of truth)
+    pub cache_anchors: Vec<usize>,        // Transcript-item counts (not post-filter wire counts)
+    pub prev_cache_anchors: Vec<usize>,   // Restored if a pending edit rolls back
     pub session_id: String,               // Directory slug: YYYYMMDD-HHMMSS-<6hex>
     pub cache_key: String,                // 32-hex UUID inherited on /fork
     pub auth: Option<String>,
@@ -142,9 +160,10 @@ Overlay `config.json` onto `Config::defaults()` field by field using `serde_json
 
 Anthropic's minimum prefix length varies by model family. Encode a table with `config.min_cache_tokens` override:
 
-- `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-sonnet-5`: `512` tokens.
-- `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-sonnet-4-5`, `claude-3-7-sonnet`: `1024` tokens.
-- `claude-opus-4-5`, `claude-haiku-4-5`: `4096` tokens.
+- `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-fable-5*`, `claude-mythos*`: `512` tokens.
+- `claude-sonnet-5`, `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-sonnet-4-5`, `claude-3-7-sonnet`: `1024` tokens.
+- `claude-opus-4-7`: `2048` tokens.
+- `claude-opus-4-6`, `claude-opus-4-5`, `claude-haiku-4-5`: `4096` tokens.
 - Unknown Claude model fallback: `2048` tokens (overridable via `config.min_cache_tokens`).
 
 ### Editable transcript store (`src/transcript.rs`)
@@ -154,12 +173,11 @@ pub struct TranscriptStore {
     pub path: PathBuf,
     pub last_good_path: PathBuf,
     pub pending_tail_path: PathBuf,
+    pub images_dir: PathBuf,              // .state/images/ for immutable <sha256>.<ext> snapshots
     pub items: Vec<serde_json::Value>,
     pub transcript_sha: String,
     pub saved_len: usize,
     pub saved_bytes: usize,
-    pub edited_pending: bool,
-    pub rollback_tried_with_tail: bool,
     pub context_est: Option<u64>,
 }
 
@@ -172,6 +190,7 @@ pub enum EditOutcome {
         new_items: Vec<serde_json::Value>,
         first_changed_idx: usize,
         tail_kept: usize,
+        grew_context: bool,
         tokens_before: Option<u64>,
         tokens_after_est: Option<u64>,
         images_before: usize,
@@ -181,12 +200,12 @@ pub enum EditOutcome {
 }
 ```
 
-Key behaviors in `TranscriptStore`:
+Key behaviors in `TranscriptStore` (passing `&mut Meta` for `transcript_edit_pending`, `edit_grew_context`, `rollback_tried_with_tail`, `cache_anchors`, and `prev_cache_anchors` so rollback state lives in one place):
 
-1. `save(good: bool)` serializes `json!({ "items": self.items })` with 1-space indentation plus trailing newline, writes to a sibling `NamedTempFile`, calls `file.sync_all()`, atomically renames via `persist(&self.path)`, updates `transcript_sha`, `saved_len`, and `saved_bytes`, and copies to `last_good_path` only when `good && !self.edited_pending`.
-2. `load_if_edited(last_context_tokens: u64, when: &str)` checks SHA-256 of raw file bytes first. If changed, slices `tail = self.items[self.saved_len..].to_vec()`, parses either `{"items": [...]}` or bare `[...]` validating every element is a JSON object, and compares `parsed == self.items[..self.saved_len]`. Equal parsed items update `transcript_sha` and return `EditOutcome::NoOpReformat`. Otherwise compute `first_changed_idx`, persist `tail` atomically to `pending_tail_path`, adopt `parsed + tail`, set `edited_pending = true` and `rollback_tried_with_tail = false`, compute `viewed_images()` (only when `when != "between turns"`, parsing PNG, JPEG, GIF, and WEBP dimensions), and compute `estimate_tokens()` using non-image JSON char ratio plus `1500` tokens per image.
-3. `rollback_pending()` implements the two-stage rollback: if `!self.rollback_tried_with_tail` and `pending_tail_path` holds a non-empty item list, restore `last_good + pending_tail`, set `self.rollback_tried_with_tail = true`, and return `kept_tail = true`. Otherwise restore bare `last_good`, clear `edited_pending` and `rollback_tried_with_tail`, delete `pending_tail_path`, and return `kept_tail = false`.
-4. `confirm_accepted()` clears `edited_pending = false`, `rollback_tried_with_tail = false`, and removes `pending_tail_path`.
+1. `save(good: bool, meta: &Meta)` serializes `json!({ "items": self.items })` with 1-space indentation plus trailing newline, writes to a sibling `NamedTempFile`, calls `file.sync_all()`, atomically renames via `persist(&self.path)`, updates `transcript_sha`, `saved_len`, and `saved_bytes`, and copies to `last_good_path` only when `good && !meta.transcript_edit_pending`.
+2. `load_if_edited(meta: &mut Meta, workdir: &Path, max_image_bytes: usize, when: &str)` checks SHA-256 of raw file bytes first. If changed, slices `tail = self.items[self.saved_len..].to_vec()`, parses either `{"items": [...]}` or bare `[...]` validating every element is a JSON object, and compares `parsed == self.items[..self.saved_len]`. Equal parsed items update `transcript_sha` and return `EditOutcome::NoOpReformat`. Otherwise compute `first_changed_idx`, snapshot `meta.prev_cache_anchors = meta.cache_anchors.clone()`, prune `meta.cache_anchors.retain(|&a| a <= first_changed_idx)`, snapshot any new `{"type": "image", "path": "..."}` blocks (lacking `"sha256"`) into `.state/images/<sha256>.<ext>` pinning `"sha256"` onto those blocks, persist `tail` atomically to `pending_tail_path`, adopt `parsed + tail`, compute `grew_context` (`tokens_after_est > tokens_before`, else `bytes_after > bytes_before`), set `meta.transcript_edit_pending = true`, `meta.edit_grew_context = grew_context`, and `meta.rollback_tried_with_tail = false`, compute `viewed_images()` (only when `when != "between turns"`, parsing PNG, JPEG, GIF, and WEBP dimensions), and compute `estimate_tokens()`.
+3. `rollback_pending(meta: &mut Meta)` implements the two-stage rollback: restore `meta.cache_anchors = meta.prev_cache_anchors.clone()`. If `!meta.rollback_tried_with_tail` and `pending_tail_path` holds a non-empty item list, restore `last_good + pending_tail`, set `meta.rollback_tried_with_tail = true`, and return `kept_tail = true`. Otherwise restore bare `last_good`, clear `meta.transcript_edit_pending`, `meta.edit_grew_context`, `meta.rollback_tried_with_tail`, and `meta.prev_cache_anchors`, delete `pending_tail_path`, and return `kept_tail = false`.
+4. `confirm_accepted(meta: &mut Meta)` clears `meta.transcript_edit_pending`, `meta.edit_grew_context`, `meta.rollback_tried_with_tail`, and `meta.prev_cache_anchors`, and removes `pending_tail_path`.
 
 ### Provider trait and normalized response (`src/providers/mod.rs`)
 
@@ -238,22 +257,19 @@ pub enum ModelErrorKind {
 }
 ```
 
-Implement `ModelError::is_non_history_config_error(&self) -> bool` (matching effort, `max_tokens`, `max_output_tokens`, or `max_completion_tokens` bounds, unknown model, or invalid request parameter 400s), `ModelError::is_context_overflow(&self) -> bool`, and `ModelError::rejects_transcript_edit(&self) -> bool` (which returns `false` for all non-history config errors and context overflows, and matches remaining HTTP 400s, content-schema HTTP 422s, and HTTP 200 stream validation errors for unpaired tool calls).
+Implement three mutually unambiguous error classifiers on `ModelError`:
 
-### Unified wire-only image materializer (`src/providers/mod.rs`)
+- `is_non_history_config_error(&self) -> bool`: returns `true` only for HTTP 400 whose error text names a top-level request parameter (`max_tokens`, `max_output_tokens`, `max_completion_tokens`, `model`, `reasoning.effort`, `reasoning_effort`, `output_config`, or `service_tier`) and does not match `\b(?:messages|input)(?:\[\d+\]|\.\d+)\b`. This prevents Anthropic's `invalid_request_error` for history errors (such as `messages.3.content`) from bypassing rollback, and prevents `"invalid reasoning effort"` from leaking into Step 6 (`strip_reasoning`).
+- `is_context_overflow(&self) -> bool`: matches HTTP 413, `context_length_exceeded`, and provider overflow diagnostics (excluding rate-limit messages).
+- `rejects_transcript_edit(&self, edit_grew_context: bool) -> bool`: returns `false` if `is_non_history_config_error()`; returns `true` if `is_context_overflow() && edit_grew_context`; returns `false` if `is_context_overflow() && !edit_grew_context`; otherwise matches remaining HTTP 400s, content-schema HTTP 422s, and HTTP 200 stream validation errors for unpaired tool calls.
 
-Write one shared helper `materialize_path_image(block: &Value, workdir: &Path, target: ProviderKind) -> Value` called by all three providers during wire preparation:
+### Immutable image snapshotting and wire materializer (`src/transcript.rs`, `src/providers/mod.rs`)
 
-1. If `block["type"] == "image"` and `block.get("path")` is a string (and no valid native `source` is present):
-   - Reject NUL bytes in `path`.
-   - Resolve relative paths against `workdir`; verify `std::fs::metadata(&resolved)?.is_file()` (never open FIFOs or device nodes).
-   - Read first 12 bytes to sniff PNG, JPEG, GIF, or WEBP magic bytes, then read remaining bytes and base64-encode.
-   - Return native wire block for `target`:
-     - `OpenaiResponses`: `{"type": "input_image", "image_url": "data:<mime>;base64,<b64>", "detail": "auto"}`
-     - `Anthropic`: `{"type": "image", "source": {"type": "base64", "media_type": "<mime>", "data": "<b64>"}, ...preserved cache_control}`
-     - `OpenaiChat`: `{"type": "image_url", "image_url": {"url": "data:<mime>;base64,<b64>"}, ...preserved cache_control}`
-   - On any error, return a provider-native text block `[harness] image not sent: <reason>` preserving any `cache_control` key.
-2. Parse image dimensions in `src/transcript.rs` for PNG (`IHDR`), JPEG (`SOF0..SOF15`), GIF (`LSD`), and WEBP (`VP8 `, `VP8L`, and `VP8X` headers).
+Split image handling into two clean steps so overwriting or deleting a reused path like `screen.png` never mutates earlier turns or busts the prompt cache:
+
+1. **Snapshot on adoption (`snapshot_path_images` in `src/transcript.rs`):** When adopting a transcript edit (or user image attachment), walk `{"type": "image", "path": "..."}` blocks that lack a `"sha256"` field. Reject NUL bytes, resolve relative paths against `workdir`, verify `std::fs::metadata(&resolved)?.is_file()`, sniff PNG, JPEG, GIF, or WEBP magic bytes from the first 12 bytes, enforce provider byte cap (5 MB on Anthropic, `image_max_bytes` configurable), copy bytes atomically to `.state/images/<sha256>.<ext>`, and pin `"sha256": "<64-hex>"` onto the block.
+2. **Wire materializer (`materialize_path_image` in `src/providers/mod.rs`):** Called by all three providers during wire preparation. If `block["type"] == "image"` carries `"sha256"`, read `.state/images/<sha256>.<ext>` directly (ignoring later edits or deletions of `block["path"]`). If `"sha256"` is absent (for example an un-snapshotted or invalid path), validate and read from `path` with the same size and magic-byte guards. Encode to the target provider's native block (`input_image`, Anthropic `source`, or Chat `image_url`), or replace with `[harness] image not sent: <reason>` preserving any `cache_control` key.
+3. **Dimension parser:** Parse PNG (`IHDR`), JPEG (`SOF0..SOF15`), GIF (`LSD`), and WEBP (`VP8 `, `VP8L`, and `VP8X` headers).
 
 ## 4. Provider wire protocols and SSE state machines
 
@@ -281,16 +297,16 @@ Write a dedicated ~60-line async SSE framer over `reqwest::Response::bytes_strea
 
 - **Endpoint and headers:** `POST {api_base}/v1/messages` with `x-api-key: <token>` (never `Authorization: Bearer` for API keys), `anthropic-version: 2023-06-01`, `Content-Type: application/json`, and `User-Agent: barehand/<version>`. Do not emit `anthropic-beta` block-binding headers.
 - **Cache-stable harness notes:** Always append harness notes and status lines as `{"role": "user", "content": [{"type": "text", "text": text}]}`. Never emit mid-conversation `role: "system"` messages.
-- **Wire sanitization (on cloned `messages` only):** Drop `thinking` without `signature`, `redacted_thinking` without `data`, empty `text` blocks, and empty messages; materialize `{"type": "image", "path": "..."}` blocks (including inside `tool_result.content`); run `canonicalize_json` on each message in `messages` (leaving `tools` and `system` untouched).
+- **Wire sanitization (on cloned `messages` only):** While filtering `thinking` without `signature`, `redacted_thinking` without `data`, empty `text` blocks, and empty messages, build a coordinate map `transcript_to_wire: Vec<Option<usize>>` mapping each original `self.items` index to its surviving index in `wire_messages` (or `None` if dropped). Materialize `{"type": "image", "path": "..."}` blocks (reading `.state/images/<sha256>.<ext>` when pinned, including inside `tool_result.content`); run `canonicalize_json` on each message in `wire_messages` (leaving `tools` and `system` untouched).
 - **4-slot cache breakpoints (`cache_points`):**
-  1. Count existing `"cache_control"` keys recursively across all `messages` (including nested `tool_result.content`), `system`, and `tools`. Let `budget = 4usize.saturating_sub(1 + used)` (reserving 1 slot for top-level `"cache_control"`).
-  2. Determine up to 3 candidate indices strictly less than `messages.len() - 1` (the top-level automatic breakpoint covers the final message):
-     - Slot 2 (sticky prefix anchor): index `0` if `estimate_tokens(system + tools + msg[0]) >= min_cache_tokens(cfg, model)`.
-     - Slot 3 (pinned stride milestone): let `stride = cfg.cache_stride.max(1)` (default `20`); if `messages.len() > stride + 1`, let `milestone = (messages.len() - 2) - ((messages.len() - 2) % stride)` (pinned at 20 for messages `22..=41`, 40 for `42..=61`; catches collapses back to `>= milestone`, or back to the prior milestone only while still within TTL).
-     - Slot 4 (surviving previous-turn anchor): largest anchor in `meta.cache_anchors` (already pruned past `first_changed_idx` on edits), mapped to `min(anchor.saturating_sub(1), messages.len().saturating_sub(2))`.
-  3. For each candidate index (ordered `[sticky, milestone, prev_anchor]`), walk `i` downward if `messages[i]` is not cacheable (`role` in `"user"` or `"assistant"`, `content` non-empty array whose last block is neither `"thinking"`, `"redacted_thinking"`, empty `"text"`, nor already carrying `"cache_control"`). Deduplicate, cap at `budget`, sort ascending, and attach `cache_control_obj(cfg.cache_ttl)`. If TTLs are ever mixed across slots, validate that every `"1h"` breakpoint index is strictly less than every `"5m"` breakpoint index.
+  1. Count existing `"cache_control"` keys recursively across all `wire_messages` (including nested `tool_result.content`), `system`, and `tools`. Let `budget = 4usize.saturating_sub(1 + used)` (reserving 1 slot for top-level `"cache_control"`).
+  2. Determine up to 3 candidate wire indices strictly less than `wire_messages.len() - 1` (the top-level automatic breakpoint covers the final message):
+     - Slot 2 (sticky prefix anchor): wire index `0` if `estimate_tokens(system + tools + wire_messages[0]) >= min_cache_tokens(cfg, model)`.
+     - Slot 3 (pinned stride milestone): let `stride = cfg.cache_stride.max(1)` (default `20`); if `wire_messages.len() > stride + 1`, let `milestone = (wire_messages.len() - 2) - ((wire_messages.len() - 2) % stride)` (pinned at 20 for messages `22..=41`, 40 for `42..=61`; catches collapses back to `>= milestone`, or back to the prior milestone only while still within TTL).
+     - Slot 4 (surviving previous-turn anchor): take the largest `anchor` in `meta.cache_anchors` (already pruned past `first_changed_idx` in transcript-item coordinates), walk down from transcript index `anchor.saturating_sub(1)` via `transcript_to_wire` to find the nearest surviving wire index, and clamp to `<= wire_messages.len().saturating_sub(2)`.
+  3. For each candidate index (ordered `[sticky, milestone, prev_anchor]`), walk `i` downward if `wire_messages[i]` is not cacheable (`role` in `"user"` or `"assistant"`, `content` non-empty array whose last block is neither `"thinking"`, `"redacted_thinking"`, empty `"text"`, nor already carrying `"cache_control"`). Deduplicate, cap at `budget`, sort ascending, and attach `cache_control_obj(cfg.cache_ttl)`. If TTLs are ever mixed across slots, validate that every `"1h"` breakpoint index is strictly less than every `"5m"` breakpoint index.
   4. Top-level body carries `"cache_control": {"type": "ephemeral"}` (or `{"type": "ephemeral", "ttl": "1h"}` when `cache_ttl == CacheTtl::OneHour`).
-  5. On accepted response, push `wire_messages.len()` into `meta.cache_anchors` (deduplicated, sorted, retaining recent anchors, persisted in `meta.json`).
+  5. On accepted response, push `self.items.len()` (the transcript-item count, not `wire_messages.len()`) into `meta.cache_anchors` (deduplicated, sorted, persisted in `meta.json`).
 - **SSE state machine and usage extraction:** Accumulate `message_start`, `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`), `content_block_stop`, `message_delta`, and `message_stop` (requiring non-empty `stop_reason`, else `StreamInterrupted`). Read `usage.cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` directly when present (falling back to `cache_creation_input_tokens` at configured TTL otherwise). Normalize `usage.input_tokens = raw_input + cache_read + cache_creation`.
 - **Cutoff tool-use protection:** If `stop_reason` is `"max_tokens"` or `"refusal"`, mark every emitted `tool_use` with `invalid_reason`.
 
@@ -317,21 +333,22 @@ Use one `loop` with independent counters (`request_retries`, `stream_retries`, `
 
 Execute phases strictly in order. Do not advance until every test listed under the current phase passes with `cargo test` and `cargo clippy --all-targets -- -D warnings`.
 
-### Phase 0: Crate bootstrap, config, session storage, and locking
+### Phase 0: Crate bootstrap, config, session storage, locking, and musl CI
 
-- **Create:** `Cargo.toml`, `Cargo.lock`, `.gitignore`, `clippy.toml`, `src/lib.rs`, `src/prompt.md`, `src/config.rs`, `src/auth.rs`, `src/session.rs`.
+- **Create:** `Cargo.toml`, `Cargo.lock`, `.gitignore`, `clippy.toml`, `.github/workflows/ci.yml`, `src/lib.rs`, `src/prompt.md`, `src/config.rs`, `src/auth.rs`, `src/session.rs`.
 - **Build:**
   - Crash-safe `write_json_atomic()` (`NamedTempFile::new_in` + `sync_all()` + `persist()`).
   - `SessionLock` wrapping `std::fs::File::try_lock()` returning `SessionBusy` on `TryLockError::WouldBlock`.
   - `Session::sync(&self, _lock: &SessionLock)` requiring the lock in its type signature.
-  - `Config` defaults, JSON overlay merging, validation, built-in pricing table with `base_model()`, 5m, 1h, and long-context billing (unrounded `f64`), per-model `min_cache_tokens` table, `cache_stride`, and `prompt_cache_hint`.
-  - `Session::create()` separating `session_id` (`YYYYMMDD-HHMMSS-<6hex>`) and `cache_key` (32-hex UUID), `Session::fork()` inheriting `cache_key`, and `context_block()` (using `git -c core.fsmonitor=false`).
+  - `Config` defaults, JSON overlay merging, validation, built-in pricing table with `base_model()`, 5m, 1h, and long-context billing (unrounded `f64`), updated per-model `min_cache_tokens` table (512 to 4096), `cache_stride`, and `prompt_cache_hint`.
+  - `Session::create()` separating `session_id` (`YYYYMMDD-HHMMSS-<6hex>`) and `cache_key` (32-hex UUID), `Session::fork()` inheriting `cache_key` and copying `.state/images/`, and `context_block()` (using `git -c core.fsmonitor=false`).
+  - CI job building static musl binaries via `cargo-zigbuild` (or `cross`) for `x86_64-unknown-linux-musl`.
 - **Exit tests (`tests/phase0_session.rs`):**
   - Atomic write calls `sync_all` and preserves prior file on simulated write failure.
   - Second `SessionLock::acquire` on same session returns `SessionBusy`.
-  - `/fork` creates a new `session_id` while preserving `cache_key`.
+  - `/fork` creates a new `session_id`, inherits `cache_key`, and copies `.state/images/`.
   - Untrusted folder omits `AGENTS.md` and project skills; trusted folder includes them outermost-first.
-  - `base_model()`, per-model `min_cache_tokens`, unrounded `f64` cost accumulation with separate 5m and 1h write counts, `prompt_cache_hint` toggle, and `cache_stride` default (`20`).
+  - `base_model()`, per-model `min_cache_tokens` (including Opus 4.6 = 4096, Sonnet 5 = 1024, Opus 4.7 = 2048, Opus 4.8 = 1024, and Opus 5.5, Fable, and Mythos = 512), unrounded `f64` cost accumulation with separate 5m and 1h write counts, `prompt_cache_hint` toggle, exact per-provider `{image_part}` rendering, and `cache_stride` default (`20`).
 
 ### Phase 1: Bash execution engine, truncation, shellenv, and hooks
 
@@ -353,11 +370,12 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 - **Create:** `src/transcript.rs`, `src/calltrace.rs`.
 - **Build:**
-  - `TranscriptStore` with `preserve_order` on disk, SHA-256 + structural no-op detection, `first_changed_idx` calculation (for pruning `meta.cache_anchors`), mid-turn `tail = items[saved_len..]` preservation persisted to `.state/pending_tail.json`, two-stage rollback (`last_good + pending_tail`, fallback to bare `last_good`), `viewed_images()` classifier (PNG, JPEG, GIF, and WEBP dimensions), and `estimate_tokens()`.
+  - `TranscriptStore` with `preserve_order` on disk, SHA-256 + structural no-op detection, `first_changed_idx` calculation (snapshotting `meta.prev_cache_anchors` and pruning `meta.cache_anchors > first_changed_idx`), immutable `.state/images/<sha256>.<ext>` snapshotting with `"sha256"` pinning and per-provider byte-size limits, mid-turn `tail = items[saved_len..]` preservation persisted to `.state/pending_tail.json`, `edit_grew_context` tracking, two-stage rollback (`last_good + pending_tail` restoring `prev_cache_anchors`, fallback to bare `last_good`), `viewed_images()` classifier (PNG, JPEG, GIF, and WEBP dimensions), and `estimate_tokens()`.
   - `CallTrace` writing outside `$BAREHAND_SESSION` (`blobs.jsonl` + prefix-delta `requests.jsonl`), `TraceReader::body(n)`, `TraceReader::check(n)`, and `diff_without_cache_control(prev, curr)`.
 - **Exit tests (`tests/phase2_transcript.rs`):**
-  - Mid-turn edit persists `pending_tail.json` and preserves tail; Stage 1 rollback restores `last_good + pending_tail`; Stage 2 rollback falls back to bare `last_good`.
-  - Earlier edit prunes `cache_anchors > first_changed_idx`.
+  - Mid-turn edit persists `pending_tail.json` and preserves tail; Stage 1 rollback restores `last_good + pending_tail` and restores `prev_cache_anchors`; Stage 2 rollback falls back to bare `last_good`.
+  - Earlier edit prunes `cache_anchors > first_changed_idx` in transcript-item coordinates.
+  - Snapshotting `{"type": "image", "path": "screen.png"}` copies bytes to `.state/images/<sha256>.png` and pins `"sha256"`; overwriting or deleting `screen.png` afterward still resolves the original bytes; oversized (>5 MB) image fails validation cleanly.
   - Whitespace-only reformat returns `NoOpReformat`; invalid JSON warns once.
   - Dimension parsing verified for PNG, JPEG, GIF, and WEBP (VP8, VP8L, VP8X).
   - `TraceReader::check(n)` verifies byte-exact SHA reconstruction; `diff_without_cache_control` ignores moving `cache_control` keys while flagging real byte drift.
@@ -380,11 +398,11 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 - **Create:** `src/agent.rs`, `src/main.rs`.
 - **Build:**
-  - `Agent::start()`, `Agent::run_headless()`, `Agent::run_turn()` implementing the 11-step loop, the hardened 8-step recovery cascade (non-history 400s, context overflow, two-stage `edited_pending` rollback, unpaired calls, `strip_images`, `strip_reasoning`, quota, and generic error), `journal.jsonl` event writer, `log/result.md` writer, CLI exit code mapping, per-turn cache meter, and automatic `unexpected_cache_miss` diagnostic.
+  - `Agent::start()`, `Agent::run_headless()`, `Agent::run_turn()` implementing the 11-step loop (recording `was_mutated_turn` before clearing `transcript_edit_pending`, running observational `post_turn` hooks on turn completion, and handling `SIGINT` and `SIGTERM` via `interrupted()` + saving `transcript.json`, `meta.json`, and `log/result.md`), the hardened 8-step recovery cascade (top-level non-history 400s, growth-aware context overflow, two-stage `edited_pending` rollback restoring `prev_cache_anchors`, unpaired calls, `strip_images`, `strip_reasoning`, quota, and generic error), `journal.jsonl` event writer, `log/result.md` writer, CLI exit codes (`0`, `1`, `2`, `130`, `143`), per-turn cache meter, and automatic `unexpected_cache_miss` diagnostic.
 - **Exit tests (`tests/phase4_loop.rs`):**
-  - Multi-turn loop, per-run `max_turns`, `max_cost_usd`, `status == "incomplete"` continuation, empty-reply retry (1 or 2 recover, 3rd errors), safety refusal stop, and exact exit codes (`0`, `1`, `130`).
-  - Recovery cascade: `max_tokens` 400 and context overflow after a transcript edit do NOT trigger rollback; bad mid-turn transcript edit restores `last_good + pending_tail` keeping earlier bash tool outputs visible; if tail also fails, falls back to bare `last_good`; bad user-attached image strips in place.
-  - Unexpected append-only cache miss strips `cache_control` before diffing and logs `unexpected_cache_miss` with `wire_prefix_identical: true` or the exact first diverging index.
+  - Multi-turn loop (`0`), bounded stops (`max_turns`, `max_cost_usd`, `stopped_refusal`, `context_full` exit `2`), `status == "incomplete"` continuation, empty-reply retry (1 or 2 recover, 3rd exits `1`), `post_turn` hook runs without failing turn, and `SIGTERM` cancels, runs `interrupted()`, persists `meta.json` and `log/result.md`, and exits `143`.
+  - Recovery cascade: Anthropic `invalid_request_error` about `messages.3.content` triggers rollback (not caught by Step 1); top-level `max_tokens` or `"invalid reasoning effort"` 400 fails fast in Step 1 (never triggers rollback or Step 6); context overflow after a growth edit (`edit_grew_context == true`) rolls back instead of stopping with `context_full`, while overflow after a shrink edit returns `context_full` (exit `2`); bad mid-turn edit restores `last_good + pending_tail` keeping earlier bash outputs visible and falls back to bare `last_good` only if tail fails; bad user-attached image strips in place.
+  - Unexpected append-only cache miss skips firing after edited turns, rollbacks, strips, repairs, or provider switches; fires on genuine append-only misses, stripping `cache_control` before diffing and logging `wire_prefix_identical: true` or the exact first diverging index.
 
 ### Phase 5: Anthropic Messages, OpenAI Chat Completions, and conversion
 
@@ -395,7 +413,7 @@ Execute phases strictly in order. Do not advance until every test listed under t
   - Hub-and-spoke `convert(items, src, dst)` preserving `{"type": "image", "path": "..."}` blocks cleanly across provider switches.
 - **Exit tests (`tests/phase5_providers.rs`):**
   - Replays recorded real-API Anthropic and Chat SSE fixtures.
-  - Anthropic 4-slot breakpoints across 45+ messages: keeps sticky `msg[0]` (testing both 512-token Opus 5.5 and 4,096-token Opus 4.5 thresholds), pins stride milestone at `20` for messages `22..=41` and `40` for `42..=61`, prunes stale anchors on earlier edits and picks largest surviving anchor for Slot 4, persists `cache_anchors` across resume, caps recursive `cache_control` at 4, enforces 1h-before-5m ordering, bills 5m and 1h writes from `usage.cache_creation`, keeps `role: "user"` bytes identical across follow-ups, and blocks `max_tokens`-truncated `tool_use`.
+  - Anthropic 4-slot breakpoints across 45+ messages: keeps sticky `msg[0]` (testing 512-token Opus 5.5, 1,024-token Sonnet 5, 2,048-token Opus 4.7, and 4,096-token Opus 4.6 thresholds), pins stride milestone at `20` for messages `22..=41` and `40` for `42..=61`, maps transcript-indexed `cache_anchors` through `transcript_to_wire` even when empty or unsigned-thinking messages are dropped on wire, prunes stale anchors on edits and restores them on rollback, persists `cache_anchors` across resume, caps recursive `cache_control` at 4, enforces 1h-before-5m ordering, bills 5m and 1h writes from `usage.cache_creation`, keeps `role: "user"` bytes identical across follow-ups, and blocks `max_tokens`-truncated `tool_use`.
   - Chat drops empty assistant turns, flattens array tool results on wire, preserves Gemini `thought_signature` and OpenRouter `reasoning_details`, retries once without `stream_options` on 400, materializes `path` images, and yields byte-identical canonical wire prefixes even after a script shuffles JSON object key order inside `transcript.json` while keeping `tools` property order untouched.
   - Cross-provider conversion round-trips Responses, Anthropic, and Chat tool calls and `path` image blocks.
 
@@ -404,8 +422,8 @@ Execute phases strictly in order. Do not advance until every test listed under t
 - **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `tests/live_smoke.rs`.
 - **Build:**
   - Interactive terminal loop with streaming output (handling `StreamEvent::Reset` cleanly on retries), `Ctrl-C` wired to `CancellationToken` calling `agent.interrupted()`, slash commands (`/model`, `/new`, `/resume`, `/fork`, `/context`, `/cost`), folder trust prompt, and lock-guarded `sync(&SessionLock)`.
-  - `tests/live_smoke.rs` (`#[ignore]`, gated on `BAREHAND_LIVE_TESTS=1`): runs one real multi-turn streaming task, reasoning/thinking round-trip, `path` image view, and verifies real non-zero `cached_tokens` on turn 2 against each configured provider.
-  - Bare-container musl build verification script running `barehand` inside a minimal container with no `ca-certificates` package to prove `webpki-roots` fallback works end to end.
+  - `tests/live_smoke.rs` (`#[ignore]`, gated on `BAREHAND_LIVE_TESTS=1`): pads the initial prompt with a deterministic >4,500-token static context block (above OpenAI's 1,024 and Anthropic's 4,096 cache minimums) and validates real multi-turn streaming, reasoning and thinking round-trip, `path` image viewing, and non-zero `cached_tokens` on turn 2 against each configured provider.
+  - Bare-container musl build verification script running the CI-built static `barehand` binary inside a minimal container with no `ca-certificates` package to prove `webpki-roots` fallback works end to end.
 - **Exit tests (`tests/phase6_interactive.rs`, `tests/live_smoke.rs`):**
   - `Ctrl-C` calls `interrupted()`, closes open tool calls, and leaves session resumable.
   - Cross-process `sync(&SessionLock)` reloads cleanly without logging a false edit.
@@ -429,16 +447,16 @@ Every gotcha uncovered during the `microsoft/FreeHand` (v0.1.3) audit and design
 | Audit finding | FreeHand v0.1.3 reference | Owner module | Concrete mitigation | Verification test |
 |---|---|---|---|---|
 | Mid-turn rollback erases commands whose side effects already ran | `runtime/agent.py:1729` | `transcript.rs`, `agent.rs` | Persist `pending_tail.json`; Stage 1 rollback restores `last_good + pending_tail`, falling back to bare `last_good` only if tail fails. | `phase2_transcript` + `phase4_loop`: Stage 1 keeps bash tool output; Stage 2 falls back cleanly. |
-| `rejects_transcript_edit` catches unrelated HTTP 400s and runs before overflow | `runtime/agent.py:560, 1729` | `providers/mod.rs`, `agent.rs` | Check non-history 400s (`max_tokens`, effort, params) and context overflow before `edited_pending` rollback. | `phase4_loop`: overflow or `max_tokens` 400 after edit does not revert valid edit. |
-| Bare container lacks OS CA bundle for `rustls-native-certs` | (Rust-specific) | `providers/mod.rs` | Load `rustls-native-certs` first; fall back to `webpki-roots` when zero native roots load. | Phase 6 container test without `ca-certificates`. |
+| `rejects_transcript_edit` catches unrelated HTTP 400s or blocks growth-edit overflow rollback | `runtime/agent.py:560, 1729` | `providers/mod.rs`, `agent.rs` | Narrow Step 1 to top-level params excluding `messages.N` and `input[N]`; roll back on overflow when `edit_grew_context == true`, stop with `context_full` (exit `2`) otherwise. | `phase4_loop`: `messages.3.content` `invalid_request_error` and growth-edit overflow both roll back; `max_tokens` and shrink-edit overflow do not. |
+| Bare container lacks OS CA bundle for `rustls-native-certs` | (Rust-specific) | `providers/mod.rs`, `.github/workflows/ci.yml` | Load `rustls-native-certs` first; fall back to `webpki-roots` 1.x when zero native roots load; build musl via `cargo-zigbuild` in CI. | Phase 6 container test without `ca-certificates`. |
 | Anthropic `system` to `user` role-flip cache bust | `runtime/providers.py:1176, 1395` | `providers/anthropic.rs` | Emit all Anthropic harness notes as `role: "user"` (no mid-conversation `system` downgrade). | `phase5_providers`: follow-up after status line keeps identical prefix bytes. |
-| Anthropic `request_ends` lost on resume and stale after edits | `runtime/agent.py:749`, `providers.py:1209` | `session.rs`, `transcript.rs`, `providers/anthropic.rs` | Persist `cache_anchors` in `meta.json`; prune entries `> first_changed_idx` on edit; pick largest surviving anchor for Slot 4. | `phase2_transcript` + `phase5_providers`: resume and post-edit anchor selection verified. |
-| Anthropic `msg[0]` loss, min token table, and subtask collapses | `runtime/providers.py:1209, 1400` | `config.rs`, `providers/anthropic.rs` | 4-slot layout: automatic + sticky `msg[0]` (per-model 512 to 4096 table) + pinned 20-message stride (`22..=41`) + surviving anchor; recursive count <= 4; 1h-before-5m ordering. | `phase5_providers`: 45+ message run verifies all 4 slots, per-model thresholds, and ordering. |
+| Anthropic `request_ends` lost on resume, stale after edits, or misaligned with wire filtering | `runtime/agent.py:749`, `providers.py:1209` | `session.rs`, `transcript.rs`, `providers/anthropic.rs` | Record `cache_anchors` as transcript-item counts in `meta.json`; snapshot `prev_cache_anchors` and restore on rollback; map surviving `anchor - 1` via `transcript_to_wire` for Slot 4. | `phase2_transcript` + `phase5_providers`: resume, wire-drop alignment, edit pruning, and rollback restore verified. |
+| Anthropic `msg[0]` loss, min token table, and subtask collapses | `runtime/providers.py:1209, 1400` | `config.rs`, `providers/anthropic.rs` | 4-slot layout: automatic + sticky `msg[0]` (accurate per-model 512, 1024, 2048, 4096 table) + pinned 20-message stride (`22..=41`) + surviving anchor; recursive count <= 4; 1h-before-5m ordering. | `phase5_providers`: 45+ message run verifies all 4 slots, per-model thresholds, and ordering. |
 | 5-minute TTL expiry and exact 5m vs 1h write billing | `runtime/providers.py:1400` | `config.rs`, `providers/anthropic.rs`, `providers/responses.rs` | Support `cache_ttl: "1h"` and `prompt_cache_retention: "24h"`; bill from `usage.cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`. | `phase0_session` + `phase5_providers`: wire TTL and split write billing verified. |
 | Rust JSON key reordering without scrambling `tools` schema | (Rust-specific) | `transcript.rs`, `providers/mod.rs`, `providers/chat.rs` | Store raw `Vec<Value>` with `preserve_order` on disk; `BTreeMap`-canonicalize transcript items only on wire; leave `tools` and `system` key order intact; ban `HashMap`. | `phase3_responses` + `phase5_providers`: shuffled disk keys keep identical wire prefix; `tools` order untouched; Gemini `thought_signature` survives. |
 | Formatting-only `transcript.json` rewrite churn | `runtime/agent.py:1006` | `transcript.rs` | Check structural JSON equality after SHA mismatch; ignore formatting-only writes. | `phase2_transcript`: re-indented file yields `NoOpReformat`. |
-| Cumulative-only meter and silent append-only cache misses | `runtime/agent.py:1590` | `agent.rs`, `calltrace.rs` | Report last-turn cached % and writes; optional `prompt_cache_hint`; strip `cache_control` before diffing on `unexpected_cache_miss`. | `phase4_loop`: meter output and `unexpected_cache_miss` wire diff verified. |
-| Base64 walls in `transcript.json` on image views | `runtime/providers.py:1339` | `providers/mod.rs`, `transcript.rs` | Support wire-only `{"type": "image", "path": "..."}` across all 3 providers; parse PNG, JPEG, GIF, and WEBP dimensions. | `phase2_transcript` + `phase3_responses` + `phase5_providers`: all 3 providers materialize `path` on wire only. |
+| Cumulative-only meter and silent append-only cache misses | `runtime/agent.py:1590` | `agent.rs`, `calltrace.rs` | Report last-turn cached % and writes; optional `prompt_cache_hint`; capture `was_mutated_turn` before clearing `edited_pending` (skipping recoveries and switches); strip `cache_control` before diffing. | `phase4_loop`: meter output and `unexpected_cache_miss` skip and wire diff verified. |
+| Base64 walls and reused-path (`screen.png`) cache busts on image views | `runtime/providers.py:1339` | `providers/mod.rs`, `transcript.rs` | Snapshot `{"type": "image", "path": "..."}` once to `.state/images/<sha256>.<ext>` pinning `"sha256"`, enforce provider byte caps (5 MB on Anthropic), materialize across all 3 providers; parse PNG, JPEG, GIF, and WEBP dimensions. | `phase2_transcript` + `phase3_responses` + `phase5_providers`: overwriting or deleting `screen.png` preserves earlier turns and cache; oversized file rejected cleanly. |
 | Non-streamed unfinished or error HTTP 200 replies | `runtime/providers.py:127` | `providers/responses.rs`, `providers/chat.rs` | Validate terminal status, object shape, and absent `error` key on JSON 200 replies. | `phase3_responses` + `phase5_providers`: `in_progress` and 200-error bodies retry. |
 | Chat empty assistant turns and array tool results | `runtime/providers.py:920, 936` | `providers/chat.rs` | Drop empty assistant messages, coerce `content: null` to `""`, flatten non-string tool results on wire. | `phase5_providers`: wire body drops empties and flattens tool arrays without mutating disk. |
 | Hook pipe deadlocks, missing timeouts, and bash cleanup | `hooks.py:26, 77` | `hooks.rs`, `bash.rs` | Seeked temporary files for hook stdio, enforced `timeout_s` with `killpg`, `ProcessGroupGuard` drop guard, exact byte-length `$ cmd\n` strip, `O_CLOEXEC` on `session.lock`. | `phase1_bash`: 1 MB stdin, hung hook timeout, dropped future kill, multi-line header, and background `session.lock` non-inheritance verified. |
