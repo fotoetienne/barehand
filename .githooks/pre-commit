@@ -1,0 +1,5 @@
+#!/bin/sh
+# Warn if code isn't formatted. Run `just fmt` to fix.
+# To bypass: git commit --no-verify
+
+just fmt-check

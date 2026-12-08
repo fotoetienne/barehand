@@ -1,0 +1,47 @@
+---
+name: verify-pure-invariants
+description: "Verify barehand-core pure Rust invariants with Kani bounded symbolic proofs and cargo-mutants. Use whenever editing crates/barehand-core/src/ (pricing, truncation, image parsing, retry decisions, or Anthropic cache breakpoints)."
+---
+
+# Verify pure Rust invariants (`barehand-core`)
+
+This skill runs Kani bounded proofs and mutation tests against the zero-dependency `crates/barehand-core` crate.
+
+## Covered code and sync record
+
+- **Status:** Phase 0 active (update `sync_commit` after committing Phase 0 and running `cargo kani -p barehand-core`).
+- **sync_commit:** `pending-phase0-commit`
+- **Covered files and functions:**
+  - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
+
+Expand this coverage record as Phases 1, 2, 3, and 5 add `truncate.rs`, `images.rs`, `retry.rs`, and `cache_points.rs`.
+
+## Properties and harm
+
+### Phase 0: Cost accounting (`crates/barehand-core/src/pricing.rs`)
+- **Property:** `compute_call_cost` never panics or underflows on `u64` subtraction, never returns `NaN` or negative cost for any `u64` usage counts and finite non-negative rates, stays finite for tokens up to `2^53` and rates up to `$1` per token, bills 5-minute and 1-hour cache writes without double-counting `cache_write_tokens`, and switches all rate components above `long_above`.
+- **Harm:** A malformed provider usage payload crashes the harness mid-turn on integer underflow or corrupts `meta.cost_usd` with `NaN`, bypassing `max_cost_usd`.
+- **Bounds and exclusions:** `verify_cost_non_negative_never_nan` is unbounded over `u64` counts; `verify_cost_finite_within_bounds` bounds token counts to `<= 2^53` and rates to `<= 1.0`. Excludes model string prefix stripping (`base_model()` in `src/config.rs`, covered by integration tests).
+
+## How to run
+
+```bash
+# Run all Kani proof harnesses on the zero-dependency core crate
+cargo kani -p barehand-core
+
+# Target Phase 0 cost proofs only
+cargo kani -p barehand-core --harness verify_cost_
+
+# Run automated mutation testing on barehand-core
+cargo mutants -p barehand-core
+
+# Fast unit tests and strict Clippy (with cfg(kani) allowed via workspace lints)
+just fmt-check && just lint && just test-core
+```
+
+## Judging failures and updating proofs
+
+1. **Never weaken a proof assertion or shrink bounds to make a failing check pass.**
+2. **Distinguish bugs from harness assumptions:** Inspect the concrete counterexample inputs Kani prints. If the inputs violate a real caller precondition that the function explicitly documents, tighten `kani::assume` and record the assumption above. Otherwise treat it as a real bug in `crates/barehand-core`, fix the bug in its own commit, and confirm the proof passes.
+3. **Prove updated harnesses can still fail:** After modifying a covered function or proof, introduce a deliberate scratch break (for example replacing `saturating_sub` with `-` in `plain_input`), confirm Kani catches it, and revert the scratch break.
+4. **Update `sync_commit`:** Advance `sync_commit` only after confirming all harnesses describe the code at the new commit and pass cleanly.

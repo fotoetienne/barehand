@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fast local checks before pushing. Full suite runs in CI.
+# To bypass in an emergency: git push --no-verify
+
+just fmt-check && just lint

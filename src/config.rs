@@ -1,0 +1,720 @@
+//! Session configuration, model pricing, cache thresholds, and prompt rendering.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use barehand_core::pricing::{CostRates, UsageTokens, compute_call_cost as core_compute_call_cost};
+use barehand_core::types::{CacheTtl as CoreCacheTtl, EditState};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
+
+const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
+
+const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("config JSON must be an object")]
+    NotAnObject,
+    #[error("invalid JSON in config: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid configuration value: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    #[default]
+    OpenaiResponses,
+    Anthropic,
+    OpenaiChat,
+}
+
+impl ProviderKind {
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "gpt-5.4",
+            Self::Anthropic => "claude-sonnet-4-6",
+            Self::OpenaiChat => "gpt-5.4",
+        }
+    }
+
+    pub fn default_api_base(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::OpenaiChat => "https://api.openai.com/v1",
+        }
+    }
+
+    pub fn default_api_key_env(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses | Self::OpenaiChat => "OPENAI_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+        }
+    }
+
+    pub fn image_part_hint(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => {
+                r#"{"role": "user", "content": [{"type": "image", "path": "<file>"}]} (or as a content part of a user message; relative paths resolve against workdir; native input_image parts are also accepted)"#
+            }
+            Self::Anthropic => {
+                r#"{"role": "user", "content": [{"type": "image", "path": "<file>"}]} (or as a content part of a user message; relative paths resolve against workdir; native image blocks are also accepted)"#
+            }
+            Self::OpenaiChat => {
+                r#"{"role": "user", "content": [{"type": "image", "path": "<file>"}]} (or as a content part of a user message; relative paths resolve against workdir; native image_url parts are also accepted)"#
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheTtl {
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMin,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+impl From<CacheTtl> for CoreCacheTtl {
+    fn from(value: CacheTtl) -> Self {
+        match value {
+            CacheTtl::FiveMin => Self::FiveMin,
+            CacheTtl::OneHour => Self::OneHour,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricingRate {
+    pub input: f64,
+    pub cached_input: f64,
+    #[serde(default)]
+    pub cache_write: Option<f64>,
+    #[serde(default)]
+    pub cache_write_1h: Option<f64>,
+    pub output: f64,
+    #[serde(default)]
+    pub long: Option<Box<PricingRate>>,
+    #[serde(default)]
+    pub long_above: Option<u64>,
+}
+
+impl PricingRate {
+    pub fn to_core(&self) -> CostRates {
+        CostRates {
+            input: self.input,
+            cached_input: self.cached_input,
+            cache_write: self.cache_write,
+            cache_write_1h: self.cache_write_1h,
+            output: self.output,
+            long: self.long.as_deref().map(|r| Box::new(r.to_core())),
+            long_above: self.long_above,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Running,
+    #[default]
+    Idle,
+    Done,
+    Replied,
+    Interrupted,
+    Error,
+    ContextFull,
+    StoppedMaxTurns,
+    StoppedMaxCost,
+    StoppedRefusal,
+    StoppedIncomplete,
+    StoppedUsageLimit,
+}
+
+impl SessionStatus {
+    pub fn headless_exit_code(self) -> i32 {
+        match self {
+            Self::Done | Self::Replied | Self::Idle | Self::Running => 0,
+            Self::StoppedMaxTurns
+            | Self::StoppedMaxCost
+            | Self::StoppedRefusal
+            | Self::StoppedIncomplete
+            | Self::ContextFull => 2,
+            Self::Error | Self::StoppedUsageLimit => 1,
+            Self::Interrupted => 130,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Meta {
+    pub turn: u64,
+    pub t0: f64,
+    pub elapsed_s: f64,
+    pub status: SessionStatus,
+    pub finish_summary: Option<String>,
+    pub model_calls: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cost_usd: f64,
+    pub cost_known: bool,
+    pub last_context_tokens: u64,
+    pub last_cached_tokens: u64,
+    pub last_cache_write_tokens: u64,
+    pub last_call_ts: f64,
+    pub model_latency_s: f64,
+    pub throttle_waits: u64,
+    pub throttle_wait_s: f64,
+    pub tool_calls: u64,
+    pub bash_calls: u64,
+    pub transcript_edits: u64,
+    pub crashes: u64,
+    pub transcript_sha: String,
+    pub transcript_edit_pending: bool,
+    #[serde(default)]
+    pub edit_grew_context: bool,
+    #[serde(default)]
+    pub rollback_tried_with_tail: bool,
+    #[serde(default)]
+    pub cache_anchors: Vec<usize>,
+    #[serde(default)]
+    pub prev_cache_anchors: Vec<usize>,
+    pub session_id: String,
+    pub cache_key: String,
+    pub auth: Option<String>,
+    pub version: String,
+}
+
+impl Meta {
+    pub fn new(session_id: String, cache_key: String, now_ts: f64, auth: Option<String>) -> Self {
+        Self {
+            turn: 0,
+            t0: now_ts,
+            elapsed_s: 0.0,
+            status: SessionStatus::Idle,
+            finish_summary: None,
+            model_calls: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cost_usd: 0.0,
+            cost_known: true,
+            last_context_tokens: 0,
+            last_cached_tokens: 0,
+            last_cache_write_tokens: 0,
+            last_call_ts: 0.0,
+            model_latency_s: 0.0,
+            throttle_waits: 0,
+            throttle_wait_s: 0.0,
+            tool_calls: 0,
+            bash_calls: 0,
+            transcript_edits: 0,
+            crashes: 0,
+            transcript_sha: String::new(),
+            transcript_edit_pending: false,
+            edit_grew_context: false,
+            rollback_tried_with_tail: false,
+            cache_anchors: Vec::new(),
+            prev_cache_anchors: Vec::new(),
+            session_id,
+            cache_key,
+            auth,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    pub fn edit_state(&self) -> EditState {
+        if self.transcript_edit_pending {
+            EditState::Pending {
+                grew_context: self.edit_grew_context,
+                tried_with_tail: self.rollback_tried_with_tail,
+                prev_cache_anchors: self.prev_cache_anchors.clone(),
+            }
+        } else {
+            EditState::Clean
+        }
+    }
+
+    pub fn set_edit_state(&mut self, state: EditState) {
+        match state {
+            EditState::Clean => {
+                self.transcript_edit_pending = false;
+                self.edit_grew_context = false;
+                self.rollback_tried_with_tail = false;
+                self.prev_cache_anchors.clear();
+            }
+            EditState::Pending {
+                grew_context,
+                tried_with_tail,
+                prev_cache_anchors,
+            } => {
+                self.transcript_edit_pending = true;
+                self.edit_grew_context = grew_context;
+                self.rollback_tried_with_tail = tried_with_tail;
+                self.prev_cache_anchors = prev_cache_anchors;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CompactionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub threshold_tokens: Option<u64>,
+    #[serde(default)]
+    pub reserve_tokens: Option<u64>,
+    #[serde(default)]
+    pub keep_recent_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ShellEnvironmentPolicy {
+    #[serde(default)]
+    pub inherit: Option<String>,
+    #[serde(default)]
+    pub ignore_default_excludes: bool,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub include_only: Vec<String>,
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HookSpec {
+    pub command: String,
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub pre_bash: Vec<HookSpec>,
+    #[serde(default)]
+    pub post_bash: Vec<HookSpec>,
+    #[serde(default)]
+    pub post_turn: Vec<HookSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub provider: ProviderKind,
+    pub model: Option<String>,
+    pub api_base: Option<String>,
+    pub api_key_env: Option<String>,
+    pub auth: String,
+    pub stream: bool,
+    pub prompt_cache_key: bool,
+    pub cache_ttl: CacheTtl,
+    pub cache_stride: usize,
+    pub min_cache_tokens: Option<u64>,
+    pub prompt_cache_retention: Option<String>,
+    pub prompt_cache_hint: bool,
+    pub reasoning_effort: String,
+    pub reasoning_summary: Option<String>,
+    pub keep_reasoning_items: bool,
+    pub send_reasoning: Option<bool>,
+    pub parallel_tool_calls: bool,
+    pub max_output_tokens: Option<u64>,
+    pub service_tier: Option<String>,
+    pub workdir: PathBuf,
+    pub bash_timeout_s: u64,
+    pub tool_output_max_chars: usize,
+    pub image_max_bytes: Option<usize>,
+    pub status_line: bool,
+    pub max_turns: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub context_window: Option<u64>,
+    pub pricing_per_token: Option<PricingRate>,
+    pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
+    pub compaction: CompactionConfig,
+    pub progress_updates: bool,
+    pub request_max_retries: u32,
+    pub stream_max_retries: u32,
+    pub unbounded_connection_retries: bool,
+    pub retry_budget_s: Option<f64>,
+    pub stream_idle_timeout_ms: u64,
+    pub request_extra: BTreeMap<String, Value>,
+    pub hooks: HooksConfig,
+    pub mcp_servers: BTreeMap<String, Value>,
+    pub projects: BTreeMap<String, Value>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::defaults(false)
+    }
+}
+
+impl Config {
+    pub fn defaults(interactive: bool) -> Self {
+        Self {
+            provider: ProviderKind::OpenaiResponses,
+            model: None,
+            api_base: None,
+            api_key_env: None,
+            auth: "api_key".to_string(),
+            stream: true,
+            prompt_cache_key: true,
+            cache_ttl: CacheTtl::FiveMin,
+            cache_stride: 20,
+            min_cache_tokens: None,
+            prompt_cache_retention: None,
+            prompt_cache_hint: interactive,
+            reasoning_effort: "high".to_string(),
+            reasoning_summary: None,
+            keep_reasoning_items: true,
+            send_reasoning: None,
+            parallel_tool_calls: true,
+            max_output_tokens: None,
+            service_tier: None,
+            workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/app")),
+            bash_timeout_s: 120,
+            tool_output_max_chars: 40_000,
+            image_max_bytes: None,
+            status_line: true,
+            max_turns: if interactive { None } else { Some(1000) },
+            max_cost_usd: None,
+            context_window: None,
+            pricing_per_token: None,
+            shell_environment_policy: None,
+            compaction: CompactionConfig::default(),
+            progress_updates: interactive,
+            request_max_retries: 4,
+            stream_max_retries: 5,
+            unbounded_connection_retries: true,
+            retry_budget_s: None,
+            stream_idle_timeout_ms: 300_000,
+            request_extra: BTreeMap::new(),
+            hooks: HooksConfig::default(),
+            mcp_servers: BTreeMap::new(),
+            projects: BTreeMap::new(),
+        }
+    }
+
+    /// Loads partial JSON overlaid field-by-field onto defaults, then validates bounds.
+    pub fn from_json_overlay(raw: &str, interactive: bool) -> Result<Self, ConfigError> {
+        let overlay: Value = serde_json::from_str(raw)?;
+        if !overlay.is_object() {
+            return Err(ConfigError::NotAnObject);
+        }
+        let mut base = serde_json::to_value(Self::defaults(interactive))?;
+        merge_json_value(&mut base, overlay);
+        let cfg: Self = serde_json::from_value(base)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=86_400).contains(&self.bash_timeout_s) {
+            return Err(ConfigError::Validation(format!(
+                "bash_timeout_s must be in 1..=86400, got {}",
+                self.bash_timeout_s
+            )));
+        }
+        if self.cache_stride < 1 {
+            return Err(ConfigError::Validation(
+                "cache_stride must be >= 1".to_string(),
+            ));
+        }
+        if self.request_max_retries > 100 {
+            return Err(ConfigError::Validation(format!(
+                "request_max_retries must be in 0..=100, got {}",
+                self.request_max_retries
+            )));
+        }
+        if self.stream_max_retries > 100 {
+            return Err(ConfigError::Validation(format!(
+                "stream_max_retries must be in 0..=100, got {}",
+                self.stream_max_retries
+            )));
+        }
+        if let Some(cost) = self.max_cost_usd
+            && (!cost.is_finite() || cost < 0.0)
+        {
+            return Err(ConfigError::Validation(
+                "max_cost_usd must be finite and non-negative".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn effective_model(&self) -> &str {
+        self.model
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_model())
+    }
+
+    pub fn effective_api_base(&self) -> &str {
+        self.api_base
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_api_base())
+    }
+
+    pub fn effective_api_key_env(&self) -> &str {
+        self.api_key_env
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_api_key_env())
+    }
+}
+
+fn merge_json_value(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_json_value(existing, v);
+                    }
+                    _ => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
+/// Strips gateway routing prefixes (`anthropic/`, `openrouter/anthropic/`, `bedrock/`, etc.)
+/// and date/variant suffixes where appropriate to obtain the canonical model name.
+pub fn base_model(model: &str) -> &str {
+    let trimmed = model.trim();
+    let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let after_colon = after_slash.split(':').next().unwrap_or(after_slash);
+    after_colon
+        .strip_prefix("us.")
+        .or_else(|| after_colon.strip_prefix("eu."))
+        .or_else(|| after_colon.strip_prefix("global."))
+        .unwrap_or(after_colon)
+}
+
+/// Returns Anthropic's per-model minimum cacheable token prefix length, honoring
+/// `cfg.min_cache_tokens` when configured.
+pub fn min_cache_tokens(cfg: &Config, model: &str) -> u64 {
+    if let Some(override_tokens) = cfg.min_cache_tokens {
+        return override_tokens;
+    }
+    let m = base_model(model).to_ascii_lowercase();
+    if m.starts_with("claude-opus-5-5")
+        || m.starts_with("claude-sonnet-5-5")
+        || m.starts_with("claude-haiku-5-5")
+        || m.starts_with("claude-opus-5")
+        || m.starts_with("claude-fable")
+        || m.starts_with("claude-mythos")
+    {
+        512
+    } else if m.starts_with("claude-sonnet-5")
+        || m.starts_with("claude-opus-4-8")
+        || m.starts_with("claude-sonnet-4-6")
+        || m.starts_with("claude-sonnet-4-5")
+        || m.starts_with("claude-3-7-sonnet")
+    {
+        1024
+    } else if m.starts_with("claude-opus-4-7") {
+        2048
+    } else if m.starts_with("claude-opus-4-6")
+        || m.starts_with("claude-opus-4-5")
+        || m.starts_with("claude-haiku-4-5")
+    {
+        4096
+    } else if m.starts_with("claude-") {
+        2048
+    } else {
+        1024
+    }
+}
+
+/// Returns the built-in per-token pricing table entry for a logical model name.
+pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
+    let m = base_model(model).to_ascii_lowercase();
+    let per_m = |n: f64| n / 1_000_000.0;
+
+    if m.starts_with("claude-opus-4-5")
+        || m.starts_with("claude-opus-4-6")
+        || m.starts_with("claude-opus-4-7")
+        || m.starts_with("claude-opus-4-8")
+        || m.starts_with("claude-opus-5")
+    {
+        Some(PricingRate {
+            input: per_m(5.0),
+            cached_input: per_m(0.50),
+            cache_write: Some(per_m(6.25)),
+            cache_write_1h: Some(per_m(10.0)),
+            output: per_m(25.0),
+            long: Some(Box::new(PricingRate {
+                input: per_m(10.0),
+                cached_input: per_m(1.0),
+                cache_write: Some(per_m(12.5)),
+                cache_write_1h: Some(per_m(20.0)),
+                output: per_m(37.5),
+                long: None,
+                long_above: None,
+            })),
+            long_above: Some(200_000),
+        })
+    } else if m.starts_with("claude-sonnet-4-5")
+        || m.starts_with("claude-sonnet-4-6")
+        || m.starts_with("claude-sonnet-5")
+        || m.starts_with("claude-3-7-sonnet")
+    {
+        Some(PricingRate {
+            input: per_m(3.0),
+            cached_input: per_m(0.30),
+            cache_write: Some(per_m(3.75)),
+            cache_write_1h: Some(per_m(6.0)),
+            output: per_m(15.0),
+            long: Some(Box::new(PricingRate {
+                input: per_m(6.0),
+                cached_input: per_m(0.60),
+                cache_write: Some(per_m(7.50)),
+                cache_write_1h: Some(per_m(12.0)),
+                output: per_m(22.5),
+                long: None,
+                long_above: None,
+            })),
+            long_above: Some(200_000),
+        })
+    } else if m.starts_with("claude-haiku-4-5") || m.starts_with("claude-haiku-5") {
+        Some(PricingRate {
+            input: per_m(1.0),
+            cached_input: per_m(0.10),
+            cache_write: Some(per_m(1.25)),
+            cache_write_1h: Some(per_m(2.0)),
+            output: per_m(5.0),
+            long: None,
+            long_above: None,
+        })
+    } else if m.starts_with("gpt-5") {
+        Some(PricingRate {
+            input: per_m(2.50),
+            cached_input: per_m(0.25),
+            cache_write: Some(per_m(2.50)),
+            cache_write_1h: None,
+            output: per_m(15.0),
+            long: Some(Box::new(PricingRate {
+                input: per_m(5.0),
+                cached_input: per_m(0.50),
+                cache_write: Some(per_m(5.0)),
+                cache_write_1h: None,
+                output: per_m(22.5),
+                long: None,
+                long_above: None,
+            })),
+            long_above: Some(272_000),
+        })
+    } else {
+        None
+    }
+}
+
+/// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` first
+/// and falling back to the built-in pricing table.
+pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Option<f64> {
+    let rate = cfg
+        .pricing_per_token
+        .clone()
+        .or_else(|| builtin_pricing(model))?;
+    Some(core_compute_call_cost(
+        usage,
+        &rate.to_core(),
+        cfg.cache_ttl.into(),
+    ))
+}
+
+/// Renders `prompt.md` in a single pass so literal `{image_part}` or `{transcript_path}`
+/// sequences inside `transcript_path` are never re-expanded.
+pub fn render_prompt(
+    template: &str,
+    transcript_path: &str,
+    provider: ProviderKind,
+    interactive: bool,
+    prompt_cache_hint: bool,
+) -> String {
+    let image_part = provider.image_part_hint();
+    let mut out = single_pass_substitute(template, transcript_path, image_part);
+
+    if interactive {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(INTERACTIVE_NOTE);
+        out.push('\n');
+    }
+
+    if prompt_cache_hint {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&single_pass_substitute(
+            PROMPT_CACHE_HINT_TEMPLATE,
+            transcript_path,
+            image_part,
+        ));
+        out.push('\n');
+    }
+
+    out
+}
+
+fn single_pass_substitute(template: &str, transcript_path: &str, image_part: &str) -> String {
+    const TOK_PATH: &str = "{transcript_path}";
+    const TOK_IMG: &str = "{image_part}";
+
+    let mut out = String::with_capacity(template.len() + transcript_path.len() + image_part.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next_path = rest.find(TOK_PATH);
+        let next_img = rest.find(TOK_IMG);
+        match (next_path, next_img) {
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+            (Some(p), None) => {
+                out.push_str(&rest[..p]);
+                out.push_str(transcript_path);
+                rest = &rest[p + TOK_PATH.len()..];
+            }
+            (None, Some(i)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(image_part);
+                rest = &rest[i + TOK_IMG.len()..];
+            }
+            (Some(p), Some(i)) if p < i => {
+                out.push_str(&rest[..p]);
+                out.push_str(transcript_path);
+                rest = &rest[p + TOK_PATH.len()..];
+            }
+            (Some(_), Some(i)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(image_part);
+                rest = &rest[i + TOK_IMG.len()..];
+            }
+        }
+    }
+    out
+}
