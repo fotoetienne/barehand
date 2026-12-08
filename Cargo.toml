@@ -20,9 +20,8 @@ description = "A minimal, Rust-based coding agent harness"
 workspace = true
 
 [dependencies]
-barehand-core = { path = "crates/barehand-core" }
+barehand-core = { path = "crates/barehand-core", version = "0.1.0" }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 glob-match = "0.2"
