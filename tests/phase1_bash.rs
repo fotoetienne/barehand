@@ -155,16 +155,32 @@ async fn detached_background_job_returns_promptly_and_does_not_hold_session_lock
     );
 
     // Dropping SessionLock must free the lock even while the detached child is alive (O_CLOEXEC).
+    // Retry briefly to outlast any sibling test thread's fork()-before-exec() window in `cargo test`,
+    // which transiently duplicates O_CLOEXEC fds until the sibling child calls exec().
     drop(lock);
-    let _reacquired =
-        SessionLock::acquire(&session_dir).expect("detached job must not inherit session.lock");
+    let reacquire_deadline = Instant::now() + Duration::from_secs(1);
+    let _reacquired = loop {
+        match SessionLock::acquire(&session_dir) {
+            Ok(reacquired) => break reacquired,
+            Err(barehand::session::SessionError::SessionBusy)
+                if Instant::now() < reacquire_deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("detached job must not inherit session.lock: {err}"),
+        }
+    };
 
-    // Clean up detached sleep process.
+    // Confirm the detached background job is still alive after reacquiring the lock, then clean up.
     #[cfg(unix)]
     if let Ok(raw) = std::fs::read_to_string(&pid_file)
         && let Ok(pid) = raw.trim().parse::<i32>()
         && pid > 1
     {
+        assert!(
+            pid_alive(pid),
+            "detached background job (pid {pid}) should still be alive after lock reacquire"
+        );
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
@@ -430,16 +446,31 @@ fn byte_capped_output_places_omission_marker_at_split_point_even_when_chars_fit(
     // yet the omission marker must sit strictly between the 'A' head and 'Z' tail.
     let rendered =
         read_and_truncate_output(&outfile, header.len() as u64, 4_500_000).expect("read");
-    let marker_pos = rendered
-        .find("bytes skipped on read")
-        .expect("must contain byte-skip marker");
-    let first_z = rendered.find('Z').expect("must contain tail Zs");
-    let last_a = rendered.rfind('A').expect("must contain head As");
-    assert!(
-        last_a < marker_pos && marker_pos < first_z,
-        "marker must sit between head and tail, not at EOF"
+    let expected_marker = format!(
+        "\n…[0 chars truncated, 1000000 bytes skipped on read; full output: {}]…\n",
+        outfile.display()
     );
-    assert!(rendered.contains("0 chars truncated, 1000000 bytes skipped on read"));
+    let (head, tail) = rendered
+        .split_once(&expected_marker)
+        .expect("must contain exact byte-skip marker");
+    assert_eq!(
+        head.len(),
+        2_000_000,
+        "head before marker must keep all 'A' bytes"
+    );
+    assert!(
+        head.bytes().all(|b| b == b'A'),
+        "head before marker must consist solely of 'A'"
+    );
+    assert_eq!(
+        tail.len(),
+        2_000_000,
+        "tail after marker must keep all 'Z' bytes"
+    );
+    assert!(
+        tail.bytes().all(|b| b == b'Z'),
+        "tail after marker must consist solely of 'Z'"
+    );
 }
 
 #[cfg(unix)]
