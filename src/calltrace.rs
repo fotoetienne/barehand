@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -29,6 +29,13 @@ const PRIMARY_PREFIX_FIELDS: [&str; 4] = ["model", "system", "instructions", "to
 /// Callers must pass a validated single-segment session slug (such as a `SessionId`)
 /// containing no path separators or `..` components.
 pub fn default_trace_dir(barehand_home: &Path, session_id: &str) -> PathBuf {
+    debug_assert!(
+        {
+            let mut components = Path::new(session_id).components();
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+        },
+        "session_id must be a single normal path segment, got {session_id:?}"
+    );
     barehand_home.join("trace").join(session_id)
 }
 
@@ -578,10 +585,11 @@ impl TraceReader {
     /// without losing any earlier valid records. Mid-file corruption returns an error.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, CallTraceError> {
         let dir = dir.as_ref();
-        if !dir.is_dir() {
+        let meta = std::fs::metadata(dir)?;
+        if !meta.is_dir() {
             return Err(CallTraceError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("trace directory does not exist: {}", dir.display()),
+                std::io::ErrorKind::NotADirectory,
+                format!("trace path is not a directory: {}", dir.display()),
             )));
         }
 
@@ -1244,11 +1252,12 @@ fn trim_or_terminate_for_append(path: &Path, summary: &JsonlSummary) -> Result<(
     if summary.truncated.is_some() {
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(summary.valid_end_offset)?;
+        file.sync_data()?;
     }
     if summary.valid_end_offset > 0 && !summary.ends_with_newline {
         let mut append = open_private_append(path)?;
         append.write_all(b"\n")?;
-        append.flush()?;
+        append.sync_data()?;
     }
     Ok(())
 }

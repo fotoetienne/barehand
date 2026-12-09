@@ -114,6 +114,13 @@ fn default_trace_dir_lives_outside_session_dir() {
     assert!(!trace_dir.starts_with(home.join("sessions")));
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "single normal path segment")]
+fn default_trace_dir_rejects_traversal_slug_in_debug() {
+    let _ = default_trace_dir(Path::new("/tmp/barehand-home"), "../escape");
+}
+
 #[test]
 fn moving_cache_control_markers_reconstruct_byte_exact_and_pass_check() {
     let tmp = TempDir::new().expect("tempdir");
@@ -872,10 +879,22 @@ fn raw_fallback_null_items_duplicate_items_empty_and_provider_switch() {
 fn resume_without_trailing_newline_and_error_paths() {
     let tmp = TempDir::new().expect("tempdir");
 
-    // Non-existent trace directory fails cleanly.
+    // Non-existent trace directory fails cleanly with NotFound.
     let missing_err = TraceReader::open(tmp.path().join("does-not-exist"))
         .expect_err("non-existent dir must error");
-    assert!(matches!(missing_err, CallTraceError::Io(_)));
+    assert!(matches!(
+        missing_err,
+        CallTraceError::Io(ref err) if err.kind() == std::io::ErrorKind::NotFound
+    ));
+
+    // Existing regular file fails cleanly with NotADirectory (not NotFound).
+    let regular_file = tmp.path().join("not-a-dir");
+    std::fs::write(&regular_file, b"hello").expect("write regular file");
+    let not_dir_err = TraceReader::open(&regular_file).expect_err("regular file must error");
+    assert!(matches!(
+        not_dir_err,
+        CallTraceError::Io(ref err) if err.kind() == std::io::ErrorKind::NotADirectory
+    ));
 
     // Resume when final valid line lacks trailing '\n'.
     let trace_dir = tmp.path().join("no_newline");
