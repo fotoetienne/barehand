@@ -8,7 +8,7 @@ use barehand::bash::{
     BashError, BashExecutor, bash_tool_schema, find_in_path_with_cwd, read_and_truncate_output,
 };
 use barehand::config::{Config, HookSpec, ShellEnvironmentPolicy};
-use barehand::session::{SessionLock, write_bytes_atomic};
+use barehand::session::{SessionError, SessionLock, write_bytes_atomic};
 use barehand::shellenv::{filter_env, filter_env_os};
 use proptest::prelude::*;
 use serde_json::json;
@@ -155,9 +155,20 @@ async fn detached_background_job_returns_promptly_and_does_not_hold_session_lock
     );
 
     // Dropping SessionLock must free the lock even while the detached child is alive (O_CLOEXEC).
+    // Under parallel `cargo test`, another test thread may transiently hold a forked copy of the
+    // fd between `fork()` and `exec()` before `O_CLOEXEC` closes it, so allow a brief retry window
+    // (much shorter than the detached `sleep 15`).
     drop(lock);
-    let _reacquired =
-        SessionLock::acquire(&session_dir).expect("detached job must not inherit session.lock");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let _reacquired = loop {
+        match SessionLock::acquire(&session_dir) {
+            Ok(reacquired) => break reacquired,
+            Err(SessionError::SessionBusy) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("detached job must not inherit session.lock: {err}"),
+        }
+    };
 
     // Clean up detached sleep process.
     #[cfg(unix)]
@@ -430,16 +441,31 @@ fn byte_capped_output_places_omission_marker_at_split_point_even_when_chars_fit(
     // yet the omission marker must sit strictly between the 'A' head and 'Z' tail.
     let rendered =
         read_and_truncate_output(&outfile, header.len() as u64, 4_500_000).expect("read");
-    let marker_pos = rendered
-        .find("bytes skipped on read")
-        .expect("must contain byte-skip marker");
-    let first_z = rendered.find('Z').expect("must contain tail Zs");
-    let last_a = rendered.rfind('A').expect("must contain head As");
-    assert!(
-        last_a < marker_pos && marker_pos < first_z,
-        "marker must sit between head and tail, not at EOF"
+    let expected_marker = format!(
+        "\n…[0 chars truncated, 1000000 bytes skipped on read; full output: {}]…\n",
+        outfile.display()
     );
-    assert!(rendered.contains("0 chars truncated, 1000000 bytes skipped on read"));
+    let (head, tail) = rendered
+        .split_once(&expected_marker)
+        .expect("must contain byte-skip marker");
+    assert_eq!(
+        head.len(),
+        2_000_000,
+        "marker must sit between full 2,000,000-byte head and tail, not at EOF"
+    );
+    assert!(
+        head.bytes().all(|b| b == b'A'),
+        "head before marker must consist exclusively of 'A'"
+    );
+    assert_eq!(
+        tail.len(),
+        2_000_000,
+        "marker must sit between head and full 2,000,000-byte tail, not at EOF"
+    );
+    assert!(
+        tail.bytes().all(|b| b == b'Z'),
+        "tail after marker must consist exclusively of 'Z'"
+    );
 }
 
 #[cfg(unix)]

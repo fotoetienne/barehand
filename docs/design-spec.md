@@ -143,7 +143,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 | `max_turns` | `1000` (`null` interactive) | Loop iterations allowed per headless run or per interactive user submission. |
 | `max_cost_usd` | `null` | Stop the loop once accumulated session cost meets or exceeds this cap. |
 | `context_window` | `null` | Model window in tokens; displayed in the status line when known. |
-| `pricing_per_token` | `null` | Optional override map (`input`, `cached_input`, `cache_write`, `cache_write_1h`, `output`, optional `long` tier and `long_above`). |
+| `pricing_per_token` | `{}` | Optional map of model ID (or `"*"` wildcard) to rate overrides (`input`, `cached_input`, `cache_write`, `cache_write_1h`, `output`, optional `long` tier and `long_above`). |
 | `shell_environment_policy` | `null` | Subprocess env filter (`inherit`, `ignore_default_excludes`, `exclude`, `include_only`, `set`). |
 | `hooks` | `{}` | User-level lifecycle hooks (`pre_bash`, `post_bash`, `post_turn`) with command and optional `timeout_s` (`1..=120`, default 15s). Never loaded from a repository. |
 | `mcp_servers` | `{}` | User-level MCP server definitions (stdio or streamable HTTP) for Phase 7 CLI bridging. Never loaded from a repository. |
@@ -232,7 +232,7 @@ After every turn (when `status_line` is true), append one harness note formatted
 [harness] turn {turn} | context {last_context_tokens:,}{" / " + context_window if known} tokens ({last_cached_pct}% cached{", " + last_cache_write_tokens + " write" if > 0}) | total in {input_tokens:,} (cached {cached_tokens:,}) out {output_tokens:,}{" | $" + cost_usd:.2f if cost_known} | {elapsed_min:.1f} min elapsed
 ```
 
-Compute per-call cost from `pricing_per_token`, or fall back to a built-in or cached price table after stripping gateway prefixes from the model name. If the pricing entry defines a `long` tier and `input_tokens` exceeds its threshold (`long_above`: `200_000` on Anthropic built-in entries, `272_000` on OpenAI built-in entries), bill the entire request at the `long` tier rates. When Anthropic returns `usage.cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`, bill 5-minute and 1-hour writes separately from those exact counts (falling back to `cache_write_tokens` at the configured TTL rate only when that breakdown object is absent):
+Resolve per-call pricing from `pricing_per_token` in order (exact key match on trimmed model ID, case-insensitive match on trimmed model ID, exact match on `base_model(model)` with gateway/region prefixes and `:variant` suffixes stripped, case-insensitive match on `base_model(model)`, then wildcard `"*"`), falling back to the built-in or cached price table when no override matches. If the pricing entry defines a `long` tier and `input_tokens` exceeds its threshold (`long_above`: `200_000` on Anthropic built-in entries, `272_000` on OpenAI built-in entries), bill the entire request at the `long` tier rates. When Anthropic returns `usage.cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`, bill 5-minute and 1-hour writes separately from those exact counts (falling back to `cache_write_tokens` at the configured TTL rate only when that breakdown object is absent):
 
 ```text
 plain_input = max(input_tokens - cached_tokens - cache_write_tokens, 0)
