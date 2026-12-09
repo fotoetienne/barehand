@@ -478,23 +478,22 @@ pub fn build_context_block(
     // <skills> (user skills always; project skills only if trusted, project overrides user)
     let mut skills: BTreeMap<String, SkillSummary> = BTreeMap::new();
     for s in scan_skills_dir(&barehand_home.join("skills")) {
-        skills.insert(s.name.clone(), s);
+        skills.insert(collapse_newlines(&s.name), s);
     }
     if trusted {
         let project_root = git_root.as_deref().unwrap_or(workdir);
         for rel in [".agents/skills", ".barehand/skills"] {
             for s in scan_skills_dir(&project_root.join(rel)) {
-                skills.insert(s.name.clone(), s);
+                skills.insert(collapse_newlines(&s.name), s);
             }
         }
     }
     if !skills.is_empty() {
         let lines: Vec<String> = skills
-            .values()
-            .map(|s| {
+            .iter()
+            .map(|(name, s)| {
                 format!(
-                    "- {} ({}): {}",
-                    collapse_newlines(&s.name),
+                    "- {name} ({}): {}",
                     s.path.display(),
                     collapse_newlines(&s.description)
                 )
@@ -590,8 +589,24 @@ enum BlockScalarStyle {
     Literal,
 }
 
+fn strip_inline_comment(s: &str) -> &str {
+    match s.split_once([' ', '\t']) {
+        Some((head, rest)) if rest.trim_start().starts_with('#') => head,
+        _ => s,
+    }
+}
+
+fn strip_top_level_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?.strip_prefix(':')?;
+    if rest.is_empty() || rest.starts_with([' ', '\t', '\r']) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn block_scalar_style(value: &str) -> Option<BlockScalarStyle> {
-    match value {
+    match strip_inline_comment(value) {
         ">" | ">-" | ">+" => Some(BlockScalarStyle::Folded),
         "|" | "|-" | "|+" => Some(BlockScalarStyle::Literal),
         _ => None,
@@ -672,7 +687,7 @@ fn collapse_newlines(s: &str) -> String {
 }
 
 fn parse_skill_frontmatter(raw: &str, path: &Path) -> Option<SkillSummary> {
-    let mut lines = raw.lines();
+    let mut lines = raw.strip_prefix('\u{feff}').unwrap_or(raw).lines();
     if lines.next()?.trim_end() != "---" {
         return None;
     }
@@ -698,23 +713,23 @@ fn parse_skill_frontmatter(raw: &str, path: &Path) -> Option<SkillSummary> {
     while i < fm_lines.len() {
         let line = fm_lines[i];
         i += 1;
-        if let Some(v) = line.strip_prefix("name:") {
+        if let Some(v) = strip_top_level_key(line, "name") {
             let (val, next) = parse_yaml_value(v, &fm_lines, i);
             name = Some(val);
             i = next;
-        } else if let Some(v) = line.strip_prefix("description:") {
+        } else if let Some(v) = strip_top_level_key(line, "description") {
             let (val, next) = parse_yaml_value(v, &fm_lines, i);
             description = Some(val);
             i = next;
-        } else if let Some(v) = line.strip_prefix("disable-model-invocation:") {
-            disabled = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = strip_top_level_key(line, "disable-model-invocation") {
+            disabled = strip_inline_comment(v.trim()).eq_ignore_ascii_case("true");
         }
     }
 
     if disabled {
         return None;
     }
-    let name = name.filter(|s| !s.is_empty())?;
+    let name = name.filter(|s| !s.trim().is_empty())?;
     let description = description.unwrap_or_default();
     Some(SkillSummary {
         name,
@@ -1010,6 +1025,122 @@ description: |
                 "- literal ({}): Literal line one Literal line two",
                 literal_path.display()
             )
+        );
+    }
+
+    #[test]
+    fn frontmatter_edge_cases_comments_empty_blocks_utf8_and_key_boundaries() {
+        let path = Path::new("/skills/demo/SKILL.md");
+
+        // Key-prefix collisions must not overwrite keys or clear disable-model-invocation.
+        let key_collisions = "\
+---
+name: real-name
+name:alias: wrong-name
+description: real desc
+description:short: wrong desc
+disable-model-invocation: true
+disable-model-invocation:reason: keep disabled
+---
+";
+        assert!(parse_skill_frontmatter(key_collisions, path).is_none());
+
+        let key_collisions_enabled = "\
+---
+name: real-name
+name:alias: wrong-name
+description: real desc
+description:short: wrong desc
+---
+";
+        let summary =
+            parse_skill_frontmatter(key_collisions_enabled, path).expect("prefix keys ignored");
+        assert_eq!(summary.name, "real-name");
+        assert_eq!(summary.description, "real desc");
+
+        // Whitespace-only quoted name is rejected.
+        let blank_name = "---\nname: \"   \"\ndescription: desc\n---\n";
+        assert!(parse_skill_frontmatter(blank_name, path).is_none());
+
+        // Empty block scalars followed immediately by another key or delimiter.
+        let empty_blocks = "\
+---
+name: empty-desc
+description: >
+disable-model-invocation: false
+---
+";
+        let summary = parse_skill_frontmatter(empty_blocks, path).expect("empty folded block");
+        assert_eq!(summary.name, "empty-desc");
+        assert_eq!(summary.description, "");
+
+        let blank_only_block = "---\nname: blank-block\ndescription: |\n  \n\t\n---";
+        let summary = parse_skill_frontmatter(blank_only_block, path)
+            .expect("blank-only block and EOF delimiter without trailing newline");
+        assert_eq!(summary.description, "");
+
+        // Inline comments on block headers and disable-model-invocation, plus UTF-8 BOM.
+        let commented_and_bom = "\u{feff}---\r\nname: bom-skill\r\ndescription: >- # folded\r\n  日本語の行\r\n    🚀 second line\r\n---";
+        let summary =
+            parse_skill_frontmatter(commented_and_bom, path).expect("bom and commented block");
+        assert_eq!(summary.name, "bom-skill");
+        assert_eq!(summary.description, "日本語の行 🚀 second line");
+
+        let commented_disabled =
+            "---\nname: hidden\ndisable-model-invocation: true # internal only\n---\n";
+        assert!(parse_skill_frontmatter(commented_disabled, path).is_none());
+
+        // Multi-byte UTF-8 inside literal block scalar with varying indentation.
+        let utf8_literal = "---\nname: utf8\ndescription: |\n  日本語\n    絵文字🚀\n---\n";
+        let summary = parse_skill_frontmatter(utf8_literal, path).expect("utf8 literal");
+        assert_eq!(summary.description, "日本語\n  絵文字🚀");
+
+        // Missing description defaults to empty string.
+        let no_desc = "---\nname: no-desc\n---\n";
+        let summary = parse_skill_frontmatter(no_desc, path).expect("missing description");
+        assert_eq!(summary.name, "no-desc");
+        assert_eq!(summary.description, "");
+    }
+
+    #[test]
+    fn build_context_block_deduplicates_multiline_skill_name_override() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let workdir = dir.path().join("work");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&workdir).expect("mkdir work");
+
+        let user_dir = home.join("skills").join("s");
+        std::fs::create_dir_all(&user_dir).expect("mkdir user skill");
+        std::fs::write(
+            user_dir.join("SKILL.md"),
+            "---\nname: foo bar\ndescription: user version\n---\n",
+        )
+        .expect("write user skill");
+
+        let proj_dir = workdir.join(".agents").join("skills").join("s");
+        std::fs::create_dir_all(&proj_dir).expect("mkdir proj skill");
+        let proj_path = proj_dir.join("SKILL.md");
+        std::fs::write(
+            &proj_path,
+            "---\nname: |\n  foo\n  bar\ndescription: project version\n---\n",
+        )
+        .expect("write proj skill");
+
+        let cfg = Config::defaults(false);
+        let ctx = build_context_block(&workdir, &home, true, &cfg);
+        let skills_start =
+            ctx.find("<skills>\n").expect("skills block present") + "<skills>\n".len();
+        let skills_end = ctx[skills_start..]
+            .find("\n</skills>")
+            .expect("skills block closed");
+        let skill_lines: Vec<&str> = ctx[skills_start..skills_start + skills_end]
+            .lines()
+            .collect();
+
+        assert_eq!(skill_lines.len(), 1);
+        assert_eq!(
+            skill_lines[0],
+            format!("- foo bar ({}): project version", proj_path.display())
         );
     }
 }
