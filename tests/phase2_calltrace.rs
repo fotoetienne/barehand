@@ -220,6 +220,12 @@ fn moving_cache_control_markers_reconstruct_byte_exact_and_pass_check() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&trace_dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "trace dir should have mode 0700");
         for name in ["blobs.jsonl", "requests.jsonl"] {
             let mode = std::fs::metadata(trace_dir.join(name))
                 .expect("metadata")
@@ -634,23 +640,43 @@ fn diff_without_cache_control_ignores_nested_markers_and_flags_real_byte_changes
     // Mutate one character inside message 1: must report index 1 and exact byte offset.
     let mut curr_changed_item1 = curr_identical_prefix.clone();
     curr_changed_item1["messages"][1]["content"][0]["content"][0]["text"] = json!("deeply nesteD");
+    let expected_item1_prev = serde_json::to_vec(&strip_cache_control(&prev["messages"][1]))
+        .expect("serialize prev item 1");
+    let expected_item1_curr =
+        serde_json::to_vec(&strip_cache_control(&curr_changed_item1["messages"][1]))
+            .expect("serialize curr item 1");
+    let expected_item1_byte = expected_item1_prev
+        .iter()
+        .zip(expected_item1_curr.iter())
+        .position(|(a, b)| a != b)
+        .expect("diff byte");
     let diff_item1 = diff_without_cache_control(&prev, &curr_changed_item1);
     assert!(!diff_item1.wire_prefix_identical);
     assert_eq!(diff_item1.first_diff_field, None);
     assert_eq!(diff_item1.first_diff_index, Some(1));
-    assert!(diff_item1.first_diff_byte.is_some());
+    assert_eq!(diff_item1.first_diff_byte, Some(expected_item1_byte));
 
     // Key-order drift inside item 0 (structurally equal JSON, different wire bytes!):
-    // must be caught as a real byte change at index 0.
+    // must be caught as a real byte change at index 0 with exact byte offset.
     let mut curr_reordered_item0 = curr_identical_prefix.clone();
     let mut reordered_block = Map::new();
     reordered_block.insert("text".to_string(), json!("hello"));
     reordered_block.insert("type".to_string(), json!("text"));
     curr_reordered_item0["messages"][0]["content"][0] = Value::Object(reordered_block);
+    let expected_item0_prev = serde_json::to_vec(&strip_cache_control(&prev["messages"][0]))
+        .expect("serialize prev item 0");
+    let expected_item0_curr =
+        serde_json::to_vec(&strip_cache_control(&curr_reordered_item0["messages"][0]))
+            .expect("serialize curr item 0");
+    let expected_item0_byte = expected_item0_prev
+        .iter()
+        .zip(expected_item0_curr.iter())
+        .position(|(a, b)| a != b)
+        .expect("diff byte");
     let diff_reorder = diff_without_cache_control(&prev, &curr_reordered_item0);
     assert!(!diff_reorder.wire_prefix_identical);
     assert_eq!(diff_reorder.first_diff_index, Some(0));
-    assert!(diff_reorder.first_diff_byte.is_some());
+    assert_eq!(diff_reorder.first_diff_byte, Some(expected_item0_byte));
 
     // Truncating curr below prev's length reports the truncation index.
     let mut curr_truncated = curr_identical_prefix.clone();
@@ -663,19 +689,379 @@ fn diff_without_cache_control_ignores_nested_markers_and_flags_real_byte_changes
     assert_eq!(diff_trunc.first_diff_index, Some(1));
     assert_eq!(diff_trunc.first_diff_byte, Some(0));
 
-    // Mutating `tools` reports `first_diff_field: Some("tools")`.
+    // Mutating `tools` reports `first_diff_field: Some("tools")` with exact byte offset.
     let mut curr_tools = curr_identical_prefix.clone();
     curr_tools["tools"][0]["name"] = json!("sh");
+    let expected_tools_prev =
+        serde_json::to_vec(&strip_cache_control(&prev["tools"])).expect("prev tools");
+    let expected_tools_curr =
+        serde_json::to_vec(&strip_cache_control(&curr_tools["tools"])).expect("curr tools");
+    let expected_tools_byte = expected_tools_prev
+        .iter()
+        .zip(expected_tools_curr.iter())
+        .position(|(a, b)| a != b)
+        .expect("tools diff byte");
     let diff_tools = diff_without_cache_control(&prev, &curr_tools);
     assert!(!diff_tools.wire_prefix_identical);
     assert_eq!(diff_tools.first_diff_field.as_deref(), Some("tools"));
     assert_eq!(diff_tools.first_diff_index, None);
-    assert!(diff_tools.first_diff_byte.is_some());
+    assert_eq!(diff_tools.first_diff_byte, Some(expected_tools_byte));
 
     // Verify strip_cache_control removes all occurrences cleanly.
     let stripped = strip_cache_control(&prev);
     let stripped_str = serde_json::to_string(&stripped).expect("to_string");
     assert!(!stripped_str.contains("cache_control"));
+}
+
+#[test]
+fn diff_without_cache_control_edge_cases() {
+    // 1. Literal "cache_control" inside a string value is NOT stripped; changing it IS detected.
+    let prev_literal = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "mention cache_control here"}]
+    });
+    let curr_literal_same = json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "mention cache_control here", "cache_control": {"type": "ephemeral"}},
+            {"role": "assistant", "content": "ok"}
+        ]
+    });
+    assert!(diff_without_cache_control(&prev_literal, &curr_literal_same).wire_prefix_identical);
+
+    let curr_literal_diff = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "mention cache_controL here"}]
+    });
+    let diff_lit = diff_without_cache_control(&prev_literal, &curr_literal_diff);
+    assert!(!diff_lit.wire_prefix_identical);
+    assert_eq!(diff_lit.first_diff_index, Some(0));
+    assert_eq!(
+        strip_cache_control(&prev_literal)["messages"][0]["content"],
+        json!("mention cache_control here")
+    );
+
+    // 2. Frame key-order drift reports `first_diff_field: Some("frame")`.
+    let mut prev_frame_order = Map::new();
+    prev_frame_order.insert("model".to_string(), json!("m"));
+    prev_frame_order.insert("a".to_string(), json!(1));
+    prev_frame_order.insert("b".to_string(), json!(2));
+    prev_frame_order.insert("messages".to_string(), json!([]));
+
+    let mut curr_frame_order = Map::new();
+    curr_frame_order.insert("model".to_string(), json!("m"));
+    curr_frame_order.insert("b".to_string(), json!(2));
+    curr_frame_order.insert("a".to_string(), json!(1));
+    curr_frame_order.insert("messages".to_string(), json!([]));
+
+    let diff_frame = diff_without_cache_control(
+        &Value::Object(prev_frame_order),
+        &Value::Object(curr_frame_order),
+    );
+    assert!(!diff_frame.wire_prefix_identical);
+    assert_eq!(diff_frame.first_diff_field.as_deref(), Some("frame"));
+    assert_eq!(diff_frame.first_diff_index, None);
+
+    // 3. Switching items key (`messages` vs `input`) reports divergence.
+    let prev_msg = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let curr_inp = json!({"model": "m", "input": [{"role": "user", "content": "hi"}]});
+    let diff_key = diff_without_cache_control(&prev_msg, &curr_inp);
+    assert!(!diff_key.wire_prefix_identical);
+    assert_eq!(diff_key.first_diff_field.as_deref(), Some("messages"));
+
+    // 4. Moving items_key position within top-level object reports divergence.
+    let mut prev_pos = Map::new();
+    prev_pos.insert("model".to_string(), json!("m"));
+    prev_pos.insert("messages".to_string(), json!([]));
+    prev_pos.insert("max_tokens".to_string(), json!(100));
+
+    let mut curr_pos = Map::new();
+    curr_pos.insert("model".to_string(), json!("m"));
+    curr_pos.insert("max_tokens".to_string(), json!(100));
+    curr_pos.insert("messages".to_string(), json!([]));
+
+    let diff_pos = diff_without_cache_control(&Value::Object(prev_pos), &Value::Object(curr_pos));
+    assert!(!diff_pos.wire_prefix_identical);
+    assert_eq!(diff_pos.first_diff_field.as_deref(), Some("messages"));
+
+    // 5. Non-object JSON values (arrays and primitives).
+    let arr_prev = json!([{"a": 1, "cache_control": {"type": "ephemeral"}}, {"b": 2}]);
+    let arr_curr_ok = json!([{"a": 1}, {"b": 2}, {"c": 3}]);
+    assert!(diff_without_cache_control(&arr_prev, &arr_curr_ok).wire_prefix_identical);
+    let arr_curr_diff = json!([{"a": 1}, {"b": 3}]);
+    let diff_arr = diff_without_cache_control(&arr_prev, &arr_curr_diff);
+    assert!(!diff_arr.wire_prefix_identical);
+    assert_eq!(diff_arr.first_diff_index, Some(1));
+
+    assert!(diff_without_cache_control(&json!("same"), &json!("same")).wire_prefix_identical);
+    let diff_prim = diff_without_cache_control(&json!("abc"), &json!("abX"));
+    assert!(!diff_prim.wire_prefix_identical);
+    assert_eq!(diff_prim.first_diff_index, None);
+    assert_eq!(diff_prim.first_diff_byte, Some(3)); // `"ab` -> byte 3 is `c` vs `X`
+}
+
+#[test]
+fn raw_fallback_null_items_duplicate_items_empty_and_provider_switch() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trace_dir = tmp.path().join("trace");
+    let mut trace = CallTrace::open(&trace_dir).expect("open");
+
+    // 0: Empty messages array
+    let empty_msgs = json!({"model": "m", "messages": []});
+    let b0 = serde_json::to_vec(&empty_msgs).expect("b0");
+    trace.record(&b0).expect("r0");
+
+    // 1: Request with Value::Null items and two identical items in the same request
+    let with_nulls = json!({
+        "model": "m",
+        "messages": [null, {"role": "user", "content": "dup"}, {"role": "user", "content": "dup"}]
+    });
+    let b1 = serde_json::to_vec(&with_nulls).expect("b1");
+    let blobs_before = trace.blob_count();
+    trace.record(&b1).expect("r1");
+    // Only 2 new blobs added (null + one "dup"), NOT 3!
+    assert_eq!(trace.blob_count(), blobs_before + 2);
+    assert_eq!(
+        count_lines(&trace_dir.join("blobs.jsonl")),
+        blobs_before + 2
+    );
+
+    // 2: Request with no messages/input key at all
+    let no_items = json!({"model": "m", "ping": true});
+    let b2 = serde_json::to_vec(&no_items).expect("b2");
+    trace.record(&b2).expect("r2");
+
+    // 3: Switch to Responses `input` key mid-trace
+    let input_req = json!({"model": "gpt-5", "input": [{"role": "user", "content": "dup"}]});
+    let b3 = serde_json::to_vec(&input_req).expect("b3");
+    trace.record(&b3).expect("r3");
+
+    // 4: Non-UTF-8 binary raw bytes
+    let b4: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x42, b'{', b'}'];
+    trace.record(&b4).expect("r4");
+
+    // 5: Top-level JSON array and primitive (raw fallback)
+    let b5 = br#"[1,2,"three"]"#.to_vec();
+    trace.record(&b5).expect("r5");
+    let b6 = br#"42"#.to_vec();
+    trace.record(&b6).expect("r6");
+
+    // 7: `record_value` where `value` does not match `body` bytes falls back to exact `body`
+    let b7 = br#"{ "model": "m", "messages": [] }"#.to_vec();
+    trace.record_value(&empty_msgs, &b7).expect("r7");
+
+    let expected = [b0, b1, b2, b3, b4, b5, b6, b7];
+    let reader = TraceReader::open(&trace_dir).expect("open reader");
+    assert_eq!(reader.len(), expected.len());
+    reader.check_all().expect("check_all");
+    for (n, exp) in expected.iter().enumerate() {
+        assert_eq!(reader.body(n).expect("body"), *exp, "mismatch at {n}");
+    }
+    assert!(reader.record(2).expect("r2").items_key.is_none());
+    assert_eq!(
+        reader.record(3).expect("r3").items_key.as_deref(),
+        Some("input")
+    );
+    assert!(reader.record(4).expect("r4").raw.is_some());
+    assert!(reader.record(5).expect("r5").raw.is_some());
+    assert!(reader.record(6).expect("r6").raw.is_some());
+    assert!(reader.record(7).expect("r7").raw.is_some());
+}
+
+#[test]
+fn resume_without_trailing_newline_and_error_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Non-existent trace directory fails cleanly.
+    let missing_err = TraceReader::open(tmp.path().join("does-not-exist"))
+        .expect_err("non-existent dir must error");
+    assert!(matches!(missing_err, CallTraceError::Io(_)));
+
+    // Resume when final valid line lacks trailing '\n'.
+    let trace_dir = tmp.path().join("no_newline");
+    let mut trace = CallTrace::open(&trace_dir).expect("open");
+    let r0 = make_anthropic_request(vec![make_text_message("user", "first", None)], None, None);
+    let b0 = serde_json::to_vec(&r0).expect("b0");
+    trace.record(&b0).expect("rec0");
+    drop(trace);
+
+    // Strip the trailing '\n' from both blobs.jsonl and requests.jsonl.
+    for name in ["blobs.jsonl", "requests.jsonl"] {
+        let p = trace_dir.join(name);
+        let mut raw = std::fs::read(&p).expect("read");
+        assert_eq!(raw.pop(), Some(b'\n'));
+        std::fs::write(&p, &raw).expect("write without newline");
+    }
+
+    let mut resumed = CallTrace::open(&trace_dir).expect("resume without trailing newline");
+    let r1 = make_anthropic_request(
+        vec![
+            make_text_message("user", "first", None),
+            make_text_message("assistant", "second", None),
+        ],
+        None,
+        None,
+    );
+    let b1 = serde_json::to_vec(&r1).expect("b1");
+    resumed.record(&b1).expect("rec1");
+    drop(resumed);
+
+    let reader = TraceReader::open(&trace_dir).expect("read after resume");
+    assert_eq!(reader.len(), 2);
+    assert!(!reader.has_truncated_tail());
+    reader.check_all().expect("check_all");
+    assert_eq!(reader.body(0).expect("b0"), b0);
+    assert_eq!(reader.body(1).expect("b1"), b1);
+
+    // OutOfRange error.
+    assert!(matches!(
+        reader.body(99),
+        Err(CallTraceError::OutOfRange { index: 99, len: 2 })
+    ));
+
+    // LengthMismatch error when `bytes` is tampered while `sha` still matches.
+    let len_dir = tmp.path().join("len_mismatch");
+    std::fs::create_dir_all(&len_dir).expect("mkdir");
+    std::fs::copy(trace_dir.join("blobs.jsonl"), len_dir.join("blobs.jsonl")).expect("cp blobs");
+    let reqs_raw = std::fs::read_to_string(trace_dir.join("requests.jsonl")).expect("read reqs");
+    let mut rec0: Value =
+        serde_json::from_str(reqs_raw.lines().next().expect("line0")).expect("parse");
+    rec0["bytes"] = json!(rec0["bytes"].as_u64().expect("u64") + 1);
+    std::fs::write(
+        len_dir.join("requests.jsonl"),
+        format!("{}\n", serde_json::to_string(&rec0).expect("ser")),
+    )
+    .expect("write");
+    let len_reader = TraceReader::open(&len_dir).expect("open");
+    assert!(matches!(
+        len_reader.check(0),
+        Err(CallTraceError::LengthMismatch { index: 0, .. })
+    ));
+
+    // InvalidDelta error (`keep` exceeds previous item count).
+    let delta_dir = tmp.path().join("invalid_delta");
+    std::fs::create_dir_all(&delta_dir).expect("mkdir");
+    std::fs::copy(trace_dir.join("blobs.jsonl"), delta_dir.join("blobs.jsonl")).expect("cp");
+    let mut bad_delta = rec0.clone();
+    bad_delta["keep"] = json!(5);
+    std::fs::write(
+        delta_dir.join("requests.jsonl"),
+        format!("{}\n", serde_json::to_string(&bad_delta).expect("ser")),
+    )
+    .expect("write");
+    let delta_reader = TraceReader::open(&delta_dir).expect("open");
+    assert!(matches!(
+        delta_reader.body(0),
+        Err(CallTraceError::InvalidDelta {
+            index: 0,
+            keep: 5,
+            prev_len: 0
+        })
+    ));
+
+    // MissingBlob error in both TraceReader::body and CallTrace::open.
+    let missing_blob_dir = tmp.path().join("missing_blob");
+    std::fs::create_dir_all(&missing_blob_dir).expect("mkdir");
+    std::fs::write(missing_blob_dir.join("blobs.jsonl"), "").expect("empty blobs");
+    std::fs::copy(
+        trace_dir.join("requests.jsonl"),
+        missing_blob_dir.join("requests.jsonl"),
+    )
+    .expect("cp reqs");
+    let mb_reader = TraceReader::open(&missing_blob_dir).expect("open");
+    assert!(matches!(
+        mb_reader.body(0),
+        Err(CallTraceError::MissingBlob { index: 0, .. })
+    ));
+    assert!(matches!(
+        CallTrace::open(&missing_blob_dir),
+        Err(CallTraceError::MissingBlob { index: 0, .. })
+    ));
+
+    // InvalidBase64 error in both TraceReader::open and CallTrace::open.
+    let b64_dir = tmp.path().join("bad_b64");
+    std::fs::create_dir_all(&b64_dir).expect("mkdir");
+    std::fs::write(
+        b64_dir.join("blobs.jsonl"),
+        "{\"sha\":\"abc\",\"raw_b64\":\"!!!not-base64!!!\"}\n",
+    )
+    .expect("write");
+    assert!(matches!(
+        TraceReader::open(&b64_dir),
+        Err(CallTraceError::InvalidBase64 { .. })
+    ));
+    assert!(matches!(
+        CallTrace::open(&b64_dir),
+        Err(CallTraceError::InvalidBase64 { .. })
+    ));
+
+    // Payload-less blob record `{"sha":"..."}` must NOT silently deserialize as null.
+    let empty_payload_dir = tmp.path().join("empty_payload");
+    std::fs::create_dir_all(&empty_payload_dir).expect("mkdir");
+    std::fs::write(
+        empty_payload_dir.join("blobs.jsonl"),
+        "{\"sha\":\"abc\"}\n{\"sha\":\"def\",\"value\":1}\n",
+    )
+    .expect("write");
+    assert!(matches!(
+        TraceReader::open(&empty_payload_dir),
+        Err(CallTraceError::CorruptLine { line: 1, .. })
+    ));
+
+    // Duplicate key in malformed frame triggers InvalidStructure on body().
+    let dup_key_dir = tmp.path().join("dup_key");
+    std::fs::create_dir_all(&dup_key_dir).expect("mkdir");
+    let bad_frame = json!({"model": "m", "messages": "already-there"});
+    let bad_frame_sha = sha256_hex(&serde_json::to_vec(&bad_frame).expect("ser"));
+    std::fs::write(
+        dup_key_dir.join("blobs.jsonl"),
+        format!("{}\n", json!({"sha": bad_frame_sha, "value": bad_frame})),
+    )
+    .expect("write blobs");
+    std::fs::write(
+        dup_key_dir.join("requests.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "keep": 0,
+                "add": [],
+                "frame": bad_frame_sha,
+                "items_key": "messages",
+                "items_index": 0,
+                "cache_points": [],
+                "sha": "00",
+                "bytes": 0
+            })
+        ),
+    )
+    .expect("write reqs");
+    let dup_reader = TraceReader::open(&dup_key_dir).expect("open");
+    assert!(matches!(
+        dup_reader.body(0),
+        Err(CallTraceError::InvalidStructure { index: 0, .. })
+    ));
+
+    // CallTrace::open does not mutate blobs.jsonl if requests.jsonl has mid-file corruption.
+    let no_mutate_dir = tmp.path().join("no_mutate");
+    std::fs::create_dir_all(&no_mutate_dir).expect("mkdir");
+    let orig_blobs = format!(
+        "{}{{\"sha\":\"partial",
+        std::fs::read_to_string(trace_dir.join("blobs.jsonl")).expect("read")
+    );
+    std::fs::write(no_mutate_dir.join("blobs.jsonl"), &orig_blobs).expect("write blobs");
+    std::fs::write(
+        no_mutate_dir.join("requests.jsonl"),
+        format!("{{corrupt\n{}\n", reqs_raw.lines().next().expect("line0")),
+    )
+    .expect("write corrupt reqs");
+    assert!(matches!(
+        CallTrace::open(&no_mutate_dir),
+        Err(CallTraceError::CorruptLine { line: 1, .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(no_mutate_dir.join("blobs.jsonl")).expect("read after"),
+        orig_blobs
+    );
 }
 
 // --- Property-based tests ---
@@ -705,6 +1091,7 @@ enum Op {
     ToggleFrameParam {
         max_tokens: u64,
     },
+    ReopenTrace,
 }
 
 fn arb_op() -> impl Strategy<Value = Op> {
@@ -745,6 +1132,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
                 top_pos,
             }),
         1 => (1024u64..16384).prop_map(|max_tokens| Op::ToggleFrameParam { max_tokens }),
+        1 => Just(Op::ReopenTrace),
     ]
 }
 
@@ -914,6 +1302,12 @@ proptest! {
                 }
                 Op::ToggleFrameParam { max_tokens: mt } => {
                     max_tokens = mt;
+                }
+                Op::ReopenTrace => {
+                    drop(trace);
+                    trace = CallTrace::open(&trace_dir).expect("reopen trace");
+                    prop_assert_eq!(trace.len(), expected_bodies.len());
+                    continue;
                 }
             }
 

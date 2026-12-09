@@ -4,13 +4,15 @@
 //! diffing for `unexpected_cache_miss` diagnostics.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -23,6 +25,9 @@ const PRIMARY_PREFIX_FIELDS: [&str; 4] = ["model", "system", "instructions", "to
 
 /// Returns the default external trace directory (`<barehand_home>/trace/<session_id>`),
 /// outside `$BAREHAND_SESSION`.
+///
+/// Callers must pass a validated single-segment session slug (such as a `SessionId`)
+/// containing no path separators or `..` components.
 pub fn default_trace_dir(barehand_home: &Path, session_id: &str) -> PathBuf {
     barehand_home.join("trace").join(session_id)
 }
@@ -139,13 +144,96 @@ pub struct PrefixDiff {
     pub first_diff_byte: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
+struct JsonBlobRef<'a> {
+    sha: &'a str,
+    value: &'a Value,
+}
+
+#[derive(Serialize)]
+struct RawBlobRef<'a> {
+    sha: &'a str,
+    raw_b64: &'a str,
+}
+
+#[derive(Debug, Clone)]
+enum BlobPayload {
+    Json(Value),
+    RawB64(String),
+}
+
+#[derive(Debug, Clone)]
 struct BlobRecord {
     sha: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw_b64: Option<String>,
-    #[serde(default)]
-    value: Value,
+    payload: BlobPayload,
+}
+
+impl<'de> Deserialize<'de> for BlobRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlobRecordVisitor;
+
+        impl<'de> Visitor<'de> for BlobRecordVisitor {
+            type Value = BlobRecord;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a blob record object with \"sha\" and either \"value\" or \"raw_b64\"",
+                )
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut sha: Option<String> = None;
+                let mut value: Option<Value> = None;
+                let mut raw_b64: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "sha" => {
+                            if sha.is_some() {
+                                return Err(de::Error::duplicate_field("sha"));
+                            }
+                            sha = Some(map.next_value()?);
+                        }
+                        "value" => {
+                            if value.is_some() {
+                                return Err(de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value()?);
+                        }
+                        "raw_b64" => {
+                            if raw_b64.is_some() {
+                                return Err(de::Error::duplicate_field("raw_b64"));
+                            }
+                            raw_b64 = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let sha = sha.ok_or_else(|| de::Error::missing_field("sha"))?;
+                let payload = match (raw_b64, value) {
+                    (Some(b64), None) => BlobPayload::RawB64(b64),
+                    (None, Some(v)) => BlobPayload::Json(v),
+                    (Some(_), Some(_)) => {
+                        return Err(de::Error::custom(
+                            "blob record cannot specify both \"raw_b64\" and \"value\"",
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(de::Error::custom(
+                            "blob record must specify either \"value\" or \"raw_b64\"",
+                        ));
+                    }
+                };
+
+                Ok(BlobRecord { sha, payload })
+            }
+        }
+
+        deserializer.deserialize_map(BlobRecordVisitor)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,8 +245,8 @@ enum StoredBlob {
 impl StoredBlob {
     fn from_record(rec: BlobRecord) -> Result<(String, Self), CallTraceError> {
         let sha = rec.sha;
-        match rec.raw_b64 {
-            Some(b64) => {
+        match rec.payload {
+            BlobPayload::RawB64(b64) => {
                 let bytes =
                     BASE64_STANDARD
                         .decode(&b64)
@@ -168,7 +256,7 @@ impl StoredBlob {
                         })?;
                 Ok((sha, Self::Raw(bytes)))
             }
-            None => Ok((sha, Self::Json(rec.value))),
+            BlobPayload::Json(v) => Ok((sha, Self::Json(v))),
         }
     }
 
@@ -202,35 +290,85 @@ pub struct CallTrace {
 impl CallTrace {
     /// Opens (or creates) an external call trace under `dir`.
     ///
-    /// If trace files already exist from a prior session run, loads existing blob keys
-    /// and request delta state so subsequent writes continue deduplicating seamlessly.
-    /// Any partial trailing line left by a previous crash is trimmed cleanly before
-    /// appending new records.
+    /// If trace files already exist from a prior session run, streams and validates
+    /// existing blob keys and request delta state (including referential integrity)
+    /// before trimming any partial trailing line left by a previous crash so subsequent
+    /// writes continue deduplicating seamlessly.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, CallTraceError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
 
         let blobs_path = dir.join(BLOBS_FILE);
         let requests_path = dir.join(REQUESTS_FILE);
 
         let mut known_blobs = BTreeSet::new();
-        if blobs_path.exists() {
-            let parsed = read_jsonl_records::<BlobRecord>(&blobs_path, BLOBS_FILE)?;
-            trim_or_terminate_for_append(&blobs_path, &parsed)?;
-            for rec in parsed.records {
+        let blobs_summary = if blobs_path.exists() {
+            let summary = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
+                if let BlobPayload::RawB64(b64) = &rec.payload {
+                    BASE64_STANDARD
+                        .decode(b64)
+                        .map_err(|err| CallTraceError::InvalidBase64 {
+                            sha: rec.sha.clone(),
+                            message: err.to_string(),
+                        })?;
+                }
                 known_blobs.insert(rec.sha);
-            }
-        }
+                Ok(())
+            })?;
+            Some(summary)
+        } else {
+            None
+        };
 
         let mut prev_item_shas = Vec::new();
         let mut request_count = 0usize;
-        if requests_path.exists() {
-            let parsed = read_jsonl_records::<RequestRecord>(&requests_path, REQUESTS_FILE)?;
-            trim_or_terminate_for_append(&requests_path, &parsed)?;
-            for (idx, rec) in parsed.records.iter().enumerate() {
-                apply_delta(&mut prev_item_shas, rec, idx)?;
-            }
-            request_count = parsed.records.len();
+        let requests_summary = if requests_path.exists() {
+            let summary =
+                read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
+                    let idx = request_count;
+                    if let Some(raw_sha) = &rec.raw {
+                        if !known_blobs.contains(raw_sha) {
+                            return Err(CallTraceError::MissingBlob {
+                                index: idx,
+                                sha: raw_sha.clone(),
+                            });
+                        }
+                    } else {
+                        if !known_blobs.contains(&rec.frame) {
+                            return Err(CallTraceError::MissingBlob {
+                                index: idx,
+                                sha: rec.frame.clone(),
+                            });
+                        }
+                        for sha in &rec.add {
+                            if !known_blobs.contains(sha) {
+                                return Err(CallTraceError::MissingBlob {
+                                    index: idx,
+                                    sha: sha.clone(),
+                                });
+                            }
+                        }
+                    }
+                    apply_delta_owned(&mut prev_item_shas, &rec, idx)?;
+                    request_count += 1;
+                    Ok(())
+                })?;
+            Some(summary)
+        } else {
+            None
+        };
+
+        // Only mutate disk after both files have been validated.
+        if let Some(summary) = &blobs_summary {
+            trim_or_terminate_for_append(&blobs_path, summary)?;
+        }
+        if let Some(summary) = &requests_summary {
+            trim_or_terminate_for_append(&requests_path, summary)?;
         }
 
         let blobs_file = open_private_append(&blobs_path)?;
@@ -268,8 +406,10 @@ impl CallTrace {
 
     /// Records the exact wire request bytes `body`, returning the 0-based request index.
     ///
-    /// Writes and flushes any new blobs to `blobs.jsonl` before appending and flushing
-    /// the request delta record to `requests.jsonl`.
+    /// Writes and flushes (with `sync_data`) any new blobs to `blobs.jsonl` before
+    /// appending and flushing the request delta record to `requests.jsonl`. Partial
+    /// write errors roll back the file length so subsequent calls on the same handle
+    /// never create mid-file corruption.
     pub fn record(&mut self, body: &[u8]) -> Result<usize, CallTraceError> {
         let parsed = serde_json::from_slice::<Value>(body).ok();
         match parsed {
@@ -316,10 +456,16 @@ impl CallTrace {
         let frame_bytes = serde_json::to_vec(&frame_value)?;
         let frame_sha = sha256_hex(&frame_bytes);
 
-        let mut blobs_written = false;
-        if !self.known_blobs.contains(&frame_sha) {
-            self.append_json_blob(&frame_sha, &frame_value)?;
-            blobs_written = true;
+        let mut new_blobs_buf = Vec::new();
+        let mut batch_shas = BTreeSet::new();
+        if !self.known_blobs.contains(&frame_sha) && batch_shas.insert(frame_sha.clone()) {
+            serialize_jsonl_line(
+                &mut new_blobs_buf,
+                &JsonBlobRef {
+                    sha: &frame_sha,
+                    value: &frame_value,
+                },
+            )?;
         }
 
         let (keep, add, next_item_shas) = match items {
@@ -336,9 +482,14 @@ impl CallTrace {
                 let add = item_shas[keep..].to_vec();
 
                 for (sha, item_val) in item_shas.iter().zip(item_values.iter()).skip(keep) {
-                    if !self.known_blobs.contains(sha) {
-                        self.append_json_blob(sha, item_val)?;
-                        blobs_written = true;
+                    if !self.known_blobs.contains(sha) && batch_shas.insert(sha.clone()) {
+                        serialize_jsonl_line(
+                            &mut new_blobs_buf,
+                            &JsonBlobRef {
+                                sha,
+                                value: item_val,
+                            },
+                        )?;
                     }
                 }
                 (keep, add, item_shas)
@@ -346,8 +497,9 @@ impl CallTrace {
             None => (0, Vec::new(), Vec::new()),
         };
 
-        if blobs_written {
-            self.blobs_file.flush()?;
+        if !new_blobs_buf.is_empty() {
+            write_all_or_rollback(&mut self.blobs_file, &new_blobs_buf, true)?;
+            self.known_blobs.extend(batch_shas);
         }
 
         let record = RequestRecord {
@@ -372,13 +524,16 @@ impl CallTrace {
     fn record_raw(&mut self, body: &[u8]) -> Result<usize, CallTraceError> {
         let body_sha = sha256_hex(body);
         if !self.known_blobs.contains(&body_sha) {
-            let rec = BlobRecord {
-                sha: body_sha.clone(),
-                raw_b64: Some(BASE64_STANDARD.encode(body)),
-                value: Value::Null,
-            };
-            append_jsonl_line(&mut self.blobs_file, &rec)?;
-            self.blobs_file.flush()?;
+            let b64 = BASE64_STANDARD.encode(body);
+            let mut buf = Vec::new();
+            serialize_jsonl_line(
+                &mut buf,
+                &RawBlobRef {
+                    sha: &body_sha,
+                    raw_b64: &b64,
+                },
+            )?;
+            write_all_or_rollback(&mut self.blobs_file, &buf, true)?;
             self.known_blobs.insert(body_sha.clone());
         }
 
@@ -400,20 +555,10 @@ impl CallTrace {
         Ok(idx)
     }
 
-    fn append_json_blob(&mut self, sha: &str, value: &Value) -> Result<(), CallTraceError> {
-        let rec = BlobRecord {
-            sha: sha.to_string(),
-            raw_b64: None,
-            value: value.clone(),
-        };
-        append_jsonl_line(&mut self.blobs_file, &rec)?;
-        self.known_blobs.insert(sha.to_string());
-        Ok(())
-    }
-
     fn append_request_record(&mut self, record: &RequestRecord) -> Result<(), CallTraceError> {
-        append_jsonl_line(&mut self.requests_file, record)?;
-        self.requests_file.flush()?;
+        let mut buf = Vec::new();
+        serialize_jsonl_line(&mut buf, record)?;
+        write_all_or_rollback(&mut self.requests_file, &buf, false)?;
         Ok(())
     }
 }
@@ -444,24 +589,27 @@ impl TraceReader {
         let mut blobs = BTreeMap::new();
         let blobs_path = dir.join(BLOBS_FILE);
         if blobs_path.exists() {
-            let parsed = read_jsonl_records::<BlobRecord>(&blobs_path, BLOBS_FILE)?;
-            if let Some(trunc) = parsed.truncated {
-                truncated_lines.push(trunc);
-            }
-            for rec in parsed.records {
+            let summary = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
                 let (sha, blob) = StoredBlob::from_record(rec)?;
                 blobs.entry(sha).or_insert(blob);
+                Ok(())
+            })?;
+            if let Some(trunc) = summary.truncated {
+                truncated_lines.push(trunc);
             }
         }
 
         let mut requests = Vec::new();
         let requests_path = dir.join(REQUESTS_FILE);
         if requests_path.exists() {
-            let parsed = read_jsonl_records::<RequestRecord>(&requests_path, REQUESTS_FILE)?;
-            if let Some(trunc) = parsed.truncated {
+            let summary =
+                read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
+                    requests.push(rec);
+                    Ok(())
+                })?;
+            if let Some(trunc) = summary.truncated {
                 truncated_lines.push(trunc);
             }
-            requests = parsed.records;
         }
 
         Ok(Self {
@@ -523,9 +671,9 @@ impl TraceReader {
             return blob.as_bytes();
         }
 
-        let mut item_shas: Vec<String> = Vec::new();
+        let mut item_shas: Vec<&str> = Vec::new();
         for (idx, rec) in self.requests.iter().enumerate().take(n + 1) {
-            apply_delta(&mut item_shas, rec, idx)?;
+            apply_delta_borrowed(&mut item_shas, rec, idx)?;
         }
 
         let frame_blob =
@@ -542,10 +690,10 @@ impl TraceReader {
             for sha in &item_shas {
                 let blob = self
                     .blobs
-                    .get(sha)
+                    .get(*sha)
                     .ok_or_else(|| CallTraceError::MissingBlob {
                         index: n,
-                        sha: sha.clone(),
+                        sha: (*sha).to_string(),
                     })?;
                 items.push(blob.as_value()?);
             }
@@ -556,6 +704,12 @@ impl TraceReader {
                     message: "frame blob is not a JSON object".to_string(),
                 });
             };
+            if map.contains_key(items_key) {
+                return Err(CallTraceError::InvalidStructure {
+                    index: n,
+                    message: format!("frame already contains items key {items_key:?}"),
+                });
+            }
             let insert_idx = target.items_index.unwrap_or(map.len());
             if insert_idx > map.len() {
                 return Err(CallTraceError::InvalidStructure {
@@ -684,8 +838,8 @@ pub fn diff_without_cache_control(prev: &Value, curr: &Value) -> PrefixDiff {
         prev_frame.shift_remove(key);
         curr_frame.shift_remove(key);
     }
-    let prev_frame_bytes = compact_bytes(&Value::Object(prev_frame.clone()));
-    let curr_frame_bytes = compact_bytes(&Value::Object(curr_frame.clone()));
+    let prev_frame_bytes = compact_map_bytes(&prev_frame);
+    let curr_frame_bytes = compact_map_bytes(&curr_frame);
     if prev_frame_bytes != curr_frame_bytes {
         for (k, pv) in &prev_frame {
             let p_bytes = compact_bytes(pv);
@@ -821,6 +975,10 @@ fn compact_bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
 }
 
+fn compact_map_bytes(map: &Map<String, Value>) -> Vec<u8> {
+    serde_json::to_vec(map).unwrap_or_default()
+}
+
 fn first_differing_byte(a: &[u8], b: &[u8]) -> usize {
     a.iter()
         .zip(b.iter())
@@ -853,7 +1011,7 @@ fn common_prefix_len(prev: &[String], curr: &[String]) -> usize {
         .count()
 }
 
-fn apply_delta(
+fn apply_delta_owned(
     item_shas: &mut Vec<String>,
     rec: &RequestRecord,
     idx: usize,
@@ -871,6 +1029,27 @@ fn apply_delta(
     }
     item_shas.truncate(rec.keep);
     item_shas.extend(rec.add.iter().cloned());
+    Ok(())
+}
+
+fn apply_delta_borrowed<'a>(
+    item_shas: &mut Vec<&'a str>,
+    rec: &'a RequestRecord,
+    idx: usize,
+) -> Result<(), CallTraceError> {
+    if rec.raw.is_some() {
+        item_shas.clear();
+        return Ok(());
+    }
+    if rec.keep > item_shas.len() {
+        return Err(CallTraceError::InvalidDelta {
+            index: idx,
+            keep: rec.keep,
+            prev_len: item_shas.len(),
+        });
+    }
+    item_shas.truncate(rec.keep);
+    item_shas.extend(rec.add.iter().map(String::as_str));
     Ok(())
 }
 
@@ -906,16 +1085,17 @@ fn extract_cache_points(value: &mut Value, path: &mut Vec<PathSegment>, out: &mu
 fn insert_map_entry_at(map: &mut Map<String, Value>, index: usize, key: String, value: Value) {
     let old = std::mem::take(map);
     let mut rebuilt = Map::with_capacity(old.len() + 1);
-    let mut inserted = false;
+    let mut pending = Some((key, value));
     for (i, (k, v)) in old.into_iter().enumerate() {
-        if i == index {
-            rebuilt.insert(key.clone(), value.clone());
-            inserted = true;
+        if i == index
+            && let Some((pk, pv)) = pending.take()
+        {
+            rebuilt.insert(pk, pv);
         }
         rebuilt.insert(k, v);
     }
-    if !inserted {
-        rebuilt.insert(key, value);
+    if let Some((pk, pv)) = pending {
+        rebuilt.insert(pk, pv);
     }
     *map = rebuilt;
 }
@@ -957,6 +1137,12 @@ fn reinsert_cache_point(
             message: "cache_point target is not a JSON object".to_string(),
         });
     };
+    if map.contains_key(CACHE_CONTROL_KEY) {
+        return Err(CallTraceError::InvalidStructure {
+            index: request_idx,
+            message: "cache_point target already contains \"cache_control\"".to_string(),
+        });
+    }
     if cp.key_index > map.len() {
         return Err(CallTraceError::InvalidStructure {
             index: request_idx,
@@ -976,8 +1162,7 @@ fn reinsert_cache_point(
     Ok(())
 }
 
-struct ParsedJsonl<T> {
-    records: Vec<T>,
+struct JsonlSummary {
     truncated: Option<TruncatedLine>,
     /// Byte offset immediately after the last valid record (including its `\n` if present).
     valid_end_offset: u64,
@@ -985,74 +1170,66 @@ struct ParsedJsonl<T> {
     ends_with_newline: bool,
 }
 
-fn read_jsonl_records<T: for<'de> Deserialize<'de>>(
+fn read_jsonl_stream<T: for<'de> Deserialize<'de>>(
     path: &Path,
     file_label: &str,
-) -> Result<ParsedJsonl<T>, CallTraceError> {
+    mut on_record: impl FnMut(T) -> Result<(), CallTraceError>,
+) -> Result<JsonlSummary, CallTraceError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
 
-    // Collect raw line slices with their byte end offsets so we know unambiguously
-    // whether a malformed line is the final non-empty line in the file.
-    let mut raw_lines: Vec<(usize, Vec<u8>, u64)> = Vec::new();
+    let mut buf = Vec::new();
     let mut offset = 0u64;
     let mut line_num = 0usize;
+    let mut valid_end_offset = 0u64;
+    let mut ends_with_newline = true;
+    let mut pending_error: Option<TruncatedLine> = None;
+
     loop {
-        let mut buf = Vec::new();
+        buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
         line_num += 1;
         offset += n as u64;
-        raw_lines.push((line_num, buf, offset));
-    }
 
-    let last_non_empty_idx = raw_lines
-        .iter()
-        .rposition(|(_, bytes, _)| !strip_line_ending(bytes).is_empty());
-
-    let mut records = Vec::new();
-    let mut truncated = None;
-    let mut valid_end_offset = 0u64;
-    let mut ends_with_newline = true;
-
-    for (idx, (lnum, bytes, end_offset)) in raw_lines.into_iter().enumerate() {
-        let content = strip_line_ending(&bytes);
+        let content = strip_line_ending(&buf);
         if content.is_empty() {
-            valid_end_offset = end_offset;
-            ends_with_newline = bytes.ends_with(b"\n");
+            if pending_error.is_none() {
+                valid_end_offset = offset;
+                ends_with_newline = buf.ends_with(b"\n");
+            }
             continue;
+        }
+
+        if let Some(prev_err) = pending_error.take() {
+            return Err(CallTraceError::CorruptLine {
+                file: prev_err.file,
+                line: prev_err.line,
+                message: prev_err.error,
+            });
         }
 
         match serde_json::from_slice::<T>(content) {
             Ok(rec) => {
-                records.push(rec);
-                valid_end_offset = end_offset;
-                ends_with_newline = bytes.ends_with(b"\n");
+                on_record(rec)?;
+                valid_end_offset = offset;
+                ends_with_newline = buf.ends_with(b"\n");
             }
             Err(err) => {
-                if Some(idx) == last_non_empty_idx {
-                    truncated = Some(TruncatedLine {
-                        file: file_label.to_string(),
-                        line: lnum,
-                        bytes: bytes.len(),
-                        error: err.to_string(),
-                    });
-                    break;
-                }
-                return Err(CallTraceError::CorruptLine {
+                pending_error = Some(TruncatedLine {
                     file: file_label.to_string(),
-                    line: lnum,
-                    message: err.to_string(),
+                    line: line_num,
+                    bytes: buf.len(),
+                    error: err.to_string(),
                 });
             }
         }
     }
 
-    Ok(ParsedJsonl {
-        records,
-        truncated,
+    Ok(JsonlSummary {
+        truncated: pending_error,
         valid_end_offset,
         ends_with_newline,
     })
@@ -1063,21 +1240,12 @@ fn strip_line_ending(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\r").unwrap_or(bytes)
 }
 
-fn trim_or_terminate_for_append<T>(
-    path: &Path,
-    parsed: &ParsedJsonl<T>,
-) -> Result<(), CallTraceError> {
-    if parsed.truncated.is_some() {
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(parsed.valid_end_offset)?;
-        if parsed.valid_end_offset > 0 && !parsed.ends_with_newline {
-            let mut append = open_private_append(path)?;
-            append.write_all(b"\n")?;
-            append.flush()?;
-        } else {
-            file.flush()?;
-        }
-    } else if parsed.valid_end_offset > 0 && !parsed.ends_with_newline {
+fn trim_or_terminate_for_append(path: &Path, summary: &JsonlSummary) -> Result<(), CallTraceError> {
+    if summary.truncated.is_some() {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(summary.valid_end_offset)?;
+    }
+    if summary.valid_end_offset > 0 && !summary.ends_with_newline {
         let mut append = open_private_append(path)?;
         append.write_all(b"\n")?;
         append.flush()?;
@@ -1097,14 +1265,30 @@ fn open_private_append(path: &Path) -> Result<File, std::io::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
 
-fn append_jsonl_line<T: Serialize>(file: &mut File, record: &T) -> Result<(), CallTraceError> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    file.write_all(&line)?;
+fn serialize_jsonl_line<T: Serialize>(buf: &mut Vec<u8>, record: &T) -> Result<(), CallTraceError> {
+    serde_json::to_writer(&mut *buf, record)?;
+    buf.push(b'\n');
+    Ok(())
+}
+
+fn write_all_or_rollback(
+    file: &mut File,
+    buf: &[u8],
+    sync_data: bool,
+) -> Result<(), std::io::Error> {
+    let prev_len = file.metadata()?.len();
+    if let Err(err) = file.write_all(buf).and_then(|()| file.flush()) {
+        let _ = file.set_len(prev_len);
+        return Err(err);
+    }
+    if sync_data && let Err(err) = file.sync_data() {
+        let _ = file.set_len(prev_len);
+        return Err(err);
+    }
     Ok(())
 }
