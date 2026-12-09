@@ -54,18 +54,51 @@ jobs:
           args: '-p barehand-core'
 
   musl:
-    name: Static Linux musl build
+    name: Static Linux musl build (${{ matrix.target }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            expected_arch: x86-64
+          - target: aarch64-unknown-linux-musl
+            expected_arch: ARM aarch64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - uses: mlugg/setup-zig@v2
+        with:
+          cache-key: ${{ matrix.target }}
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
-      - name: Build static x86_64-unknown-linux-musl binary
-        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+      - name: Build static ${{ matrix.target }} binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo zigbuild --release --locked --target "$TARGET"
       - name: Verify static binary
-        run: file target/x86_64-unknown-linux-musl/release/barehand
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/barehand"
+          if [ ! -f "$BIN" ]; then
+            echo "::error::Expected binary not found at $BIN" >&2
+            exit 1
+          fi
+          INFO=$(file -b "$BIN")
+          echo "${BIN}: ${INFO}"
+          if ! grep -Fq -- "$EXPECTED_ARCH" <<< "$INFO"; then
+            echo "::error::Expected architecture '${EXPECTED_ARCH}' in file output: ${INFO}" >&2
+            exit 1
+          fi
+          if ! grep -Fq -- "statically linked" <<< "$INFO"; then
+            echo "::error::Expected 'statically linked' in file output: ${INFO}" >&2
+            exit 1
+          fi
