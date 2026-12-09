@@ -1,7 +1,7 @@
 //! Session configuration, model pricing, cache thresholds, and prompt rendering.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use barehand_core::pricing::{CostRates, UsageTokens, compute_call_cost as core_compute_call_cost};
 use barehand_core::types::{CacheTtl as CoreCacheTtl, EditState};
@@ -15,14 +15,28 @@ const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a to
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
 
+/// Configuration keys honored only from the user-level `$BAREHAND_HOME/config.json`.
+/// These are never written to or loaded from a session's `config.json`.
+pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects"];
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("I/O error reading config: {0}")]
+    Io(#[from] std::io::Error),
     #[error("config JSON must be an object")]
     NotAnObject,
     #[error("invalid JSON in config: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid configuration value: {0}")]
     Validation(String),
+}
+
+/// Effective configuration loaded from defaults, user-level config, and session config,
+/// together with any warnings the caller can queue as harness notes.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -324,14 +338,14 @@ pub struct ShellEnvironmentPolicy {
     pub set: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HookSpec {
     pub command: String,
     #[serde(default)]
     pub timeout_s: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HooksConfig {
     #[serde(default)]
     pub pre_bash: Vec<HookSpec>,
@@ -438,12 +452,70 @@ impl Config {
     }
 
     /// Loads partial JSON overlaid field-by-field onto defaults, then validates bounds.
+    ///
+    /// Honors all keys, including user-level-only keys (`hooks`, `mcp_servers`, `projects`).
+    /// For session `config.json` files, use [`Config::load`] or [`Config::load_from_json`].
     pub fn from_json_overlay(raw: &str, interactive: bool) -> Result<Self, ConfigError> {
-        let overlay: Value = serde_json::from_str(raw)?;
-        if !overlay.is_object() {
-            return Err(ConfigError::NotAnObject);
-        }
-        let mut base = serde_json::to_value(Self::defaults(interactive))?;
+        let overlay = parse_config_object(raw)?;
+        Self::defaults(interactive).apply_json_overlay(overlay)
+    }
+
+    /// Loads the effective configuration by layering defaults, then optional user-level
+    /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
+    /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    ///
+    /// Returns a warning for each user-level-only key found in the session JSON so the
+    /// caller can queue it as a harness note.
+    pub fn load_from_json(
+        user_raw: Option<&str>,
+        session_raw: Option<&str>,
+        interactive: bool,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let base = match user_raw {
+            Some(raw) => Self::from_json_overlay(raw, interactive)?,
+            None => Self::defaults(interactive),
+        };
+        let mut warnings = Vec::new();
+        let config = match session_raw {
+            Some(raw) => {
+                let mut overlay = parse_config_object(raw)?;
+                for key in strip_user_level_keys(&mut overlay) {
+                    warnings.push(format!(
+                        "ignored {key} in session config.json: set it in $BAREHAND_HOME/config.json"
+                    ));
+                }
+                base.apply_json_overlay(overlay)?
+            }
+            None => base,
+        };
+        Ok(LoadedConfig { config, warnings })
+    }
+
+    /// Loads the effective configuration from `$BAREHAND_HOME/config.json` and an optional
+    /// session directory's `config.json`. Missing files are treated as empty overlays.
+    pub fn load(
+        barehand_home: &Path,
+        session_dir: Option<&Path>,
+        interactive: bool,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let user_raw = read_optional_file(&barehand_home.join("config.json"))?;
+        let session_raw = match session_dir {
+            Some(dir) => read_optional_file(&dir.join("config.json"))?,
+            None => None,
+        };
+        Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)
+    }
+
+    /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
+    /// `mcp_servers`, `projects`) omitted, suitable for writing a session's `config.json`.
+    pub fn to_session_json(&self) -> Result<Value, ConfigError> {
+        let mut value = serde_json::to_value(self)?;
+        strip_user_level_keys(&mut value);
+        Ok(value)
+    }
+
+    fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
+        let mut base = serde_json::to_value(self)?;
         merge_json_value(&mut base, overlay);
         let cfg: Self = serde_json::from_value(base)?;
         cfg.validate()?;
@@ -509,6 +581,41 @@ impl Config {
             .as_deref()
             .unwrap_or_else(|| self.provider.default_api_key_env())
     }
+}
+
+fn parse_config_object(raw: &str) -> Result<Value, ConfigError> {
+    parse_config_slice(raw.as_bytes())
+}
+
+pub(crate) fn parse_config_slice(bytes: &[u8]) -> Result<Value, ConfigError> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    if !value.is_object() {
+        return Err(ConfigError::NotAnObject);
+    }
+    Ok(value)
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfigError::Io(err)),
+    }
+}
+
+/// Removes top-level user-level-only keys (`hooks`, `mcp_servers`, `projects`) from
+/// `value` if it is a JSON object, returning the removed key names in canonical order.
+pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
+    let Some(map) = value.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut stripped = Vec::new();
+    for &key in USER_LEVEL_ONLY_KEYS {
+        if map.shift_remove(key).is_some() {
+            stripped.push(key);
+        }
+    }
+    stripped
 }
 
 fn merge_json_value(base: &mut Value, overlay: Value) {
