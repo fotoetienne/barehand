@@ -370,7 +370,7 @@ pub struct Config {
     pub max_turns: Option<u64>,
     pub max_cost_usd: Option<f64>,
     pub context_window: Option<u64>,
-    pub pricing_per_token: Option<PricingRate>,
+    pub pricing_per_token: BTreeMap<String, PricingRate>,
     pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
     pub compaction: CompactionConfig,
     pub progress_updates: bool,
@@ -421,7 +421,7 @@ impl Config {
             max_turns: if interactive { None } else { Some(1000) },
             max_cost_usd: None,
             context_window: None,
-            pricing_per_token: None,
+            pricing_per_token: BTreeMap::new(),
             shell_environment_policy: None,
             compaction: CompactionConfig::default(),
             progress_updates: interactive,
@@ -480,6 +480,9 @@ impl Config {
             return Err(ConfigError::Validation(
                 "max_cost_usd must be finite and non-negative".to_string(),
             ));
+        }
+        for (model, rate) in &self.pricing_per_token {
+            validate_pricing_rate(model, rate)?;
         }
         Ok(())
     }
@@ -656,18 +659,74 @@ pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
     }
 }
 
+fn validate_pricing_rate(model: &str, rate: &PricingRate) -> Result<(), ConfigError> {
+    let mut current = Some(rate);
+    let mut depth = 0usize;
+    while let Some(tier) = current {
+        let fields = [
+            ("input", Some(tier.input)),
+            ("cached_input", Some(tier.cached_input)),
+            ("output", Some(tier.output)),
+            ("cache_write", tier.cache_write),
+            ("cache_write_1h", tier.cache_write_1h),
+        ];
+        for (field, value) in fields {
+            if let Some(v) = value
+                && (!v.is_finite() || v < 0.0)
+            {
+                let tier_suffix = ".long".repeat(depth);
+                return Err(ConfigError::Validation(format!(
+                    "pricing_per_token[{model:?}]{tier_suffix}.{field} must be finite and non-negative"
+                )));
+            }
+        }
+        current = tier.long.as_deref();
+        depth += 1;
+    }
+    Ok(())
+}
+
+fn lookup_pricing_override<'a>(
+    overrides: &'a BTreeMap<String, PricingRate>,
+    model: &str,
+) -> Option<&'a PricingRate> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let trimmed = model.trim();
+    let base = base_model(trimmed);
+
+    let match_key = |needle: &str| -> Option<&'a PricingRate> {
+        if needle.is_empty() {
+            return None;
+        }
+        overrides.get(needle).or_else(|| {
+            overrides
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(needle))
+                .map(|(_, v)| v)
+        })
+    };
+
+    match_key(trimmed)
+        .or_else(|| {
+            if base == trimmed {
+                None
+            } else {
+                match_key(base)
+            }
+        })
+        .or_else(|| overrides.get("*"))
+}
+
 /// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` first
-/// and falling back to the built-in pricing table.
+/// (exact model, case-insensitive model, exact `base_model`, case-insensitive `base_model`,
+/// then `"*"` wildcard) and falling back to the built-in pricing table.
 pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Option<f64> {
-    let rate = cfg
-        .pricing_per_token
-        .clone()
-        .or_else(|| builtin_pricing(model))?;
-    Some(core_compute_call_cost(
-        usage,
-        &rate.to_core(),
-        cfg.cache_ttl.into(),
-    ))
+    let rates = lookup_pricing_override(&cfg.pricing_per_token, model)
+        .map(PricingRate::to_core)
+        .or_else(|| builtin_pricing(model).map(|r| r.to_core()))?;
+    Some(core_compute_call_cost(usage, &rates, cfg.cache_ttl.into()))
 }
 
 /// Renders `prompt.md` in a single pass so literal `{image_part}` or `{transcript_path}`
