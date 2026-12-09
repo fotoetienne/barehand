@@ -522,9 +522,8 @@ fn merge_json_value(base: &mut Value, overlay: Value) {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &s[prefix.len()..])
+    let (head, tail) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
 /// Strips gateway routing prefixes (`anthropic/`, `openrouter/anthropic/`, `bedrock/`,
@@ -534,12 +533,23 @@ pub fn base_model(model: &str) -> &str {
     let trimmed = model.trim();
     let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let after_colon = after_slash.split(':').next().unwrap_or(after_slash);
-    let after_region = strip_prefix_ignore_ascii_case(after_colon, "us.")
+    if let Some(after_vendor) = strip_prefix_ignore_ascii_case(after_colon, "anthropic.") {
+        return after_vendor;
+    }
+    if let Some((region, rest)) = after_colon.split_once('.')
+        && !region.is_empty()
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && let Some(after_vendor) = strip_prefix_ignore_ascii_case(rest, "anthropic.")
+    {
+        return after_vendor;
+    }
+    strip_prefix_ignore_ascii_case(after_colon, "us.")
         .or_else(|| strip_prefix_ignore_ascii_case(after_colon, "eu."))
         .or_else(|| strip_prefix_ignore_ascii_case(after_colon, "apac."))
         .or_else(|| strip_prefix_ignore_ascii_case(after_colon, "global."))
-        .unwrap_or(after_colon);
-    strip_prefix_ignore_ascii_case(after_region, "anthropic.").unwrap_or(after_region)
+        .unwrap_or(after_colon)
 }
 
 /// Returns Anthropic's per-model minimum cacheable token prefix length, honoring
@@ -744,10 +754,20 @@ const ANTHROPIC_PRICING: &[AnthropicPricingEntry] = &[
     },
 ];
 
+fn is_yyyymmdd(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_version_tag(s: &str) -> bool {
+    s.strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Matches an Anthropic model ID against a canonical prefix while allowing snapshot
-/// dates (`-YYYYMMDD`, `@YYYYMMDD`), Bedrock `-vN` suffixes, and `-latest`, without
-/// falling back across distinct minor versions (for example, `claude-opus-5-6` will
-/// not match `claude-opus-5`).
+/// dates (`-YYYYMMDD`, `@YYYYMMDD`), Bedrock `-vN` suffixes (optionally after a date),
+/// `-latest`, and Vertex `@default`/`@latest`, without falling back across distinct
+/// minor versions or unknown variant suffixes (for example, `claude-opus-5-6` or
+/// `claude-opus-5-20260101-fast` will not match `claude-opus-5`).
 fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
     let Some(rest) = model.strip_prefix(prefix) else {
         return false;
@@ -756,19 +776,18 @@ fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
         return true;
     }
     if let Some(after_at) = rest.strip_prefix('@') {
-        return !after_at.is_empty();
+        return is_yyyymmdd(after_at) || after_at == "default" || after_at == "latest";
     }
     let Some(after_dash) = rest.strip_prefix('-') else {
         return false;
     };
-    let first_segment = after_dash.split('-').next().unwrap_or("");
-    if first_segment == "latest" {
+    if after_dash == "latest" || is_version_tag(after_dash) || is_yyyymmdd(after_dash) {
         return true;
     }
-    if let Some(version) = first_segment.strip_prefix('v') {
-        return !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit());
+    match after_dash.split_once('-') {
+        Some((date, version)) => is_yyyymmdd(date) && is_version_tag(version),
+        None => false,
     }
-    first_segment.len() == 8 && first_segment.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Returns the built-in per-token pricing table entry for a logical model name.

@@ -512,6 +512,16 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
         ("anthropic/claude-haiku-5-5", "claude-haiku-5-5"),
         ("global.anthropic.claude-fable-5-2", "claude-fable-5-2"),
         ("eu.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("apac.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+        (
+            "au.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-5",
+        ),
+        (
+            "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "claude-haiku-4-5",
+        ),
+        ("us-gov.anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
         (
             "openrouter/anthropic/claude-sonnet-5:beta",
             "claude-sonnet-5",
@@ -523,6 +533,7 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
             "claude-haiku-4-5",
         ),
         ("claude-haiku-4-5@20251001", "claude-haiku-4-5"),
+        ("claude-opus-5-5-latest", "claude-opus-5-5"),
         ("claude-opus-4-20250514", "claude-opus-4"),
         ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
         ("US.Anthropic.Claude-Opus-5-5", "claude-opus-5-5"),
@@ -535,14 +546,25 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
         );
     }
 
-    // Unknown minor versions and unlisted models must report unknown cost (None)
-    // instead of falling back to an older model's prefix.
+    // Unknown minor versions, unlisted models, and unrecognized suffixes must report
+    // unknown cost (None) instead of falling back to another model's prefix.
     for unknown in [
         "claude-opus-5-6",
         "claude-opus-4-9",
         "claude-sonnet-5-6",
         "claude-haiku-5",
         "claude-mythos-preview",
+        "claude-3-7-sonnet",
+        "claude-3-5-haiku",
+        "claude-opus-5@",
+        "claude-opus-5@fast",
+        "claude-opus-5-20260101-fast",
+        "claude-opus-5-v1-fast",
+        "claude-opus-5-latest-preview",
+        "claude-opus-5-v",
+        "claude-opus-5-202601",
+        "🎉",
+        "é.anthropic.claude-opus-5-5",
     ] {
         assert_eq!(
             builtin_pricing(unknown),
