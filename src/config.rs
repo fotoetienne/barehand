@@ -370,7 +370,7 @@ pub struct Config {
     pub max_turns: Option<u64>,
     pub max_cost_usd: Option<f64>,
     pub context_window: Option<u64>,
-    pub pricing_per_token: Option<PricingRate>,
+    pub pricing_per_token: BTreeMap<String, PricingRate>,
     pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
     pub compaction: CompactionConfig,
     pub progress_updates: bool,
@@ -421,7 +421,7 @@ impl Config {
             max_turns: if interactive { None } else { Some(1000) },
             max_cost_usd: None,
             context_window: None,
-            pricing_per_token: None,
+            pricing_per_token: BTreeMap::new(),
             shell_environment_policy: None,
             compaction: CompactionConfig::default(),
             progress_updates: interactive,
@@ -481,6 +481,14 @@ impl Config {
                 "max_cost_usd must be finite and non-negative".to_string(),
             ));
         }
+        for (model_key, rate) in &self.pricing_per_token {
+            if model_key.is_empty() || model_key.trim() != model_key {
+                return Err(ConfigError::Validation(format!(
+                    "pricing_per_token key {model_key:?} must be non-empty without leading or trailing whitespace"
+                )));
+            }
+            validate_pricing_rate(model_key, rate)?;
+        }
         Ok(())
     }
 
@@ -521,16 +529,21 @@ fn merge_json_value(base: &mut Value, overlay: Value) {
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
 /// Strips gateway routing prefixes (`anthropic/`, `openrouter/anthropic/`, `bedrock/`, etc.)
 /// and date/variant suffixes where appropriate to obtain the canonical model name.
 pub fn base_model(model: &str) -> &str {
     let trimmed = model.trim();
     let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let after_colon = after_slash.split(':').next().unwrap_or(after_slash);
-    after_colon
-        .strip_prefix("us.")
-        .or_else(|| after_colon.strip_prefix("eu."))
-        .or_else(|| after_colon.strip_prefix("global."))
+    strip_prefix_ascii_ci(after_colon, "us.")
+        .or_else(|| strip_prefix_ascii_ci(after_colon, "eu."))
+        .or_else(|| strip_prefix_ascii_ci(after_colon, "global."))
         .unwrap_or(after_colon)
 }
 
@@ -656,13 +669,87 @@ pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
     }
 }
 
-/// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` first
-/// and falling back to the built-in pricing table.
+fn validate_pricing_rate(model_key: &str, rate: &PricingRate) -> Result<(), ConfigError> {
+    let mut current = rate;
+    let mut depth = 0usize;
+    loop {
+        let check = |field: &str, value: f64| -> Result<(), ConfigError> {
+            if !value.is_finite() || value < 0.0 {
+                let mut path = format!("pricing_per_token[{model_key:?}]");
+                for _ in 0..depth {
+                    path.push_str(".long");
+                }
+                return Err(ConfigError::Validation(format!(
+                    "{path}.{field} must be finite and non-negative, got {value}"
+                )));
+            }
+            Ok(())
+        };
+
+        check("input", current.input)?;
+        check("cached_input", current.cached_input)?;
+        if let Some(v) = current.cache_write {
+            check("cache_write", v)?;
+        }
+        if let Some(v) = current.cache_write_1h {
+            check("cache_write_1h", v)?;
+        }
+        check("output", current.output)?;
+
+        match current.long.as_deref() {
+            Some(long_rate) => {
+                current = long_rate;
+                depth += 1;
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+fn lookup_pricing_override<'a>(
+    overrides: &'a BTreeMap<String, PricingRate>,
+    model: &str,
+) -> Option<&'a PricingRate> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let trimmed = model.trim();
+    if !trimmed.is_empty() {
+        if let Some(rate) = overrides.get(trimmed) {
+            return Some(rate);
+        }
+        if let Some((_, rate)) = overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(rate);
+        }
+        let base = base_model(trimmed);
+        if !base.is_empty() && base != trimmed {
+            if let Some(rate) = overrides.get(base) {
+                return Some(rate);
+            }
+            if let Some((_, rate)) = overrides.iter().find(|(k, _)| k.eq_ignore_ascii_case(base)) {
+                return Some(rate);
+            }
+        }
+    }
+    overrides.get("*")
+}
+
+/// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` in
+/// precedence order (exact trimmed model, case-insensitive trimmed model, exact
+/// `base_model`, case-insensitive `base_model`, wildcard `"*"`) before falling back
+/// to the built-in pricing table.
 pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Option<f64> {
-    let rate = cfg
-        .pricing_per_token
-        .clone()
-        .or_else(|| builtin_pricing(model))?;
+    let owned;
+    let rate = match lookup_pricing_override(&cfg.pricing_per_token, model) {
+        Some(rate) => rate,
+        None => {
+            owned = builtin_pricing(model)?;
+            &owned
+        }
+    };
     Some(core_compute_call_cost(
         usage,
         &rate.to_core(),

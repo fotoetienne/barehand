@@ -2,8 +2,9 @@ use std::path::Path;
 
 use barehand::auth::{auth_file_path, resolve_api_key, save_api_key};
 use barehand::config::{
-    BASE_PROMPT_TEMPLATE, CacheTtl, Config, InterruptSignal, ProviderKind, SessionStatus,
-    base_model, builtin_pricing, estimate_call_cost, min_cache_tokens, render_prompt,
+    BASE_PROMPT_TEMPLATE, CacheTtl, Config, ConfigError, InterruptSignal, PricingRate,
+    ProviderKind, SessionStatus, base_model, builtin_pricing, estimate_call_cost, min_cache_tokens,
+    render_prompt,
 };
 use barehand::core::pricing::UsageTokens;
 use barehand::session::{
@@ -400,4 +401,286 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
         false,
     );
     assert!(rendered_chat.contains("native image_url parts"));
+}
+
+fn flat_rate(input_per_m: f64) -> PricingRate {
+    PricingRate {
+        input: input_per_m / 1_000_000.0,
+        cached_input: 0.0,
+        cache_write: None,
+        cache_write_1h: None,
+        output: 0.0,
+        long: None,
+        long_above: None,
+    }
+}
+
+#[test]
+fn pricing_override_per_model_and_overlay_defaults() {
+    // Omitting pricing_per_token preserves the empty map default.
+    let omitted =
+        Config::from_json_overlay(r#"{"provider":"anthropic"}"#, false).expect("omitted overlay");
+    assert!(omitted.pricing_per_token.is_empty());
+
+    // Overriding one model (gpt-5-mini) bills it at the configured rate while another
+    // model in the same config (claude-sonnet-4-6) still falls back to builtin_pricing.
+    let raw = r#"{
+        "pricing_per_token": {
+            "gpt-5-mini": {
+                "input": 0.00000025,
+                "cached_input": 0.000000025,
+                "output": 0.000002,
+                "long_above": 100000,
+                "long": {
+                    "input": 0.0000005,
+                    "cached_input": 0.00000005,
+                    "output": 0.000004
+                }
+            }
+        }
+    }"#;
+    let cfg = Config::from_json_overlay(raw, false).expect("pricing overlay");
+    assert_eq!(cfg.pricing_per_token.len(), 1);
+    assert!(cfg.pricing_per_token.contains_key("gpt-5-mini"));
+
+    let usage = UsageTokens {
+        input_tokens: 10_000,
+        cached_tokens: 2_000,
+        output_tokens: 1_000,
+        ..Default::default()
+    };
+
+    let mini_cost = estimate_call_cost(&cfg, "gpt-5-mini", &usage).expect("gpt-5-mini override");
+    let expected_mini = 8_000.0 * 0.00000025 + 2_000.0 * 0.000000025 + 1_000.0 * 0.000002;
+    assert!((mini_cost - expected_mini).abs() < 1e-12);
+
+    // Long tier activates above long_above.
+    let long_usage = UsageTokens {
+        input_tokens: 100_001,
+        output_tokens: 1_000,
+        ..Default::default()
+    };
+    let mini_long = estimate_call_cost(&cfg, "gpt-5-mini", &long_usage).expect("long tier");
+    let expected_long = 100_001.0 * 0.0000005 + 1_000.0 * 0.000004;
+    assert!((mini_long - expected_long).abs() < 1e-12);
+
+    // Unrelated model in the same config falls back to builtin_pricing.
+    let sonnet_cost =
+        estimate_call_cost(&cfg, "claude-sonnet-4-6", &usage).expect("sonnet builtin");
+    let expected_sonnet = (8_000.0 * 3.0 + 2_000.0 * 0.30 + 1_000.0 * 15.0) / 1_000_000.0;
+    assert!((sonnet_cost - expected_sonnet).abs() < 1e-12);
+
+    // Unconfigured unknown model still returns None.
+    assert!(estimate_call_cost(&cfg, "gpt-5-nano", &usage).is_none());
+
+    // Old single-object PricingRate shape is rejected cleanly.
+    let flat_legacy = r#"{"pricing_per_token":{"input":1.0,"cached_input":0.1,"output":5.0}}"#;
+    assert!(matches!(
+        Config::from_json_overlay(flat_legacy, false),
+        Err(ConfigError::Json(_))
+    ));
+}
+
+#[test]
+fn pricing_override_lookup_precedence_and_case_insensitivity() {
+    let usage = UsageTokens {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+
+    // Full precedence ladder: exact gateway-prefixed > base_model > "*" > builtin_pricing.
+    let mut cfg = Config::defaults(false);
+    cfg.pricing_per_token.insert(
+        "openrouter/anthropic/claude-sonnet-4-6".to_string(),
+        flat_rate(11.0),
+    );
+    cfg.pricing_per_token
+        .insert("claude-sonnet-4-6".to_string(), flat_rate(7.0));
+    cfg.pricing_per_token
+        .insert("*".to_string(), flat_rate(5.0));
+
+    // Step 1: exact match on trimmed model beats base_model, "*", and builtin.
+    let exact = estimate_call_cost(&cfg, "openrouter/anthropic/claude-sonnet-4-6", &usage)
+        .expect("exact gateway");
+    assert!((exact - 11.0).abs() < 1e-12);
+
+    // Leading/trailing whitespace is trimmed before exact lookup.
+    let trimmed = estimate_call_cost(&cfg, "  openrouter/anthropic/claude-sonnet-4-6  ", &usage)
+        .expect("trimmed exact");
+    assert!((trimmed - 11.0).abs() < 1e-12);
+
+    // Step 2: case-insensitive full model match beats exact base_model key.
+    let ci_full = estimate_call_cost(&cfg, "OpenRouter/Anthropic/CLAUDE-SONNET-4-6", &usage)
+        .expect("case-insensitive full");
+    assert!((ci_full - 11.0).abs() < 1e-12);
+
+    // Step 3: exact base_model match beats "*" and builtin.
+    let base_exact = estimate_call_cost(&cfg, "bedrock/claude-sonnet-4-6:beta", &usage)
+        .expect("exact base_model");
+    assert!((base_exact - 7.0).abs() < 1e-12);
+
+    // Step 4: case-insensitive base_model match beats "*" and builtin, including
+    // region-prefixed model names with uppercase prefixes.
+    let base_ci = estimate_call_cost(&cfg, "bedrock/CLAUDE-SONNET-4-6:beta", &usage)
+        .expect("case-insensitive base_model");
+    assert!((base_ci - 7.0).abs() < 1e-12);
+    let region_ci = estimate_call_cost(&cfg, "bedrock/US.CLAUDE-SONNET-4-6:beta", &usage)
+        .expect("uppercase region prefix base_model");
+    assert!((region_ci - 7.0).abs() < 1e-12);
+    let region_exact =
+        estimate_call_cost(&cfg, "us.claude-sonnet-4-6", &usage).expect("region prefix");
+    assert!((region_exact - 7.0).abs() < 1e-12);
+
+    // Step 5: wildcard "*" beats builtin_pricing (and covers unknown models).
+    let wildcard_builtin =
+        estimate_call_cost(&cfg, "claude-haiku-4-5", &usage).expect("wildcard beats builtin");
+    assert!((wildcard_builtin - 5.0).abs() < 1e-12);
+    let wildcard_unknown =
+        estimate_call_cost(&cfg, "custom/unknown-model", &usage).expect("wildcard unknown");
+    assert!((wildcard_unknown - 5.0).abs() < 1e-12);
+
+    // Step 6: removing "*" falls back to builtin_pricing for unmatched models.
+    cfg.pricing_per_token.remove("*");
+    let builtin_haiku =
+        estimate_call_cost(&cfg, "claude-haiku-4-5", &usage).expect("builtin haiku");
+    assert!((builtin_haiku - 1.0).abs() < 1e-12);
+
+    // Exact match beats a differently-cased sibling key for both full model and base_model.
+    let mut case_cfg = Config::defaults(false);
+    case_cfg
+        .pricing_per_token
+        .insert("GPT-5-Mini".to_string(), flat_rate(2.0));
+    case_cfg
+        .pricing_per_token
+        .insert("gpt-5-mini".to_string(), flat_rate(4.0));
+    let exact_lower = estimate_call_cost(&case_cfg, "gpt-5-mini", &usage).expect("exact lower");
+    assert!((exact_lower - 4.0).abs() < 1e-12);
+    let exact_mixed = estimate_call_cost(&case_cfg, "GPT-5-Mini", &usage).expect("exact mixed");
+    assert!((exact_mixed - 2.0).abs() < 1e-12);
+    let exact_base_lower =
+        estimate_call_cost(&case_cfg, "openai/gpt-5-mini", &usage).expect("exact base lower");
+    assert!((exact_base_lower - 4.0).abs() < 1e-12);
+
+    // Mixed-case config key matched case-insensitively by lowercase queries (full and base_model).
+    let mut mixed_only = Config::defaults(false);
+    mixed_only
+        .pricing_per_token
+        .insert("GPT-5-Mini".to_string(), flat_rate(2.0));
+    let ci_lower_full =
+        estimate_call_cost(&mixed_only, "gpt-5-mini", &usage).expect("ci lower full");
+    assert!((ci_lower_full - 2.0).abs() < 1e-12);
+    let ci_lower_base =
+        estimate_call_cost(&mixed_only, "openai/gpt-5-mini", &usage).expect("ci lower base");
+    assert!((ci_lower_base - 2.0).abs() < 1e-12);
+
+    // Even if an unvalidated Config has an empty key, empty/malformed model IDs do not match it.
+    let mut unvalidated = Config::defaults(false);
+    unvalidated
+        .pricing_per_token
+        .insert(String::new(), flat_rate(99.0));
+    assert!(estimate_call_cost(&unvalidated, "", &usage).is_none());
+    assert!(estimate_call_cost(&unvalidated, "openrouter/", &usage).is_none());
+}
+
+#[test]
+fn pricing_override_validation_rejects_negative_and_non_finite_rates() {
+    // Zero rates (including nested long tier) are valid.
+    let mut zero_cfg = Config::defaults(false);
+    zero_cfg.pricing_per_token.insert(
+        "free-local".to_string(),
+        PricingRate {
+            input: 0.0,
+            cached_input: 0.0,
+            cache_write: Some(0.0),
+            cache_write_1h: Some(0.0),
+            output: 0.0,
+            long: Some(Box::new(PricingRate {
+                input: 0.0,
+                cached_input: 0.0,
+                cache_write: Some(0.0),
+                cache_write_1h: Some(0.0),
+                output: 0.0,
+                long: None,
+                long_above: None,
+            })),
+            long_above: Some(100_000),
+        },
+    );
+    assert!(zero_cfg.validate().is_ok());
+
+    let bad_values = [-0.000_001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+    let valid_rate = || PricingRate {
+        input: 1.0,
+        cached_input: 0.1,
+        cache_write: Some(1.25),
+        cache_write_1h: Some(2.0),
+        output: 5.0,
+        long: None,
+        long_above: None,
+    };
+
+    type RateMutator = (&'static str, fn(&mut PricingRate, f64));
+    let field_mutators: [RateMutator; 5] = [
+        ("input", |r, v| r.input = v),
+        ("cached_input", |r, v| r.cached_input = v),
+        ("output", |r, v| r.output = v),
+        ("cache_write", |r, v| r.cache_write = Some(v)),
+        ("cache_write_1h", |r, v| r.cache_write_1h = Some(v)),
+    ];
+
+    for (field, mutate) in field_mutators {
+        for &bad in &bad_values {
+            // Top-level rejection
+            let mut rate = valid_rate();
+            mutate(&mut rate, bad);
+            let mut cfg = Config::defaults(false);
+            cfg.pricing_per_token.insert("test-model".to_string(), rate);
+            let err = cfg
+                .validate()
+                .expect_err(&format!("top-level {field}={bad} must fail"));
+            assert!(
+                matches!(err, ConfigError::Validation(ref msg) if msg.contains(field)),
+                "expected Validation error mentioning {field}, got {err:?}"
+            );
+
+            // Nested long tier rejection
+            let mut long_rate = valid_rate();
+            mutate(&mut long_rate, bad);
+            let mut outer = valid_rate();
+            outer.long = Some(Box::new(long_rate));
+            let mut cfg = Config::defaults(false);
+            cfg.pricing_per_token
+                .insert("test-model".to_string(), outer);
+            let err = cfg
+                .validate()
+                .expect_err(&format!("long.{field}={bad} must fail"));
+            assert!(
+                matches!(err, ConfigError::Validation(ref msg) if msg.contains("long") && msg.contains(field)),
+                "expected Validation error mentioning long and {field}, got {err:?}"
+            );
+        }
+    }
+
+    // Also verify Config::from_json_overlay rejects negative rates in top-level and long tiers,
+    // as well as empty or whitespace-padded model keys.
+    let neg_top = r#"{"pricing_per_token":{"m":{"input":-1.0,"cached_input":0.0,"output":0.0}}}"#;
+    assert!(matches!(
+        Config::from_json_overlay(neg_top, false),
+        Err(ConfigError::Validation(_))
+    ));
+    let neg_long = r#"{"pricing_per_token":{"m":{"input":1.0,"cached_input":0.0,"output":0.0,"long":{"input":1.0,"cached_input":0.0,"output":-0.5}}}}"#;
+    assert!(matches!(
+        Config::from_json_overlay(neg_long, false),
+        Err(ConfigError::Validation(_))
+    ));
+    for bad_key in ["", "   ", " gpt-5-mini", "gpt-5-mini "] {
+        let mut cfg = Config::defaults(false);
+        cfg.pricing_per_token
+            .insert(bad_key.to_string(), valid_rate());
+        assert!(
+            matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+            "expected Validation error for key {bad_key:?}"
+        );
+    }
 }
