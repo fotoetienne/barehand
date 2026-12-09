@@ -473,10 +473,14 @@ fn pricing_override_per_model_and_overlay_defaults() {
     // Unconfigured unknown model still returns None.
     assert!(estimate_call_cost(&cfg, "gpt-5-nano", &usage).is_none());
 
-    // Old single-object PricingRate shape is rejected cleanly.
+    // Old single-object PricingRate shape and explicit null are rejected cleanly.
     let flat_legacy = r#"{"pricing_per_token":{"input":1.0,"cached_input":0.1,"output":5.0}}"#;
     assert!(matches!(
         Config::from_json_overlay(flat_legacy, false),
+        Err(ConfigError::Json(_))
+    ));
+    assert!(matches!(
+        Config::from_json_overlay(r#"{"pricing_per_token":null}"#, false),
         Err(ConfigError::Json(_))
     ));
 }
