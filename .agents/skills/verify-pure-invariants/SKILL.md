@@ -10,7 +10,7 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 ## Covered code and sync record
 
 - **Status:** Phase 1 active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `9bed7ac` (all 7 harnesses pass with Kani 0.68.0, 0 missed mutants)
+- **sync_commit:** `21e06df` (all 7 harnesses pass with Kani 0.68.0, 0 missed mutants)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
   - `crates/barehand-core/src/truncate.rs`: `split_middle_utf8_bounds`, `split_middle_utf8`, `split_halves_utf8`, `middle_truncate_utf8` (`verify_bash_middle_truncate_utf8_bounds`, `verify_bash_middle_truncate_utf8`, `verify_split_halves_utf8`)
