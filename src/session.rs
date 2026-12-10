@@ -20,6 +20,7 @@ use crate::config::{
 };
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
+const MAX_SESSION_ID_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -185,9 +186,17 @@ impl Session {
         cfg: &Config,
         interactive: bool,
     ) -> Result<Self, SessionError> {
-        let session_id = generate_session_id();
+        Self::create_with_id_source(sessions_root, cfg, interactive, generate_session_id)
+    }
+
+    fn create_with_id_source(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+        next_id: impl FnMut() -> SessionId,
+    ) -> Result<Self, SessionError> {
+        let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
         let cache_key = generate_cache_key();
-        let dir = sessions_root.join(session_id.as_str());
         std::fs::create_dir_all(dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(dir.join(".state").join("images"))?;
 
@@ -235,6 +244,14 @@ impl Session {
     /// Forks an existing session into a fresh `session_id` directory while inheriting
     /// the parent's `cache_key` and copying `.state/images/` for immediate cache warmth.
     pub fn fork(parent_dir: &Path, sessions_root: &Path) -> Result<Self, SessionError> {
+        Self::fork_with_id_source(parent_dir, sessions_root, generate_session_id)
+    }
+
+    fn fork_with_id_source(
+        parent_dir: &Path,
+        sessions_root: &Path,
+        next_id: impl FnMut() -> SessionId,
+    ) -> Result<Self, SessionError> {
         let parent_meta_raw = std::fs::read_to_string(parent_dir.join(".state").join("meta.json"))?;
         let mut meta: Meta = serde_json::from_str(&parent_meta_raw)?;
 
@@ -258,9 +275,8 @@ impl Session {
             Err(err) => return Err(SessionError::Io(err)),
         };
 
-        let new_session_id = generate_session_id();
+        let (new_session_id, new_dir) = create_unique_session_dir(sessions_root, next_id)?;
         let inherited_cache_key = CacheKey(meta.cache_key.clone());
-        let new_dir = sessions_root.join(new_session_id.as_str());
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
@@ -362,6 +378,34 @@ impl Session {
         }
         Ok(false)
     }
+}
+
+/// Creates a fresh session directory under `sessions_root` with `std::fs::create_dir`
+/// so an ID collision never reuses or overwrites an existing session directory.
+/// Retries on `ErrorKind::AlreadyExists` up to `MAX_SESSION_ID_ATTEMPTS` times.
+fn create_unique_session_dir(
+    sessions_root: &Path,
+    mut next_id: impl FnMut() -> SessionId,
+) -> Result<(SessionId, PathBuf), SessionError> {
+    if !sessions_root.as_os_str().is_empty() {
+        std::fs::create_dir_all(sessions_root)?;
+    }
+    for _ in 0..MAX_SESSION_ID_ATTEMPTS {
+        let session_id = next_id();
+        let dir = sessions_root.join(session_id.as_str());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok((session_id, dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(SessionError::Io(err)),
+        }
+    }
+    Err(SessionError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to create unique session directory in {} after {MAX_SESSION_ID_ATTEMPTS} attempts",
+            sessions_root.display()
+        ),
+    )))
 }
 
 /// Rewrites the parent's `transcript.json` path in `prompt` to `child_transcript`.
@@ -825,6 +869,177 @@ mod tests {
             "/private/tmp/s/C/transcript.json",
         );
         assert_eq!(out, "Your transcript is /private/tmp/s/C/transcript.json.");
+    }
+
+    /// Recursively snapshots every directory (`None`) and file (`Some(bytes)`) under `root`.
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                let rel = path.strip_prefix(base).expect("strip_prefix").to_path_buf();
+                let ty = entry.file_type().expect("file_type");
+                if ty.is_dir() {
+                    out.insert(rel, None);
+                    walk(base, &path, out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(&path).expect("read file")));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn create_retries_on_colliding_id_without_overwriting_existing_session() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sessions_root = tmp.path().join("sessions");
+        let existing_cfg = Config::defaults(false);
+        let new_cfg = Config::defaults(true);
+
+        let colliding_id = SessionId("20260101-000000-aaaaaa".to_string());
+        let fresh_id = SessionId("20260101-000000-bbbbbb".to_string());
+
+        let existing = Session::create_with_id_source(&sessions_root, &existing_cfg, false, || {
+            colliding_id.clone()
+        })
+        .expect("create existing session");
+        write_bytes_atomic(
+            &existing.transcript_path(),
+            b"{\n \"items\": [{\"role\": \"user\", \"content\": \"keep me\"}]\n}\n",
+        )
+        .expect("customize existing transcript");
+        let existing_before = snapshot_tree(&existing.dir);
+
+        let mut ids = [colliding_id, fresh_id.clone()].into_iter();
+        let created = Session::create_with_id_source(&sessions_root, &new_cfg, true, || {
+            ids.next().expect("enough ids")
+        })
+        .expect("create with retry");
+
+        assert_eq!(created.session_id, fresh_id);
+        assert_eq!(created.dir, sessions_root.join(fresh_id.as_str()));
+        assert_ne!(created.dir, existing.dir);
+        assert_eq!(created.meta.session_id, fresh_id.as_str());
+        assert!(created.dir.join("log").join("outputs").is_dir());
+        assert!(created.images_dir().is_dir());
+        assert!(created.dir.join("prompt.md").is_file());
+        assert!(created.dir.join("config.json").is_file());
+        assert!(created.transcript_path().is_file());
+        assert!(created.meta_path().is_file());
+        assert_eq!(snapshot_tree(&existing.dir), existing_before);
+    }
+
+    #[test]
+    fn create_errors_when_all_attempts_collide_and_writes_nothing() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sessions_root = tmp.path().join("sessions");
+        let colliding_id = SessionId("20260101-000000-aaaaaa".to_string());
+        let existing_dir = sessions_root.join(colliding_id.as_str());
+        std::fs::create_dir_all(&existing_dir).expect("create colliding dir");
+        std::fs::write(existing_dir.join("sentinel.txt"), b"do not touch").expect("write sentinel");
+        let root_before = snapshot_tree(&sessions_root);
+
+        let cfg = Config::defaults(false);
+        let mut attempts = 0usize;
+        let err = Session::create_with_id_source(&sessions_root, &cfg, false, || {
+            attempts += 1;
+            colliding_id.clone()
+        })
+        .expect_err("all colliding attempts must fail");
+
+        assert_eq!(attempts, MAX_SESSION_ID_ATTEMPTS);
+        assert!(
+            matches!(err, SessionError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists error, got {err:?}"
+        );
+        assert_eq!(snapshot_tree(&sessions_root), root_before);
+    }
+
+    #[test]
+    fn fork_retries_on_colliding_id_without_overwriting_existing_session() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sessions_root = tmp.path().join("sessions");
+        let cfg = Config::defaults(false);
+
+        let parent_id = SessionId("20260101-000000-111111".to_string());
+        let colliding_id = SessionId("20260101-000000-aaaaaa".to_string());
+        let fresh_id = SessionId("20260101-000000-bbbbbb".to_string());
+
+        let parent =
+            Session::create_with_id_source(&sessions_root, &cfg, false, || parent_id.clone())
+                .expect("create parent");
+        write_bytes_atomic(&parent.images_dir().join("snap.png"), b"img-bytes")
+            .expect("seed parent image");
+
+        let existing =
+            Session::create_with_id_source(&sessions_root, &cfg, true, || colliding_id.clone())
+                .expect("create existing");
+        write_bytes_atomic(
+            &existing.transcript_path(),
+            b"{\n \"items\": [{\"role\": \"user\", \"content\": \"existing\"}]\n}\n",
+        )
+        .expect("customize existing transcript");
+
+        let parent_before = snapshot_tree(&parent.dir);
+        let existing_before = snapshot_tree(&existing.dir);
+
+        let mut ids = [parent_id, colliding_id, fresh_id.clone()].into_iter();
+        let child = Session::fork_with_id_source(&parent.dir, &sessions_root, || {
+            ids.next().expect("enough ids")
+        })
+        .expect("fork with retry");
+
+        assert_eq!(child.session_id, fresh_id);
+        assert_eq!(child.dir, sessions_root.join(fresh_id.as_str()));
+        assert_ne!(child.dir, existing.dir);
+        assert_ne!(child.dir, parent.dir);
+        assert_eq!(child.cache_key, parent.cache_key);
+        assert_eq!(child.meta.session_id, fresh_id.as_str());
+        assert_eq!(
+            std::fs::read(child.images_dir().join("snap.png")).expect("copied image"),
+            b"img-bytes"
+        );
+        let child_prompt =
+            std::fs::read_to_string(child.dir.join("prompt.md")).expect("child prompt");
+        assert!(child_prompt.contains(&child.transcript_path().to_string_lossy().to_string()));
+        assert!(!child_prompt.contains(&parent.transcript_path().to_string_lossy().to_string()));
+        assert_eq!(snapshot_tree(&existing.dir), existing_before);
+        assert_eq!(snapshot_tree(&parent.dir), parent_before);
+    }
+
+    #[test]
+    fn fork_errors_when_all_attempts_collide_and_writes_nothing() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sessions_root = tmp.path().join("sessions");
+        let cfg = Config::defaults(false);
+
+        let parent_id = SessionId("20260101-000000-111111".to_string());
+        let colliding_id = SessionId("20260101-000000-aaaaaa".to_string());
+
+        let parent =
+            Session::create_with_id_source(&sessions_root, &cfg, false, || parent_id.clone())
+                .expect("create parent");
+        let existing_dir = sessions_root.join(colliding_id.as_str());
+        std::fs::create_dir_all(&existing_dir).expect("create colliding dir");
+        std::fs::write(existing_dir.join("sentinel.txt"), b"do not touch").expect("write sentinel");
+        let root_before = snapshot_tree(&sessions_root);
+
+        let mut attempts = 0usize;
+        let err = Session::fork_with_id_source(&parent.dir, &sessions_root, || {
+            attempts += 1;
+            colliding_id.clone()
+        })
+        .expect_err("all colliding fork attempts must fail");
+
+        assert_eq!(attempts, MAX_SESSION_ID_ATTEMPTS);
+        assert!(
+            matches!(err, SessionError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists error, got {err:?}"
+        );
+        assert_eq!(snapshot_tree(&sessions_root), root_before);
     }
 
     #[test]

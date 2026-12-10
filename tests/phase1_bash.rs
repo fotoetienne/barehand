@@ -170,12 +170,16 @@ async fn detached_background_job_returns_promptly_and_does_not_hold_session_lock
         }
     };
 
-    // Clean up detached sleep process.
+    // Confirm the detached background job is still alive after reacquiring the lock, then clean up.
     #[cfg(unix)]
     if let Ok(raw) = std::fs::read_to_string(&pid_file)
         && let Ok(pid) = raw.trim().parse::<i32>()
         && pid > 1
     {
+        assert!(
+            pid_alive(pid),
+            "detached background job (pid {pid}) should still be alive after lock reacquire"
+        );
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
@@ -447,24 +451,24 @@ fn byte_capped_output_places_omission_marker_at_split_point_even_when_chars_fit(
     );
     let (head, tail) = rendered
         .split_once(&expected_marker)
-        .expect("must contain byte-skip marker");
+        .expect("must contain exact byte-skip marker");
     assert_eq!(
         head.len(),
         2_000_000,
-        "marker must sit between full 2,000,000-byte head and tail, not at EOF"
+        "head before marker must keep all 'A' bytes"
     );
     assert!(
         head.bytes().all(|b| b == b'A'),
-        "head before marker must consist exclusively of 'A'"
+        "head before marker must consist solely of 'A'"
     );
     assert_eq!(
         tail.len(),
         2_000_000,
-        "marker must sit between head and full 2,000,000-byte tail, not at EOF"
+        "tail after marker must keep all 'Z' bytes"
     );
     assert!(
         tail.bytes().all(|b| b == b'Z'),
-        "tail after marker must consist exclusively of 'Z'"
+        "tail after marker must consist solely of 'Z'"
     );
 }
 
