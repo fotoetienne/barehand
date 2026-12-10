@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::config::{BASE_PROMPT_TEMPLATE, Config, Meta, render_prompt};
+use crate::config::{
+    BASE_PROMPT_TEMPLATE, Config, ConfigError, Meta, parse_config_slice, render_prompt,
+    strip_user_level_keys,
+};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
 
@@ -26,6 +29,8 @@ pub enum SessionError {
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
 }
 
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
@@ -144,6 +149,10 @@ impl Session {
         self.dir.join(".state")
     }
 
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.join("config.json")
+    }
+
     pub fn transcript_path(&self) -> PathBuf {
         self.dir.join("transcript.json")
     }
@@ -203,7 +212,8 @@ impl Session {
         );
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
-        write_json_atomic(&dir.join("config.json"), cfg)?;
+        let session_config = cfg.to_session_json()?;
+        write_json_atomic(&dir.join("config.json"), &session_config)?;
 
         let initial_transcript = b"{\n \"items\": []\n}\n";
         write_bytes_atomic(&transcript_path, initial_transcript)?;
@@ -228,18 +238,46 @@ impl Session {
         let parent_meta_raw = std::fs::read_to_string(parent_dir.join(".state").join("meta.json"))?;
         let mut meta: Meta = serde_json::from_str(&parent_meta_raw)?;
 
+        // Sessions created before user-level keys were excluded from session `config.json`
+        // may still carry `hooks`, `mcp_servers`, or `projects`. Parse and strip before
+        // creating the child directory so a corrupt parent config does not leave an orphan.
+        enum CopiedConfig {
+            Verbatim(Vec<u8>),
+            Sanitized(serde_json::Value),
+        }
+        let parent_config = match std::fs::read(parent_dir.join("config.json")) {
+            Ok(bytes) => {
+                let mut value = parse_config_slice(&bytes)?;
+                if strip_user_level_keys(&mut value).is_empty() {
+                    Some(CopiedConfig::Verbatim(bytes))
+                } else {
+                    Some(CopiedConfig::Sanitized(value))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(SessionError::Io(err)),
+        };
+
         let new_session_id = generate_session_id();
         let inherited_cache_key = CacheKey(meta.cache_key.clone());
         let new_dir = sessions_root.join(new_session_id.as_str());
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
-        for rel in ["config.json", "transcript.json"] {
-            let src = parent_dir.join(rel);
-            if src.exists() {
-                let bytes = std::fs::read(&src)?;
-                write_bytes_atomic(&new_dir.join(rel), &bytes)?;
+        match parent_config {
+            Some(CopiedConfig::Verbatim(bytes)) => {
+                write_bytes_atomic(&new_dir.join("config.json"), &bytes)?;
             }
+            Some(CopiedConfig::Sanitized(value)) => {
+                write_json_atomic(&new_dir.join("config.json"), &value)?;
+            }
+            None => {}
+        }
+
+        let parent_transcript = parent_dir.join("transcript.json");
+        if parent_transcript.exists() {
+            let bytes = std::fs::read(&parent_transcript)?;
+            write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
         }
 
         // `prompt.md` is rendered at creation with the `transcript.json` path baked in.

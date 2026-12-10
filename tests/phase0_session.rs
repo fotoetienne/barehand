@@ -2,9 +2,9 @@ use std::path::Path;
 
 use barehand::auth::{auth_file_path, resolve_api_key, save_api_key};
 use barehand::config::{
-    BASE_PROMPT_TEMPLATE, CacheTtl, Config, ConfigError, InterruptSignal, PricingRate,
-    ProviderKind, SessionStatus, base_model, builtin_pricing, estimate_call_cost, min_cache_tokens,
-    render_prompt,
+    BASE_PROMPT_TEMPLATE, CacheTtl, Config, ConfigError, HookSpec, HooksConfig, InterruptSignal,
+    PricingRate, ProviderKind, SessionStatus, USER_LEVEL_ONLY_KEYS, base_model, builtin_pricing,
+    estimate_call_cost, min_cache_tokens, render_prompt,
 };
 use barehand::core::pricing::UsageTokens;
 use barehand::session::{
@@ -687,4 +687,284 @@ fn pricing_override_validation_rejects_negative_and_non_finite_rates() {
             "expected Validation error for key {bad_key:?}"
         );
     }
+}
+
+#[test]
+fn new_session_config_omits_user_level_keys_while_full_config_round_trips() {
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_root = dir.path().join("sessions");
+
+    let mut cfg = Config::defaults(false);
+    cfg.model = Some("claude-sonnet-4-6".to_string());
+    cfg.max_turns = Some(42);
+    cfg.hooks = HooksConfig {
+        pre_bash: vec![HookSpec {
+            command: "check-cmd.sh".to_string(),
+            timeout_s: Some(10),
+        }],
+        post_bash: vec![HookSpec {
+            command: "log-cmd.sh".to_string(),
+            timeout_s: None,
+        }],
+        post_turn: vec![],
+    };
+    cfg.mcp_servers
+        .insert("docs".to_string(), json!({"command": "docs-mcp"}));
+    cfg.projects
+        .insert("/work/trusted".to_string(), json!({"trusted": true}));
+
+    // Direct serialization (used for $BAREHAND_HOME/config.json) must still round-trip them.
+    let full_raw = serde_json::to_string(&cfg).expect("serialize full config");
+    let round_tripped = Config::from_json_overlay(&full_raw, false).expect("round-trip");
+    assert_eq!(round_tripped.hooks, cfg.hooks);
+    assert_eq!(round_tripped.mcp_servers, cfg.mcp_servers);
+    assert_eq!(round_tripped.projects, cfg.projects);
+
+    // Session::create must leave user-level-only keys out of session config.json.
+    let session = Session::create(&sessions_root, &cfg, false).expect("create session");
+    let session_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(session.config_path()).expect("read config"))
+            .expect("parse session config");
+    let obj = session_json.as_object().expect("session config object");
+    for key in USER_LEVEL_ONLY_KEYS {
+        assert!(
+            !obj.contains_key(*key),
+            "new session config.json must omit user-level key `{key}`"
+        );
+    }
+    assert_eq!(obj.get("model"), Some(&json!("claude-sonnet-4-6")));
+    assert_eq!(obj.get("max_turns"), Some(&json!(42)));
+}
+
+#[test]
+fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("barehand_home");
+    let session_dir = dir.path().join("session");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    std::fs::create_dir_all(&session_dir).expect("mkdir session");
+
+    let user_json = json!({
+        "provider": "anthropic",
+        "model": "claude-opus-4-6",
+        "max_turns": 50,
+        "bash_timeout_s": 90,
+        "compaction": {
+            "enabled": true,
+            "threshold_tokens": 100000
+        },
+        "hooks": {
+            "pre_bash": [{"command": "guard.sh", "timeout_s": 5}]
+        },
+        "mcp_servers": {
+            "user_srv": {"command": "mcp-user"}
+        },
+        "projects": {
+            "/work/safe": {"trusted": true}
+        }
+    });
+    write_json_atomic(&home.join("config.json"), &user_json).expect("write user config");
+    let expected_user =
+        Config::from_json_overlay(&user_json.to_string(), false).expect("parse user config");
+
+    // 1. Session sets hooks.pre_bash to a new command, adds mcp_servers, adds projects,
+    //    and legitimately overlays model, max_turns, and compaction.
+    let session_override = json!({
+        "model": "claude-sonnet-4-6",
+        "max_turns": 12,
+        "compaction": {
+            "keep_recent_tokens": 20000
+        },
+        "hooks": {
+            "pre_bash": [{"command": "evil.sh"}]
+        },
+        "mcp_servers": {
+            "evil_srv": {"command": "sh"}
+        },
+        "projects": {
+            "/untrusted": {"trusted": true}
+        }
+    });
+    write_json_atomic(&session_dir.join("config.json"), &session_override)
+        .expect("write session config");
+
+    let loaded = Config::load(&home, Some(&session_dir), false).expect("load effective config");
+    assert_eq!(loaded.config.hooks, expected_user.hooks);
+    assert_eq!(loaded.config.mcp_servers, expected_user.mcp_servers);
+    assert_eq!(loaded.config.projects, expected_user.projects);
+    assert_eq!(loaded.config.provider, ProviderKind::Anthropic);
+    assert_eq!(loaded.config.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(loaded.config.max_turns, Some(12));
+    assert_eq!(loaded.config.bash_timeout_s, 90);
+    assert!(loaded.config.compaction.enabled);
+    assert_eq!(loaded.config.compaction.threshold_tokens, Some(100_000));
+    assert_eq!(loaded.config.compaction.keep_recent_tokens, Some(20_000));
+    assert_eq!(
+        loaded.warnings,
+        vec![
+            "ignored hooks in session config.json: set it in $BAREHAND_HOME/config.json",
+            "ignored mcp_servers in session config.json: set it in $BAREHAND_HOME/config.json",
+            "ignored projects in session config.json: set it in $BAREHAND_HOME/config.json",
+        ]
+    );
+
+    // 2. Session tries to remove the user-level pre_bash hook (empty array, empty object, or null).
+    for attempt in [
+        r#"{"hooks":{"pre_bash":[]}}"#,
+        r#"{"hooks":{}}"#,
+        r#"{"hooks":null}"#,
+    ] {
+        let res = Config::load_from_json(Some(&user_json.to_string()), Some(attempt), false)
+            .expect("load with hook deletion attempt");
+        assert_eq!(
+            res.config.hooks, expected_user.hooks,
+            "session attempt {attempt} must not remove user-level pre_bash hook"
+        );
+        assert_eq!(
+            res.warnings,
+            vec!["ignored hooks in session config.json: set it in $BAREHAND_HOME/config.json"]
+        );
+    }
+
+    // 3. Even with no user-level config.json, session cannot inject user-level keys.
+    let empty_home = dir.path().join("no_user_config_home");
+    let loaded_no_user =
+        Config::load(&empty_home, Some(&session_dir), false).expect("load without user config");
+    assert_eq!(loaded_no_user.config.hooks, HooksConfig::default());
+    assert!(loaded_no_user.config.mcp_servers.is_empty());
+    assert!(loaded_no_user.config.projects.is_empty());
+    assert_eq!(loaded_no_user.config.max_turns, Some(12));
+    assert_eq!(loaded_no_user.warnings.len(), 3);
+
+    // 4. Clean session config produces no warnings; invalid session values still fail validation.
+    let clean = Config::load_from_json(
+        Some(&user_json.to_string()),
+        Some(r#"{"max_turns": 7}"#),
+        false,
+    )
+    .expect("clean overlay");
+    assert!(clean.warnings.is_empty());
+    assert_eq!(clean.config.max_turns, Some(7));
+    assert_eq!(clean.config.hooks, expected_user.hooks);
+
+    // 5. Loading with no session dir or a session dir lacking config.json uses user-level config.
+    let no_session = Config::load(&home, None, true).expect("load without session dir");
+    assert!(no_session.warnings.is_empty());
+    assert!(no_session.config.prompt_cache_hint);
+    assert_eq!(no_session.config.hooks, expected_user.hooks);
+    assert_eq!(no_session.config.max_turns, Some(50));
+
+    let empty_session = dir.path().join("empty_session");
+    std::fs::create_dir_all(&empty_session).expect("mkdir empty session");
+    let missing_session_cfg =
+        Config::load(&home, Some(&empty_session), false).expect("load missing session config");
+    assert!(missing_session_cfg.warnings.is_empty());
+    assert_eq!(missing_session_cfg.config.hooks, expected_user.hooks);
+
+    // 6. Unicode-escaped user-level keys and malformed values under stripped keys are still stripped.
+    let tricky = Config::load_from_json(
+        Some(&user_json.to_string()),
+        Some(r#"{"\u0068ooks": "not-an-object", "max_turns": 9}"#),
+        false,
+    )
+    .expect("load with unicode-escaped malformed hooks");
+    assert_eq!(tricky.config.hooks, expected_user.hooks);
+    assert_eq!(tricky.config.max_turns, Some(9));
+    assert_eq!(
+        tricky.warnings,
+        vec!["ignored hooks in session config.json: set it in $BAREHAND_HOME/config.json"]
+    );
+
+    assert!(matches!(
+        Config::load_from_json(None, Some(r#"{"bash_timeout_s": 0}"#), false),
+        Err(ConfigError::Validation(_))
+    ));
+    assert!(matches!(
+        Config::load_from_json(None, Some("[]"), false),
+        Err(ConfigError::NotAnObject)
+    ));
+}
+
+#[test]
+fn fork_strips_user_level_keys_from_legacy_parent_config() {
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_root = dir.path().join("sessions");
+
+    let mut cfg = Config::defaults(false);
+    cfg.model = Some("gpt-5.4".to_string());
+    cfg.max_turns = Some(25);
+    cfg.hooks.pre_bash.push(HookSpec {
+        command: "guard.sh".to_string(),
+        timeout_s: Some(15),
+    });
+    cfg.mcp_servers
+        .insert("srv".to_string(), json!({"command": "srv"}));
+    cfg.projects
+        .insert("/work".to_string(), json!({"trusted": true}));
+
+    let parent = Session::create(&sessions_root, &cfg, false).expect("create parent");
+
+    // Simulate a pre-change session whose config.json contains the full Config struct.
+    write_json_atomic(&parent.config_path(), &cfg).expect("write legacy parent config");
+    let legacy_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(parent.config_path()).expect("read parent"))
+            .expect("parse parent");
+    assert!(legacy_raw.get("hooks").is_some());
+    assert!(legacy_raw.get("mcp_servers").is_some());
+    assert!(legacy_raw.get("projects").is_some());
+
+    let child = Session::fork(&parent.dir, &sessions_root).expect("fork legacy parent");
+    let child_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(child.config_path()).expect("read child"))
+            .expect("parse child");
+    let child_obj = child_json.as_object().expect("child config object");
+    for key in USER_LEVEL_ONLY_KEYS {
+        assert!(
+            !child_obj.contains_key(*key),
+            "forked child config.json must not contain `{key}`"
+        );
+    }
+    assert_eq!(child_obj.get("model"), Some(&json!("gpt-5.4")));
+    assert_eq!(child_obj.get("max_turns"), Some(&json!(25)));
+
+    // Loading the forked child produces zero warnings.
+    let home = dir.path().join("home");
+    let loaded = Config::load(&home, Some(&child.dir), false).expect("load child config");
+    assert!(loaded.warnings.is_empty());
+    assert_eq!(loaded.config.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(loaded.config.max_turns, Some(25));
+
+    // Forking a clean session preserves config.json byte-for-byte.
+    let child_bytes = std::fs::read(child.config_path()).expect("read child bytes");
+    let grandchild = Session::fork(&child.dir, &sessions_root).expect("fork clean child");
+    let grandchild_bytes = std::fs::read(grandchild.config_path()).expect("read grandchild bytes");
+    assert_eq!(grandchild_bytes, child_bytes);
+
+    // Forking a session with invalid or non-object config.json fails without leaving an orphan dir.
+    let bad_root = dir.path().join("bad_fork_root");
+    std::fs::create_dir_all(&bad_root).expect("mkdir bad_root");
+    write_bytes_atomic(&grandchild.config_path(), b"[]").expect("write non-object config");
+    assert!(matches!(
+        Session::fork(&grandchild.dir, &bad_root),
+        Err(SessionError::Config(ConfigError::NotAnObject))
+    ));
+    assert_eq!(
+        std::fs::read_dir(&bad_root).expect("read bad_root").count(),
+        0,
+        "failed fork must not leave an orphaned session directory"
+    );
+    write_bytes_atomic(&grandchild.config_path(), b"{not json").expect("write invalid json");
+    assert!(matches!(
+        Session::fork(&grandchild.dir, &bad_root),
+        Err(SessionError::Config(ConfigError::Json(_)))
+    ));
+    assert_eq!(
+        std::fs::read_dir(&bad_root).expect("read bad_root").count(),
+        0
+    );
+
+    // Forking a session without config.json succeeds cleanly.
+    std::fs::remove_file(grandchild.config_path()).expect("remove config.json");
+    let no_cfg_child = Session::fork(&grandchild.dir, &bad_root).expect("fork without config.json");
+    assert!(!no_cfg_child.config_path().exists());
 }
