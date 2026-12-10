@@ -636,21 +636,34 @@ fn merge_json_value(base: &mut Value, overlay: Value) {
     }
 }
 
-fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &s[prefix.len()..])
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
-/// Strips gateway routing prefixes (`anthropic/`, `openrouter/anthropic/`, `bedrock/`, etc.)
-/// and date/variant suffixes where appropriate to obtain the canonical model name.
+/// Strips gateway routing prefixes (`anthropic/`, `openrouter/anthropic/`, `bedrock/`,
+/// `us.anthropic.`, `global.anthropic.`, etc.) and `:variant` suffixes to obtain the
+/// canonical model name.
 pub fn base_model(model: &str) -> &str {
     let trimmed = model.trim();
     let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let after_colon = after_slash.split(':').next().unwrap_or(after_slash);
-    strip_prefix_ascii_ci(after_colon, "us.")
-        .or_else(|| strip_prefix_ascii_ci(after_colon, "eu."))
-        .or_else(|| strip_prefix_ascii_ci(after_colon, "global."))
+    if let Some(after_vendor) = strip_prefix_ignore_ascii_case(after_colon, "anthropic.") {
+        return after_vendor;
+    }
+    if let Some((region, rest)) = after_colon.split_once('.')
+        && !region.is_empty()
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && let Some(after_vendor) = strip_prefix_ignore_ascii_case(rest, "anthropic.")
+    {
+        return after_vendor;
+    }
+    strip_prefix_ignore_ascii_case(after_colon, "us.")
+        .or_else(|| strip_prefix_ignore_ascii_case(after_colon, "eu."))
+        .or_else(|| strip_prefix_ignore_ascii_case(after_colon, "apac."))
+        .or_else(|| strip_prefix_ignore_ascii_case(after_colon, "global."))
         .unwrap_or(after_colon)
 }
 
@@ -690,67 +703,221 @@ pub fn min_cache_tokens(cfg: &Config, model: &str) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TierUsdPerMtok {
+    input: f64,
+    cache_write_5m: f64,
+    cache_write_1h: f64,
+    cache_read: f64,
+    output: f64,
+}
+
+impl TierUsdPerMtok {
+    const fn new(
+        input: f64,
+        cache_write_5m: f64,
+        cache_write_1h: f64,
+        cache_read: f64,
+        output: f64,
+    ) -> Self {
+        Self {
+            input,
+            cache_write_5m,
+            cache_write_1h,
+            cache_read,
+            output,
+        }
+    }
+
+    fn into_pricing_rate(self, long: Option<(u64, TierUsdPerMtok)>) -> PricingRate {
+        const PER_MTOK: f64 = 1_000_000.0;
+        let (long_rate, long_above) = match long {
+            Some((threshold, tier)) => (
+                Some(Box::new(tier.into_pricing_rate(None))),
+                Some(threshold),
+            ),
+            None => (None, None),
+        };
+        PricingRate {
+            input: self.input / PER_MTOK,
+            cached_input: self.cache_read / PER_MTOK,
+            cache_write: Some(self.cache_write_5m / PER_MTOK),
+            cache_write_1h: Some(self.cache_write_1h / PER_MTOK),
+            output: self.output / PER_MTOK,
+            long: long_rate,
+            long_above,
+        }
+    }
+}
+
+struct AnthropicPricingEntry {
+    prefix: &'static str,
+    standard: TierUsdPerMtok,
+    long: Option<(u64, TierUsdPerMtok)>,
+}
+
+// Anthropic first-party API prices (USD per million tokens), verified against
+// https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-08.
+// Columns: (base input, 5m cache write, 1h cache write, cache read, output).
+// Claude 4.6+ models (except Haiku 5.5) include the full 1M context window at
+// standard pricing; only Haiku 5.5 has a prompt-length pricing tier (> 100K).
+const ANTHROPIC_PRICING: &[AnthropicPricingEntry] = &[
+    AnthropicPricingEntry {
+        prefix: "claude-fable-5-2",
+        standard: TierUsdPerMtok::new(8.0, 10.0, 16.0, 0.20, 40.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-mythos-5-2",
+        standard: TierUsdPerMtok::new(8.0, 10.0, 16.0, 0.20, 40.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-fable-5-1",
+        standard: TierUsdPerMtok::new(10.0, 12.50, 20.0, 0.25, 50.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-mythos-5-1",
+        standard: TierUsdPerMtok::new(10.0, 12.50, 20.0, 0.25, 50.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-fable-5",
+        standard: TierUsdPerMtok::new(10.0, 12.50, 20.0, 1.0, 50.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-mythos-5",
+        standard: TierUsdPerMtok::new(10.0, 12.50, 20.0, 1.0, 50.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-5-5",
+        standard: TierUsdPerMtok::new(4.0, 5.0, 8.0, 0.20, 20.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-5",
+        standard: TierUsdPerMtok::new(5.0, 6.25, 10.0, 0.50, 25.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-4-8",
+        standard: TierUsdPerMtok::new(5.0, 6.25, 10.0, 0.50, 25.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-4-7",
+        standard: TierUsdPerMtok::new(5.0, 6.25, 10.0, 0.50, 25.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-4-6",
+        standard: TierUsdPerMtok::new(5.0, 6.25, 10.0, 0.50, 25.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-4-5",
+        standard: TierUsdPerMtok::new(5.0, 6.25, 10.0, 0.50, 25.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-4-1",
+        standard: TierUsdPerMtok::new(15.0, 18.75, 30.0, 1.50, 75.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-4",
+        standard: TierUsdPerMtok::new(15.0, 18.75, 30.0, 1.50, 75.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-sonnet-5-5",
+        standard: TierUsdPerMtok::new(2.0, 2.50, 4.0, 0.10, 10.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-sonnet-5",
+        standard: TierUsdPerMtok::new(2.0, 2.50, 4.0, 0.20, 10.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-sonnet-4-6",
+        standard: TierUsdPerMtok::new(3.0, 3.75, 6.0, 0.30, 15.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-sonnet-4-5",
+        standard: TierUsdPerMtok::new(3.0, 3.75, 6.0, 0.30, 15.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-sonnet-4",
+        standard: TierUsdPerMtok::new(3.0, 3.75, 6.0, 0.30, 15.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-haiku-5-5",
+        standard: TierUsdPerMtok::new(0.10, 0.125, 0.20, 0.01, 0.50),
+        long: Some((100_000, TierUsdPerMtok::new(0.50, 0.625, 1.0, 0.05, 2.50))),
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-haiku-4-5",
+        standard: TierUsdPerMtok::new(1.0, 1.25, 2.0, 0.10, 5.0),
+        long: None,
+    },
+];
+
+fn is_yyyymmdd(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_version_tag(s: &str) -> bool {
+    s.strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Matches an Anthropic model ID against a canonical prefix while allowing snapshot
+/// dates (`-YYYYMMDD`, `@YYYYMMDD`), Bedrock `-vN` suffixes (optionally after a date),
+/// `-latest`, and Vertex `@default`/`@latest`, without falling back across distinct
+/// minor versions or unknown variant suffixes (for example, `claude-opus-5-6` or
+/// `claude-opus-5-20260101-fast` will not match `claude-opus-5`).
+fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
+    let Some(rest) = model.strip_prefix(prefix) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(after_at) = rest.strip_prefix('@') {
+        return is_yyyymmdd(after_at) || after_at == "default" || after_at == "latest";
+    }
+    let Some(after_dash) = rest.strip_prefix('-') else {
+        return false;
+    };
+    if after_dash == "latest" || is_version_tag(after_dash) || is_yyyymmdd(after_dash) {
+        return true;
+    }
+    match after_dash.split_once('-') {
+        Some((date, version)) => is_yyyymmdd(date) && is_version_tag(version),
+        None => false,
+    }
+}
+
 /// Returns the built-in per-token pricing table entry for a logical model name.
 pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
     let m = base_model(model).to_ascii_lowercase();
-    let per_m = |n: f64| n / 1_000_000.0;
+    if let Some(entry) = ANTHROPIC_PRICING
+        .iter()
+        .filter(|entry| matches_anthropic_prefix(&m, entry.prefix))
+        .max_by_key(|entry| entry.prefix.len())
+    {
+        return Some(entry.standard.into_pricing_rate(entry.long));
+    }
 
-    if m.starts_with("claude-opus-4-5")
-        || m.starts_with("claude-opus-4-6")
-        || m.starts_with("claude-opus-4-7")
-        || m.starts_with("claude-opus-4-8")
-        || m.starts_with("claude-opus-5")
-    {
-        Some(PricingRate {
-            input: per_m(5.0),
-            cached_input: per_m(0.50),
-            cache_write: Some(per_m(6.25)),
-            cache_write_1h: Some(per_m(10.0)),
-            output: per_m(25.0),
-            long: Some(Box::new(PricingRate {
-                input: per_m(10.0),
-                cached_input: per_m(1.0),
-                cache_write: Some(per_m(12.5)),
-                cache_write_1h: Some(per_m(20.0)),
-                output: per_m(37.5),
-                long: None,
-                long_above: None,
-            })),
-            long_above: Some(200_000),
-        })
-    } else if m.starts_with("claude-sonnet-4-5")
-        || m.starts_with("claude-sonnet-4-6")
-        || m.starts_with("claude-sonnet-5")
-        || m.starts_with("claude-3-7-sonnet")
-    {
-        Some(PricingRate {
-            input: per_m(3.0),
-            cached_input: per_m(0.30),
-            cache_write: Some(per_m(3.75)),
-            cache_write_1h: Some(per_m(6.0)),
-            output: per_m(15.0),
-            long: Some(Box::new(PricingRate {
-                input: per_m(6.0),
-                cached_input: per_m(0.60),
-                cache_write: Some(per_m(7.50)),
-                cache_write_1h: Some(per_m(12.0)),
-                output: per_m(22.5),
-                long: None,
-                long_above: None,
-            })),
-            long_above: Some(200_000),
-        })
-    } else if m.starts_with("claude-haiku-4-5") || m.starts_with("claude-haiku-5") {
-        Some(PricingRate {
-            input: per_m(1.0),
-            cached_input: per_m(0.10),
-            cache_write: Some(per_m(1.25)),
-            cache_write_1h: Some(per_m(2.0)),
-            output: per_m(5.0),
-            long: None,
-            long_above: None,
-        })
-    } else if m.starts_with("gpt-5") && !m.contains("-mini") && !m.contains("-nano") {
+    let per_m = |n: f64| n / 1_000_000.0;
+    if m.starts_with("gpt-5") && !m.contains("-mini") && !m.contains("-nano") {
         // Smaller gpt-5 variants have their own, much lower prices that are not in this
         // table. Returning `None` reports their cost as unknown instead of overstating it
         // at full gpt-5 rates.
