@@ -15,6 +15,10 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "A minimal, Rust-based coding agent harness"
+repository = "https://github.com/fotoetienne/barehand"
+readme = "README.md"
+keywords = ["agent", "coding-agent", "llm", "cli", "harness"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lints]
 workspace = true
