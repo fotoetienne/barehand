@@ -292,9 +292,10 @@ fn appending_one_item_to_50_item_request_adds_one_blob_not_51() {
     let body0 = serde_json::to_vec(&req0).expect("body0");
     trace.record(&body0).expect("record 0");
 
-    // 1 frame blob + 50 distinct item blobs = 51 blobs.
+    // 1 frame blob + 50 distinct item blobs = 51 blobs; all 50 items hashed on first call.
     assert_eq!(trace.blob_count(), 51);
     assert_eq!(count_lines(&trace_dir.join("blobs.jsonl")), 51);
+    assert_eq!(trace.last_items_hashed(), 50);
 
     // Now move cache_control from item 48 -> item 49, change top-level cache_control TTL,
     // and append 1 new item (item 50).
@@ -316,16 +317,18 @@ fn appending_one_item_to_50_item_request_adds_one_blob_not_51() {
     let body1 = serde_json::to_vec(&req1).expect("body1");
     trace.record(&body1).expect("record 1");
 
-    // Must add ONLY 1 new blob (for item 50), not 51!
+    // Must add ONLY 1 new blob and hash ONLY the 1 appended item (not all 51)!
     assert_eq!(trace.blob_count(), 52);
     assert_eq!(count_lines(&trace_dir.join("blobs.jsonl")), 52);
+    assert_eq!(trace.last_items_hashed(), 1);
 
-    // Truncating back to 20 items adds 0 new blobs.
+    // Truncating back to 20 items adds 0 new blobs and hashes 0 items.
     let req2 = make_anthropic_request(items_50[..20].to_vec(), Some((5, cc.clone())), None);
     let body2 = serde_json::to_vec(&req2).expect("body2");
     trace.record(&body2).expect("record 2");
     assert_eq!(trace.blob_count(), 52);
     assert_eq!(count_lines(&trace_dir.join("blobs.jsonl")), 52);
+    assert_eq!(trace.last_items_hashed(), 0);
 
     // Rolling back to all 51 items also adds 0 new blobs because they're already stored.
     let req3 = make_anthropic_request(items_50, Some((5, cc)), None);
@@ -1081,6 +1084,277 @@ fn resume_without_trailing_newline_and_error_paths() {
         std::fs::read_to_string(no_mutate_dir.join("blobs.jsonl")).expect("read after"),
         orig_blobs
     );
+}
+
+#[test]
+fn exclusive_writer_lock_prevents_concurrent_writers_and_allows_readers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trace_dir = tmp.path().join("trace");
+    let lock_path = trace_dir.join("trace.lock");
+
+    let mut writer_a = CallTrace::open(&trace_dir).expect("first writer acquires lock");
+    assert!(lock_path.exists());
+
+    // A second live writer targeting the same trace directory must fail fast with TraceBusy.
+    let second_err = CallTrace::open(&trace_dir).expect_err("second writer must fail");
+    assert!(matches!(second_err, CallTraceError::TraceBusy));
+
+    let req0 = make_anthropic_request(vec![make_text_message("user", "a", None)], None, None);
+    let body0 = serde_json::to_vec(&req0).expect("body0");
+    assert_eq!(writer_a.record(&body0).expect("record 0"), 0);
+
+    // Read-only TraceReader can still inspect the directory while writer_a holds trace.lock.
+    let reader = TraceReader::open(&trace_dir).expect("reader opens while writer active");
+    assert_eq!(reader.len(), 1);
+    reader.check_all().expect("check_all");
+    assert_eq!(reader.body(0).expect("b0"), body0);
+
+    // Dropping writer_a releases the lock without unlinking trace.lock.
+    drop(writer_a);
+    assert!(
+        lock_path.exists(),
+        "trace.lock must not be unlinked on drop"
+    );
+
+    // A subsequent writer can now acquire the lock and continue cleanly.
+    let mut writer_b = CallTrace::open(&trace_dir).expect("reacquire after drop");
+    assert_eq!(writer_b.len(), 1);
+    let req1 = make_anthropic_request(
+        vec![
+            make_text_message("user", "a", None),
+            make_text_message("assistant", "b", None),
+        ],
+        None,
+        None,
+    );
+    let body1 = serde_json::to_vec(&req1).expect("body1");
+    assert_eq!(writer_b.record(&body1).expect("record 1"), 1);
+
+    // Next append after warmup reuses cached prefix hashes.
+    let req2 = make_anthropic_request(
+        vec![
+            make_text_message("user", "a", None),
+            make_text_message("assistant", "b", None),
+            make_text_message("user", "c", None),
+        ],
+        None,
+        None,
+    );
+    let body2 = serde_json::to_vec(&req2).expect("body2");
+    assert_eq!(writer_b.record(&body2).expect("record 2"), 2);
+    assert_eq!(writer_b.last_items_hashed(), 1);
+    drop(writer_b);
+
+    let reader2 = TraceReader::open(&trace_dir).expect("open reader after writer_b");
+    assert_eq!(reader2.len(), 3);
+    reader2.check_all().expect("all 3 pass check");
+    assert_eq!(reader2.body(0).expect("b0"), body0);
+    assert_eq!(reader2.body(1).expect("b1"), body1);
+    assert_eq!(reader2.body(2).expect("b2"), body2);
+}
+
+#[test]
+fn cached_prefix_comparison_detects_key_order_and_number_representation_drift() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trace_dir = tmp.path().join("trace");
+    let mut trace = CallTrace::open(&trace_dir).expect("open");
+
+    let mut obj_ab = Map::new();
+    obj_ab.insert("a".to_string(), json!(1));
+    obj_ab.insert("b".to_string(), json!(0.0));
+
+    let mut obj_ba = Map::new();
+    obj_ba.insert("b".to_string(), json!(0.0));
+    obj_ba.insert("a".to_string(), json!(1));
+
+    let mut obj_float_one = Map::new();
+    obj_float_one.insert("a".to_string(), json!(1.0));
+    obj_float_one.insert("b".to_string(), json!(0.0));
+
+    let mut obj_neg_zero = Map::new();
+    obj_neg_zero.insert("a".to_string(), json!(1.0));
+    obj_neg_zero.insert("b".to_string(), json!(-0.0));
+
+    let r0 = json!({"model": "m", "messages": [Value::Object(obj_ab.clone()), {"k": "v"}]});
+    let r1 = json!({"model": "m", "messages": [Value::Object(obj_ba), {"k": "v"}]});
+    let r2 = json!({"model": "m", "messages": [Value::Object(obj_float_one), {"k": "v"}]});
+    let r3 = json!({"model": "m", "messages": [Value::Object(obj_neg_zero), {"k": "v"}]});
+
+    let bodies: Vec<Vec<u8>> = [&r0, &r1, &r2, &r3]
+        .iter()
+        .map(|v| serde_json::to_vec(v).expect("ser"))
+        .collect();
+    for b in &bodies {
+        trace.record(b).expect("record");
+    }
+    drop(trace);
+
+    let reader = TraceReader::open(&trace_dir).expect("open reader");
+    assert_eq!(reader.len(), 4);
+    reader.check_all().expect("all 4 reconstruct byte-exact");
+    // Every variant must have broken prefix sharing at index 0 (keep == 0).
+    for (n, expected) in bodies.iter().enumerate() {
+        assert_eq!(reader.record(n).expect("rec").keep, 0);
+        assert_eq!(reader.body(n).expect("body"), *expected);
+    }
+}
+
+#[test]
+fn body_value_line1_truncation_resume_and_cross_mode_blob_bridge() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Line 1 (the ONLY line, valid_end_offset == 0) truncated in both blobs.jsonl and
+    // requests.jsonl is tolerated by TraceReader and repaired cleanly on CallTrace::open.
+    let trunc_line1_dir = tmp.path().join("trunc_line1");
+    std::fs::create_dir_all(&trunc_line1_dir).expect("mkdir");
+    std::fs::write(trunc_line1_dir.join("blobs.jsonl"), "{\"sha\":\"cut").expect("write blobs");
+    std::fs::write(
+        trunc_line1_dir.join("requests.jsonl"),
+        "{\"keep\":0,\"add\":[",
+    )
+    .expect("write reqs");
+
+    let reader_before = TraceReader::open(&trunc_line1_dir).expect("open reader on line-1 trunc");
+    assert!(reader_before.is_empty());
+    assert!(reader_before.has_truncated_tail());
+    assert_eq!(reader_before.truncated_lines().len(), 2);
+    assert_eq!(reader_before.truncated_lines()[0].line, 1);
+    assert_eq!(reader_before.truncated_lines()[1].line, 1);
+
+    let mut resumed = CallTrace::open(&trunc_line1_dir).expect("resume after line-1 trunc");
+    assert!(resumed.is_empty());
+    let first_req = make_anthropic_request(
+        vec![make_text_message("user", "fresh start", None)],
+        Some((0, json!({"type": "ephemeral"}))),
+        None,
+    );
+    let first_body = serde_json::to_vec(&first_req).expect("first_body");
+    assert_eq!(resumed.record(&first_body).expect("record 0"), 0);
+    drop(resumed);
+
+    let reader_after = TraceReader::open(&trunc_line1_dir).expect("open reader after resume");
+    assert!(!reader_after.has_truncated_tail());
+    assert_eq!(reader_after.len(), 1);
+    reader_after.check_all().expect("check_all");
+    // Exercise TraceReader::body_value(n) directly and verify key order matches.
+    let parsed_val = reader_after.body_value(0).expect("body_value(0)");
+    assert_eq!(parsed_val, first_req);
+    assert_eq!(
+        serde_json::to_vec(&parsed_val).expect("reserialize"),
+        first_body
+    );
+
+    // 2. Cross-mode StoredBlob bridge:
+    //    - Record raw JSON array `[1,2,3]` first (stored as StoredBlob::Raw), then record a
+    //      structured request containing `[1,2,3]` as an item (read back via Raw::as_value).
+    //    - Record a structured request containing `[4,5,6]` as an item first (stored as
+    //      StoredBlob::Json), then record raw JSON array `[4,5,6]` (read back via Json::as_bytes).
+    let bridge_dir = tmp.path().join("blob_bridge");
+    let mut trace = CallTrace::open(&bridge_dir).expect("open bridge trace");
+
+    let raw_123 = br#"[1,2,3]"#.to_vec();
+    let struct_with_123_and_456 = json!({"model": "m", "messages": [[1, 2, 3], [4, 5, 6]]});
+    let struct_bytes = serde_json::to_vec(&struct_with_123_and_456).expect("struct_bytes");
+    let raw_456 = br#"[4,5,6]"#.to_vec();
+
+    trace.record(&raw_123).expect("record raw 123");
+    assert_eq!(trace.blob_count(), 1);
+    trace.record(&struct_bytes).expect("record struct");
+    // Frame + `[4,5,6]` = +2 blobs (`[1,2,3]` reused from the raw blob!).
+    assert_eq!(trace.blob_count(), 3);
+    trace.record(&raw_456).expect("record raw 456");
+    // `[4,5,6]` reused from the JSON item blob -> +0 new blobs!
+    assert_eq!(trace.blob_count(), 3);
+    drop(trace);
+
+    let bridge_reader = TraceReader::open(&bridge_dir).expect("open bridge reader");
+    assert_eq!(bridge_reader.blob_count(), 3);
+    bridge_reader.check_all().expect("bridge check_all");
+    assert_eq!(bridge_reader.body(0).expect("b0"), raw_123);
+    assert_eq!(bridge_reader.body(1).expect("b1"), struct_bytes);
+    assert_eq!(bridge_reader.body(2).expect("b2"), raw_456);
+    assert_eq!(
+        bridge_reader.body_value(1).expect("body_value(1)"),
+        struct_with_123_and_456
+    );
+}
+
+fn nested_arrays(depth: usize, leaf: Value) -> Value {
+    let mut v = leaf;
+    for _ in 0..depth {
+        v = Value::Array(vec![v]);
+    }
+    v
+}
+
+#[test]
+fn deeply_nested_frame_cache_control_and_record_value_fall_back_to_raw_storage() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trace_dir = tmp.path().join("trace");
+    let mut trace = CallTrace::open(&trace_dir).expect("open");
+
+    // 0: Frame at nesting depth 128 (parses as Value, but wrapping inside BlobRecord
+    // `{"sha":...,"value":<frame>}` reaches depth 129 and exceeds serde_json's 128 limit).
+    let deep_frame_req = json!({
+        "model": "m",
+        "deep": nested_arrays(126, json!(1)),
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let b0 = serde_json::to_vec(&deep_frame_req).expect("b0");
+    assert!(
+        serde_json::from_slice::<Value>(&b0).is_ok(),
+        "body itself parses at depth 128"
+    );
+    trace.record(&b0).expect("record deep frame");
+
+    // 1: Deeply nested `cache_control` value (parses in body at depth 127, but wrapping in
+    // RequestRecord `{"cache_points":[{"value":...}]}` exceeds serde_json's 128 limit).
+    let deep_cc_req = json!({
+        "model": "m",
+        "cache_control": nested_arrays(125, json!("ephemeral")),
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let b1 = serde_json::to_vec(&deep_cc_req).expect("b1");
+    assert!(
+        serde_json::from_slice::<Value>(&b1).is_ok(),
+        "body with deep cache_control parses"
+    );
+    trace.record(&b1).expect("record deep cc");
+
+    // 2: `record_value` given an in-memory Value exceeding depth 128 (depth 150).
+    let deep_val_req = json!({
+        "model": "m",
+        "messages": [{"role": "user", "deep": nested_arrays(146, json!(true))}]
+    });
+    let b2 = serde_json::to_vec(&deep_val_req).expect("b2");
+    trace
+        .record_value(&deep_val_req, &b2)
+        .expect("record_value depth 150");
+
+    // 3: Normal compact request afterward still records and reconstructs via structured delta.
+    let normal_req = make_anthropic_request(
+        vec![make_text_message("user", "normal after deep", None)],
+        None,
+        None,
+    );
+    let b3 = serde_json::to_vec(&normal_req).expect("b3");
+    trace.record(&b3).expect("record normal");
+    drop(trace);
+
+    let reader = TraceReader::open(&trace_dir).expect("open reader without truncation/corruption");
+    assert!(!reader.has_truncated_tail());
+    assert_eq!(reader.len(), 4);
+    reader.check_all().expect("all 4 verify byte-exact");
+
+    assert!(reader.record(0).expect("r0").raw.is_some());
+    assert!(reader.record(1).expect("r1").raw.is_some());
+    assert!(reader.record(2).expect("r2").raw.is_some());
+    assert!(reader.record(3).expect("r3").raw.is_none());
+
+    assert_eq!(reader.body(0).expect("b0"), b0);
+    assert_eq!(reader.body(1).expect("b1"), b1);
+    assert_eq!(reader.body(2).expect("b2"), b2);
+    assert_eq!(reader.body(3).expect("b3"), b3);
 }
 
 // --- Property-based tests ---

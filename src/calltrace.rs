@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +20,7 @@ use crate::session::sha256_hex;
 
 const BLOBS_FILE: &str = "blobs.jsonl";
 const REQUESTS_FILE: &str = "requests.jsonl";
+const LOCK_FILE: &str = "trace.lock";
 const CACHE_CONTROL_KEY: &str = "cache_control";
 const PRIMARY_PREFIX_FIELDS: [&str; 4] = ["model", "system", "instructions", "tools"];
 
@@ -41,6 +42,8 @@ pub fn default_trace_dir(barehand_home: &Path, session_id: &str) -> PathBuf {
 
 #[derive(Debug, Error)]
 pub enum CallTraceError {
+    #[error("call trace is currently locked by another writer")]
+    TraceBusy,
     #[error("I/O error in call trace: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error in call trace: {0}")]
@@ -282,20 +285,37 @@ impl StoredBlob {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedItem {
+    sha: String,
+    value: Option<Value>,
+}
+
 /// Append-only external call trace writer storing deduplicated blobs in `blobs.jsonl`
 /// and prefix-delta request records in `requests.jsonl`.
+///
+/// Holds an exclusive advisory file lock on `trace.lock` for its lifetime so two live
+/// writers can never interleave divergent prefix-delta state or request indices.
+/// `trace.lock` is never unlinked on `Drop`, preserving POSIX inode locking semantics.
 #[derive(Debug)]
 pub struct CallTrace {
     dir: PathBuf,
+    _lock: File,
     blobs_file: File,
     requests_file: File,
     known_blobs: BTreeSet<String>,
-    prev_item_shas: Vec<String>,
+    prev_frame: Option<(String, Value)>,
+    prev_items: Vec<CachedItem>,
     request_count: usize,
+    last_items_hashed: usize,
 }
 
 impl CallTrace {
     /// Opens (or creates) an external call trace under `dir`.
+    ///
+    /// Acquires an exclusive non-blocking advisory lock on `trace.lock` before reading
+    /// or mutating trace files, returning `CallTraceError::TraceBusy` if another writer
+    /// currently owns the directory.
     ///
     /// If trace files already exist from a prior session run, streams and validates
     /// existing blob keys and request delta state (including referential integrity)
@@ -310,84 +330,78 @@ impl CallTrace {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
 
+        let lock = acquire_trace_lock(&dir)?;
+
         let blobs_path = dir.join(BLOBS_FILE);
         let requests_path = dir.join(REQUESTS_FILE);
 
         let mut known_blobs = BTreeSet::new();
-        let blobs_summary = if blobs_path.exists() {
-            let summary = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
-                if let BlobPayload::RawB64(b64) = &rec.payload {
-                    BASE64_STANDARD
-                        .decode(b64)
-                        .map_err(|err| CallTraceError::InvalidBase64 {
-                            sha: rec.sha.clone(),
-                            message: err.to_string(),
-                        })?;
-                }
-                known_blobs.insert(rec.sha);
-                Ok(())
-            })?;
-            Some(summary)
-        } else {
-            None
-        };
+        let blobs_summary = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
+            if let BlobPayload::RawB64(b64) = &rec.payload {
+                BASE64_STANDARD
+                    .decode(b64)
+                    .map_err(|err| CallTraceError::InvalidBase64 {
+                        sha: rec.sha.clone(),
+                        message: err.to_string(),
+                    })?;
+            }
+            known_blobs.insert(rec.sha);
+            Ok(())
+        })?;
 
         let mut prev_item_shas = Vec::new();
         let mut request_count = 0usize;
-        let requests_summary = if requests_path.exists() {
-            let summary =
-                read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
-                    let idx = request_count;
-                    if let Some(raw_sha) = &rec.raw {
-                        if !known_blobs.contains(raw_sha) {
+        let requests_summary =
+            read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
+                let idx = request_count;
+                if let Some(raw_sha) = &rec.raw {
+                    if !known_blobs.contains(raw_sha) {
+                        return Err(CallTraceError::MissingBlob {
+                            index: idx,
+                            sha: raw_sha.clone(),
+                        });
+                    }
+                } else {
+                    if !known_blobs.contains(&rec.frame) {
+                        return Err(CallTraceError::MissingBlob {
+                            index: idx,
+                            sha: rec.frame.clone(),
+                        });
+                    }
+                    for sha in &rec.add {
+                        if !known_blobs.contains(sha) {
                             return Err(CallTraceError::MissingBlob {
                                 index: idx,
-                                sha: raw_sha.clone(),
+                                sha: sha.clone(),
                             });
-                        }
-                    } else {
-                        if !known_blobs.contains(&rec.frame) {
-                            return Err(CallTraceError::MissingBlob {
-                                index: idx,
-                                sha: rec.frame.clone(),
-                            });
-                        }
-                        for sha in &rec.add {
-                            if !known_blobs.contains(sha) {
-                                return Err(CallTraceError::MissingBlob {
-                                    index: idx,
-                                    sha: sha.clone(),
-                                });
-                            }
                         }
                     }
-                    apply_delta_owned(&mut prev_item_shas, &rec, idx)?;
-                    request_count += 1;
-                    Ok(())
-                })?;
-            Some(summary)
-        } else {
-            None
-        };
+                }
+                apply_delta_owned(&mut prev_item_shas, &rec, idx)?;
+                request_count += 1;
+                Ok(())
+            })?;
 
-        // Only mutate disk after both files have been validated.
-        if let Some(summary) = &blobs_summary {
-            trim_or_terminate_for_append(&blobs_path, summary)?;
-        }
-        if let Some(summary) = &requests_summary {
-            trim_or_terminate_for_append(&requests_path, summary)?;
-        }
+        // Only mutate disk after both files have been validated under the lock.
+        let blobs_file = open_private_append_repaired(&blobs_path, blobs_summary.as_ref())?;
+        let requests_file =
+            open_private_append_repaired(&requests_path, requests_summary.as_ref())?;
 
-        let blobs_file = open_private_append(&blobs_path)?;
-        let requests_file = open_private_append(&requests_path)?;
+        let prev_items = prev_item_shas
+            .into_iter()
+            .map(|sha| CachedItem { sha, value: None })
+            .collect();
 
         Ok(Self {
             dir,
+            _lock: lock,
             blobs_file,
             requests_file,
             known_blobs,
-            prev_item_shas,
+            prev_frame: None,
+            prev_items,
             request_count,
+            last_items_hashed: 0,
         })
     }
 
@@ -409,6 +423,12 @@ impl CallTrace {
     /// Returns the number of distinct content-addressed blobs stored in `blobs.jsonl`.
     pub fn blob_count(&self) -> usize {
         self.known_blobs.len()
+    }
+
+    /// Returns how many individual item blobs were serialized and hashed during the
+    /// most recent `record` / `record_value` call.
+    pub fn last_items_hashed(&self) -> usize {
+        self.last_items_hashed
     }
 
     /// Records the exact wire request bytes `body`, returning the 0-based request index.
@@ -460,59 +480,100 @@ impl CallTrace {
         };
 
         let frame_value = Value::Object(root_map);
-        let frame_bytes = serde_json::to_vec(&frame_value)?;
-        let frame_sha = sha256_hex(&frame_bytes);
+        let frame_sha = match &self.prev_frame {
+            Some((prev_sha, prev_val)) if values_wire_identical(prev_val, &frame_value) => {
+                prev_sha.clone()
+            }
+            _ => {
+                let frame_bytes = serde_json::to_vec(&frame_value)?;
+                sha256_hex(&frame_bytes)
+            }
+        };
 
         let mut new_blobs_buf = Vec::new();
         let mut batch_shas = BTreeSet::new();
         if !self.known_blobs.contains(&frame_sha) && batch_shas.insert(frame_sha.clone()) {
-            serialize_jsonl_line(
+            let valid = serialize_and_validate_jsonl_line::<_, BlobRecord>(
                 &mut new_blobs_buf,
                 &JsonBlobRef {
                     sha: &frame_sha,
                     value: &frame_value,
                 },
             )?;
+            if !valid {
+                return self.record_raw(body);
+            }
         }
 
-        let (keep, add, next_item_shas) = match items {
+        let mut items_hashed = 0usize;
+        let mut upgraded_prefix: Vec<(usize, Value)> = Vec::new();
+        let mut next_suffix: Vec<CachedItem> = Vec::new();
+        let (keep, add) = match items {
             Some(items) => {
-                let mut item_shas = Vec::with_capacity(items.len());
-                let mut item_values = Vec::with_capacity(items.len());
-                for item in items {
-                    let bytes = serde_json::to_vec(&item)?;
-                    item_shas.push(sha256_hex(&bytes));
-                    item_values.push(item);
-                }
+                let mut iter = items.into_iter();
+                let mut keep = 0usize;
+                let mut diverged: Option<Value> = None;
 
-                let keep = common_prefix_len(&self.prev_item_shas, &item_shas);
-                let add = item_shas[keep..].to_vec();
-
-                for (sha, item_val) in item_shas.iter().zip(item_values.iter()).skip(keep) {
-                    if !self.known_blobs.contains(sha) && batch_shas.insert(sha.clone()) {
-                        serialize_jsonl_line(
-                            &mut new_blobs_buf,
-                            &JsonBlobRef {
-                                sha,
-                                value: item_val,
-                            },
-                        )?;
+                while keep < self.prev_items.len() {
+                    let Some(item) = iter.next() else {
+                        break;
+                    };
+                    let matched = match &self.prev_items[keep].value {
+                        Some(prev_val) => values_wire_identical(prev_val, &item),
+                        None => {
+                            let bytes = serde_json::to_vec(&item)?;
+                            items_hashed += 1;
+                            let sha = sha256_hex(&bytes);
+                            if sha == self.prev_items[keep].sha {
+                                upgraded_prefix.push((keep, item));
+                                keep += 1;
+                                continue;
+                            }
+                            diverged = Some(item);
+                            break;
+                        }
+                    };
+                    if matched {
+                        keep += 1;
+                    } else {
+                        diverged = Some(item);
+                        break;
                     }
                 }
-                (keep, add, item_shas)
-            }
-            None => (0, Vec::new(), Vec::new()),
-        };
 
-        if !new_blobs_buf.is_empty() {
-            write_all_or_rollback(&mut self.blobs_file, &new_blobs_buf, true)?;
-            self.known_blobs.extend(batch_shas);
-        }
+                let mut add = Vec::new();
+                for item in diverged.into_iter().chain(iter) {
+                    let bytes = serde_json::to_vec(&item)?;
+                    items_hashed += 1;
+                    let sha = sha256_hex(&bytes);
+                    if !self.known_blobs.contains(&sha) && batch_shas.insert(sha.clone()) {
+                        let valid = serialize_and_validate_jsonl_line::<_, BlobRecord>(
+                            &mut new_blobs_buf,
+                            &JsonBlobRef {
+                                sha: &sha,
+                                value: &item,
+                            },
+                        )?;
+                        if !valid {
+                            return self.record_raw(body);
+                        }
+                    }
+                    add.push(sha.clone());
+                    next_suffix.push(CachedItem {
+                        sha,
+                        value: Some(item),
+                    });
+                }
+
+                (keep, add)
+            }
+            None => (0, Vec::new()),
+        };
 
         let record = RequestRecord {
             keep,
             add,
-            frame: frame_sha,
+            frame: frame_sha.clone(),
             cache_points,
             sha: body_sha,
             bytes: body.len(),
@@ -521,8 +582,27 @@ impl CallTrace {
             raw: None,
         };
 
-        self.append_request_record(&record)?;
-        self.prev_item_shas = next_item_shas;
+        // Validate that the serialized RequestRecord envelope can be parsed back before
+        // committing either blobs.jsonl or requests.jsonl (catches deeply nested
+        // cache_control values that would exceed serde_json's recursion limit).
+        let mut req_buf = Vec::new();
+        if !serialize_and_validate_jsonl_line::<_, RequestRecord>(&mut req_buf, &record)? {
+            return self.record_raw(body);
+        }
+
+        if !new_blobs_buf.is_empty() {
+            write_all_or_rollback(&mut self.blobs_file, &new_blobs_buf, true)?;
+            self.known_blobs.extend(batch_shas);
+        }
+
+        write_all_or_rollback(&mut self.requests_file, &req_buf, false)?;
+        for (idx, val) in upgraded_prefix {
+            self.prev_items[idx].value = Some(val);
+        }
+        self.prev_items.truncate(keep);
+        self.prev_items.extend(next_suffix);
+        self.prev_frame = Some((frame_sha, frame_value));
+        self.last_items_hashed = items_hashed;
         let idx = self.request_count;
         self.request_count += 1;
         Ok(idx)
@@ -555,18 +635,14 @@ impl CallTrace {
             items_index: None,
             raw: Some(body_sha),
         };
-        self.append_request_record(&record)?;
-        self.prev_item_shas.clear();
+        let mut req_buf = Vec::new();
+        serialize_jsonl_line(&mut req_buf, &record)?;
+        write_all_or_rollback(&mut self.requests_file, &req_buf, false)?;
+        self.prev_items.clear();
+        self.last_items_hashed = 0;
         let idx = self.request_count;
         self.request_count += 1;
         Ok(idx)
-    }
-
-    fn append_request_record(&mut self, record: &RequestRecord) -> Result<(), CallTraceError> {
-        let mut buf = Vec::new();
-        serialize_jsonl_line(&mut buf, record)?;
-        write_all_or_rollback(&mut self.requests_file, &buf, false)?;
-        Ok(())
     }
 }
 
@@ -596,28 +672,25 @@ impl TraceReader {
         let mut truncated_lines = Vec::new();
         let mut blobs = BTreeMap::new();
         let blobs_path = dir.join(BLOBS_FILE);
-        if blobs_path.exists() {
-            let summary = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
-                let (sha, blob) = StoredBlob::from_record(rec)?;
-                blobs.entry(sha).or_insert(blob);
-                Ok(())
-            })?;
-            if let Some(trunc) = summary.truncated {
-                truncated_lines.push(trunc);
-            }
+        if let Some(summary) = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
+            let (sha, blob) = StoredBlob::from_record(rec)?;
+            blobs.entry(sha).or_insert(blob);
+            Ok(())
+        })? && let Some(trunc) = summary.truncated
+        {
+            truncated_lines.push(trunc);
         }
 
         let mut requests = Vec::new();
         let requests_path = dir.join(REQUESTS_FILE);
-        if requests_path.exists() {
-            let summary =
-                read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
-                    requests.push(rec);
-                    Ok(())
-                })?;
-            if let Some(trunc) = summary.truncated {
-                truncated_lines.push(trunc);
-            }
+        if let Some(summary) =
+            read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
+                requests.push(rec);
+                Ok(())
+            })?
+            && let Some(trunc) = summary.truncated
+        {
+            truncated_lines.push(trunc);
         }
 
         Ok(Self {
@@ -1012,11 +1085,40 @@ fn find_items_key(map: &Map<String, Value>) -> Option<(&'static str, usize)> {
     None
 }
 
-fn common_prefix_len(prev: &[String], curr: &[String]) -> usize {
-    prev.iter()
-        .zip(curr.iter())
-        .take_while(|(a, b)| a == b)
-        .count()
+/// Returns `true` iff `a` and `b` serialize to identical compact JSON bytes via
+/// `serde_json::to_vec` (strict key order and exact number variant/bit equality).
+fn values_wire_identical(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => {
+            if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
+                xu == yu
+            } else if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+                xi == yi
+            } else if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
+                x.is_f64() && y.is_f64() && xf.to_bits() == yf.to_bits()
+            } else {
+                false
+            }
+        }
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| values_wire_identical(x, y))
+        }
+        (Value::Object(xm), Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .zip(ym.iter())
+                    .all(|((xk, xv), (yk, yv))| xk == yk && values_wire_identical(xv, yv))
+        }
+        _ => false,
+    }
 }
 
 fn apply_delta_owned(
@@ -1182,8 +1284,12 @@ fn read_jsonl_stream<T: for<'de> Deserialize<'de>>(
     path: &Path,
     file_label: &str,
     mut on_record: impl FnMut(T) -> Result<(), CallTraceError>,
-) -> Result<JsonlSummary, CallTraceError> {
-    let file = File::open(path)?;
+) -> Result<Option<JsonlSummary>, CallTraceError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CallTraceError::Io(err)),
+    };
     let mut reader = BufReader::new(file);
 
     let mut buf = Vec::new();
@@ -1236,11 +1342,11 @@ fn read_jsonl_stream<T: for<'de> Deserialize<'de>>(
         }
     }
 
-    Ok(JsonlSummary {
+    Ok(Some(JsonlSummary {
         truncated: pending_error,
         valid_end_offset,
         ends_with_newline,
-    })
+    }))
 }
 
 fn strip_line_ending(bytes: &[u8]) -> &[u8] {
@@ -1248,23 +1354,53 @@ fn strip_line_ending(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\r").unwrap_or(bytes)
 }
 
-fn trim_or_terminate_for_append(path: &Path, summary: &JsonlSummary) -> Result<(), CallTraceError> {
-    if summary.truncated.is_some() {
-        let file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(summary.valid_end_offset)?;
-        file.sync_data()?;
+fn open_private_append_repaired(
+    path: &Path,
+    summary: Option<&JsonlSummary>,
+) -> Result<File, CallTraceError> {
+    let mut file = open_private_append(path)?;
+    if let Some(summary) = summary {
+        let mut modified = false;
+        if summary.truncated.is_some() {
+            file.set_len(summary.valid_end_offset)?;
+            modified = true;
+        }
+        if summary.valid_end_offset > 0 && !summary.ends_with_newline {
+            file.write_all(b"\n")?;
+            modified = true;
+        }
+        if modified {
+            file.sync_data()?;
+        }
     }
-    if summary.valid_end_offset > 0 && !summary.ends_with_newline {
-        let mut append = open_private_append(path)?;
-        append.write_all(b"\n")?;
-        append.sync_data()?;
+    Ok(file)
+}
+
+fn acquire_trace_lock(dir: &Path) -> Result<File, CallTraceError> {
+    let lock_path = dir.join(LOCK_FILE);
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(())
+    let file = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(CallTraceError::TraceBusy),
+        Err(TryLockError::Error(err)) => Err(CallTraceError::Io(err)),
+    }
 }
 
 fn open_private_append(path: &Path) -> Result<File, std::io::Error> {
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create(true).write(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1283,6 +1419,23 @@ fn serialize_jsonl_line<T: Serialize>(buf: &mut Vec<u8>, record: &T) -> Result<(
     serde_json::to_writer(&mut *buf, record)?;
     buf.push(b'\n');
     Ok(())
+}
+
+/// Serializes `record` as one JSONL line into `buf` and verifies it deserializes back as `D`.
+/// Returns `Ok(false)` (leaving `buf` unchanged) if deserialization fails, for example when a
+/// deeply nested payload wrapped in an envelope exceeds `serde_json`'s recursion limit.
+fn serialize_and_validate_jsonl_line<T: Serialize, D: for<'de> Deserialize<'de>>(
+    buf: &mut Vec<u8>,
+    record: &T,
+) -> Result<bool, CallTraceError> {
+    let start = buf.len();
+    serde_json::to_writer(&mut *buf, record)?;
+    if serde_json::from_slice::<D>(&buf[start..]).is_err() {
+        buf.truncate(start);
+        return Ok(false);
+    }
+    buf.push(b'\n');
+    Ok(true)
 }
 
 fn write_all_or_rollback(
