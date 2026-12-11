@@ -26,6 +26,8 @@ Both decisions read one estimate.
 - `cache_state` returns `Cold` when `meta.version` differs from the running binary, because a changed tool schema or `prompt.md` template breaks the byte match regardless of time.
 - OpenAI's in-memory retention has no published TTL, so OpenAI sessions without `24h` retention report `Unknown` once a few minutes pass. Both decisions do nothing on `Unknown`.
 
+One clock is enough for an idle session. Anthropic keeps one cache entry per breakpoint, each with its own timer that resets only when a request reads that entry. But every breakpoint in the last request (the end of the conversation, `msg[0]`, the stride milestone, the previous-turn anchor) was read or written at `last_call_ts`, so every entry that matters expires at the same moment. Older entries that the last request did not touch expire sooner and cannot help a return anyway. Per-entry timing matters only for edits during a session (see "Live cache entries for edits").
+
 This is an estimate. A provider can evict early, which shows up afterward as a `cache_expired` or `unexpected_cache_miss` journal event.
 
 Costs below use `C` for the session's context in tokens, `S` for a fresh session's startup (system prompt, tools, and `msg[0]`), and `w` for the cost of a cache write as a multiple of the input rate. `w` comes from the model's pricing entry (`cache_write` or `cache_write_1h` divided by `input`), so it follows the provider: 2.0 for Anthropic's 1h TTL, 1.25 for its 5m TTL, and 1.0 for OpenAI, which bills cache writes at the uncached input rate.
@@ -69,7 +71,7 @@ When fresh wins, barehand swaps sessions in place:
 1. It creates a new session whose first-message `<context>` block gains one section, fixed at creation so the prefix stays immutable:
 
    ```xml
-   <prior_session id="..." dir="..." transcript="..." items="412" context_tokens="310000" last_active="...">
+   <prior_session id="..." dir="..." transcript="..." journal="..." trace="..." items="412" context_tokens="310000" last_active="...">
    the latest savepoint, verbatim, if one exists
    </prior_session>
    ```
@@ -78,7 +80,7 @@ When fresh wins, barehand swaps sessions in place:
 3. The new session's `session.json` records `resumed_from`, and the old session's records `continued_in`, so `-c` and the session list follow the chain.
 4. The meter reports the switch: `[harness] cache expired 3h ago; continued in a fresh session (reopen ~620k tok, fresh ~40k tok)`. Typing `/reopen` before the fresh session has run any tool call returns to the old session and resends the prompt there at the reopen cost, cancelling the fresh session's turn if one is in progress. Once the fresh session has run a tool call, `/reopen` is refused: the old transcript has no record of that work, so replaying the prompt there could repeat actions that are not idempotent, and cancelling a turn does not undo commands that already ran. The user can still open the old session explicitly with `--resume --full`.
 
-The model reads the old `transcript.json`, `log/journal.jsonl`, and `log/outputs/` with `bash`, the same way it reads its own transcript. Two published results back searching raw history over building a memory layer. In "MemoryTax: The Bitter Lesson of Agent Memory" (Zedong Peng), coding agents searching raw history with a strong model beat pre-built memory systems on LoCoMo at under half the cost of full context. In ["The bitter lesson for agent memory"](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), an agent with SQL and full-text search over its raw event log matched or beat specialized memory products, with the gap growing as history grew. Both measured recall rather than task resumption.
+The model reads the old session with `bash`, the same way it reads its own transcript. `transcript.json` alone is not a full record, because the old session may have edited or collapsed it, and the file holds only the latest version. Two sources are complete. `log/journal.jsonl` is append-only and keeps every user message, assistant reply, tool call, tool result, and `transcript_edit` event, with full tool output in `log/outputs/`. The external call trace stores every request exactly as sent, so any version of the conversation the model saw can be rebuilt. A read-only `barehand trace body <session> <n>` subcommand prints request `n` through `TraceReader::body`. `<prior_session>` names all three paths so a fresh session can recover what a collapse removed. Two published results back searching raw history over building a memory layer. In "MemoryTax: The Bitter Lesson of Agent Memory" (Zedong Peng), coding agents searching raw history with a strong model beat pre-built memory systems on LoCoMo at under half the cost of full context. In ["The bitter lesson for agent memory"](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), an agent with SQL and full-text search over its raw event log matched or beat specialized memory products, with the gap growing as history grew. Both measured recall rather than task resumption.
 
 To keep reads small on large transcripts, the binary adds `barehand transcript digest <session> [--from <idx>]`. It prints user prompts, assistant text capped at 2,000 characters, tool calls as command lines, and tool errors, each prefixed with its item index, and is built at read time, never stored. In the Claude Code version, the digest came to 2 to 4% of the transcript.
 
@@ -87,6 +89,19 @@ In headless runs, `--on-cold <reopen|fresh|fail>` makes this decision, defaultin
 ## How the decisions fit together
 
 Decision 1 uses decision 2's threshold, so a savepoint is written only for sessions that will resume fresh. Decision 2 then starts from that savepoint, which is the cheapest and most accurate starting point a fresh session can have: it was written by the session itself, with its full context, while the cache was warm. A session that went cold without one still resumes fresh, with a larger `R`.
+
+## Live cache entries for edits (optional)
+
+The model can edit its own transcript, and what an edit costs depends on the nearest live cache entry before the first changed item: the provider reads up to that entry and writes everything after it. Knowing which entries are live tells the model which edit points are cheap, such as collapsing back to the 20-message milestone instead of item 23.
+
+This needs no new state. The call trace already records each request's `cache_points` and timestamp. A pure function over the trace, `live_entries(trace, now)`, takes for each prefix the last time any request placed a breakpoint there, adds that request's TTL, and returns the entries still within it, with item index, prefix tokens, and seconds left. Deriving it on demand avoids a second copy in `meta.json` that could drift from the trace.
+
+Two uses:
+
+- **For the model:** a read-only `barehand cache points` subcommand prints the live entries, so the model can check before an edit which boundary will hit the cache.
+- **For diagnostics:** an edit turn is excluded from `unexpected_cache_miss` today. With `live_entries`, the harness can log whether the miss was expected (the entry before the edit had expired, or none existed within the 20-block lookback) or a real surprise.
+
+The result is an estimate, like the clock: early eviction and the lookback window both blur it. It rests on one assumption to verify first: that reading a longer prefix does not refresh the shorter entries inside it, so each entry's timer resets only when a request places a breakpoint at that exact prefix. Anthropic documents per-entry refresh on read and the lookback, but not this case.
 
 ## Supporting changes
 
@@ -103,11 +118,13 @@ Decision 1 uses decision 2's threshold, so a savepoint is written only for sessi
 | Decision 2: cold-prompt check, in-place swap, `<prior_session>`, `/reopen`, `--on-cold`, `--fresh`; interactive 1h default; `barehand sessions` | 6 (interactive CLI) |
 | Decision 1: idle timer and savepoint turn; `transcript digest`; idle countdown | 8 (UX) |
 | Keep-alive | 7 (optional extensions) |
+| `live_entries`, `barehand cache points`, expected-miss classification, `barehand trace body` | 8 (UX) |
 
 ## Verification
 
 - `cache_state`: proptests that `Warm` becomes `Cold` exactly at `last_call_ts + ttl_s`, that `secs_left` never increases as `now` advances, and that a version mismatch is always `Cold`.
-- Decision functions as pure code in `barehand-core`, with table tests over `(C, S, w, cache_state, status, items since savepoint)`.
+- Decision functions as pure code in `barehand-core`, with table tests over `(C, S, w, cache_state, status, turns since the last savepoint attempt)`.
+- `live_entries`: unit tests over recorded traces, and one live staged rollback on Anthropic to confirm the assumption above: run 30 turns on the 5m TTL, wait past the TTL of the early turn-level entries while staying active, roll back to item 23, and check that the request hits the stride milestone at 20 and misses the turn-level entry at 23.
 - Savepoint turn: one request, `cached_tokens` near `C`, and no tool calls.
 - Cross-process prefix stability: record a turn's wire body, restart the process, and assert the next request's prefix (with `cache_control` stripped) is byte-identical.
 - Tier 3 benchmark: add a 70-minute gap to the scripted session and compare total spend and pass rate for reopen, fresh without a savepoint, fresh with an automatic savepoint, and keep-alive.
