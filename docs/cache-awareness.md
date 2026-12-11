@@ -28,7 +28,7 @@ Both decisions read one estimate.
 
 This is an estimate. A provider can evict early, which shows up afterward as a `cache_expired` or `unexpected_cache_miss` journal event.
 
-Costs below use `C` for the session's context in tokens, `w` for the write multiplier of its TTL (2.0 or 1.25), and `S` for a fresh session's startup (system prompt, tools, and `msg[0]`).
+Costs below use `C` for the session's context in tokens, `S` for a fresh session's startup (system prompt, tools, and `msg[0]`), and `w` for the cost of a cache write as a multiple of the input rate. `w` comes from the model's pricing entry (`cache_write` or `cache_write_1h` divided by `input`), so it follows the provider: 2.0 for Anthropic's 1h TTL, 1.25 for its 5m TTL, and 1.0 for OpenAI, which bills cache writes at the uncached input rate.
 
 ## Decision 1: at expiry, savepoint or let it lapse
 
@@ -36,7 +36,7 @@ While an interactive session is idle, barehand schedules a check at `expiry - sa
 
 1. The session would resume fresh if it went cold, by the rule in decision 2 (`C > resume_fresh_tokens`). A savepoint exists to make the fresh path cheap and accurate, so when a cold return would reopen anyway, it isn't worth writing.
 2. The session is idle, not `done` or stopped.
-3. There are new items since the last savepoint, so the same state is never saved twice.
+3. The transcript has grown since the last savepoint attempt. Barehand records `savepoint_attempt_items` in `meta.json`, the transcript length after each attempt, whether the model wrote a savepoint or declined. Because that length includes the attempt's own note and reply, a decline does not qualify the session again at the next expiry: only new user or model activity does. Without this, a declined savepoint would refresh the cache and add items, and the next check would fire again, turning declines into repeated paid refreshes.
 4. No user input is queued.
 
 When they hold, barehand appends a harness note as a user message and runs one turn:
@@ -51,7 +51,7 @@ A user prompt that arrives during the savepoint turn waits for it, through the t
 
 This is a model turn the user did not type, which design constraint 4 limits. It is visible in the transcript and the meter, and it is governed by `auto_savepoint` in `config.json`: on by default in interactive mode, always off in headless runs, where sessions do not sit idle.
 
-**Optional third choice: keep-alive.** With `keep_alive.max_idle` set (for example `"4h"`, off by default), barehand can refresh the cache instead of letting it lapse: it resends the last accepted wire body plus a one-line user message with `max_tokens: 1` and discards the response. Each refresh reads about `0.1 * C`. On the 1h TTL that breaks even against a cold return after about 20 hours of idling, assuming the user returns. Refreshes never touch `transcript.json`, each is logged as a `keep_alive` journal event and counted in `cost_usd`, and they stop at `max_idle`, at `--max-cost`, or when the process exits. When both are enabled, the savepoint comes first and refreshes follow.
+**Optional third choice: keep-alive.** With `keep_alive.max_idle` set (for example `"4h"`, off by default), barehand can refresh the cache instead of letting it lapse: it resends the last accepted wire body plus a one-line user message and discards the response. The refresh keeps the thinking configuration unchanged, since changing it invalidates cached messages, and sets `max_tokens` to the smallest value that configuration accepts. Adaptive thinking (Claude 4.6+ and 5.x) and requests without thinking can use a small value. Legacy `budget_tokens` thinking (Claude 3.7 and 4.5) requires `max_tokens` above the budget, which would let a refresh think at full cost, so keep-alive is disabled for those configurations. Phase 7 verifies, per provider, that a refresh reads the cache (`cached_tokens` near `C`) before enabling it. Each refresh reads about `0.1 * C`. On the 1h TTL that breaks even against a cold return after about 20 hours of idling, assuming the user returns. Refreshes never touch `transcript.json`, each is logged as a `keep_alive` journal event and counted in `cost_usd`, and they stop at `max_idle`, at `--max-cost`, or when the process exits. When both are enabled, the savepoint comes first and refreshes follow.
 
 ## Decision 2: prompting into a cold session, reopen or resume fresh
 
@@ -76,7 +76,7 @@ When fresh wins, barehand swaps sessions in place:
 
 2. The user's prompt becomes the new session's first user message, after the context block.
 3. The new session's `session.json` records `resumed_from`, and the old session's records `continued_in`, so `-c` and the session list follow the chain.
-4. The meter reports the switch: `[harness] cache expired 3h ago; continued in a fresh session (reopen ~620k tok, fresh ~40k tok)`. Typing `/reopen` returns to the old session and resends the prompt there at the reopen cost.
+4. The meter reports the switch: `[harness] cache expired 3h ago; continued in a fresh session (reopen ~620k tok, fresh ~40k tok)`. Typing `/reopen` before the fresh session has run any tool call returns to the old session and resends the prompt there at the reopen cost, cancelling the fresh session's turn if one is in progress. Once the fresh session has run a tool call, `/reopen` is refused: the old transcript has no record of that work, so replaying the prompt there could repeat actions that are not idempotent, and cancelling a turn does not undo commands that already ran. The user can still open the old session explicitly with `--resume --full`.
 
 The model reads the old `transcript.json`, `log/journal.jsonl`, and `log/outputs/` with `bash`, the same way it reads its own transcript. Two published results back searching raw history over building a memory layer. In "MemoryTax: The Bitter Lesson of Agent Memory" (Zedong Peng), coding agents searching raw history with a strong model beat pre-built memory systems on LoCoMo at under half the cost of full context. In ["The bitter lesson for agent memory"](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), an agent with SQL and full-text search over its raw event log matched or beat specialized memory products, with the gap growing as history grew. Both measured recall rather than task resumption.
 
