@@ -36,7 +36,7 @@ While an interactive session is idle, barehand schedules a check at `expiry - sa
 
 1. The session would resume fresh if it went cold, by the rule in decision 2 (`C > resume_fresh_tokens`). A savepoint exists to make the fresh path cheap and accurate, so when a cold return would reopen anyway, it isn't worth writing.
 2. The session is idle, not `done` or stopped.
-3. The transcript has grown since the last savepoint attempt. Barehand records `savepoint_attempt_items` in `meta.json`, the transcript length after each attempt, whether the model wrote a savepoint or declined. Because that length includes the attempt's own note and reply, a decline does not qualify the session again at the next expiry: only new user or model activity does. Without this, a declined savepoint would refresh the cache and add items, and the next check would fire again, turning declines into repeated paid refreshes.
+3. There has been activity since the last savepoint attempt. Barehand records `savepoint_attempt_turn` in `meta.json`, the value of the monotonic `meta.turn` counter right after each attempt, whether the model wrote a savepoint or declined, and the condition is `meta.turn > savepoint_attempt_turn`. Transcript length would not work: the model can shrink its own transcript, so new work can leave it shorter than at the last attempt. Recording the counter after the attempt excludes the attempt's own turn, so a decline does not qualify the session again at the next expiry. Without this, a declined savepoint would refresh the cache and the next check would fire again, turning declines into repeated paid refreshes.
 4. No user input is queued.
 
 When they hold, barehand appends a harness note as a user message and runs one turn:
