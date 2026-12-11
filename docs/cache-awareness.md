@@ -1,0 +1,119 @@
+# Cache timing: savepoint before expiry, resume fresh when cold
+
+Status: proposal, 2026-12-11. Not yet reflected in [design-spec.md](design-spec.md) or [implementation-plan.md](implementation-plan.md).
+
+**Summary.** Barehand tracks when each session's prompt cache expires and makes two decisions with it. Shortly before an idle session's cache expires, it decides whether to ask the model for a savepoint. When the user prompts into a session whose cache has expired, it decides whether to resend the session as usual or continue in a fresh session that reads the old transcript with `bash`. Both decisions are plain code over numbers barehand already records. The only model call they add is the savepoint turn itself.
+
+## What exists today
+
+The spec's caching work keeps the request prefix byte-stable and places breakpoints so each turn reads the previous one from cache. Most of it is standard prefix caching that any harness does. The parts specific to barehand exist because the model can edit `transcript.json`: breakpoint anchors that survive edits, extra breakpoints for tail edits and collapses, sorted JSON keys on the wire, and diffing of unexpected misses. All of it assumes the next request arrives within the TTL. Nothing in the spec looks at the time between requests, and returning to a session always resends the whole transcript.
+
+## Why time between requests matters
+
+On Anthropic, the first request after the cache expires writes the whole context again at the write rate: 2x input for the 1h TTL, 1.25x for 5m. A 300k-token session costs about 600k input-token equivalents on its first message back, before the model does anything. Measured over 40 interactive Claude Code sessions of one user (December 2026, main thread, deduplicated by message ID):
+
+- 92% of cache-write tokens (124M of 135M) were misses where an earlier prefix was not reused.
+- 83M of those followed gaps of 5 minutes to 1 hour, caused by a 5-minute TTL. A 1h TTL removes this group.
+- 41M followed gaps over 1 hour. No TTL setting removes this group. The two decisions below target it.
+
+## The cache clock
+
+Both decisions read one estimate.
+
+- Add `last_cache_ttl_s` to `.state/meta.json`, set after each accepted call from the TTL the request wrote (the `usage.cache_creation` breakdown on Anthropic, `prompt_cache_retention` on OpenAI), falling back to the configured TTL when the call wrote nothing.
+- Every cache read resets the provider's timer, so expiry is `last_call_ts + last_cache_ttl_s`. A running turn keeps the cache warm, so the clock only matters while the session is idle.
+- A pure function in `barehand-core`, `cache_state(now, last_call_ts, ttl_s) -> Warm { secs_left } | Cold { secs_since } | Unknown`.
+- `cache_state` returns `Cold` when `meta.version` differs from the running binary, because a changed tool schema or `prompt.md` template breaks the byte match regardless of time.
+- OpenAI's in-memory retention has no published TTL, so OpenAI sessions without `24h` retention report `Unknown` once a few minutes pass. Both decisions do nothing on `Unknown`.
+
+This is an estimate. A provider can evict early, which shows up afterward as a `cache_expired` or `unexpected_cache_miss` journal event.
+
+Costs below use `C` for the session's context in tokens, `w` for the write multiplier of its TTL (2.0 or 1.25), and `S` for a fresh session's startup (system prompt, tools, and `msg[0]`).
+
+## Decision 1: at expiry, savepoint or let it lapse
+
+While an interactive session is idle, barehand schedules a check at `expiry - savepoint_lead` (default 3 minutes, early enough that the request lands while warm). The check asks for a savepoint only when all of these hold:
+
+1. The session would resume fresh if it went cold, by the rule in decision 2 (`C > resume_fresh_tokens`). A savepoint exists to make the fresh path cheap and accurate, so when a cold return would reopen anyway, it isn't worth writing.
+2. The session is idle, not `done` or stopped.
+3. There are new items since the last savepoint, so the same state is never saved twice.
+4. No user input is queued.
+
+When they hold, barehand appends a harness note as a user message and runs one turn:
+
+```text
+[harness] the prompt cache for this session expires in about 3 minutes. If this work could be picked up later, reply with a savepoint and no tool calls. Start with the line <!-- savepoint -->, then: goal, current state, decisions and why, what was ruled out, next step, open questions, key paths. If there is nothing worth saving, reply "no savepoint".
+```
+
+The harness decides whether asking is worth the cost. The model decides whether there is anything to save, since it knows whether the work is finished. The note carries the whole format, so the turn takes one request: a cache read of about `0.1 * C` plus a few thousand output tokens, against `w * C` for a cold return. For a 300k session on the 1h TTL that is roughly 45k equivalents against 600k.
+
+A user prompt that arrives during the savepoint turn waits for it, through the type-ahead queue.
+
+This is a model turn the user did not type, which design constraint 4 limits. It is visible in the transcript and the meter, and it is governed by `auto_savepoint` in `config.json`: on by default in interactive mode, always off in headless runs, where sessions do not sit idle.
+
+**Optional third choice: keep-alive.** With `keep_alive.max_idle` set (for example `"4h"`, off by default), barehand can refresh the cache instead of letting it lapse: it resends the last accepted wire body plus a one-line user message with `max_tokens: 1` and discards the response. Each refresh reads about `0.1 * C`. On the 1h TTL that breaks even against a cold return after about 20 hours of idling, assuming the user returns. Refreshes never touch `transcript.json`, each is logged as a `keep_alive` journal event and counted in `cost_usd`, and they stop at `max_idle`, at `--max-cost`, or when the process exits. When both are enabled, the savepoint comes first and refreshes follow.
+
+## Decision 2: prompting into a cold session, reopen or resume fresh
+
+The check runs when the user submits a prompt to a session whose `cache_state` is `Cold`: an interactive session left open overnight, `barehand -c`, or `barehand --resume <prefix>`. It compares two estimates:
+
+- **Reopen:** `w * C`. Exact, since the model sees everything it saw before.
+- **Fresh:** `w * (S + R)`, where `R` is what the model reads from the old session before it can act. With a savepoint, the Claude Code version of this measured `R` at about 18k tokens; without one it is larger.
+
+Fresh wins when `C > resume_fresh_tokens`. The setting defaults to a value derived from `S` plus an allowance for `R` and for the detail a fresh session can miss. Barehand's `S` is a few thousand tokens plus any `AGENTS.md`, against about 45k in Claude Code, so fresh wins at smaller sizes here. The starting default is an assumption to tune from the `resume_decision` events below.
+
+When reopen wins, the prompt goes to the old session as usual.
+
+When fresh wins, barehand swaps sessions in place:
+
+1. It creates a new session whose first-message `<context>` block gains one section, fixed at creation so the prefix stays immutable:
+
+   ```xml
+   <prior_session id="..." dir="..." transcript="..." items="412" context_tokens="310000" last_active="...">
+   the latest savepoint, verbatim, if one exists
+   </prior_session>
+   ```
+
+2. The user's prompt becomes the new session's first user message, after the context block.
+3. The new session's `session.json` records `resumed_from`, and the old session's records `continued_in`, so `-c` and the session list follow the chain.
+4. The meter reports the switch: `[harness] cache expired 3h ago; continued in a fresh session (reopen ~620k tok, fresh ~40k tok)`. Typing `/reopen` returns to the old session and resends the prompt there at the reopen cost.
+
+The model reads the old `transcript.json`, `log/journal.jsonl`, and `log/outputs/` with `bash`, the same way it reads its own transcript. Two published results back searching raw history over building a memory layer. In "MemoryTax: The Bitter Lesson of Agent Memory" (Zedong Peng), coding agents searching raw history with a strong model beat pre-built memory systems on LoCoMo at under half the cost of full context. In ["The bitter lesson for agent memory"](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), an agent with SQL and full-text search over its raw event log matched or beat specialized memory products, with the gap growing as history grew. Both measured recall rather than task resumption.
+
+To keep reads small on large transcripts, the binary adds `barehand transcript digest <session> [--from <idx>]`. It prints user prompts, assistant text capped at 2,000 characters, tool calls as command lines, and tool errors, each prefixed with its item index, and is built at read time, never stored. In the Claude Code version, the digest came to 2 to 4% of the transcript.
+
+In headless runs, `--on-cold <reopen|fresh|fail>` makes this decision, defaulting to `reopen` so existing scripts behave the same. `--fresh` and `--full` force either path in any mode. This differs from `--fork`, which copies the transcript and so pays the full write.
+
+## How the decisions fit together
+
+Decision 1 uses decision 2's threshold, so a savepoint is written only for sessions that will resume fresh. Decision 2 then starts from that savepoint, which is the cheapest and most accurate starting point a fresh session can have: it was written by the session itself, with its full context, while the cache was warm. A session that went cold without one still resumes fresh, with a larger `R`.
+
+## Supporting changes
+
+- **1h TTL by default in interactive mode.** Headless stays at `"5m"` for FreeHand parity. This removes the 5-minute to 1-hour group of misses and widens the window for decision 1.
+- **Idle countdown in the interactive prompt** for sessions over `resume_fresh_tokens`, such as `cache warm 12 min | context 310k`. UI only, no model call.
+- **Journal events.** `cache_expired` (`gap_s`, `ttl_s`, `rewrite_tokens`, `rewrite_usd`), `savepoint_check` (which condition stopped it, or that it ran), `keep_alive`, and `resume_decision` (both estimates, the choice, and whether `/reopen` overrode it). Together they let the thresholds be tuned from real use.
+- **`barehand sessions [--json]`** lists each session's status, context size, `cache_state`, and both estimates, reading only `meta.json` and `session.json`.
+
+## Phases
+
+| Item | Phase |
+|---|---|
+| Cache clock, `cache_state`, version check, `cache_expired` event | 4 (loop and meter) |
+| Decision 2: cold-prompt check, in-place swap, `<prior_session>`, `/reopen`, `--on-cold`, `--fresh`; interactive 1h default; `barehand sessions` | 6 (interactive CLI) |
+| Decision 1: idle timer and savepoint turn; `transcript digest`; idle countdown | 8 (UX) |
+| Keep-alive | 7 (optional extensions) |
+
+## Verification
+
+- `cache_state`: proptests that `Warm` becomes `Cold` exactly at `last_call_ts + ttl_s`, that `secs_left` never increases as `now` advances, and that a version mismatch is always `Cold`.
+- Decision functions as pure code in `barehand-core`, with table tests over `(C, S, w, cache_state, status, items since savepoint)`.
+- Savepoint turn: one request, `cached_tokens` near `C`, and no tool calls.
+- Cross-process prefix stability: record a turn's wire body, restart the process, and assert the next request's prefix (with `cache_control` stripped) is byte-identical.
+- Tier 3 benchmark: add a 70-minute gap to the scripted session and compare total spend and pass rate for reopen, fresh without a savepoint, fresh with an automatic savepoint, and keep-alive.
+
+## Open decisions
+
+1. Whether the automatic savepoint fits design constraint 4. It is visible and configurable, but it is a turn the user did not start.
+2. The default for `resume_fresh_tokens`, and whether the allowance for `R` should depend on whether a savepoint exists.
+3. Whether to ship keep-alive at all.
