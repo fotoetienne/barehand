@@ -500,3 +500,20 @@ fn malformed_snapshot_is_retaken_and_existing_cache_is_kept() {
     env.snap(&mut items);
     assert_eq!(fs::read(&cached).unwrap(), bytes);
 }
+
+#[test]
+fn unrecognized_locations_and_chat_tool_results_are_untouched() {
+    let env = Env::new();
+    env.write("t.png", &png(1, 1, 1));
+    let img = json!({"type": "image", "path": "t.png"});
+    let mut items = vec![
+        json!({"role": "tool", "tool_call_id": "c", "content": [img.clone()]}),
+        json!({"type": "function_call", "name": "x", "metadata": {"nested": img.clone()}}),
+        json!({"type": "function_call_output", "call_id": "c", "output": [img.clone()]}),
+    ];
+    let before = items.clone();
+    assert_eq!(env.snap(&mut items).snapshotted, 1);
+    assert_eq!(items[0], before[0]);
+    assert_eq!(items[1], before[1]);
+    assert!(items[2]["output"][0]["snapshot"]["sha256"].is_string());
+}

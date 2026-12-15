@@ -44,8 +44,8 @@ struct Snapshot {
 /// `path` may be absolute or contain `..`. If it can originate from model output, the caller
 /// is responsible for deciding whether a workdir allowlist is needed.
 ///
-/// Handles bare top-level image items and image blocks nested anywhere (message `content`,
-/// `tool_result.content`, `output` arrays).
+/// Handles bare top-level image items and image blocks in message `content`,
+/// `tool_result.content`, and `function_call_output.output` arrays.
 pub fn snapshot_path_images(
     items: &mut [Value],
     workdir: &Path,
@@ -59,34 +59,55 @@ pub fn snapshot_path_images(
     summary
 }
 
+/// Visits only recognized image-bearing locations: a bare image item, a message's `content`
+/// array, a Responses `function_call_output.output` array, and Anthropic
+/// `tool_result.content` arrays. Chat `role: "tool"` messages are flattened to text on the
+/// wire, and tool-call arguments and other metadata are never touched.
 fn walk(
-    value: &mut Value,
+    item: &mut Value,
     workdir: &Path,
     images_dir: &Path,
     max_bytes: usize,
     summary: &mut SnapshotSummary,
 ) {
-    match value {
-        Value::Array(arr) => {
-            for v in arr {
-                walk(v, workdir, images_dir, max_bytes, summary);
-            }
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if is_path_image(obj) {
+        snapshot_block(obj, workdir, images_dir, max_bytes, summary);
+        return;
+    }
+    if obj.get("role").and_then(Value::as_str) == Some("tool") {
+        return;
+    }
+    let key = if obj.get("type").and_then(Value::as_str) == Some("function_call_output") {
+        "output"
+    } else {
+        "content"
+    };
+    if let Some(Value::Array(blocks)) = obj.get_mut(key) {
+        walk_blocks(blocks, workdir, images_dir, max_bytes, summary);
+    }
+}
+
+fn walk_blocks(
+    blocks: &mut [Value],
+    workdir: &Path,
+    images_dir: &Path,
+    max_bytes: usize,
+    summary: &mut SnapshotSummary,
+) {
+    for block in blocks {
+        let Some(obj) = block.as_object_mut() else {
+            continue;
+        };
+        if is_path_image(obj) {
+            snapshot_block(obj, workdir, images_dir, max_bytes, summary);
+        } else if obj.get("type").and_then(Value::as_str) == Some("tool_result")
+            && let Some(Value::Array(inner)) = obj.get_mut("content")
+        {
+            walk_blocks(inner, workdir, images_dir, max_bytes, summary);
         }
-        Value::Object(obj) => {
-            if is_path_image(obj) {
-                snapshot_block(obj, workdir, images_dir, max_bytes, summary);
-            } else {
-                // Tool-call arguments are model data, not transcript content.
-                let is_tool_use = obj.get("type").and_then(Value::as_str) == Some("tool_use");
-                for (key, v) in obj.iter_mut() {
-                    if is_tool_use && key == "input" {
-                        continue;
-                    }
-                    walk(v, workdir, images_dir, max_bytes, summary);
-                }
-            }
-        }
-        _ => {}
     }
 }
 
