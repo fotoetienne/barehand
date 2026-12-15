@@ -10,7 +10,7 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store implemented. `TranscriptLifecycle.tla` is anchored to `src/transcript.rs`; the `src/session.rs` and `src/agent.rs` actions anchor in Phase 4, and `RecoveryCascade.tla` stays a pre-implementation design gate until `src/agent.rs` lands.
-- **sync_commit:** `1e5391e` for `src/transcript.rs` (the `TranscriptLifecycle.tla` actions below). `726f0a2` still applies to `RecoveryCascade.tla`, `Session::{start, sync}`, and `Agent::run_turn`. Re-run both `/statechart` checks before moving the second one.
+- **sync_commit:** `93b3d6e` for `src/transcript.rs` (the `TranscriptLifecycle.tla` actions below). `726f0a2` still applies to `RecoveryCascade.tla`, `Session::{start, sync}`, and `Agent::run_turn`. Re-run both `/statechart` checks before moving the second one.
 - **Covered design sections:**
   - `docs/design-spec.md` Section 2 (Persistence invariants, `SessionLock`, `.state/inflight.json`, atomic `transcript.last_good.json`)
   - `docs/design-spec.md` Section 4 (Editable transcript lifecycle, `pending_tail.json` accumulation, two-stage rollback, `prev_cache_anchors`)
