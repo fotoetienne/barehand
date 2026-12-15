@@ -336,13 +336,13 @@ fn corrupt_or_malformed_snapshot_never_trusts_cache() {
     let mut items = vec![json!({"type": "image", "path": "p.png"})];
     env.snap(&mut items);
     let sha = items[0]["snapshot"]["sha256"].as_str().unwrap().to_owned();
-    // Tampered cache file: sha mismatch falls back to `path`.
+    // Tampered cache file: refused, never swapped for live `path` bytes.
     fs::write(env.images().join(format!("{sha}.png")), png(1, 1, 0)).unwrap();
-    let out = env.mat(&items[0], ProviderKind::OpenaiChat, MAX);
-    assert_eq!(
-        out["image_url"]["url"],
-        format!("data:image/png;base64,{}", b64(&bytes))
-    );
+    assert!(is_unsent(&env.mat(
+        &items[0],
+        ProviderKind::OpenaiChat,
+        MAX
+    )));
 
     // Path traversal through an edited snapshot is refused outright.
     env.write("secret.png", &png(1, 1, 0));
@@ -430,4 +430,18 @@ fn dimensions_on_real_headers() {
     sof.extend_from_slice(&[1, 1, 0x11, 0]);
     jpeg.extend(jpeg_segment(0xC0, &sof));
     assert_eq!(parse_image_dimensions(&jpeg), Some((640, 480)));
+}
+
+#[test]
+fn tool_use_input_is_not_snapshotted_and_unpinned_snapshot_is_retaken() {
+    let env = Env::new();
+    env.write("q.png", &png(1, 1, 1));
+    let tool = json!({"type": "tool_use", "id": "t", "input": {"type": "image", "path": "q.png"}});
+    let mut items = vec![tool.clone()];
+    assert_eq!(env.snap(&mut items).total(), 0);
+    assert_eq!(items[0], tool);
+
+    let mut items = vec![json!({"type": "image", "path": "q.png", "snapshot": {"path": "q.png"}})];
+    assert_eq!(env.snap(&mut items).snapshotted, 1);
+    assert!(items[0]["snapshot"]["sha256"].is_string());
 }

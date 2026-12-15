@@ -192,9 +192,9 @@ fn parse_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
         match marker {
             // Fill byte before a marker: consume one 0xFF and retry.
             0xFF => pos = pos.checked_add(1)?,
-            // Stuffed zero, and standalone markers (TEM, RSTn, SOI) carry no length.
+            // Standalone markers (TEM, RSTn, SOI) carry no length.
             0x01 | 0xD0..=0xD8 => pos = pos.checked_add(2)?,
-            // EOI, SOS (entropy data follows), or a stuffed zero: no SOF found.
+            // Stuffed zero, EOI, or SOS (entropy data follows): no SOF found.
             0x00 | 0xD9 | 0xDA => return None,
             _ => {
                 let len_pos = pos.checked_add(2)?;

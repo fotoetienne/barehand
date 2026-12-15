@@ -69,7 +69,12 @@ fn walk(
             if is_path_image(obj) {
                 snapshot_block(obj, workdir, images_dir, max_bytes, summary);
             } else {
-                for v in obj.values_mut() {
+                // Tool-call arguments are model data, not transcript content.
+                let is_tool_use = obj.get("type").and_then(Value::as_str) == Some("tool_use");
+                for (key, v) in obj.iter_mut() {
+                    if is_tool_use && key == "input" {
+                        continue;
+                    }
                     walk(v, workdir, images_dir, max_bytes, summary);
                 }
             }
@@ -93,11 +98,11 @@ fn snapshot_block(
     let Some(path) = obj.get("path").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
-    let pinned = obj
-        .get("snapshot")
-        .and_then(|s| s.get("path"))
-        .and_then(Value::as_str)
-        == Some(path.as_str());
+    let pinned = obj.get("snapshot").is_some_and(|s| {
+        s.get("path").and_then(Value::as_str) == Some(path.as_str())
+            && (s.get("sha256").is_some_and(Value::is_string)
+                || s.get("error").is_some_and(Value::is_string))
+    });
     if pinned {
         return;
     }
@@ -234,8 +239,10 @@ fn load_image_bytes(
     max_bytes: usize,
 ) -> Result<(Vec<u8>, ImageMime), String> {
     let snapshot = block.get("snapshot");
-    if let Some(err) = snapshot.and_then(|s| s.get("error")) {
-        let reason = err.as_str().unwrap_or("unreadable image");
+    if let Some(reason) = snapshot
+        .and_then(|s| s.get("error"))
+        .and_then(Value::as_str)
+    {
         return Err(reason.to_owned());
     }
     if let Some(snapshot) = snapshot
@@ -244,15 +251,17 @@ fn load_image_bytes(
         match snapshot_file(snapshot, images_dir) {
             None => return Err("snapshot field is malformed".into()),
             Some((sha, file)) => {
-                if let Ok(bytes) = std::fs::read(&file)
-                    && sha256_hex(&bytes) == sha
-                {
+                if let Ok(bytes) = std::fs::read(&file) {
+                    // A present but altered cache file must never be swapped for live disk.
+                    if sha256_hex(&bytes) != sha {
+                        return Err("snapshot file is corrupt".into());
+                    }
                     check_size(bytes.len(), max_bytes)?;
                     let mime =
                         sniff_image_mime(&bytes).ok_or("snapshot is not a supported image")?;
                     return Ok((bytes, mime));
                 }
-                // Missing or corrupt cache file: fall through to `path`.
+                // Missing cache file: fall through to `path`.
             }
         }
     }
