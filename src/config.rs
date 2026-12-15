@@ -1237,6 +1237,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_pricing_row_has_an_explicit_premium_classification() {
+        // (prefix, regional 4.5+, inference_geo 4.6+). A new table row must be added here,
+        // so its premium flags are decided deliberately.
+        let expected: &[(&str, bool, bool)] = &[
+            ("claude-fable-5-2", true, true),
+            ("claude-mythos-5-2", true, true),
+            ("claude-fable-5-1", true, true),
+            ("claude-mythos-5-1", true, true),
+            ("claude-fable-5", true, true),
+            ("claude-mythos-5", true, true),
+            ("claude-opus-5-5", true, true),
+            ("claude-opus-5", true, true),
+            ("claude-opus-4-8", true, true),
+            ("claude-opus-4-7", true, true),
+            ("claude-opus-4-6", true, true),
+            ("claude-opus-4-5", true, false),
+            ("claude-opus-4-1", false, false),
+            ("claude-opus-4", false, false),
+            ("claude-sonnet-5-5", true, true),
+            ("claude-sonnet-5", true, true),
+            ("claude-sonnet-4-6", true, true),
+            ("claude-sonnet-4-5", true, false),
+            ("claude-sonnet-4", false, false),
+            ("claude-haiku-5-5", true, true),
+            ("claude-haiku-4-5", true, false),
+        ];
+        assert_eq!(expected.len(), ANTHROPIC_PRICING.len(), "table/test drift");
+        for entry in ANTHROPIC_PRICING {
+            let (_, regional, geo) = expected
+                .iter()
+                .find(|(p, _, _)| *p == entry.prefix)
+                .unwrap_or_else(|| panic!("{} missing from premium classification", entry.prefix));
+            assert_eq!(
+                has_regional_premium(entry.prefix),
+                *regional,
+                "{}",
+                entry.prefix
+            );
+            assert_eq!(
+                has_inference_geo_premium(entry.prefix),
+                *geo,
+                "{}",
+                entry.prefix
+            );
+        }
+    }
+
+    #[test]
     fn each_anthropic_pricing_row_is_matched_only_by_its_own_ids() {
         for entry in ANTHROPIC_PRICING {
             for suffix in [
