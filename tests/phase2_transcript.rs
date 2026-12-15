@@ -679,17 +679,25 @@ fn start_treats_unknown_valid_transcript_as_pending_edit() {
     let (mut store, mut meta) = restart(&env);
     assert_eq!(meta.cache_anchors, vec![1, 2, 3]);
 
-    let outcome = store.recover_on_start(&mut meta).unwrap();
+    let outcome = store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
     assert_eq!(outcome, StartRecovery::PendingEdit);
     assert!(meta.transcript_edit_pending);
     assert_eq!(meta.prev_cache_anchors, vec![1, 2, 3]);
     assert!(meta.cache_anchors.is_empty());
     assert!(!meta.rollback_tried_with_tail);
-    assert_eq!(store.items, vec![user("a"), user("EDIT")]);
+    // The in-flight call is merged into the tail and replayed into the live transcript.
+    assert_eq!(
+        store.items,
+        vec![user("a"), user("EDIT"), assistant("call")]
+    );
     assert_eq!(meta.transcript_sha, store.transcript_sha);
-    // inflight is merged into the tail and cleared; last_good is untouched.
     assert_eq!(store.read_pending_tail().unwrap(), vec![assistant("call")]);
+    // inflight.json stays until the caller's commit has saved the merged items.
+    assert!(store.inflight_path.exists());
+    let meta_path = env.meta_path();
+    store.commit(false, &mut meta, &meta_path).unwrap();
     assert!(!store.inflight_path.exists());
+    assert_eq!(read_items(&store.path).len(), 3);
     assert_eq!(read_items(&store.last_good_path).len(), 3);
 
     // Stage 1 now brings back last_good + the in-flight call.
@@ -711,7 +719,7 @@ fn start_keeps_first_prev_anchors_when_already_pending() {
     env.external_write(&[user("a"), user("EDIT2")]);
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
-        store.recover_on_start(&mut meta).unwrap(),
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
         StartRecovery::PendingEdit
     );
     assert_eq!(meta.prev_cache_anchors, vec![1, 2, 3]);
@@ -728,7 +736,7 @@ fn start_detects_crash_after_last_good_promotion() {
     fs::write(env.meta_path(), serde_json::to_vec(&stale).unwrap()).unwrap();
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
-        store.recover_on_start(&mut meta).unwrap(),
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
         StartRecovery::CommittedLastGood
     );
     assert!(!meta.transcript_edit_pending);
@@ -751,7 +759,7 @@ fn start_restores_last_good_for_corrupt_or_missing_transcript() {
         }
         let (mut store, mut meta) = restart(&env);
         assert_eq!(
-            store.recover_on_start(&mut meta).unwrap(),
+            store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
             StartRecovery::RestoredLastGood
         );
         assert!(!meta.transcript_edit_pending);
@@ -767,7 +775,7 @@ fn start_is_consistent_when_nothing_changed() {
     let env = Env::standard();
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
-        store.recover_on_start(&mut meta).unwrap(),
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
         StartRecovery::Consistent
     );
     assert_eq!(store.items.len(), 3);
@@ -780,7 +788,7 @@ fn start_does_not_flag_reformatted_accepted_transcript() {
     env.external_write(&[user("a"), user("b"), user("c")]);
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
-        store.recover_on_start(&mut meta).unwrap(),
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
         StartRecovery::CommittedLastGood
     );
     assert!(!meta.transcript_edit_pending);
@@ -917,10 +925,10 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
 
             // After recovery.
             let (mut store, mut meta) = restart(&env);
-            store.recover_on_start(&mut meta).unwrap();
+            store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
             assert_eq!(read_items(&store.last_good_path), last_good, "{label}");
             let tr = read_items(&store.path);
-            assert_eq!(store.items, tr, "{label}");
+            assert!(store.items.starts_with(&tr), "{label}");
             if editing {
                 assert!(
                     tr == before_last_good || meta.transcript_edit_pending,
@@ -936,17 +944,15 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
                 if matches!(
                     crashed_at,
                     CrashPoint::PendingTail | CrashPoint::Meta | CrashPoint::Transcript
-                ) && !store.read_pending_tail().unwrap().is_empty()
-                {
-                    assert!(
-                        store.read_pending_tail().unwrap().contains(&user("result")),
-                        "{label}"
-                    );
+                ) {
+                    let tail = store.read_pending_tail().unwrap();
+                    assert!(tail.contains(&user("result")), "{label}: tail {tail:?}");
+                    assert!(store.items.contains(&user("result")), "{label}");
                 }
             }
             // Recovery is idempotent.
             let (mut store2, mut meta2) = (TranscriptStore::new(env.dir()), meta.clone());
-            store2.recover_on_start(&mut meta2).unwrap();
+            store2.recover_on_start(&mut meta2, env.dir(), MAX).unwrap();
             assert_eq!(
                 meta2.transcript_edit_pending, meta.transcript_edit_pending,
                 "{label}"
@@ -962,7 +968,7 @@ fn crash_after_pending_tail_with_inflight_dedupes_the_call() {
     run_scenario(&mut env, Scenario::MidTurnEdit).unwrap_err();
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
-        store.recover_on_start(&mut meta).unwrap(),
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
         StartRecovery::PendingEdit
     );
     let tail = store.read_pending_tail().unwrap();
@@ -1106,6 +1112,15 @@ impl Model {
     }
 }
 
+/// Mirrors `TranscriptStore::replay_missing_tail`.
+fn replay(items: &mut Vec<Value>, tail: &[Value]) {
+    let found = (1..=tail.len())
+        .rev()
+        .find(|&k| items.windows(k).any(|w| w == &tail[..k]))
+        .unwrap_or(0);
+    items.extend(tail[found..].iter().cloned());
+}
+
 fn tail_items(tail: &[u8]) -> Vec<Value> {
     tail.iter().map(|t| assistant(letter(*t))).collect()
 }
@@ -1238,7 +1253,7 @@ fn apply_edit(env: &mut Env, model: &mut Model, m: &Mutation, tail: &[u8], bare:
 fn restart_env(env: &mut Env) -> StartRecovery {
     let mut store = TranscriptStore::new(env.dir());
     let mut meta = env.disk_meta();
-    let outcome = store.recover_on_start(&mut meta).unwrap();
+    let outcome = store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
     env.store = store;
     env.meta = meta;
     // Phase 4's `start()` persists the recovered meta before doing anything else.
@@ -1254,7 +1269,7 @@ fn resync(env: &Env, model: &mut Model, label: &str) {
         "{label}: crash promoted unaccepted last_good {last_good:?}"
     );
     let tr = read_items(&env.dir().join("transcript.json"));
-    assert_eq!(tr, env.store.items, "{label}");
+    assert!(env.store.items.starts_with(&tr), "{label}");
     assert!(
         tr == last_good || env.meta.transcript_edit_pending,
         "{label}: unaccepted transcript not pending after recovery"
@@ -1377,16 +1392,20 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                 env.commit(false).unwrap();
             } else if env.store.transcript_sha == disk_meta.transcript_sha {
                 assert_eq!(outcome, StartRecovery::Consistent, "{label}");
+                if model.pending {
+                    let expected = [model.last_good.clone(), model.tail.clone()].concat();
+                    if model.tried && !model.items.starts_with(&expected) {
+                        model.tried = false;
+                        model.anchors.clear();
+                    }
+                    replay(&mut model.items, &model.tail);
+                    env.commit(false).unwrap();
+                }
             } else {
                 // A whitespace-only rewrite is the only way to differ at a step boundary.
                 if outcome == StartRecovery::CommittedLastGood {
+                    // A pending edit stays pending; only the sha is brought up to date.
                     assert!(!was_pending || model.items == model.last_good, "{label}");
-                    model.anchors = if was_pending {
-                        model.prev.clone()
-                    } else {
-                        model.anchors.clone()
-                    };
-                    model.clear_pending();
                 } else {
                     assert_eq!(outcome, StartRecovery::PendingEdit, "{label}");
                     assert!(was_pending, "{label}: clean transcript flagged as edit");
@@ -1395,6 +1414,7 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                     if *inflight && !model.tail.contains(&call) {
                         model.tail.push(call);
                     }
+                    replay(&mut model.items, &model.tail);
                 }
                 env.commit(false).unwrap();
             }
@@ -1415,11 +1435,13 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             let crash_at = *at;
             env.store
                 .set_crash_hook(move |_| counter.fetch_add(1, Ordering::SeqCst) == crash_at);
-            env.store.write_inflight(&[assistant("call")]).ok();
-            env.store.items.extend(tail_v);
-            let base = env.store.items[..env.store.saved_len].to_vec();
-            write_external(env, &mutate(&base, m), false);
+            let pre_inflight = std::cell::Cell::new(false);
             let crashed = (|| -> Result<(), SessionError> {
+                env.store.write_inflight(&[assistant("call")])?;
+                pre_inflight.set(true);
+                env.store.items.extend(tail_v);
+                let base = env.store.items[..env.store.saved_len].to_vec();
+                write_external(env, &mutate(&base, m), false);
                 env.store
                     .load_if_edited(&mut env.meta, env.dir.path(), MAX, "mid-turn")?;
                 env.commit(true)
@@ -1427,14 +1449,33 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             .is_err();
             env.store.clear_crash_hook();
             if crashed {
-                restart_env(env);
+                // Oracle taken from disk before recovery: what the crashed turn had durably
+                // recorded must survive recovery whenever an edit ends up pending.
+                let pre_tail = env.tail_file();
+                let pre_inflight = if pre_inflight.get() && env.store.inflight_path.exists() {
+                    env.store.read_inflight().unwrap().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let outcome = restart_env(env);
+                if env.meta.transcript_edit_pending {
+                    let tail = env.tail_file();
+                    let inflight_merged = if outcome == StartRecovery::PendingEdit {
+                        pre_inflight
+                    } else {
+                        Vec::new()
+                    };
+                    for item in pre_tail.iter().chain(&inflight_merged) {
+                        assert!(
+                            tail.contains(item) && env.store.items.contains(item),
+                            "{label}: recovery lost recorded item {item:?}"
+                        );
+                    }
+                }
             }
-            env.store.clear_inflight().unwrap();
             resync(env, model, label);
-            if !crashed || !model.pending {
-                // Fully committed (or recovered to a clean state): persist and re-check.
-                env.commit(false).unwrap();
-            }
+            // Persist anything recovery replayed, then clear the leftover inflight file.
+            env.commit(false).unwrap();
         }
     }
 }
@@ -1566,7 +1607,7 @@ fn crashes_while_committing_rollback_or_accept_never_promote_the_edit() {
                     "{label}: last_good {last_good:?}"
                 );
                 let (mut store, mut meta) = restart(&env);
-                store.recover_on_start(&mut meta).unwrap();
+                store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
                 let tr = read_items(&store.path);
                 assert_eq!(tr, store.items, "{label}");
                 assert!(
@@ -1580,4 +1621,116 @@ fn crashes_while_committing_rollback_or_accept_never_promote_the_edit() {
             );
         }
     }
+}
+
+#[test]
+fn queued_message_flushes_unrecorded_output_first() {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), user("B"), user("c")]);
+    adopted(env.load("mid-turn"));
+    env.store.items.push(assistant("t2"));
+    env.store.append_pending_tail(&user("q")).unwrap();
+    assert_eq!(
+        env.tail_file(),
+        vec![assistant("t1"), assistant("t2"), user("q")]
+    );
+    env.external_write(&[user("a"), user("B"), user("D")]);
+    adopted(env.load("mid-turn"));
+    assert_eq!(
+        env.tail_file(),
+        vec![assistant("t1"), assistant("t2"), user("q")],
+        "no duplicates, nothing lost"
+    );
+}
+
+#[test]
+fn shrinking_below_last_good_clears_growth_flag() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a"), user(&"x".repeat(4000)), user("c")]);
+    adopted(env.load("between turns"));
+    assert!(env.meta.edit_grew_context);
+    env.commit(true).unwrap();
+    env.external_write(&[user("a")]);
+    let EditOutcome::Adopted { grew_context, .. } = adopted(env.load("between turns")) else {
+        unreachable!()
+    };
+    assert!(!grew_context);
+    assert!(!env.meta.edit_grew_context);
+}
+
+#[test]
+fn queued_message_recorded_only_in_tail_is_replayed_on_start() {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), user("B"), user("c")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    // Crash right after the pending-tail rename, before the transcript was saved.
+    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.store.append_pending_tail(&user("q")).unwrap_err();
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap(),
+        StartRecovery::Consistent
+    );
+    assert_eq!(store.items.last(), Some(&user("q")));
+    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
+}
+
+#[test]
+fn crash_during_stage1_commit_does_not_skip_the_tail_retry() {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), user("B"), user("c")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    // Crash after meta.json (tried = true) but before the restored transcript is written.
+    env.store.set_crash_hook(|p| p == CrashPoint::Meta);
+    env.commit(false).unwrap_err();
+    assert!(env.disk_meta().rollback_tried_with_tail);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!meta.rollback_tried_with_tail);
+    assert!(
+        store.rollback_pending(&mut meta).unwrap(),
+        "stage 1 retried"
+    );
+}
+
+#[test]
+fn unsaved_adoption_reformat_keeps_pinned_snapshot() {
+    let mut env = Env::standard();
+    fs::write(env.dir().join("shot.png"), png(4, 4)).unwrap();
+    let edited = vec![user("a"), json!({"type": "image", "path": "shot.png"})];
+    env.external_write(&edited);
+    let EditOutcome::Adopted { new_items, .. } = adopted(env.load("between turns")) else {
+        unreachable!()
+    };
+    let pinned = new_items[1]["snapshot"].clone();
+    // The live file changes and the model reformats before the adoption was saved.
+    fs::write(env.dir().join("shot.png"), png(9, 9)).unwrap();
+    fs::write(
+        env.dir().join("transcript.json"),
+        serde_json::to_vec_pretty(&json!({ "items": edited })).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(env.load("between turns"), EditOutcome::NoOpReformat);
+    assert_eq!(env.store.items[1]["snapshot"], pinned);
+}
+
+#[test]
+fn start_snapshots_path_images_added_before_a_crash() {
+    let env = Env::standard();
+    fs::write(env.dir().join("shot.png"), png(4, 4)).unwrap();
+    env.external_write(&[user("a"), json!({"type": "image", "path": "shot.png"})]);
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert_eq!(store.items[1]["snapshot"]["path"], "shot.png");
+    assert_eq!(
+        store.items[1]["snapshot"]["sha256"].as_str().unwrap().len(),
+        64
+    );
 }

@@ -123,6 +123,10 @@ pub struct TranscriptStore {
     /// Items past `saved_len` already recorded in `pending_tail.json` by an adopted edit
     /// that has not been saved yet, so a second edit never records them twice.
     tail_recorded: usize,
+    /// Raw items last adopted from disk, before snapshots were injected into `items`.
+    /// Compared against the file until the next `save` so a reformat of an unsaved
+    /// adoption is a no-op and never re-reads live image bytes.
+    disk_baseline: Option<Vec<Value>>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -142,6 +146,7 @@ impl TranscriptStore {
             saved_bytes: 0,
             context_est: None,
             tail_recorded: 0,
+            disk_baseline: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -206,6 +211,7 @@ impl TranscriptStore {
         self.saved_len = self.items.len();
         self.saved_bytes = bytes.len();
         self.tail_recorded = 0;
+        self.disk_baseline = None;
         if good && !meta.transcript_edit_pending {
             write_bytes_atomic(&self.last_good_path, &bytes)?;
             self.checkpoint(CrashPoint::LastGood)?;
@@ -276,10 +282,13 @@ impl TranscriptStore {
     /// still calls `commit` to persist `transcript.json`.
     pub fn append_pending_tail(&mut self, item: &Value) -> Result<(), SessionError> {
         let mut tail = self.read_pending_tail()?;
+        // Flush turn output not yet recorded, so `item` never lands after a gap.
+        let start = (self.saved_len + self.tail_recorded).min(self.items.len());
+        tail.extend(self.items[start..].iter().cloned());
         tail.push(item.clone());
         self.write_pending_tail(&tail)?;
         self.items.push(item.clone());
-        self.tail_recorded += 1;
+        self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
         Ok(())
     }
 
@@ -320,15 +329,26 @@ impl TranscriptStore {
                 return Ok(EditOutcome::Invalid { error });
             }
         };
-        if parsed == self.items[..saved_len] {
+        let baseline: Vec<Value> = self
+            .disk_baseline
+            .clone()
+            .unwrap_or_else(|| self.items[..saved_len].to_vec());
+        if parsed == baseline {
             self.transcript_sha = sha;
             return Ok(EditOutcome::NoOpReformat);
+        }
+        let raw_parsed = parsed.clone();
+        // Unchanged items keep their pinned snapshots instead of re-reading live files.
+        for (new, (raw_old, enriched)) in parsed.iter_mut().zip(baseline.iter().zip(&self.items)) {
+            if *new == *raw_old {
+                *new = enriched.clone();
+            }
         }
 
         let tail = self.items[saved_len..].to_vec();
         let unrecorded = tail[self.tail_recorded.min(tail.len())..].to_vec();
         let old_items = self.items[..saved_len].to_vec();
-        let first_changed_idx = first_difference(&old_items, &parsed);
+        let first_changed_idx = first_difference(&baseline, &raw_parsed);
 
         let was_pending = meta.transcript_edit_pending;
         let prev_cache_anchors = if was_pending {
@@ -354,13 +374,16 @@ impl TranscriptStore {
         let bytes_after = Self::serialize_items(&parsed)?.len();
         let tokens_before = self.context_est;
         let tokens_after_est = tokens_before.map(|prior| scale_tokens(prior, &old_items, &parsed));
-        let grew_this_edit = match (tokens_before, tokens_after_est) {
-            (Some(before), Some(after)) => after > before,
-            _ => bytes_after > bytes_before,
+        // While an earlier edit is unconfirmed, growth is judged against the accepted
+        // `last_good`, so a shrink below it clears the flag and a grow-then-shrink above it
+        // keeps it. Otherwise compare with the transcript before this edit.
+        let grew_context = match read_item_file(&self.last_good_path)? {
+            Some(good) if was_pending => bytes_after > Self::serialize_items(&good)?.len(),
+            _ => match (tokens_before, tokens_after_est) {
+                (Some(before), Some(after)) => after > before,
+                _ => bytes_after > bytes_before,
+            },
         };
-        // While an earlier edit is still unconfirmed, the transcript stays larger than
-        // `last_good` after a grow followed by a shrink, so overflow must still roll back.
-        let grew_context = grew_this_edit || (was_pending && meta.edit_grew_context);
         let images_before = count_images(&old_items);
         let images_after = count_images(&parsed);
         let viewed = (when != "between turns")
@@ -370,6 +393,7 @@ impl TranscriptStore {
         let new_items = parsed.clone();
         self.saved_bytes = bytes_after;
         self.saved_len = parsed.len();
+        self.disk_baseline = Some(raw_parsed);
         self.items = parsed;
         self.items.extend(tail.iter().cloned());
         self.tail_recorded = tail.len();
@@ -432,6 +456,7 @@ impl TranscriptStore {
             self.items.extend(tail);
             self.saved_len = self.items.len();
             self.tail_recorded = 0;
+            self.disk_baseline = None;
             meta.set_edit_state(EditState::Pending {
                 grew_context: meta.edit_grew_context,
                 tried_with_tail: true,
@@ -442,6 +467,7 @@ impl TranscriptStore {
         self.items = good;
         self.saved_len = self.items.len();
         self.tail_recorded = 0;
+        self.disk_baseline = None;
         meta.set_edit_state(EditState::Clean);
         remove_if_exists(&self.pending_tail_path)?;
         Ok(false)
@@ -468,45 +494,70 @@ impl TranscriptStore {
     /// Loads `self.items` from disk. The caller persists `meta.json` afterwards. A leftover
     /// `inflight.json` is left in place when `transcript.json` is consistent so Phase 4 can
     /// repair tool pairs from it.
-    pub fn recover_on_start(&mut self, meta: &mut Meta) -> Result<StartRecovery, SessionError> {
+    pub fn recover_on_start(
+        &mut self,
+        meta: &mut Meta,
+        workdir: &Path,
+        max_image_bytes: usize,
+    ) -> Result<StartRecovery, SessionError> {
         let raw = match std::fs::read(&self.path) {
             Ok(raw) => Some(raw),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
         let parsed = raw.as_deref().and_then(|r| parse_items(r).ok());
-        let (Some(raw), Some(items)) = (raw, parsed) else {
+        let (Some(raw), Some(mut items)) = (raw, parsed) else {
             return self.restore_last_good(meta);
         };
         let sha = sha256_hex(&raw);
+        // Pin any path image that was added just before the crash. The enriched items reach
+        // disk with the caller's next `commit`.
+        snapshot_path_images(&mut items, workdir, &self.images_dir, max_image_bytes);
+        self.saved_bytes = Self::serialize_items(&items)?.len();
         self.items = items;
         self.transcript_sha = sha.clone();
         self.saved_len = self.items.len();
-        self.saved_bytes = raw.len();
+        self.tail_recorded = 0;
+        self.disk_baseline = None;
+
+        let last_good_items = read_item_file(&self.last_good_path).ok().flatten();
 
         if sha == meta.transcript_sha {
+            if !meta.transcript_edit_pending {
+                // Nothing is pending, so a tail left by an interrupted acceptance is stale.
+                remove_if_exists(&self.pending_tail_path)?;
+                return Ok(StartRecovery::Consistent);
+            }
+            // A crash while committing Stage 1 can leave the marker without the restored
+            // transcript. Without `last_good + tail` on disk the retry has not happened.
+            if meta.rollback_tried_with_tail
+                && let Some(good) = &last_good_items
+            {
+                let expected = [good.clone(), self.read_pending_tail()?].concat();
+                if !self.items.starts_with(&expected) {
+                    meta.rollback_tried_with_tail = false;
+                    meta.cache_anchors.clear();
+                }
+            }
+            self.replay_missing_tail()?;
             return Ok(StartRecovery::Consistent);
         }
-        let last_good_raw = std::fs::read(&self.last_good_path).ok();
         // Compare structurally: a whitespace-only rewrite of an accepted transcript is not an edit.
-        let last_good_items = last_good_raw.as_deref().and_then(|g| parse_items(g).ok());
         if last_good_items.as_ref() == Some(&self.items) {
             meta.transcript_sha = sha;
-            if meta.transcript_edit_pending {
-                // The pending edit was already rolled back to `last_good`.
-                meta.cache_anchors = meta.prev_cache_anchors.clone();
-                meta.set_edit_state(EditState::Clean);
+            if !meta.transcript_edit_pending {
+                remove_if_exists(&self.pending_tail_path)?;
             }
-            // Nothing is pending against an accepted transcript, so any tail is stale.
-            remove_if_exists(&self.pending_tail_path)?;
+            // A pending edit stays pending: the file may be a completed rollback or an
+            // external reversion, and the tail may still hold unaccepted side effects.
             return Ok(StartRecovery::CommittedLastGood);
         }
 
         let was_pending = meta.transcript_edit_pending;
-        let grew_context = if was_pending {
-            meta.edit_grew_context
-        } else {
-            last_good_raw.as_ref().is_some_and(|g| raw.len() > g.len())
+        // Growth is judged on one serialization basis for both sides.
+        let grew_context = match &last_good_items {
+            Some(good) => self.saved_bytes > Self::serialize_items(good)?.len(),
+            None => was_pending && meta.edit_grew_context,
         };
         let prev_cache_anchors = if was_pending {
             meta.prev_cache_anchors.clone()
@@ -535,9 +586,28 @@ impl TranscriptStore {
             if tail.len() != before {
                 self.write_pending_tail(&tail)?;
             }
-            self.clear_inflight()?;
+            // `inflight.json` stays until the caller's `commit` has saved the merged items.
         }
+        self.replay_missing_tail()?;
         Ok(StartRecovery::PendingEdit)
+    }
+
+    /// Appends tail entries the loaded transcript does not contain yet (a crash after
+    /// `pending_tail.json` was renamed but before `transcript.json` was). Entries are matched
+    /// as the longest leading run of the tail found contiguously in the transcript.
+    fn replay_missing_tail(&mut self) -> Result<(), SessionError> {
+        let tail = self.read_pending_tail()?;
+        let disk_len = self.items.len();
+        let found = (1..=tail.len())
+            .rev()
+            .find(|&k| self.items.windows(k).any(|w| w == &tail[..k]))
+            .unwrap_or(0);
+        if found < tail.len() {
+            self.items.extend(tail[found..].iter().cloned());
+            self.saved_len = disk_len;
+            self.tail_recorded = self.items.len() - disk_len;
+        }
+        Ok(())
     }
 
     fn restore_last_good(&mut self, meta: &mut Meta) -> Result<StartRecovery, SessionError> {
@@ -770,7 +840,7 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path) -> ImageInfo {
         info.error = Some("malformed snapshot".into());
         return info;
     };
-    match std::fs::read(&file) {
+    match read_snapshot_capped(&file) {
         Ok(bytes) => {
             info.bytes = Some(bytes.len());
             info.mime = sniff_image_mime(&bytes).map(|m| m.mime().to_owned());
@@ -782,4 +852,23 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path) -> ImageInfo {
         Err(e) => info.error = Some(format!("cannot read snapshot: {e}")),
     }
     info
+}
+
+/// Largest snapshot file `viewed_images` will read for dimensions.
+const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads a snapshot only if it is a regular file (not a symlink or FIFO) within the cap.
+fn read_snapshot_capped(file: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(file)?;
+    if !meta.is_file() || meta.len() > MAX_VIEW_BYTES {
+        return Err(std::io::Error::other(
+            "not a regular file within the size cap",
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(MAX_VIEW_BYTES)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
