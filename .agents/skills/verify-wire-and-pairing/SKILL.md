@@ -10,7 +10,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store active. Phases 3 to 5 (SSE framing, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
-- **sync_commit:** `e85c16d` (full `cargo test --workspace --locked` passes, and both scratch breaks were re-run against this commit and each failed tests)
+- **sync_commit:** `cadf969` (full `cargo test --workspace --locked` passes, and both scratch breaks were re-run against this commit and each failed tests)
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{save, commit, persist_meta, write_inflight, clear_inflight, load_if_edited, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
