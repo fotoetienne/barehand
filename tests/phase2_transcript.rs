@@ -2389,3 +2389,320 @@ fn snapshot_read_failures_report_errors_without_size_or_mime() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Review round 7
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn unreadable_tail_is_an_error_not_discarded_bookkeeping() {
+    let mut env = pending_with_queue();
+    env.commit(true).unwrap();
+    // A directory in place of the tail: reading fails with an I/O error, not bad JSON.
+    fs::remove_file(&env.store.pending_tail_path).unwrap();
+    fs::create_dir(&env.store.pending_tail_path).unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    store
+        .recover_on_start(&mut meta, env.dir(), MAX)
+        .unwrap_err();
+    assert!(store.pending_tail_path.exists(), "nothing was deleted");
+}
+
+#[test]
+fn offline_rewrite_after_an_acceptance_crash_is_a_new_edit() {
+    for back_to_old_sha in [false, true] {
+        let mut env = pending_with_queue();
+        let saved_before = fs::read(env.dir().join("transcript.json")).unwrap();
+        env.store.confirm_accepted(&mut env.meta).unwrap();
+        env.store.items.push(assistant("resp"));
+        env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+        env.commit(true).unwrap_err();
+        let promoted = env.last_good();
+        if back_to_old_sha {
+            // Byte-identical to the transcript that `meta.json` still names.
+            fs::write(env.dir().join("transcript.json"), saved_before).unwrap();
+        } else {
+            env.external_write(&[user("a"), user("OFFLINE")]);
+        }
+
+        let (mut store, mut meta) = restart(&env);
+        let outcome = store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+        assert_eq!(outcome, StartRecovery::PendingEdit, "{back_to_old_sha}");
+        assert!(meta.transcript_edit_pending);
+        assert_eq!(
+            env.last_good(),
+            promoted,
+            "an unaccepted rewrite is never promoted"
+        );
+        // Rolling back returns to the promoted transcript, with no already-accepted tail.
+        store.rollback_pending(&mut meta).unwrap();
+        assert_eq!(store.items, promoted);
+        assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
+    }
+}
+
+#[test]
+fn stage1_restoration_must_have_been_saved_not_merely_a_prefix() {
+    let mut env = Env::new(vec![user("a")], vec![1]);
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), assistant("t1"), user("extra")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    // Crash after meta.json (tried = true) but before the restoration is saved; the rejected
+    // transcript `[a, t1, extra, t1]` still starts with `last_good + tail`.
+    env.store.set_crash_hook(|p| p == CrashPoint::Meta);
+    env.commit(false).unwrap_err();
+    assert!(env.disk_meta().rollback_tried_with_tail);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!meta.rollback_tried_with_tail);
+    assert!(
+        store.rollback_pending(&mut meta).unwrap(),
+        "stage 1 retried"
+    );
+}
+
+#[test]
+fn saved_stage1_restoration_keeps_its_marker_across_restart() {
+    let mut env = Env::new(vec![user("a")], vec![1]);
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), assistant("t1"), user("extra")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    env.commit(false).unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(meta.rollback_tried_with_tail);
+    assert!(
+        !store.rollback_pending(&mut meta).unwrap(),
+        "stage 2 follows stage 1"
+    );
+}
+
+#[test]
+fn key_order_reformat_does_not_invalidate_acceptance() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    env.commit(true).unwrap_err();
+    // An editor rewrites every item with its keys reversed.
+    let items = read_items(&env.dir().join("transcript.json"));
+    let reversed: Vec<String> = items
+        .iter()
+        .map(|i| format!(r#"{{"content":{},"role":{}}}"#, i["content"], i["role"]))
+        .collect();
+    fs::write(
+        env.dir().join("transcript.json"),
+        format!(r#"{{"items":[{}]}}"#, reversed.join(",")),
+    )
+    .unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!meta.transcript_edit_pending);
+    assert_eq!(env.last_good().len(), items.len());
+    assert!(store.items.contains(&user("q")));
+}
+
+#[test]
+fn older_identical_message_never_satisfies_an_unsaved_queued_one() {
+    let mut env = Env::new(vec![user("a")], vec![1]);
+    env.external_write(&[user("q"), user("B")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    env.store.append_pending_tail(&user("q")).unwrap();
+    // The file is rewritten so that the recorded prefix no longer matches.
+    env.external_write(&[user("q"), user("C")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let qs = store.items.iter().filter(|i| **i == user("q")).count();
+    assert_eq!(qs, 2);
+    assert!(store.items.contains(&user("C")));
+}
+
+#[test]
+fn accepting_with_a_non_object_tail_does_not_panic() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    fs::write(
+        &env.store.pending_tail_path,
+        r#"[{"role":"user","content":"z"}]"#,
+    )
+    .unwrap();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.commit(true).unwrap();
+    assert!(!env.store.pending_tail_path.exists());
+}
+
+#[test]
+fn unchanged_image_keeps_its_pin_when_sibling_text_is_edited() {
+    let mut env = Env::standard();
+    fs::write(env.dir().join("shot.png"), png(4, 4)).unwrap();
+    let message = |text: &str| {
+        json!({"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "image", "path": "shot.png"},
+        ]})
+    };
+    env.external_write(&[user("a"), message("one")]);
+    let EditOutcome::Adopted { new_items, .. } = adopted(env.load("between turns")) else {
+        unreachable!()
+    };
+    let pinned = new_items[1]["content"][1]["snapshot"].clone();
+    fs::write(env.dir().join("shot.png"), png(9, 9)).unwrap();
+    env.external_write(&[user("a"), message("two")]);
+    adopted(env.load("between turns"));
+    assert_eq!(env.store.items[1]["content"][1]["snapshot"], pinned);
+    assert_eq!(env.store.items[1]["content"][0]["text"], "two");
+}
+
+#[test]
+fn clean_adoption_does_not_read_last_good() {
+    let mut env = Env::standard();
+    // Unparseable: only a code path that parses `last_good` can fail on it.
+    fs::write(&env.store.last_good_path, b"not json").unwrap();
+    env.external_write(&[user("a"), user("EDIT")]);
+    adopted(env.load("between turns"));
+}
+
+#[test]
+fn crash_while_recovery_promotes_last_good_is_retried() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.items.push(assistant("resp"));
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    env.commit(true).unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    store
+        .recover_on_start(&mut meta, env.dir(), MAX)
+        .unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!meta.transcript_edit_pending);
+    assert_eq!(env.last_good().last(), Some(&assistant("resp")));
+}
+
+#[test]
+fn restart_compares_tokens_on_the_calibrated_basis() {
+    let big = "x".repeat(4000);
+    let mut env = Env::new(vec![user("a"), user(&big), user("c")], vec![1]);
+    // The provider reported far more tokens than the characters/4 estimate.
+    env.store.context_est = Some(5000);
+    env.external_write(&[user("A"), user(&big), user("c")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    store.context_est = Some(5000);
+    env.external_write(&[user("A"), user("short"), user("c")]);
+    let EditOutcome::Adopted { grew_context, .. } = store
+        .load_if_edited(&mut meta, env.dir(), MAX, "between turns")
+        .unwrap()
+    else {
+        panic!("expected adoption")
+    };
+    assert!(!grew_context, "a shrink stays a shrink after restart");
+}
+
+#[test]
+fn call_blocks_are_reconciled_across_split_messages() {
+    let env = Env::standard();
+    let block = |id: &str, cmd: &str| json!({"type": "tool_use", "id": id, "input": {"cmd": cmd}});
+    let executed =
+        json!({"role": "assistant", "content": [block("c1", "run1"), block("c2", "run2")]});
+    env.store
+        .write_inflight(std::slice::from_ref(&executed))
+        .unwrap();
+    // The edit split the message and changed both commands.
+    env.external_write(&[
+        user("a"),
+        json!({"role": "assistant", "content": [block("c1", "edited1")]}),
+        json!({"role": "assistant", "content": [block("c2", "edited2")]}),
+    ]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let text = serde_json::to_string(&store.items).unwrap();
+    for (id, cmd) in [("c1", "run1"), ("c2", "run2")] {
+        assert_eq!(text.matches(&format!(r#""id":"{id}""#)).count(), 1, "{id}");
+        assert!(text.contains(cmd), "{cmd}");
+    }
+    assert!(!text.contains("edited"));
+}
+
+#[test]
+fn chat_completions_call_ids_are_reconciled() {
+    let env = Env::standard();
+    let call = |args: &str| {
+        json!({"role": "assistant", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": args}}
+        ]})
+    };
+    env.store
+        .write_inflight(std::slice::from_ref(&call("rm -rf build")))
+        .unwrap();
+    env.external_write(&[user("a"), call("ls")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let with_calls: Vec<&Value> = store
+        .items
+        .iter()
+        .filter(|i| i.get("tool_calls").is_some())
+        .collect();
+    assert_eq!(with_calls.len(), 1);
+    assert_eq!(
+        with_calls[0]["tool_calls"][0]["function"]["arguments"],
+        "rm -rf build"
+    );
+}
+
+#[test]
+fn deleted_saved_tail_entry_is_not_replayed() {
+    let mut env = pending_with_queue();
+    env.commit(true).unwrap();
+    assert!(env.last_good().len() < 5);
+    // The user deletes the saved `q` and the file returns to the pre-queue version.
+    env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!store.items.contains(&user("q")));
+    assert!(
+        store.read_pending_tail().unwrap().contains(&user("q")),
+        "kept for Stage 1"
+    );
+}
+
+#[test]
+fn modified_snapshot_bytes_are_not_reported_as_a_view() {
+    let dir = TempDir::new().unwrap();
+    let claimed = "d".repeat(64);
+    fs::write(dir.path().join(format!("{claimed}.png")), png(4, 4)).unwrap();
+    let info = view_error(view_block(&claimed, "png"), dir.path(), MAX);
+    assert_eq!(info.error.as_deref(), Some("snapshot digest mismatch"));
+
+    let real = sha256_hex(&png(4, 4));
+    fs::write(dir.path().join(format!("{real}.png")), png(4, 4)).unwrap();
+    let infos = viewed_images(
+        &[user("a")],
+        &[user("a"), view_block(&real, "png")],
+        dir.path(),
+        MAX,
+    )
+    .unwrap();
+    assert_eq!(infos[0].error, None);
+    assert_eq!(infos[0].width, Some(4));
+}
