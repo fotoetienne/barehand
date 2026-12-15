@@ -1493,3 +1493,86 @@ fn state_machine_smoke_sequences() {
         Reformat,
     ]);
 }
+
+#[test]
+fn grow_then_shrink_while_pending_still_counts_as_grown() {
+    let mut env = Env::standard();
+    env.store.context_est = Some(10_000);
+    env.external_write(&[user("a"), user(&"x".repeat(4000)), user("c")]);
+    adopted(env.load("between turns"));
+    assert!(env.meta.edit_grew_context);
+    env.commit(true).unwrap();
+
+    // The second edit shrinks relative to the first, but still exceeds last_good.
+    env.external_write(&[user("a"), user(&"x".repeat(100)), user("c")]);
+    let EditOutcome::Adopted { grew_context, .. } = adopted(env.load("between turns")) else {
+        unreachable!()
+    };
+    assert!(grew_context);
+    assert!(env.meta.edit_grew_context);
+}
+
+#[test]
+fn rollback_without_pending_edit_changes_nothing() {
+    let mut env = Env::standard();
+    env.store.items.push(user("d"));
+    env.commit(true).unwrap();
+    assert!(!env.store.rollback_pending(&mut env.meta).unwrap());
+    assert_eq!(env.store.items.len(), 4);
+    assert_eq!(env.meta.cache_anchors, vec![1, 2, 3]);
+}
+
+#[test]
+fn crashes_while_committing_rollback_or_accept_never_promote_the_edit() {
+    for stage2 in [false, true] {
+        for accept in [false, true] {
+            // Count checkpoints, then crash at each one.
+            let mut total = 0;
+            for crash_at in 0.. {
+                let mut env = Env::standard();
+                env.store.items.push(assistant("t1"));
+                env.external_write(&[user("a"), user("EDIT"), user("c")]);
+                adopted(env.load("mid-turn"));
+                env.commit(true).unwrap();
+                if stage2 {
+                    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+                    env.commit(false).unwrap();
+                }
+                let before = env.last_good();
+                let accepting = env.store.items.clone();
+                if accept {
+                    env.store.confirm_accepted(&mut env.meta).unwrap();
+                } else {
+                    env.store.rollback_pending(&mut env.meta).unwrap();
+                }
+                let counter = Arc::new(AtomicUsize::new(0));
+                let c2 = Arc::clone(&counter);
+                env.store
+                    .set_crash_hook(move |_| c2.fetch_add(1, Ordering::SeqCst) == crash_at);
+                let crashed = env.commit(accept).is_err();
+                if !crashed {
+                    total = crash_at;
+                    break;
+                }
+                let label = format!("stage2={stage2} accept={accept} crash #{crash_at}");
+                let last_good = env.last_good();
+                assert!(
+                    last_good == before || (accept && last_good == accepting),
+                    "{label}: last_good {last_good:?}"
+                );
+                let (mut store, mut meta) = restart(&env);
+                store.recover_on_start(&mut meta).unwrap();
+                let tr = read_items(&store.path);
+                assert_eq!(tr, store.items, "{label}");
+                assert!(
+                    tr == read_items(&store.last_good_path) || meta.transcript_edit_pending,
+                    "{label}: unaccepted transcript not pending"
+                );
+            }
+            assert!(
+                total >= 2,
+                "stage2={stage2} accept={accept} hit {total} checkpoints"
+            );
+        }
+    }
+}

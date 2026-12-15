@@ -343,10 +343,13 @@ impl TranscriptStore {
         let bytes_after = Self::serialize_items(&parsed)?.len();
         let tokens_before = self.context_est;
         let tokens_after_est = tokens_before.map(|prior| scale_tokens(prior, &old_items, &parsed));
-        let grew_context = match (tokens_before, tokens_after_est) {
+        let grew_this_edit = match (tokens_before, tokens_after_est) {
             (Some(before), Some(after)) => after > before,
             _ => bytes_after > bytes_before,
         };
+        // While an earlier edit is still unconfirmed, the transcript stays larger than
+        // `last_good` after a grow followed by a shrink, so overflow must still roll back.
+        let grew_context = grew_this_edit || (was_pending && meta.edit_grew_context);
         let images_before = count_images(&old_items);
         let images_after = count_images(&parsed);
         let viewed = (when != "between turns")
@@ -393,9 +396,17 @@ impl TranscriptStore {
     ///
     /// Stage 1 restores `last_good + pending_tail` and `prev_cache_anchors` and marks
     /// `rollback_tried_with_tail`. Stage 2 restores bare `last_good` and clears all pending
-    /// state. Only in-memory state and `pending_tail.json` change here: the caller persists
-    /// `meta.json` and then calls `save(false, meta)`.
+    /// state. Does nothing (returns `false`) when no edit is pending.
+    ///
+    /// Only in-memory state and `pending_tail.json` change here. Persist the result with
+    /// `commit(false, ...)`, which orders the `meta.json` and `transcript.json` writes safely
+    /// for both stages; persisting `meta.json` alone first would leave Stage 2 looking
+    /// accepted while `transcript.json` still holds the rejected edit. A crash after Stage 2
+    /// removes `pending_tail.json` but before the commit falls back to Stage 2 on restart.
     pub fn rollback_pending(&mut self, meta: &mut Meta) -> Result<bool, SessionError> {
+        if !meta.transcript_edit_pending {
+            return Ok(false);
+        }
         let good = read_item_file(&self.last_good_path)?.ok_or_else(|| {
             SessionError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
@@ -403,30 +414,17 @@ impl TranscriptStore {
             ))
         })?;
         meta.cache_anchors = meta.prev_cache_anchors.clone();
+        self.context_est = None;
         let tail = self.read_pending_tail()?;
         if !meta.rollback_tried_with_tail && !tail.is_empty() {
             self.items = good;
             self.items.extend(tail);
             self.saved_len = self.items.len();
             self.tail_recorded = 0;
-            let EditState::Pending {
-                grew_context,
-                prev_cache_anchors,
-                ..
-            } = meta.edit_state()
-            else {
-                // Flags were clear: still enter the pending state so stage 2 follows.
-                meta.set_edit_state(EditState::Pending {
-                    grew_context: false,
-                    tried_with_tail: true,
-                    prev_cache_anchors: meta.cache_anchors.clone(),
-                });
-                return Ok(true);
-            };
             meta.set_edit_state(EditState::Pending {
-                grew_context,
+                grew_context: meta.edit_grew_context,
                 tried_with_tail: true,
-                prev_cache_anchors,
+                prev_cache_anchors: meta.prev_cache_anchors.clone(),
             });
             return Ok(true);
         }
@@ -439,6 +437,7 @@ impl TranscriptStore {
     }
 
     /// Clears pending state and removes `pending_tail.json` after an API call succeeds.
+    /// Persist with `commit(true, ...)` so the accepted transcript reaches `last_good`.
     pub fn confirm_accepted(&mut self, meta: &mut Meta) -> Result<(), SessionError> {
         meta.set_edit_state(EditState::Clean);
         remove_if_exists(&self.pending_tail_path)
@@ -480,8 +479,9 @@ impl TranscriptStore {
                 // The pending edit was already rolled back to `last_good`.
                 meta.cache_anchors = meta.prev_cache_anchors.clone();
                 meta.set_edit_state(EditState::Clean);
-                remove_if_exists(&self.pending_tail_path)?;
             }
+            // Nothing is pending against an accepted transcript, so any tail is stale.
+            remove_if_exists(&self.pending_tail_path)?;
             return Ok(StartRecovery::CommittedLastGood);
         }
 
