@@ -278,7 +278,7 @@ fn not_sent_text(provider: ProviderKind, reason: &str, cache_control: Option<&Va
 
 /// Valid cached snapshot reference: lowercase 64-hex digest and a known extension.
 /// The transcript is editable, so these fields must never reach a path unchecked.
-fn snapshot_file(snapshot: &Value, images_dir: &Path) -> Option<(String, PathBuf)> {
+pub(crate) fn snapshot_file(snapshot: &Value, images_dir: &Path) -> Option<(String, PathBuf)> {
     let sha = snapshot.get("sha256")?.as_str()?;
     let ext = snapshot.get("ext")?.as_str()?;
     let valid_sha = sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
