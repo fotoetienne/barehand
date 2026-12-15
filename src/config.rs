@@ -931,6 +931,9 @@ impl PricingModifiers {
 }
 
 /// Fast-mode base rates in USD per MTok as (input, output); cache rates scale with input.
+/// Verified against https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-15:
+/// caching multipliers apply on top of fast input pricing (write 1.25x/2x; read 0.025x for
+/// Fable/Mythos 5.2, 0.05x for Opus 5.5, 0.1x for Opus 5), which the scaled standard rows match.
 /// Fast mode does not alter any `long` tier (none of the fast-capable models has one).
 fn fast_mode_rates(prefix: &str) -> Option<(f64, f64)> {
     match prefix {
