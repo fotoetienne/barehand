@@ -9,14 +9,21 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
 
 ## Covered code and sync record
 
-- **Status:** Pre-implementation design gate (anchored to `docs/design-spec.md` and `docs/implementation-plan.md` at `sync_commit: 726f0a2`; update to the Rust commit SHA once Phases 2 and 4 land).
+- **Status:** Phase 2 transcript store implemented. `TranscriptLifecycle.tla` is anchored to `src/transcript.rs`; the `src/session.rs` and `src/agent.rs` actions anchor in Phase 4, and `RecoveryCascade.tla` stays a pre-implementation design gate until `src/agent.rs` lands.
+- **sync_commit:** `1e5391e` for `src/transcript.rs` (the `TranscriptLifecycle.tla` actions below). `726f0a2` still applies to `RecoveryCascade.tla`, `Session::{start, sync}`, and `Agent::run_turn`. Re-run both `/statechart` checks before moving the second one.
 - **Covered design sections:**
   - `docs/design-spec.md` Section 2 (Persistence invariants, `SessionLock`, `.state/inflight.json`, atomic `transcript.last_good.json`)
   - `docs/design-spec.md` Section 4 (Editable transcript lifecycle, `pending_tail.json` accumulation, two-stage rollback, `prev_cache_anchors`)
   - `docs/design-spec.md` Section 6 (Turn lifecycle Steps 1 through 11, 6-iteration inner recovery loop, 8-step recovery cascade, `stopped_incomplete` cap of 5, and `start()` crash resume)
-- **Target Rust files and functions (anchor in Phases 2 and 4):**
-  - `src/transcript.rs`: `TranscriptStore::{save, write_inflight, clear_inflight, load_if_edited, rollback_pending, confirm_accepted}`
-  - `src/session.rs`: `SessionLock`, `Session::{start, sync}`
+- **Implemented in `src/transcript.rs` (Phase 2), with the TLA+ action each one mirrors:**
+  - `TranscriptStore::write_inflight`, `clear_inflight` (`WriteInflightAndStartBash`, the inflight clear in `WriteGoodMetaAndClearInflight` and `WritePendingMetaShaAndClearInflight`)
+  - `TranscriptStore::load_if_edited`, `append_pending_tail` (`BashFinishWithEditShrink`, `BashFinishWithEditGrow`, `WritePendingTail`, `BetweenTurnEdit`)
+  - `TranscriptStore::commit`, `persist_meta`, `save` (`WriteGoodTranscript`, `PromoteLastGood`, `WritePendingMetaFirst`, `WritePendingTranscript`, `WritePendingMetaShaAndClearInflight`). `commit` owns the order: `meta.json` before `transcript.json` while an edit is pending.
+  - `TranscriptStore::rollback_pending` (`RollbackStage1`, `RollbackStage2`), `confirm_accepted` (`ApiAccept`)
+  - `TranscriptStore::recover_on_start` (the `StartResume` branches: corrupt, committed `last_good`, pending edit, inflight merge). It is the single rule Phase 4's `Agent::start()` calls.
+  - `TranscriptStore::{estimate_tokens, viewed_images}` carry no TLA+ action; they feed `grew_context` and the `transcript_edit` journal event.
+- **Still to anchor in Phases 2 and 4:**
+  - `src/session.rs`: `SessionLock`, `Session::{start, sync}` (`SessionLock` and `Session::sync` exist; `start` is Phase 4)
   - `src/agent.rs`: `Agent::run_turn`, inner recovery loop, 8-step recovery cascade
   - `src/providers/mod.rs`: `ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit}`
 
@@ -38,6 +45,11 @@ If your change touches any of the files or functions above, or adds a new code p
 
 - **TranscriptLifecycle:** 2 processes serialized by 1 `SessionLock`, 1 active turn with optional consecutive between-turn edits, and abstract transcript version tags. Assumes `std::fs::rename` after `sync_all()` is atomic per file and `File::try_lock()` enforces mutual exclusion. Excludes JSON syntax details and OS filesystem corruption.
 - **RecoveryCascade:** Bounded to `max_turns = 2` (headless) and `null` (interactive), `max_cost_usd = 2`, `tool_turns_left = 1` (for liveness), `MaxInnerRecoveries = 6`, `MaxEmptyRetries = 2`, and `MaxIncompleteContinuations = 5`. Excludes HTTP transport retries (covered by Kani in `crates/barehand-core/src/retry.rs`).
+
+## Rust-side checks for `src/transcript.rs`
+
+`cargo test --test phase2_transcript` drives the real store against these invariants; see `.agents/skills/verify-wire-and-pairing/SKILL.md` for the suite. Mapping: `LastGoodAlwaysAccepted` is the crash-injection test plus the state machine's `last_good ∈ accepted` check; `SideEffectsSurviveStage1` is the stage 1 tests; `AnchorsConsistent` is the anchor-pruning and stage 1 tests; `CleanTerminalState` is checked after every state machine step.
+- **Scratch breaks that must fail a test:** saving `transcript.json` before `meta.json` in `TranscriptStore::commit` (fails `crashes_between_every_pair_of_renames_never_truncate_or_promote`), and promoting `last_good` with `fs::copy` instead of `write_bytes_atomic` (fails `last_good_is_replaced_by_rename_never_rewritten_in_place`).
 
 ## How to run
 
