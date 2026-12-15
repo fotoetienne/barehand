@@ -908,10 +908,12 @@ fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
 /// Returns the built-in per-token pricing table entry for a logical model name.
 pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
     let m = base_model(model).to_ascii_lowercase();
+    // At most one row can match: `matches_anthropic_prefix` only accepts a date, `vN`,
+    // or `latest` after the prefix, so `claude-opus-5-5` never matches the
+    // `claude-opus-5` row. Row order does not matter.
     if let Some(entry) = ANTHROPIC_PRICING
         .iter()
-        .filter(|entry| matches_anthropic_prefix(&m, entry.prefix))
-        .max_by_key(|entry| entry.prefix.len())
+        .find(|entry| matches_anthropic_prefix(&m, entry.prefix))
     {
         return Some(entry.standard.into_pricing_rate(entry.long));
     }
@@ -1105,4 +1107,31 @@ fn single_pass_substitute(template: &str, transcript_path: &str, image_part: &st
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_anthropic_pricing_row_is_matched_only_by_its_own_ids() {
+        for entry in ANTHROPIC_PRICING {
+            for suffix in [
+                "",
+                "-20260101",
+                "-20260101-v1",
+                "-v2",
+                "-latest",
+                "@default",
+            ] {
+                let id = format!("{}{suffix}", entry.prefix);
+                let matching: Vec<&str> = ANTHROPIC_PRICING
+                    .iter()
+                    .filter(|other| matches_anthropic_prefix(&id, other.prefix))
+                    .map(|other| other.prefix)
+                    .collect();
+                assert_eq!(matching, [entry.prefix], "{id}");
+            }
+        }
+    }
 }
