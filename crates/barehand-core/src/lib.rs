@@ -5,6 +5,7 @@
 )]
 #![cfg_attr(not(any(test, kani)), warn(clippy::indexing_slicing))]
 
+pub mod images;
 pub mod pricing;
 pub mod truncate;
 pub mod types;
