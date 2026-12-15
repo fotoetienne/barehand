@@ -445,3 +445,58 @@ fn tool_use_input_is_not_snapshotted_and_unpinned_snapshot_is_retaken() {
     assert_eq!(env.snap(&mut items).snapshotted, 1);
     assert!(items[0]["snapshot"]["sha256"].is_string());
 }
+
+#[test]
+fn unreadable_cache_entry_is_unsent_not_live_path() {
+    let env = Env::new();
+    let bytes = png(8, 8, 5);
+    env.write("p.png", &bytes);
+    let mut items = vec![json!({"type": "image", "path": "p.png"})];
+    env.snap(&mut items);
+    let sha = items[0]["snapshot"]["sha256"].as_str().unwrap().to_owned();
+    let cached = env.images().join(format!("{sha}.png"));
+    // Cache entry replaced by a directory: not a missing file, so no fallback.
+    fs::remove_file(&cached).unwrap();
+    fs::create_dir(&cached).unwrap();
+    let out = env.mat(&items[0], ProviderKind::OpenaiChat, MAX);
+    assert!(is_unsent(&out), "{out}");
+    assert!(out["text"].as_str().unwrap().contains("not a regular file"));
+}
+
+#[test]
+fn oversized_cache_entry_is_rejected_by_limit() {
+    let env = Env::new();
+    let mut bytes = png(2, 2, 0);
+    bytes.resize(4096, 0);
+    env.write("p.png", &bytes);
+    let mut items = vec![json!({"type": "image", "path": "p.png"})];
+    env.snap(&mut items);
+    let out = env.mat(&items[0], ProviderKind::Anthropic, 100);
+    assert!(is_unsent(&out));
+    assert!(out["text"].as_str().unwrap().contains("limit"));
+}
+
+#[test]
+fn malformed_snapshot_is_retaken_and_existing_cache_is_kept() {
+    let env = Env::new();
+    let bytes = png(3, 4, 6);
+    env.write("m.png", &bytes);
+    let mut items = vec![json!({"type": "image", "path": "m.png",
+        "snapshot": {"path": "m.png", "sha256": "nothex", "ext": "png"}})];
+    assert_eq!(env.snap(&mut items).snapshotted, 1);
+    let sha = items[0]["snapshot"]["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sha.len(), 64);
+
+    // Re-snapshotting identical bytes leaves a valid cache file untouched.
+    let cached = env.images().join(format!("{sha}.png"));
+    let before = fs::metadata(&cached).unwrap().modified().unwrap();
+    items[0].as_object_mut().unwrap().remove("snapshot");
+    assert_eq!(env.snap(&mut items).snapshotted, 1);
+    assert_eq!(fs::metadata(&cached).unwrap().modified().unwrap(), before);
+
+    // A corrupt cache file is repaired by the next snapshot.
+    fs::write(&cached, b"junk").unwrap();
+    items[0].as_object_mut().unwrap().remove("snapshot");
+    env.snap(&mut items);
+    assert_eq!(fs::read(&cached).unwrap(), bytes);
+}

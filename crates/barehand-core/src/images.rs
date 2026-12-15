@@ -167,8 +167,8 @@ fn is_sof_marker(marker: u8) -> bool {
 }
 
 /// Given `pos` pointing at a segment's 2-byte length field, returns the offset just past
-/// the segment. Rejects lengths below 2 (the length field counts itself), so the result is
-/// always at least `pos + 2`, and never beyond `bytes.len()`.
+/// the segment. Rejects lengths below 2 (the length field counts itself), so the result
+/// always lies past the length field (`>= pos + 2`) and never beyond `bytes.len()`.
 pub(crate) fn jpeg_segment_end(bytes: &[u8], pos: usize) -> Option<usize> {
     let seg_len = usize::try_from(be16(bytes, pos)?).ok()?;
     if seg_len < 2 {
@@ -181,36 +181,58 @@ pub(crate) fn jpeg_segment_end(bytes: &[u8], pos: usize) -> Option<usize> {
     Some(end)
 }
 
+/// Outcome of one JPEG header-walk step.
+enum JpegStep {
+    /// Keep walking from this strictly larger, in-bounds offset.
+    Continue(usize),
+    /// The walk is over: dimensions found, or `None` for no SOF / malformed input.
+    Done(Option<(u32, u32)>),
+}
+
+/// One iteration of the JPEG header walk, starting at `pos` (the next unread byte).
+/// `Continue(next)` always satisfies `pos < next <= bytes.len()`.
+fn jpeg_step(bytes: &[u8], pos: usize) -> JpegStep {
+    jpeg_step_inner(bytes, pos).unwrap_or(JpegStep::Done(None))
+}
+
+fn jpeg_step_inner(bytes: &[u8], pos: usize) -> Option<JpegStep> {
+    if u8_at(bytes, pos)? != 0xFF {
+        return Some(JpegStep::Done(None));
+    }
+    let marker_pos = pos.checked_add(1)?;
+    let marker = u8_at(bytes, marker_pos)?;
+    match marker {
+        // Fill byte before a marker: consume one 0xFF and retry.
+        0xFF => Some(JpegStep::Continue(marker_pos)),
+        // Standalone markers (TEM, RSTn, SOI) carry no length.
+        0x01 | 0xD0..=0xD8 => Some(JpegStep::Continue(pos.checked_add(2)?)),
+        // Stuffed zero, EOI, or SOS (entropy data follows): no SOF found.
+        0x00 | 0xD9 | 0xDA => Some(JpegStep::Done(None)),
+        _ => {
+            let len_pos = pos.checked_add(2)?;
+            let end = jpeg_segment_end(bytes, len_pos)?;
+            if is_sof_marker(marker) {
+                // length(2) precision(1) height(2) width(2) ...
+                if end < len_pos.checked_add(7)? {
+                    return Some(JpegStep::Done(None));
+                }
+                let h = be16(bytes, len_pos.checked_add(3)?)?;
+                let w = be16(bytes, len_pos.checked_add(5)?)?;
+                return Some(JpegStep::Done(Some((w, h))));
+            }
+            Some(JpegStep::Continue(end))
+        }
+    }
+}
+
 fn parse_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
-    // Skip SOI (FF D8); `pos` always points at the next unread byte.
+    // Skip SOI (FF D8). `jpeg_step` only continues strictly forward within `bytes`, so
+    // this terminates for input of any length.
     let mut pos = 2usize;
     loop {
-        if u8_at(bytes, pos)? != 0xFF {
-            return None;
-        }
-        let marker = u8_at(bytes, pos.checked_add(1)?)?;
-        match marker {
-            // Fill byte before a marker: consume one 0xFF and retry.
-            0xFF => pos = pos.checked_add(1)?,
-            // Standalone markers (TEM, RSTn, SOI) carry no length.
-            0x01 | 0xD0..=0xD8 => pos = pos.checked_add(2)?,
-            // Stuffed zero, EOI, or SOS (entropy data follows): no SOF found.
-            0x00 | 0xD9 | 0xDA => return None,
-            _ => {
-                let len_pos = pos.checked_add(2)?;
-                let end = jpeg_segment_end(bytes, len_pos)?;
-                if is_sof_marker(marker) {
-                    // length(2) precision(1) height(2) width(2) ...
-                    if end < len_pos.checked_add(7)? {
-                        return None;
-                    }
-                    let h = be16(bytes, len_pos.checked_add(3)?)?;
-                    let w = be16(bytes, len_pos.checked_add(5)?)?;
-                    return Some((w, h));
-                }
-                // `end >= len_pos + 2 > pos`, so every iteration advances.
-                pos = end;
-            }
+        match jpeg_step(bytes, pos) {
+            JpegStep::Continue(next) => pos = next,
+            JpegStep::Done(result) => return result,
         }
     }
 }
@@ -403,10 +425,45 @@ mod tests {
             None
         );
         assert_eq!(parse_image_dimensions(&[0xFF, 0xD8, 0xFF]), None);
-        // SOF too short to hold dimensions.
+        // SOF too short to hold dimensions. Following bytes exist, so only the segment
+        // length (not end-of-buffer) can reject it.
         let mut v = head;
         v.extend(segment(0xC0, &[8, 0, 1]));
+        v.extend(sof(0xC0, 7, 7));
         assert_eq!(parse_image_dimensions(&v), None);
+    }
+
+    #[test]
+    fn jpeg_segment_end_boundaries() {
+        // Lengths below 2 are rejected; 2 is a valid empty payload.
+        assert_eq!(jpeg_segment_end(&[0, 0, 9, 9], 0), None);
+        assert_eq!(jpeg_segment_end(&[0, 1, 9, 9], 0), None);
+        assert_eq!(jpeg_segment_end(&[0, 2, 9, 9], 0), Some(2));
+        assert_eq!(jpeg_segment_end(&[0, 4, 9, 9], 0), Some(4));
+        // Past the end of the buffer.
+        assert_eq!(jpeg_segment_end(&[0, 5, 9, 9], 0), None);
+        assert_eq!(jpeg_segment_end(&[0], 0), None);
+        assert_eq!(jpeg_segment_end(&[0, 2], usize::MAX), None);
+    }
+
+    #[test]
+    fn jpeg_empty_payload_segment_reaches_sof() {
+        let mut v = vec![0xFF, 0xD8];
+        v.extend(segment(0xE1, &[]));
+        v.extend(sof(0xC0, 33, 22));
+        assert_eq!(parse_image_dimensions(&v), Some((33, 22)));
+    }
+
+    #[test]
+    fn jpeg_step_always_moves_forward() {
+        let data = [
+            0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xD0, 0xFF, 0xE0, 0, 2, 0xFF, 0xC0,
+        ];
+        for pos in 0..data.len() + 2 {
+            if let JpegStep::Continue(next) = jpeg_step(&data, pos) {
+                assert!(next > pos && next <= data.len());
+            }
+        }
     }
 
     #[test]
@@ -493,19 +550,22 @@ mod proofs {
         }
     }
 
-    /// Fault class caught: a segment length below 2 that lets the walker stand still or
-    /// move backward, or an end offset past the buffer.
+    /// Fault class caught: a segment length below 2 that lets a segment end land inside or
+    /// before its own length field, or an end offset past the buffer; and any walk step that
+    /// does not move strictly forward within bounds. Because every step advances and is
+    /// bounded by `len`, the walk terminates for input of any length.
     #[kani::proof]
-    #[kani::unwind(66)]
     fn verify_image_parse_jpeg_sof_terminates() {
-        let mut buf: [u8; 64] = kani::any();
-        buf[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let buf: [u8; 64] = kani::any();
         let len: usize = kani::any();
-        kani::assume((3..=64).contains(&len));
+        kani::assume(len <= 64);
         let bytes = &buf[..len];
-
-        // Segment step: strictly forward past the length field, in bounds.
         let pos: usize = kani::any();
+
+        if let JpegStep::Continue(next) = jpeg_step(bytes, pos) {
+            assert!(next > pos);
+            assert!(next <= len);
+        }
         if let Some(end) = jpeg_segment_end(bytes, pos) {
             assert!(end >= pos + 2);
             assert!(end <= len);
@@ -515,8 +575,18 @@ mod proofs {
         if matches!(marker, 0xC4 | 0xC8 | 0xCC) {
             assert!(!is_sof_marker(marker));
         }
-        // Full walk terminates without panicking.
-        if let Some((w, h)) = parse_jpeg(bytes) {
+    }
+
+    /// Fault class caught: the loop around `jpeg_step` panicking or failing to terminate on
+    /// a small JPEG-prefixed buffer.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn verify_image_parse_jpeg_walk_small() {
+        let mut buf: [u8; 24] = kani::any();
+        buf[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let len: usize = kani::any();
+        kani::assume((3..=24).contains(&len));
+        if let Some((w, h)) = parse_jpeg(&buf[..len]) {
             assert!(w <= 0xFFFF && h <= 0xFFFF);
         }
     }

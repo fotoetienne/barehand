@@ -105,10 +105,11 @@ fn snapshot_block(
     let Some(path) = obj.get("path").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
+    // Pinned means a well-formed snapshot of this exact path; malformed ones are re-taken.
     let pinned = obj.get("snapshot").is_some_and(|s| {
         s.get("path").and_then(Value::as_str) == Some(path.as_str())
-            && (s.get("sha256").is_some_and(Value::is_string)
-                || s.get("error").is_some_and(Value::is_string))
+            && (s.get("error").is_some_and(Value::is_string)
+                || snapshot_file(s, Path::new("")).is_some())
     });
     if pinned {
         return;
@@ -136,9 +137,23 @@ fn take_snapshot(
     let sha256 = sha256_hex(&bytes);
     let ext = mime.ext();
     let target = images_dir.join(format!("{sha256}.{ext}"));
-    // Always rewritten (idempotent): this also repairs a corrupt or truncated cache file.
+    // Skip the write only when the cached file already holds exactly these bytes; a missing,
+    // truncated, or corrupt file is rewritten.
+    if cache_matches(&target, &sha256, bytes.len()) {
+        return Ok(Snapshot { sha256, ext });
+    }
     write_bytes_atomic(&target, &bytes).map_err(|e| format!("cannot store snapshot: {e}"))?;
     Ok(Snapshot { sha256, ext })
+}
+
+fn cache_matches(target: &Path, sha256: &str, len: usize) -> bool {
+    let Ok(meta) = std::fs::metadata(target) else {
+        return false;
+    };
+    if !meta.is_file() || usize::try_from(meta.len()).ok() != Some(len) {
+        return false;
+    }
+    matches!(std::fs::read(target), Ok(existing) if sha256_hex(&existing) == sha256)
 }
 
 fn resolve(path: &str, workdir: &Path) -> Result<PathBuf, String> {
@@ -161,6 +176,19 @@ fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Reads at most `max_bytes + 1` bytes, so an oversized or growing file cannot exhaust
+/// memory and callers can still detect that the limit was exceeded.
+fn read_capped(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Reads `path` from disk and validates it as a sendable image.
@@ -262,17 +290,26 @@ fn load_image_bytes(
         match snapshot_file(snapshot, images_dir) {
             None => return Err("snapshot field is malformed".into()),
             Some((sha, file)) => {
-                if let Ok(bytes) = std::fs::read(&file) {
-                    // A present but altered cache file must never be swapped for live disk.
-                    if sha256_hex(&bytes) != sha {
-                        return Err("snapshot file is corrupt".into());
+                // Only a missing cache file falls back to `path`. Any other state (corrupt,
+                // unreadable, a directory or FIFO) must never be swapped for live disk bytes.
+                match std::fs::metadata(&file) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("cannot read snapshot: {e}")),
+                    Ok(meta) => {
+                        if !meta.is_file() {
+                            return Err("snapshot is not a regular file".into());
+                        }
+                        let bytes = read_capped(&file, max_bytes)
+                            .map_err(|e| format!("cannot read snapshot: {e}"))?;
+                        check_size(bytes.len(), max_bytes)?;
+                        if sha256_hex(&bytes) != sha {
+                            return Err("snapshot file is corrupt".into());
+                        }
+                        let mime =
+                            sniff_image_mime(&bytes).ok_or("snapshot is not a supported image")?;
+                        return Ok((bytes, mime));
                     }
-                    check_size(bytes.len(), max_bytes)?;
-                    let mime =
-                        sniff_image_mime(&bytes).ok_or("snapshot is not a supported image")?;
-                    return Ok((bytes, mime));
                 }
-                // Missing cache file: fall through to `path`.
             }
         }
     }
