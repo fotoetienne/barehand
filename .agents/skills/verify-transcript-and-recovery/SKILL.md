@@ -19,7 +19,7 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
   - `TranscriptStore::write_inflight`, `clear_inflight` (`WriteInflightAndStartBash`, the inflight clear in `WriteGoodMetaAndClearInflight` and `WritePendingMetaShaAndClearInflight`)
   - `TranscriptStore::load_if_edited`, `append_pending_tail` (`BashFinishWithEditShrink`, `BashFinishWithEditGrow`, `WritePendingTail`, `BetweenTurnEdit`)
   - `TranscriptStore::commit`, `persist_meta`, `save` (`WriteGoodTranscript`, `PromoteLastGood`, `WriteGoodMetaAndClearInflight`, `WritePendingMetaFirst`, `WritePendingTranscript`, `WritePendingMetaShaAndClearInflight`). `commit` owns both orders: clean is `transcript.json` → `last_good` → `meta.json`; pending is `meta.json` (pending, blank `transcript_sha`) → `pending_tail.json` (SHA-tagged) → `transcript.json` → `meta.json` (new SHA).
-  - `TranscriptStore::rollback_pending` (`RollbackStage1`, `RollbackStage2`), `confirm_accepted` (`ApiAccept`: clean `meta.json` → remove `pending_tail.json` → clean save that promotes `last_good`)
+  - `TranscriptStore::rollback_pending` (`RollbackStage1`, `RollbackStage2`), `confirm_accepted` (`ApiAccept`: pending save of any unsaved items → clean `meta.json` → remove `pending_tail.json` → `last_good` := the accepted items; `transcript.json` is not rewritten once `meta.json` is clean)
   - `TranscriptStore::recover_on_start` (the `StartResume` branches: corrupt, committed `last_good`, pending edit, inflight merge). It is the single rule Phase 4's `Agent::start()` calls; it saves what it recovers and never writes `last_good` (Phase 4 promotes after `repair_tool_pairs`, completing the inflight branch).
   - `TranscriptStore::{estimate_tokens, viewed_images}` carry no TLA+ action; they feed `grew_context` and the `transcript_edit` journal event.
 - **Still to anchor in Phases 2 and 4:**
@@ -31,7 +31,8 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
 
 Recovery trusts the facts in `meta.json` (`rollback_tried_with_tail`, `cache_anchors`) only when `meta.transcript_sha` matches `transcript.json`; otherwise it takes the model's `d_tr # d_meta_sha` branches, which prune anchors and (added explicitly in code, unreachable in the model) clear the Stage 1 marker.
 
-- Acceptance: after the clean `meta.json`, the state is `Consistent` with `last_good` lagging, which is still accepted. After `last_good`, it is the model's "crash after promoting `last_good`" branch. `last_good` never changes while `meta.json` is pending.
+- Acceptance: before the clean `meta.json`, the edit is still pending (any unsaved items were saved by a pending commit first). After it, the state is `Consistent` and clean, with `last_good` lagging until the promotion, which is still accepted. `last_good` never changes while `meta.json` is pending.
+- Clean save after acceptance: a crash between `transcript.json` and `last_good` is the model's own pending-edit branch (`CrashMidTurn` in `saving_good_lg`). The accepted history is already in `last_good`, so rollback returns to it.
 - Stage 1: before `transcript.json`, the blank SHA makes recovery take the pending-edit branch, which retries Stage 1. After it, the same.
 - Stage 2: `pending_tail.json` is removed first, so a crash before `transcript.json` leaves a pending edit with no tail (Stage 2 again), and a crash after it is the committed-`last_good` branch.
 - Pending branch with `d_tr = d_lg`: unreachable in the model. The code appends the outstanding tail after `last_good` (what Stage 1 would restore) and stays pending, so a revert never drops executed `bash` results.
