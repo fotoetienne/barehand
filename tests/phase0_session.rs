@@ -321,12 +321,19 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert_eq!(min_cache_tokens(&cfg, "claude-fable"), 512);
     assert_eq!(min_cache_tokens(&cfg, "claude-mythos"), 512);
 
-    // Anthropic long_above = 200_000, OpenAI = 272_000
+    // Long-context tiers are per-model: Claude 4.6+ Sonnet/Opus/Fable/Mythos have flat 1M pricing,
+    // Claude Haiku 5.5 switches at 100_000, and OpenAI GPT-5 switches at 272_000.
     assert_eq!(
         builtin_pricing("claude-sonnet-4-6")
             .expect("sonnet")
             .long_above,
-        Some(200_000)
+        None
+    );
+    assert_eq!(
+        builtin_pricing("claude-haiku-5-5")
+            .expect("haiku 5.5")
+            .long_above,
+        Some(100_000)
     );
     assert_eq!(
         builtin_pricing("gpt-5.4").expect("gpt-5").long_above,
@@ -401,6 +408,171 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
         false,
     );
     assert!(rendered_chat.contains("native image_url parts"));
+}
+
+#[test]
+fn anthropic_builtin_pricing_table_matches_listed_rates() {
+    // (input, cache_write_5m, cache_write_1h, cache_read, output) in USD per MTok.
+    type Tier = (f64, f64, f64, f64, f64);
+    type LongTier = (u64, Tier);
+    type PricingCase = (&'static str, Tier, Option<LongTier>);
+    let cases: &[PricingCase] = &[
+        ("claude-fable-5-2", (8.0, 10.0, 16.0, 0.20, 40.0), None),
+        ("claude-mythos-5-2", (8.0, 10.0, 16.0, 0.20, 40.0), None),
+        ("claude-fable-5-1", (10.0, 12.50, 20.0, 0.25, 50.0), None),
+        ("claude-mythos-5-1", (10.0, 12.50, 20.0, 0.25, 50.0), None),
+        ("claude-fable-5", (10.0, 12.50, 20.0, 1.0, 50.0), None),
+        ("claude-mythos-5", (10.0, 12.50, 20.0, 1.0, 50.0), None),
+        ("claude-opus-5-5", (4.0, 5.0, 8.0, 0.20, 20.0), None),
+        ("claude-opus-5", (5.0, 6.25, 10.0, 0.50, 25.0), None),
+        ("claude-opus-4-8", (5.0, 6.25, 10.0, 0.50, 25.0), None),
+        ("claude-opus-4-7", (5.0, 6.25, 10.0, 0.50, 25.0), None),
+        ("claude-opus-4-6", (5.0, 6.25, 10.0, 0.50, 25.0), None),
+        ("claude-opus-4-5", (5.0, 6.25, 10.0, 0.50, 25.0), None),
+        ("claude-opus-4-1", (15.0, 18.75, 30.0, 1.50, 75.0), None),
+        ("claude-opus-4", (15.0, 18.75, 30.0, 1.50, 75.0), None),
+        ("claude-sonnet-5-5", (2.0, 2.50, 4.0, 0.10, 10.0), None),
+        ("claude-sonnet-5", (2.0, 2.50, 4.0, 0.20, 10.0), None),
+        ("claude-sonnet-4-6", (3.0, 3.75, 6.0, 0.30, 15.0), None),
+        ("claude-sonnet-4-5", (3.0, 3.75, 6.0, 0.30, 15.0), None),
+        ("claude-sonnet-4", (3.0, 3.75, 6.0, 0.30, 15.0), None),
+        (
+            "claude-haiku-5-5",
+            (0.10, 0.125, 0.20, 0.01, 0.50),
+            Some((100_000, (0.50, 0.625, 1.0, 0.05, 2.50))),
+        ),
+        ("claude-haiku-4-5", (1.0, 1.25, 2.0, 0.10, 5.0), None),
+    ];
+
+    let assert_tier =
+        |model: &str, label: &str, rate: &barehand::config::PricingRate, exp: Tier| {
+            let per_m = |n: f64| n / 1_000_000.0;
+            let eps = 1e-15;
+            assert!(
+                (rate.input - per_m(exp.0)).abs() < eps,
+                "{model} ({label}) input mismatch: got {}, expected {}",
+                rate.input,
+                per_m(exp.0)
+            );
+            assert!(
+                (rate.cache_write.expect("cache_write") - per_m(exp.1)).abs() < eps,
+                "{model} ({label}) 5m write mismatch: got {:?}, expected {}",
+                rate.cache_write,
+                per_m(exp.1)
+            );
+            assert!(
+                (rate.cache_write_1h.expect("cache_write_1h") - per_m(exp.2)).abs() < eps,
+                "{model} ({label}) 1h write mismatch: got {:?}, expected {}",
+                rate.cache_write_1h,
+                per_m(exp.2)
+            );
+            assert!(
+                (rate.cached_input - per_m(exp.3)).abs() < eps,
+                "{model} ({label}) cache read mismatch: got {}, expected {}",
+                rate.cached_input,
+                per_m(exp.3)
+            );
+            assert!(
+                (rate.output - per_m(exp.4)).abs() < eps,
+                "{model} ({label}) output mismatch: got {}, expected {}",
+                rate.output,
+                per_m(exp.4)
+            );
+        };
+
+    for &(model, standard, long) in cases {
+        let rate = builtin_pricing(model)
+            .unwrap_or_else(|| panic!("expected built-in pricing for {model}"));
+        assert_tier(model, "standard", &rate, standard);
+        match long {
+            Some((threshold, long_exp)) => {
+                assert_eq!(
+                    rate.long_above,
+                    Some(threshold),
+                    "{model} long_above mismatch"
+                );
+                let long_rate = rate
+                    .long
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{model} expected long tier"));
+                assert_tier(model, "long", long_rate, long_exp);
+                assert_eq!(long_rate.long, None);
+                assert_eq!(long_rate.long_above, None);
+            }
+            None => {
+                assert_eq!(rate.long_above, None, "{model} should have no long_above");
+                assert_eq!(rate.long, None, "{model} should have no long tier");
+            }
+        }
+    }
+
+    // Gateway prefixes, dated snapshots, Bedrock -v1:0 suffixes, and Vertex @YYYYMMDD suffixes
+    // resolve to the exact same pricing entries as the canonical model ID.
+    let gateway_equivalents = [
+        ("us.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+        ("anthropic/claude-haiku-5-5", "claude-haiku-5-5"),
+        ("global.anthropic.claude-fable-5-2", "claude-fable-5-2"),
+        ("eu.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("apac.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+        (
+            "au.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-5",
+        ),
+        (
+            "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "claude-haiku-4-5",
+        ),
+        ("us-gov.anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
+        (
+            "openrouter/anthropic/claude-sonnet-5:beta",
+            "claude-sonnet-5",
+        ),
+        ("bedrock/us.anthropic.claude-opus-4-8", "claude-opus-4-8"),
+        ("anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
+        (
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "claude-haiku-4-5",
+        ),
+        ("claude-haiku-4-5@20251001", "claude-haiku-4-5"),
+        ("claude-opus-5-5-latest", "claude-opus-5-5"),
+        ("claude-opus-4-20250514", "claude-opus-4"),
+        ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
+        ("US.Anthropic.Claude-Opus-5-5", "claude-opus-5-5"),
+    ];
+    for (prefixed, canonical) in gateway_equivalents {
+        assert_eq!(
+            builtin_pricing(prefixed),
+            builtin_pricing(canonical),
+            "{prefixed} should resolve to {canonical}"
+        );
+    }
+
+    // Unknown minor versions, unlisted models, and unrecognized suffixes must report
+    // unknown cost (None) instead of falling back to another model's prefix.
+    for unknown in [
+        "claude-opus-5-6",
+        "claude-opus-4-9",
+        "claude-sonnet-5-6",
+        "claude-haiku-5",
+        "claude-mythos-preview",
+        "claude-3-7-sonnet",
+        "claude-3-5-haiku",
+        "claude-opus-5@",
+        "claude-opus-5@fast",
+        "claude-opus-5-20260101-fast",
+        "claude-opus-5-v1-fast",
+        "claude-opus-5-latest-preview",
+        "claude-opus-5-v",
+        "claude-opus-5-202601",
+        "🎉",
+        "é.anthropic.claude-opus-5-5",
+    ] {
+        assert_eq!(
+            builtin_pricing(unknown),
+            None,
+            "{unknown} should not match another model's prefix"
+        );
+    }
 }
 
 fn flat_rate(input_per_m: f64) -> PricingRate {
@@ -687,6 +859,56 @@ fn pricing_override_validation_rejects_negative_and_non_finite_rates() {
             "expected Validation error for key {bad_key:?}"
         );
     }
+}
+
+#[test]
+fn haiku_5_5_long_context_tier_switches_above_100k_and_opus_4_8_stays_flat() {
+    let cfg = Config::defaults(false);
+
+    // At exactly 100,000 input tokens, Haiku 5.5 bills at the standard tier.
+    let at_100k = UsageTokens {
+        input_tokens: 100_000,
+        cached_tokens: 40_000,
+        cache_write_tokens: 30_000,
+        cache_write_5m_tokens: 20_000,
+        cache_write_1h_tokens: 10_000,
+        output_tokens: 2_000,
+    };
+    let standard_cost =
+        estimate_call_cost(&cfg, "claude-haiku-5-5", &at_100k).expect("haiku standard cost");
+    let expected_standard =
+        (30_000.0 * 0.10 + 40_000.0 * 0.01 + 20_000.0 * 0.125 + 10_000.0 * 0.20 + 2_000.0 * 0.50)
+            / 1_000_000.0;
+    assert!((standard_cost - expected_standard).abs() < 1e-12);
+
+    // At 100,001 input tokens, every component switches to the Haiku 5.5 long tier.
+    let above_100k = UsageTokens {
+        input_tokens: 100_001,
+        cached_tokens: 40_000,
+        cache_write_tokens: 30_000,
+        cache_write_5m_tokens: 20_000,
+        cache_write_1h_tokens: 10_000,
+        output_tokens: 2_000,
+    };
+    let long_cost =
+        estimate_call_cost(&cfg, "anthropic/claude-haiku-5-5", &above_100k).expect("haiku long");
+    let expected_long =
+        (30_001.0 * 0.50 + 40_000.0 * 0.05 + 20_000.0 * 0.625 + 10_000.0 * 1.0 + 2_000.0 * 2.50)
+            / 1_000_000.0;
+    assert!((long_cost - expected_long).abs() < 1e-12);
+
+    // Opus 4.8 has 1M context at flat standard pricing (no premium above 200K).
+    let opus_500k = UsageTokens {
+        input_tokens: 500_000,
+        cached_tokens: 100_000,
+        cache_write_tokens: 0,
+        cache_write_5m_tokens: 0,
+        cache_write_1h_tokens: 0,
+        output_tokens: 10_000,
+    };
+    let opus_cost = estimate_call_cost(&cfg, "claude-opus-4-8", &opus_500k).expect("opus 4.8 cost");
+    let expected_opus = (400_000.0 * 5.0 + 100_000.0 * 0.50 + 10_000.0 * 25.0) / 1_000_000.0;
+    assert!((opus_cost - expected_opus).abs() < 1e-12);
 }
 
 #[test]
