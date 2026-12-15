@@ -1357,6 +1357,91 @@ fn deeply_nested_frame_cache_control_and_record_value_fall_back_to_raw_storage()
     assert_eq!(reader.body(3).expect("b3"), b3);
 }
 
+#[test]
+fn deep_value_recorded_raw_is_not_reused_as_structured_frame_or_item() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trace_dir = tmp.path().join("trace");
+    let mut trace = CallTrace::open(&trace_dir).expect("open");
+
+    // 0 and 1: the same object beyond serde_json's recursion limit, recorded twice via
+    // `record_value`. The first call stores it raw; the second must not reuse that raw
+    // blob as a structured frame.
+    let deep_obj = json!({"model": "m", "deep": nested_arrays(140, json!(1))});
+    let deep_obj_bytes = serde_json::to_vec(&deep_obj).expect("deep obj");
+    trace
+        .record_value(&deep_obj, &deep_obj_bytes)
+        .expect("record deep obj");
+    trace
+        .record_value(&deep_obj, &deep_obj_bytes)
+        .expect("record deep obj again");
+
+    // 2: a deep array recorded on its own (stored raw), then 3: the same array reused
+    // as a message item.
+    let deep_arr = nested_arrays(140, json!("x"));
+    let deep_arr_bytes = serde_json::to_vec(&deep_arr).expect("deep arr");
+    trace.record(&deep_arr_bytes).expect("record deep arr");
+    let with_item = json!({"model": "m", "messages": [deep_arr]});
+    let with_item_bytes = serde_json::to_vec(&with_item).expect("with item");
+    trace
+        .record_value(&with_item, &with_item_bytes)
+        .expect("record deep item");
+    drop(trace);
+
+    let reader = TraceReader::open(&trace_dir).expect("reader");
+    assert_eq!(reader.len(), 4);
+    reader.check_all().expect("all requests reconstruct");
+    for n in 0..4 {
+        assert!(
+            reader.record(n).expect("record").raw.is_some(),
+            "request {n}"
+        );
+    }
+    assert_eq!(reader.body(1).expect("b1"), deep_obj_bytes);
+    assert_eq!(reader.body(3).expect("b3"), with_item_bytes);
+
+    // Reopening the writer must rebuild the raw-blob set from disk.
+    let mut trace = CallTrace::open(&trace_dir).expect("reopen");
+    trace
+        .record_value(&deep_obj, &deep_obj_bytes)
+        .expect("record deep obj after reopen");
+    drop(trace);
+    let reader = TraceReader::open(&trace_dir).expect("reader after reopen");
+    assert_eq!(reader.len(), 5);
+    reader
+        .check_all()
+        .expect("request after reopen reconstructs");
+}
+
+#[test]
+fn diverging_item_after_reopen_is_hashed_once() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trace_dir = tmp.path().join("trace");
+    let mut trace = CallTrace::open(&trace_dir).expect("open");
+    let a = make_text_message("user", "a", None);
+    let b = make_text_message("assistant", "b", None);
+    let c = make_text_message("assistant", "c", None);
+    let req = make_anthropic_request(vec![a.clone(), b], None, None);
+    trace
+        .record(&serde_json::to_vec(&req).expect("req"))
+        .expect("record");
+    drop(trace);
+
+    // After reopen the writer only has cached SHAs, so the prefix scan hashes `a`
+    // (match) and `c` (divergence). `c` must not be hashed again when added.
+    let mut trace = CallTrace::open(&trace_dir).expect("reopen");
+    let req = make_anthropic_request(vec![a, c], None, None);
+    trace
+        .record(&serde_json::to_vec(&req).expect("req"))
+        .expect("record after reopen");
+    assert_eq!(trace.last_items_hashed(), 2);
+    drop(trace);
+
+    TraceReader::open(&trace_dir)
+        .expect("reader")
+        .check_all()
+        .expect("reconstructs");
+}
+
 // --- Property-based tests ---
 
 #[derive(Debug, Clone)]

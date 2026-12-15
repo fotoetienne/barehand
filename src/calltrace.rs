@@ -304,6 +304,9 @@ pub struct CallTrace {
     blobs_file: File,
     requests_file: File,
     known_blobs: BTreeSet<String>,
+    /// Subset of `known_blobs` stored as raw bytes. Reusing one of these as a structured
+    /// frame or item requires the reader to parse the raw bytes back into a `Value`.
+    raw_blobs: BTreeSet<String>,
     prev_frame: Option<(String, Value)>,
     prev_items: Vec<CachedItem>,
     request_count: usize,
@@ -336,6 +339,7 @@ impl CallTrace {
         let requests_path = dir.join(REQUESTS_FILE);
 
         let mut known_blobs = BTreeSet::new();
+        let mut raw_blobs = BTreeSet::new();
         let blobs_summary = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
             if let BlobPayload::RawB64(b64) = &rec.payload {
                 BASE64_STANDARD
@@ -344,6 +348,7 @@ impl CallTrace {
                         sha: rec.sha.clone(),
                         message: err.to_string(),
                     })?;
+                raw_blobs.insert(rec.sha.clone());
             }
             known_blobs.insert(rec.sha);
             Ok(())
@@ -398,6 +403,7 @@ impl CallTrace {
             blobs_file,
             requests_file,
             known_blobs,
+            raw_blobs,
             prev_frame: None,
             prev_items,
             request_count,
@@ -490,6 +496,10 @@ impl CallTrace {
             }
         };
 
+        if !self.raw_blob_reusable_as_value(&frame_sha, &frame_value)? {
+            return self.record_raw(body);
+        }
+
         let mut new_blobs_buf = Vec::new();
         let mut batch_shas = BTreeSet::new();
         if !self.known_blobs.contains(&frame_sha) && batch_shas.insert(frame_sha.clone()) {
@@ -512,7 +522,9 @@ impl CallTrace {
             Some(items) => {
                 let mut iter = items.into_iter();
                 let mut keep = 0usize;
-                let mut diverged: Option<Value> = None;
+                // A diverging item hashed during the prefix scan carries its SHA into
+                // the add loop so it is not serialized and hashed a second time.
+                let mut diverged: Option<(Value, Option<String>)> = None;
 
                 while keep < self.prev_items.len() {
                     let Some(item) = iter.next() else {
@@ -529,23 +541,31 @@ impl CallTrace {
                                 keep += 1;
                                 continue;
                             }
-                            diverged = Some(item);
+                            diverged = Some((item, Some(sha)));
                             break;
                         }
                     };
                     if matched {
                         keep += 1;
                     } else {
-                        diverged = Some(item);
+                        diverged = Some((item, None));
                         break;
                     }
                 }
 
                 let mut add = Vec::new();
-                for item in diverged.into_iter().chain(iter) {
-                    let bytes = serde_json::to_vec(&item)?;
-                    items_hashed += 1;
-                    let sha = sha256_hex(&bytes);
+                for (item, known_sha) in diverged.into_iter().chain(iter.map(|item| (item, None))) {
+                    let sha = match known_sha {
+                        Some(sha) => sha,
+                        None => {
+                            let bytes = serde_json::to_vec(&item)?;
+                            items_hashed += 1;
+                            sha256_hex(&bytes)
+                        }
+                    };
+                    if !self.raw_blob_reusable_as_value(&sha, &item)? {
+                        return self.record_raw(body);
+                    }
                     if !self.known_blobs.contains(&sha) && batch_shas.insert(sha.clone()) {
                         let valid = serialize_and_validate_jsonl_line::<_, BlobRecord>(
                             &mut new_blobs_buf,
@@ -622,6 +642,7 @@ impl CallTrace {
             )?;
             write_all_or_rollback(&mut self.blobs_file, &buf, true)?;
             self.known_blobs.insert(body_sha.clone());
+            self.raw_blobs.insert(body_sha.clone());
         }
 
         let record = RequestRecord {
@@ -644,6 +665,17 @@ impl CallTrace {
         self.request_count += 1;
         Ok(idx)
     }
+
+    /// Returns `false` if `sha` names a raw blob that `TraceReader` could not parse back
+    /// into `value` (for example, a body beyond `serde_json`'s recursion limit stored raw
+    /// by an earlier call). Structured blobs and unknown SHAs always return `true`.
+    fn raw_blob_reusable_as_value(&self, sha: &str, value: &Value) -> Result<bool, CallTraceError> {
+        if !self.raw_blobs.contains(sha) {
+            return Ok(true);
+        }
+        let bytes = serde_json::to_vec(value)?;
+        Ok(serde_json::from_slice::<Value>(&bytes).is_ok())
+    }
 }
 
 /// Reader and verifier for an external call trace directory.
@@ -659,8 +691,15 @@ impl TraceReader {
     ///
     /// Tolerates and reports a truncated final line in `blobs.jsonl` or `requests.jsonl`
     /// without losing any earlier valid records. Mid-file corruption returns an error.
+    ///
+    /// Loads `requests.jsonl` before `blobs.jsonl`. A writer syncs every blob before
+    /// appending the request that references it, so a request appended while the reader
+    /// is scanning is either excluded or has all its blobs present.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, CallTraceError> {
-        let dir = dir.as_ref();
+        Self::open_inner(dir.as_ref(), || {})
+    }
+
+    fn open_inner(dir: &Path, after_requests: impl FnOnce()) -> Result<Self, CallTraceError> {
         let meta = std::fs::metadata(dir)?;
         if !meta.is_dir() {
             return Err(CallTraceError::Io(std::io::Error::new(
@@ -669,29 +708,30 @@ impl TraceReader {
             )));
         }
 
-        let mut truncated_lines = Vec::new();
-        let mut blobs = BTreeMap::new();
-        let blobs_path = dir.join(BLOBS_FILE);
-        if let Some(summary) = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
-            let (sha, blob) = StoredBlob::from_record(rec)?;
-            blobs.entry(sha).or_insert(blob);
-            Ok(())
-        })? && let Some(trunc) = summary.truncated
-        {
-            truncated_lines.push(trunc);
-        }
-
         let mut requests = Vec::new();
         let requests_path = dir.join(REQUESTS_FILE);
-        if let Some(summary) =
+        let requests_truncated =
             read_jsonl_stream::<RequestRecord>(&requests_path, REQUESTS_FILE, |rec| {
                 requests.push(rec);
                 Ok(())
             })?
-            && let Some(trunc) = summary.truncated
-        {
-            truncated_lines.push(trunc);
-        }
+            .and_then(|summary| summary.truncated);
+
+        after_requests();
+
+        let mut blobs = BTreeMap::new();
+        let blobs_path = dir.join(BLOBS_FILE);
+        let blobs_truncated = read_jsonl_stream::<BlobRecord>(&blobs_path, BLOBS_FILE, |rec| {
+            let (sha, blob) = StoredBlob::from_record(rec)?;
+            blobs.entry(sha).or_insert(blob);
+            Ok(())
+        })?
+        .and_then(|summary| summary.truncated);
+
+        let truncated_lines = blobs_truncated
+            .into_iter()
+            .chain(requests_truncated)
+            .collect();
 
         Ok(Self {
             blobs,
@@ -756,7 +796,17 @@ impl TraceReader {
         for (idx, rec) in self.requests.iter().enumerate().take(n + 1) {
             apply_delta_borrowed(&mut item_shas, rec, idx)?;
         }
+        self.reconstruct(n, target, &item_shas)
+    }
 
+    /// Builds the wire bytes for structured request `n` from its record and the item
+    /// SHAs in effect after applying its delta.
+    fn reconstruct(
+        &self,
+        n: usize,
+        target: &RequestRecord,
+        item_shas: &[&str],
+    ) -> Result<Vec<u8>, CallTraceError> {
         let frame_blob =
             self.blobs
                 .get(&target.frame)
@@ -768,7 +818,7 @@ impl TraceReader {
 
         if let Some(items_key) = &target.items_key {
             let mut items = Vec::with_capacity(item_shas.len());
-            for sha in &item_shas {
+            for sha in item_shas {
                 let blob = self
                     .blobs
                     .get(*sha)
@@ -820,37 +870,55 @@ impl TraceReader {
     /// Reconstructs request `n` and verifies that both its byte length and SHA-256
     /// match the recorded metadata.
     pub fn check(&self, n: usize) -> Result<(), CallTraceError> {
-        let record = self.record(n)?;
         let bytes = self.body(n)?;
-        let actual_sha = sha256_hex(&bytes);
-        if actual_sha != record.sha {
-            return Err(CallTraceError::ShaMismatch {
-                index: n,
-                expected: record.sha.clone(),
-                actual: actual_sha,
-            });
-        }
-        if bytes.len() != record.bytes {
-            return Err(CallTraceError::LengthMismatch {
-                index: n,
-                expected: record.bytes,
-                actual: bytes.len(),
-            });
-        }
-        Ok(())
+        verify_bytes(n, self.record(n)?, &bytes)
     }
 
     /// Verifies byte-exact reconstruction for every valid request in the trace.
+    ///
+    /// Makes one forward pass over the deltas, so cost grows linearly with the number
+    /// of requests rather than replaying from request 0 for each one.
     pub fn check_all(&self) -> Result<(), CallTraceError> {
-        for n in 0..self.requests.len() {
-            self.check(n)?;
+        let mut item_shas: Vec<&str> = Vec::new();
+        for (n, rec) in self.requests.iter().enumerate() {
+            apply_delta_borrowed(&mut item_shas, rec, n)?;
+            let bytes = match &rec.raw {
+                Some(_) => self.body(n)?,
+                None => self.reconstruct(n, rec, &item_shas)?,
+            };
+            verify_bytes(n, rec, &bytes)?;
         }
         Ok(())
     }
 }
 
+fn verify_bytes(n: usize, record: &RequestRecord, bytes: &[u8]) -> Result<(), CallTraceError> {
+    let actual_sha = sha256_hex(bytes);
+    if actual_sha != record.sha {
+        return Err(CallTraceError::ShaMismatch {
+            index: n,
+            expected: record.sha.clone(),
+            actual: actual_sha,
+        });
+    }
+    if bytes.len() != record.bytes {
+        return Err(CallTraceError::LengthMismatch {
+            index: n,
+            expected: record.bytes,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Recursively clones `value` with all `"cache_control"` object keys removed at any
 /// nesting depth, preserving the exact relative order of all remaining keys.
+///
+/// This also removes `"cache_control"` keys that belong to user data rather than
+/// provider cache markers, such as a property in a tool `input_schema` or a field in a
+/// `tool_use.input` object. `diff_without_cache_control` therefore cannot see a change to
+/// such a field. The trace itself stays lossless because `CachePoint` records every
+/// stripped key.
 pub fn strip_cache_control(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -1453,4 +1521,44 @@ fn write_all_or_rollback(
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reader_ignores_request_appended_after_request_scan() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        let mut trace = CallTrace::open(&dir).expect("open writer");
+
+        let first = json!({"model": "m", "messages": [{"role": "user", "content": "a"}]});
+        trace
+            .record(&serde_json::to_vec(&first).expect("first"))
+            .expect("record first");
+
+        // Append a request that needs a new item blob after the reader has scanned
+        // requests.jsonl but before it scans blobs.jsonl.
+        let second = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": "b"}
+            ]
+        });
+        let second_bytes = serde_json::to_vec(&second).expect("second");
+        let reader = TraceReader::open_inner(&dir, || {
+            trace.record(&second_bytes).expect("record second");
+        })
+        .expect("open reader");
+
+        assert_eq!(reader.len(), 1);
+        reader.check_all().expect("loaded requests reconstruct");
+
+        let reader = TraceReader::open(&dir).expect("reopen reader");
+        assert_eq!(reader.len(), 2);
+        reader.check_all().expect("both requests reconstruct");
+    }
 }
