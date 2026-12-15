@@ -9,7 +9,7 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
 
 ## Covered code and sync record
 
-- **Status:** Pre-implementation design gate (anchored to `docs/design-spec.md` and `docs/implementation-plan.md` at `sync_commit: d051271`; update to the Rust commit SHA once Phases 2 and 4 land).
+- **Status:** Pre-implementation design gate (anchored to `docs/design-spec.md` and `docs/implementation-plan.md` at `sync_commit: 726f0a2`; update to the Rust commit SHA once Phases 2 and 4 land).
 - **Covered design sections:**
   - `docs/design-spec.md` Section 2 (Persistence invariants, `SessionLock`, `.state/inflight.json`, atomic `transcript.last_good.json`)
   - `docs/design-spec.md` Section 4 (Editable transcript lifecycle, `pending_tail.json` accumulation, two-stage rollback, `prev_cache_anchors`)

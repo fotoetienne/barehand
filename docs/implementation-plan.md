@@ -12,7 +12,7 @@ Build `barehand` in three tiers so the core benchmark-ready harness lands cleanl
 
 ## 2. Cargo workspace, lints, and static build targets
 
-Initialize a 2-crate Cargo workspace at `~/prj/barehand` (pinning MSRV `1.89` in `rust-toolchain.toml`):
+Initialize a 2-crate Cargo workspace at the repository root (pinning MSRV `1.89` in `rust-toolchain.toml`):
 
 - **`crates/barehand-core`:** Zero-dependency (`std`-only) library for pure algorithms, newtypes (`TranscriptIdx`, `WireIdx`, `SessionId`, `CacheKey`), `EditState`, and `#[cfg(kani)]` proof harnesses. Keeping `barehand-core` dependency-free lets `cargo kani -p barehand-core` and `cargo mutants -p barehand-core` compile and run in seconds without pulling in `tokio`, `reqwest`, or `ring`.
 - **Root `barehand` crate:** Separates `lib.rs` (runtime library with a clean public embedding facade) from `main.rs` (CLI entrypoint behind the default-on `cli` feature), and depends on `barehand-core`. Commit `Cargo.lock` immediately after `cargo generate-lockfile` so dependency versions stay pinned.

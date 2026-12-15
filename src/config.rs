@@ -1,7 +1,7 @@
 //! Session configuration, model pricing, cache thresholds, and prompt rendering.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use barehand_core::pricing::{CostRates, UsageTokens, compute_call_cost as core_compute_call_cost};
 use barehand_core::types::{CacheTtl as CoreCacheTtl, EditState};
@@ -15,14 +15,28 @@ const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a to
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
 
+/// Configuration keys honored only from the user-level `$BAREHAND_HOME/config.json`.
+/// These are never written to or loaded from a session's `config.json`.
+pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects"];
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("I/O error reading config: {0}")]
+    Io(#[from] std::io::Error),
     #[error("config JSON must be an object")]
     NotAnObject,
     #[error("invalid JSON in config: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid configuration value: {0}")]
     Validation(String),
+}
+
+/// Effective configuration loaded from defaults, user-level config, and session config,
+/// together with any warnings the caller can queue as harness notes.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -324,14 +338,14 @@ pub struct ShellEnvironmentPolicy {
     pub set: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HookSpec {
     pub command: String,
     #[serde(default)]
     pub timeout_s: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HooksConfig {
     #[serde(default)]
     pub pre_bash: Vec<HookSpec>,
@@ -370,7 +384,7 @@ pub struct Config {
     pub max_turns: Option<u64>,
     pub max_cost_usd: Option<f64>,
     pub context_window: Option<u64>,
-    pub pricing_per_token: Option<PricingRate>,
+    pub pricing_per_token: BTreeMap<String, PricingRate>,
     pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
     pub compaction: CompactionConfig,
     pub progress_updates: bool,
@@ -421,7 +435,7 @@ impl Config {
             max_turns: if interactive { None } else { Some(1000) },
             max_cost_usd: None,
             context_window: None,
-            pricing_per_token: None,
+            pricing_per_token: BTreeMap::new(),
             shell_environment_policy: None,
             compaction: CompactionConfig::default(),
             progress_updates: interactive,
@@ -438,12 +452,70 @@ impl Config {
     }
 
     /// Loads partial JSON overlaid field-by-field onto defaults, then validates bounds.
+    ///
+    /// Honors all keys, including user-level-only keys (`hooks`, `mcp_servers`, `projects`).
+    /// For session `config.json` files, use [`Config::load`] or [`Config::load_from_json`].
     pub fn from_json_overlay(raw: &str, interactive: bool) -> Result<Self, ConfigError> {
-        let overlay: Value = serde_json::from_str(raw)?;
-        if !overlay.is_object() {
-            return Err(ConfigError::NotAnObject);
-        }
-        let mut base = serde_json::to_value(Self::defaults(interactive))?;
+        let overlay = parse_config_object(raw)?;
+        Self::defaults(interactive).apply_json_overlay(overlay)
+    }
+
+    /// Loads the effective configuration by layering defaults, then optional user-level
+    /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
+    /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    ///
+    /// Returns a warning for each user-level-only key found in the session JSON so the
+    /// caller can queue it as a harness note.
+    pub fn load_from_json(
+        user_raw: Option<&str>,
+        session_raw: Option<&str>,
+        interactive: bool,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let base = match user_raw {
+            Some(raw) => Self::from_json_overlay(raw, interactive)?,
+            None => Self::defaults(interactive),
+        };
+        let mut warnings = Vec::new();
+        let config = match session_raw {
+            Some(raw) => {
+                let mut overlay = parse_config_object(raw)?;
+                for key in strip_user_level_keys(&mut overlay) {
+                    warnings.push(format!(
+                        "ignored {key} in session config.json: set it in $BAREHAND_HOME/config.json"
+                    ));
+                }
+                base.apply_json_overlay(overlay)?
+            }
+            None => base,
+        };
+        Ok(LoadedConfig { config, warnings })
+    }
+
+    /// Loads the effective configuration from `$BAREHAND_HOME/config.json` and an optional
+    /// session directory's `config.json`. Missing files are treated as empty overlays.
+    pub fn load(
+        barehand_home: &Path,
+        session_dir: Option<&Path>,
+        interactive: bool,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let user_raw = read_optional_file(&barehand_home.join("config.json"))?;
+        let session_raw = match session_dir {
+            Some(dir) => read_optional_file(&dir.join("config.json"))?,
+            None => None,
+        };
+        Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)
+    }
+
+    /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
+    /// `mcp_servers`, `projects`) omitted, suitable for writing a session's `config.json`.
+    pub fn to_session_json(&self) -> Result<Value, ConfigError> {
+        let mut value = serde_json::to_value(self)?;
+        strip_user_level_keys(&mut value);
+        Ok(value)
+    }
+
+    fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
+        let mut base = serde_json::to_value(self)?;
         merge_json_value(&mut base, overlay);
         let cfg: Self = serde_json::from_value(base)?;
         cfg.validate()?;
@@ -481,6 +553,14 @@ impl Config {
                 "max_cost_usd must be finite and non-negative".to_string(),
             ));
         }
+        for (model_key, rate) in &self.pricing_per_token {
+            if model_key.is_empty() || model_key.trim() != model_key {
+                return Err(ConfigError::Validation(format!(
+                    "pricing_per_token key {model_key:?} must be non-empty without leading or trailing whitespace"
+                )));
+            }
+            validate_pricing_rate(model_key, rate)?;
+        }
         Ok(())
     }
 
@@ -503,6 +583,41 @@ impl Config {
     }
 }
 
+fn parse_config_object(raw: &str) -> Result<Value, ConfigError> {
+    parse_config_slice(raw.as_bytes())
+}
+
+pub(crate) fn parse_config_slice(bytes: &[u8]) -> Result<Value, ConfigError> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    if !value.is_object() {
+        return Err(ConfigError::NotAnObject);
+    }
+    Ok(value)
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfigError::Io(err)),
+    }
+}
+
+/// Removes top-level user-level-only keys (`hooks`, `mcp_servers`, `projects`) from
+/// `value` if it is a JSON object, returning the removed key names in canonical order.
+pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
+    let Some(map) = value.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut stripped = Vec::new();
+    for &key in USER_LEVEL_ONLY_KEYS {
+        if map.shift_remove(key).is_some() {
+            stripped.push(key);
+        }
+    }
+    stripped
+}
+
 fn merge_json_value(base: &mut Value, overlay: Value) {
     match (base, overlay) {
         (Value::Object(b), Value::Object(o)) => {
@@ -521,16 +636,21 @@ fn merge_json_value(base: &mut Value, overlay: Value) {
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
 /// Strips gateway routing prefixes (`anthropic/`, `openrouter/anthropic/`, `bedrock/`, etc.)
 /// and date/variant suffixes where appropriate to obtain the canonical model name.
 pub fn base_model(model: &str) -> &str {
     let trimmed = model.trim();
     let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let after_colon = after_slash.split(':').next().unwrap_or(after_slash);
-    after_colon
-        .strip_prefix("us.")
-        .or_else(|| after_colon.strip_prefix("eu."))
-        .or_else(|| after_colon.strip_prefix("global."))
+    strip_prefix_ascii_ci(after_colon, "us.")
+        .or_else(|| strip_prefix_ascii_ci(after_colon, "eu."))
+        .or_else(|| strip_prefix_ascii_ci(after_colon, "global."))
         .unwrap_or(after_colon)
 }
 
@@ -656,13 +776,87 @@ pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
     }
 }
 
-/// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` first
-/// and falling back to the built-in pricing table.
+fn validate_pricing_rate(model_key: &str, rate: &PricingRate) -> Result<(), ConfigError> {
+    let mut current = rate;
+    let mut depth = 0usize;
+    loop {
+        let check = |field: &str, value: f64| -> Result<(), ConfigError> {
+            if !value.is_finite() || value < 0.0 {
+                let mut path = format!("pricing_per_token[{model_key:?}]");
+                for _ in 0..depth {
+                    path.push_str(".long");
+                }
+                return Err(ConfigError::Validation(format!(
+                    "{path}.{field} must be finite and non-negative, got {value}"
+                )));
+            }
+            Ok(())
+        };
+
+        check("input", current.input)?;
+        check("cached_input", current.cached_input)?;
+        if let Some(v) = current.cache_write {
+            check("cache_write", v)?;
+        }
+        if let Some(v) = current.cache_write_1h {
+            check("cache_write_1h", v)?;
+        }
+        check("output", current.output)?;
+
+        match current.long.as_deref() {
+            Some(long_rate) => {
+                current = long_rate;
+                depth += 1;
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+fn lookup_pricing_override<'a>(
+    overrides: &'a BTreeMap<String, PricingRate>,
+    model: &str,
+) -> Option<&'a PricingRate> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let trimmed = model.trim();
+    if !trimmed.is_empty() {
+        if let Some(rate) = overrides.get(trimmed) {
+            return Some(rate);
+        }
+        if let Some((_, rate)) = overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(rate);
+        }
+        let base = base_model(trimmed);
+        if !base.is_empty() && base != trimmed {
+            if let Some(rate) = overrides.get(base) {
+                return Some(rate);
+            }
+            if let Some((_, rate)) = overrides.iter().find(|(k, _)| k.eq_ignore_ascii_case(base)) {
+                return Some(rate);
+            }
+        }
+    }
+    overrides.get("*")
+}
+
+/// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` in
+/// precedence order (exact trimmed model, case-insensitive trimmed model, exact
+/// `base_model`, case-insensitive `base_model`, wildcard `"*"`) before falling back
+/// to the built-in pricing table.
 pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Option<f64> {
-    let rate = cfg
-        .pricing_per_token
-        .clone()
-        .or_else(|| builtin_pricing(model))?;
+    let owned;
+    let rate = match lookup_pricing_override(&cfg.pricing_per_token, model) {
+        Some(rate) => rate,
+        None => {
+            owned = builtin_pricing(model)?;
+            &owned
+        }
+    };
     Some(core_compute_call_cost(
         usage,
         &rate.to_core(),

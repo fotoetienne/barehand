@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "Zero-dependency pure core algorithms and invariants for barehand"
+repository = "https://github.com/fotoetienne/barehand"
+keywords = ["agent", "llm", "kani", "formal-verification"]
+categories = ["algorithms", "development-tools"]
 
 [lints]
 workspace = true

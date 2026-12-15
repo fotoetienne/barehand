@@ -1,0 +1,2 @@
+# Exclude vendored third-party agent skills from GitHub Linguist language statistics
+.agents/skills/** linguist-vendored
