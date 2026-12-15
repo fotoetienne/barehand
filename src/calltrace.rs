@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
@@ -1351,14 +1351,28 @@ struct JsonlSummary {
 fn read_jsonl_stream<T: for<'de> Deserialize<'de>>(
     path: &Path,
     file_label: &str,
-    mut on_record: impl FnMut(T) -> Result<(), CallTraceError>,
+    on_record: impl FnMut(T) -> Result<(), CallTraceError>,
 ) -> Result<Option<JsonlSummary>, CallTraceError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CallTraceError::Io(err)),
     };
-    let mut reader = BufReader::new(file);
+    // Bound the scan to the length at open time. A concurrent writer may append a line
+    // in several short writes; without the bound, a fragment read at a temporary EOF
+    // would be classified as a truncated tail, and its continuation would then look
+    // like mid-file corruption.
+    let len = file.metadata()?.len();
+    read_jsonl_bounded(file, len, file_label, on_record).map(Some)
+}
+
+fn read_jsonl_bounded<T: for<'de> Deserialize<'de>>(
+    source: impl Read,
+    len: u64,
+    file_label: &str,
+    mut on_record: impl FnMut(T) -> Result<(), CallTraceError>,
+) -> Result<JsonlSummary, CallTraceError> {
+    let mut reader = BufReader::new(source.take(len));
 
     let mut buf = Vec::new();
     let mut offset = 0u64;
@@ -1410,11 +1424,11 @@ fn read_jsonl_stream<T: for<'de> Deserialize<'de>>(
         }
     }
 
-    Ok(Some(JsonlSummary {
+    Ok(JsonlSummary {
         truncated: pending_error,
         valid_end_offset,
         ends_with_newline,
-    }))
+    })
 }
 
 fn strip_line_ending(bytes: &[u8]) -> &[u8] {
@@ -1527,6 +1541,57 @@ fn write_all_or_rollback(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Yields `first`, then one temporary EOF, then `rest`, like a file that a writer
+    /// extends between two reads.
+    struct GrowingSource {
+        chunks: Vec<Vec<u8>>,
+    }
+
+    impl Read for GrowingSource {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.first_mut() else {
+                return Ok(0);
+            };
+            let n = chunk.len().min(out.len());
+            out[..n].copy_from_slice(&chunk[..n]);
+            chunk.drain(..n);
+            if chunk.is_empty() {
+                self.chunks.remove(0);
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn scan_bounded_to_initial_length_ignores_append_completed_mid_read() {
+        let line1 = br#"{"sha":"a","value":1}"#.to_vec();
+        let first = [line1.as_slice(), b"\n{\"sha\":\"b\",\"val"].concat();
+        let rest = b"ue\":2}\n".to_vec();
+        let source = || GrowingSource {
+            chunks: vec![first.clone(), Vec::new(), rest.clone()],
+        };
+
+        // Unbounded, the continuation after the temporary EOF reads as corruption.
+        let unbounded =
+            read_jsonl_bounded::<BlobRecord>(source(), u64::MAX, BLOBS_FILE, |_| Ok(()));
+        assert!(matches!(
+            unbounded,
+            Err(CallTraceError::CorruptLine { line: 2, .. })
+        ));
+
+        // Bounded to the length at open time, the fragment is a truncated tail.
+        let mut count = 0;
+        let summary =
+            read_jsonl_bounded::<BlobRecord>(source(), first.len() as u64, BLOBS_FILE, |_| {
+                count += 1;
+                Ok(())
+            })
+            .expect("bounded scan");
+        assert_eq!(count, 1);
+        assert_eq!(summary.valid_end_offset, line1.len() as u64 + 1);
+        assert_eq!(summary.truncated.map(|t| t.line), Some(2));
+    }
 
     #[test]
     fn reader_ignores_request_appended_after_request_scan() {
