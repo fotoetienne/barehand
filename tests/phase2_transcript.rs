@@ -1478,9 +1478,13 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                     } else {
                         Vec::new()
                     };
+                    // `CommittedLastGood` (an external reversion to `last_good`) keeps the
+                    // tail durable on disk but does not replay it into memory; rollback does.
                     for item in pre_tail.iter().chain(&inflight_merged) {
                         assert!(
-                            tail.contains(item) && env.store.items.contains(item),
+                            tail.contains(item)
+                                && (outcome == StartRecovery::CommittedLastGood
+                                    || env.store.items.contains(item)),
                             "{label}: recovery lost recorded item {item:?}"
                         );
                     }
