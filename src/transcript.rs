@@ -18,6 +18,8 @@ use std::sync::Mutex;
 
 use barehand_core::images::{parse_image_dimensions, sniff_image_mime};
 use barehand_core::types::EditState;
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
 use crate::config::Meta;
@@ -387,7 +389,7 @@ impl TranscriptStore {
         let images_before = count_images(&old_items);
         let images_after = count_images(&parsed);
         let viewed = (when != "between turns")
-            .then(|| viewed_images(&old_items, &parsed, &self.images_dir))
+            .then(|| viewed_images(&old_items, &parsed, &self.images_dir, max_image_bytes))
             .flatten();
 
         let new_items = parsed.clone();
@@ -528,6 +530,15 @@ impl TranscriptStore {
                 remove_if_exists(&self.pending_tail_path)?;
                 return Ok(StartRecovery::Consistent);
             }
+            // An acceptance interrupted after `last_good` was promoted leaves the old pending
+            // metadata beside a transcript that already contains the tail. Reconcile it:
+            // keeping it pending would make Stage 1 append the tail a second time. Existing
+            // (pruned) anchors are kept.
+            if last_good_items.as_ref() == Some(&self.items) && self.tail_represented()? {
+                meta.set_edit_state(EditState::Clean);
+                remove_if_exists(&self.pending_tail_path)?;
+                return Ok(StartRecovery::Consistent);
+            }
             // A crash while committing Stage 1 can leave the marker without the restored
             // transcript. Without `last_good + tail` on disk the retry has not happened.
             if meta.rollback_tried_with_tail
@@ -545,11 +556,14 @@ impl TranscriptStore {
         // Compare structurally: a whitespace-only rewrite of an accepted transcript is not an edit.
         if last_good_items.as_ref() == Some(&self.items) {
             meta.transcript_sha = sha;
-            if !meta.transcript_edit_pending {
+            if !meta.transcript_edit_pending || self.tail_represented()? {
+                // Either nothing is pending, or the tail is already part of the accepted
+                // transcript (an interrupted acceptance): the tail is stale.
+                meta.set_edit_state(EditState::Clean);
                 remove_if_exists(&self.pending_tail_path)?;
             }
-            // A pending edit stays pending: the file may be a completed rollback or an
-            // external reversion, and the tail may still hold unaccepted side effects.
+            // Otherwise a pending edit stays pending: the file may be an external reversion
+            // and the tail still holds side effects missing from the transcript.
             return Ok(StartRecovery::CommittedLastGood);
         }
 
@@ -595,6 +609,12 @@ impl TranscriptStore {
     /// Appends tail entries the loaded transcript does not contain yet (a crash after
     /// `pending_tail.json` was renamed but before `transcript.json` was). Entries are matched
     /// as the longest leading run of the tail found contiguously in the transcript.
+    /// True when every tail entry already appears in the loaded transcript, in order.
+    fn tail_represented(&self) -> Result<bool, SessionError> {
+        let tail = self.read_pending_tail()?;
+        Ok(tail.is_empty() || self.items.windows(tail.len()).any(|w| w == tail.as_slice()))
+    }
+
     fn replay_missing_tail(&mut self) -> Result<(), SessionError> {
         let tail = self.read_pending_tail()?;
         let disk_len = self.items.len();
@@ -618,9 +638,8 @@ impl TranscriptStore {
             ))
         })?;
         self.items = good;
-        if meta.transcript_edit_pending {
-            meta.cache_anchors = meta.prev_cache_anchors.clone();
-        }
+        // The pruned anchors stay: `last_good` may be an accepted edit, and pruned anchors
+        // are valid for both it and the pre-edit transcript.
         meta.set_edit_state(EditState::Clean);
         remove_if_exists(&self.pending_tail_path)?;
         // `inflight.json` is left for Phase 4 to repair tool pairs.
@@ -779,43 +798,69 @@ fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<&str>) {
 /// Classifies an edit as an image view: new image blocks appeared, no old image or text
 /// disappeared, and at most 400 characters of text were added. Returns the new images'
 /// sizes, or `None` for any other edit.
-pub fn viewed_images(old: &[Value], new: &[Value], images_dir: &Path) -> Option<Vec<ImageInfo>> {
+pub fn viewed_images(
+    old: &[Value],
+    new: &[Value],
+    images_dir: &Path,
+    max_bytes: usize,
+) -> Option<Vec<ImageInfo>> {
+    fn counts<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, usize> {
+        let mut map = BTreeMap::new();
+        for k in keys {
+            *map.entry(k).or_insert(0) += 1;
+        }
+        map
+    }
+    /// Removes one occurrence of `key`; false when none is left.
+    fn take<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) -> bool {
+        match map.get_mut(key) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                true
+            }
+            Some(_) => map.remove(key).is_some(),
+            None => false,
+        }
+    }
+
     let (old_images, old_texts) = flatten(old);
     let (new_images, new_texts) = flatten(new);
 
-    let mut remaining: Vec<_> = new_images.iter().map(|o| image_key(o)).collect();
+    // Every old image must still be present; whatever is left over is new.
+    let mut remaining = counts(new_images.iter().map(|o| image_key(o)));
     for o in &old_images {
-        let key = image_key(o);
-        let pos = remaining.iter().position(|k| *k == key)?;
-        remaining.remove(pos);
+        if !take(&mut remaining, &image_key(o)) {
+            return None;
+        }
     }
     if remaining.is_empty() {
         return None;
     }
 
-    let mut unmatched: Vec<&str> = new_texts;
+    // Every old string must still be present; the rest is added label text.
+    let mut unmatched = counts(new_texts.into_iter());
     for text in &old_texts {
-        let pos = unmatched.iter().position(|t| t == text)?;
-        unmatched.remove(pos);
+        if !take(&mut unmatched, text) {
+            return None;
+        }
     }
-    if unmatched.iter().map(|t| t.chars().count()).sum::<usize>() > VIEW_LABEL_CHARS {
+    let added: usize = unmatched.iter().map(|(t, n)| t.chars().count() * n).sum();
+    if added > VIEW_LABEL_CHARS {
         return None;
     }
 
-    let mut taken = old_images.iter().map(|o| image_key(o)).collect::<Vec<_>>();
+    let mut taken = counts(old_images.iter().map(|o| image_key(o)));
     let mut infos = Vec::new();
     for obj in &new_images {
-        let key = image_key(obj);
-        if let Some(pos) = taken.iter().position(|k| *k == key) {
-            taken.remove(pos);
+        if take(&mut taken, &image_key(obj)) {
             continue;
         }
-        infos.push(image_info(obj, images_dir));
+        infos.push(image_info(obj, images_dir, max_bytes));
     }
     Some(infos)
 }
 
-fn image_info(obj: &Map<String, Value>, images_dir: &Path) -> ImageInfo {
+fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> ImageInfo {
     let mut info = ImageInfo {
         path: obj
             .get("path")
@@ -840,7 +885,7 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path) -> ImageInfo {
         info.error = Some("malformed snapshot".into());
         return info;
     };
-    match read_snapshot_capped(&file) {
+    match read_snapshot_capped(&file, max_bytes) {
         Ok(bytes) => {
             info.bytes = Some(bytes.len());
             info.mime = sniff_image_mime(&bytes).map(|m| m.mime().to_owned());
@@ -854,21 +899,23 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path) -> ImageInfo {
     info
 }
 
-/// Largest snapshot file `viewed_images` will read for dimensions.
-const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Reads a snapshot only if it is a regular file (not a symlink or FIFO) within the cap.
-fn read_snapshot_capped(file: &Path) -> std::io::Result<Vec<u8>> {
+/// Reads a snapshot only if it is a regular file (not a symlink or FIFO) within `max_bytes`,
+/// the same limit that applied when the image was pinned.
+fn read_snapshot_capped(file: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let meta = std::fs::symlink_metadata(file)?;
-    if !meta.is_file() || meta.len() > MAX_VIEW_BYTES {
+    if !meta.is_file() || meta.len() > cap {
         return Err(std::io::Error::other(
             "not a regular file within the size cap",
         ));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(file)?
-        .take(MAX_VIEW_BYTES)
+        .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::other("file grew past the size cap"));
+    }
     Ok(bytes)
 }

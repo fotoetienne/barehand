@@ -1112,6 +1112,17 @@ impl Model {
     }
 }
 
+/// Mirrors the interrupted-acceptance rule: the transcript equals `last_good` and already
+/// contains the whole pending tail.
+fn model_accepted(model: &Model) -> bool {
+    model.items == model.last_good
+        && (model.tail.is_empty()
+            || model
+                .items
+                .windows(model.tail.len())
+                .any(|w| w == model.tail.as_slice()))
+}
+
 /// Mirrors `TranscriptStore::replay_missing_tail`.
 fn replay(items: &mut Vec<Value>, tail: &[Value]) {
     let found = (1..=tail.len())
@@ -1385,14 +1396,14 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             if model.corrupt_disk {
                 assert_eq!(outcome, StartRecovery::RestoredLastGood, "{label}");
                 model.items = model.last_good.clone();
-                if model.pending {
-                    model.anchors = model.prev.clone();
-                }
                 model.clear_pending();
                 env.commit(false).unwrap();
             } else if env.store.transcript_sha == disk_meta.transcript_sha {
                 assert_eq!(outcome, StartRecovery::Consistent, "{label}");
-                if model.pending {
+                if model.pending && model_accepted(model) {
+                    model.clear_pending();
+                    env.commit(false).unwrap();
+                } else if model.pending {
                     let expected = [model.last_good.clone(), model.tail.clone()].concat();
                     if model.tried && !model.items.starts_with(&expected) {
                         model.tried = false;
@@ -1404,8 +1415,10 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             } else {
                 // A whitespace-only rewrite is the only way to differ at a step boundary.
                 if outcome == StartRecovery::CommittedLastGood {
-                    // A pending edit stays pending; only the sha is brought up to date.
                     assert!(!was_pending || model.items == model.last_good, "{label}");
+                    if was_pending && model_accepted(model) {
+                        model.clear_pending();
+                    }
                 } else {
                     assert_eq!(outcome, StartRecovery::PendingEdit, "{label}");
                     assert!(was_pending, "{label}: clean transcript flagged as edit");
@@ -1733,4 +1746,26 @@ fn start_snapshots_path_images_added_before_a_crash() {
         store.items[1]["snapshot"]["sha256"].as_str().unwrap().len(),
         64
     );
+}
+
+#[test]
+fn interrupted_acceptance_with_unchanged_transcript_is_reconciled() {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), user("B"), user("c")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    // Accept, then crash right after last_good is promoted (meta.json still pending).
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+    assert!(env.disk_meta().transcript_edit_pending);
+    assert_eq!(env.last_good().len(), 4);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!meta.transcript_edit_pending);
+    assert!(!store.pending_tail_path.exists());
+    assert!(!store.rollback_pending(&mut meta).unwrap());
+    assert_eq!(store.items.len(), 4, "no duplicated tail");
 }
