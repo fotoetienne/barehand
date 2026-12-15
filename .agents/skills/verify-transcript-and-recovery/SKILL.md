@@ -10,7 +10,7 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store implemented. `TranscriptLifecycle.tla` is anchored to `src/transcript.rs`; the `src/session.rs` and `src/agent.rs` actions anchor in Phase 4, and `RecoveryCascade.tla` stays a pre-implementation design gate until `src/agent.rs` lands.
-- **sync_commit:** `726f0a2` (unchanged; the verified baseline for every model). `src/transcript.rs` at `5ab85c2` is an **unverified Rust anchor**: TLC and `/statechart` have not been re-run, and the model treats Stage 1 rollback and acceptance as atomic while the implementation exposes separate crash windows (the `rollback_pending` and `confirm_accepted` calls, then `commit`). Align the model with those windows, re-run both checks, and only then advance `sync_commit`.
+- **sync_commit:** `726f0a2` (unchanged; the verified baseline for every model). The `src/transcript.rs` recovery redesign on PR #25 is an **unverified Rust anchor**: the model was not changed and TLC and `/statechart` were not re-run. The model treats acceptance, Stage 1, and Stage 2 as single steps; the code splits each into the write orders below, and the "Refinement" section maps every intermediate crash state onto an existing `StartResume` branch. To advance `sync_commit`, split those three actions in the model the same way, re-run both checks, and confirm the mapping.
 - **Covered design sections:**
   - `docs/design-spec.md` Section 2 (Persistence invariants, `SessionLock`, `.state/inflight.json`, atomic `transcript.last_good.json`)
   - `docs/design-spec.md` Section 4 (Editable transcript lifecycle, `pending_tail.json` accumulation, two-stage rollback, `prev_cache_anchors`)
@@ -18,14 +18,23 @@ This skill checks two TLA+ models under `verification/tla/` against `barehand`'s
 - **Implemented in `src/transcript.rs` (Phase 2), with the TLA+ action each one mirrors:**
   - `TranscriptStore::write_inflight`, `clear_inflight` (`WriteInflightAndStartBash`, the inflight clear in `WriteGoodMetaAndClearInflight` and `WritePendingMetaShaAndClearInflight`)
   - `TranscriptStore::load_if_edited`, `append_pending_tail` (`BashFinishWithEditShrink`, `BashFinishWithEditGrow`, `WritePendingTail`, `BetweenTurnEdit`)
-  - `TranscriptStore::commit`, `persist_meta`, `save` (`WriteGoodTranscript`, `PromoteLastGood`, `WritePendingMetaFirst`, `WritePendingTranscript`, `WritePendingMetaShaAndClearInflight`). `commit` owns the order: `meta.json` before `transcript.json` while an edit is pending.
-  - `TranscriptStore::rollback_pending` (`RollbackStage1`, `RollbackStage2`), `confirm_accepted` (`ApiAccept`)
-  - `TranscriptStore::recover_on_start` (the `StartResume` branches: corrupt, committed `last_good`, pending edit, inflight merge). It is the single rule Phase 4's `Agent::start()` calls.
+  - `TranscriptStore::commit`, `persist_meta`, `save` (`WriteGoodTranscript`, `PromoteLastGood`, `WriteGoodMetaAndClearInflight`, `WritePendingMetaFirst`, `WritePendingTranscript`, `WritePendingMetaShaAndClearInflight`). `commit` owns both orders: clean is `transcript.json` → `last_good` → `meta.json`; pending is `meta.json` (pending, blank `transcript_sha`) → `pending_tail.json` (SHA-tagged) → `transcript.json` → `meta.json` (new SHA).
+  - `TranscriptStore::rollback_pending` (`RollbackStage1`, `RollbackStage2`), `confirm_accepted` (`ApiAccept`: clean `meta.json` → remove `pending_tail.json` → clean save that promotes `last_good`)
+  - `TranscriptStore::recover_on_start` (the `StartResume` branches: corrupt, committed `last_good`, pending edit, inflight merge). It is the single rule Phase 4's `Agent::start()` calls; it saves what it recovers and never writes `last_good` (Phase 4 promotes after `repair_tool_pairs`, completing the inflight branch).
   - `TranscriptStore::{estimate_tokens, viewed_images}` carry no TLA+ action; they feed `grew_context` and the `transcript_edit` journal event.
 - **Still to anchor in Phases 2 and 4:**
   - `src/session.rs`: `SessionLock`, `Session::{start, sync}` (`SessionLock` and `Session::sync` exist; `start` is Phase 4)
   - `src/agent.rs`: `Agent::run_turn`, inner recovery loop, 8-step recovery cascade
   - `src/providers/mod.rs`: `ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit}`
+
+### Refinement: code crash states onto `StartResume`
+
+Recovery trusts the facts in `meta.json` (`rollback_tried_with_tail`, `cache_anchors`) only when `meta.transcript_sha` matches `transcript.json`; otherwise it takes the model's `d_tr # d_meta_sha` branches, which prune anchors and (added explicitly in code, unreachable in the model) clear the Stage 1 marker.
+
+- Acceptance: after the clean `meta.json`, the state is `Consistent` with `last_good` lagging, which is still accepted. After `last_good`, it is the model's "crash after promoting `last_good`" branch. `last_good` never changes while `meta.json` is pending.
+- Stage 1: before `transcript.json`, the blank SHA makes recovery take the pending-edit branch, which retries Stage 1. After it, the same.
+- Stage 2: `pending_tail.json` is removed first, so a crash before `transcript.json` leaves a pending edit with no tail (Stage 2 again), and a crash after it is the committed-`last_good` branch.
+- Pending branch with `d_tr = d_lg`: unreachable in the model. The code appends the outstanding tail after `last_good` (what Stage 1 would restore) and stays pending, so a revert never drops executed `bash` results.
 
 If your change touches any of the files or functions above, or adds a new code path that writes `.state/meta.json`, `transcript.json`, `.state/transcript.last_good.json`, `.state/pending_tail.json`, or `.state/inflight.json`, run this skill before finishing.
 
@@ -49,7 +58,7 @@ If your change touches any of the files or functions above, or adds a new code p
 ## Rust-side checks for `src/transcript.rs`
 
 `cargo test --test phase2_transcript` drives the real store against these invariants; see `.agents/skills/verify-wire-and-pairing/SKILL.md` for the suite. Mapping: `LastGoodAlwaysAccepted` is the crash-injection test plus the state machine's `last_good ∈ accepted` check; `SideEffectsSurviveStage1` is the stage 1 tests; `AnchorsConsistent` is the anchor-pruning and stage 1 tests; `CleanTerminalState` is checked after every state machine step.
-- **Scratch breaks that must fail a test:** saving `transcript.json` before `meta.json` in `TranscriptStore::commit` (fails `crashes_between_every_pair_of_renames_never_truncate_or_promote`), and promoting `last_good` with `fs::copy` instead of `write_bytes_atomic` (fails `last_good_is_replaced_by_rename_never_rewritten_in_place`).
+- **Scratch breaks that must fail a test:** dropping the pending `meta.json` write before `transcript.json` in `TranscriptStore::commit` (fails `crashes_between_every_pair_of_renames_never_truncate_or_promote`), and promoting `last_good` with `fs::copy` instead of `write_bytes_atomic` (fails `last_good_is_replaced_by_rename_never_rewritten_in_place`). Both re-run on the redesign.
 
 ## How to run
 
