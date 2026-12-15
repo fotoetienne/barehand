@@ -8,3 +8,6 @@ cc 0157ec71327e4f186145f5ad531b2ce02ba9842dde4a8c5a4efdd60d3a421a2f # shrinks to
 cc 43ed2483490a0e32109fe77d7dbe02a4bac2626ccbe682955802b9bc26ba57e9
 cc 72ebcc41825c843d10b77fc421d2b139d0a1a2dae6982f9c4d54baafeefb7290 # shrinks to ops = [Edit { m: DropLast(1), tail: [0], bare: false }, Edit { m: DropLast(1), tail: [], bare: false }, Restart { inflight: false }]
 cc 463fb513a36d241b4e953fa849e77783918275173d8155325fa877172c5dc821 # shrinks to ops = [CrashEdit { m: Identity, tail: [0], at: 1 }, CrashEdit { m: DropLast(1), tail: [], at: 1 }]
+cc 3b8558e45c2c3c7d5aef29f2725d88ba73a4a55d71d20becf2d1ff56d890cb94 # shrinks to ops = [Corrupt(0), CrashEdit { m: Identity, tail: [], at: 0 }]
+cc a5e7b05931cd86fef053858483060755d182770a77e5f647388542becfddeb6c # shrinks to ops = [Turn(0), CrashEdit { m: DropLast(1), tail: [0], at: 2 }]
+cc 7f23f40ad68f8d76b9c0e032cc2d5a275abee9714d9bfe183f8f508fa05d1a87 # shrinks to ops = [Edit { m: Append(0), tail: [2, 1], bare: false }, Edit { m: Replace(5, 0), tail: [], bare: false }, CrashEdit { m: Identity, tail: [1], at: 0 }]

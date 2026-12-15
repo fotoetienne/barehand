@@ -6,11 +6,39 @@
 //! it matters, keeps the turn's tail, and can roll back in two stages. The lifecycle is
 //! modelled by `verification/tla/TranscriptLifecycle.tla`.
 //!
-//! [`TranscriptStore::commit`] owns the Step 10 persistence order: while
-//! `meta.transcript_edit_pending` is true, `meta.json` is persisted *before*
-//! `transcript.json`, so a crash between the two renames never pairs an unaccepted
-//! `transcript.json` with `transcript_edit_pending == false`; `meta.json` is persisted again
-//! afterward with the updated `transcript_sha`, and `inflight.json` is cleared last.
+//! # Crash safety
+//!
+//! Recovery never guesses which write was interrupted. It relies on three rules that every
+//! write sequence below keeps:
+//!
+//! 1. **`meta.json` describes `transcript.json` only when `meta.transcript_sha` matches it.**
+//!    The per-transcript facts in `meta.json` (`rollback_tried_with_tail`, `cache_anchors`)
+//!    are trusted only then. While an edit is pending, [`TranscriptStore::commit`] persists
+//!    `meta.json` with a blank `transcript_sha` before it replaces `transcript.json`, so a
+//!    crash in between never pairs a new marker with the old transcript.
+//! 2. **`last_good` changes only while `meta.json` is clean.** Acceptance writes the clean
+//!    `meta.json` before it promotes `last_good`, so `last_good` never already contains a
+//!    tail that `meta.json` still calls pending.
+//! 3. **`pending_tail.json` says which of its items `transcript.json` still lacks.** It holds
+//!    the turn's tail (`items`, for Stage 1), the items not yet saved to `transcript.json`
+//!    (`unsaved`), and the SHA of the transcript that contains them (`transcript_sha`, set
+//!    by `commit` just before it writes that transcript). It is only discarded once
+//!    `meta.json` is clean and matches `transcript.json`; acceptance removes it before
+//!    promoting `last_good`, so a leftover tail never duplicates entries of `last_good`.
+//!
+//! Write orders (each arrow is one atomic rename, each a [`CrashPoint`]):
+//!
+//! - clean save, `commit`: `transcript.json` → `last_good` (when `good`) → `meta.json`, then
+//!   remove `pending_tail.json` and `inflight.json`.
+//! - edit adoption, `load_if_edited` and `append_pending_tail`: `pending_tail.json` (untagged).
+//! - pending save, `commit`: `meta.json` (pending, blank SHA) → `pending_tail.json` (tagged)
+//!   → `transcript.json` → `meta.json` (new SHA), then remove `inflight.json`.
+//! - acceptance, `confirm_accepted`: `meta.json` (clean) → remove `pending_tail.json` → clean
+//!   save with `good = true`.
+//! - Stage 2, `rollback_pending`: remove `pending_tail.json`, then the caller's clean save.
+//!
+//! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
+//! `StartResume` branches of the TLA+ model and takes that branch's one action.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -18,7 +46,8 @@ use std::sync::Mutex;
 
 use barehand_core::images::{parse_image_dimensions, sniff_image_mime};
 use barehand_core::types::EditState;
-use std::collections::{BTreeMap, VecDeque};
+use serde::{Deserialize, Serialize as _};
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
@@ -40,22 +69,12 @@ pub enum CrashPoint {
     Inflight,
     /// After `.state/pending_tail.json` is renamed into place.
     PendingTail,
-    /// After `.state/meta.json` is renamed into place (reported by the caller).
+    /// After `.state/meta.json` is renamed into place.
     Meta,
     /// After `transcript.json` is renamed into place.
     Transcript,
     /// After `.state/transcript.last_good.json` is renamed into place.
     LastGood,
-}
-
-impl CrashPoint {
-    pub const ALL: [CrashPoint; 5] = [
-        CrashPoint::Inflight,
-        CrashPoint::PendingTail,
-        CrashPoint::Meta,
-        CrashPoint::Transcript,
-        CrashPoint::LastGood,
-    ];
 }
 
 /// Size and kind of an image the model just viewed.
@@ -91,28 +110,37 @@ pub enum EditOutcome {
     },
 }
 
-/// What [`TranscriptStore::recover_on_start`] found.
+/// Which `StartResume` branch [`TranscriptStore::recover_on_start`] took. In every case the
+/// recovered state is already saved when it returns, `self.items` matches `transcript.json`,
+/// and `meta.transcript_edit_pending` says whether an edit is still unaccepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartRecovery {
-    /// `transcript.json` matches `meta.transcript_sha`; nothing to repair.
+    /// `transcript.json` matches `meta.transcript_sha`, so `meta.json` is kept as it was.
+    /// Items recorded only in `pending_tail.json` or `inflight.json` were appended.
     Consistent,
-    /// `transcript.json` equals `last_good` but `meta.json` lagged (crash after promoting
-    /// `last_good`). `meta.transcript_sha` was advanced and any stale pending state cleared.
+    /// `transcript.json` differs from `meta.transcript_sha` but equals `last_good` and
+    /// nothing is outstanding: a save or Stage 2 finished writing it. The session is clean.
     CommittedLastGood,
-    /// Valid `transcript.json` differs from both `meta.transcript_sha` and `last_good`: it is
-    /// an unconfirmed edit, so `meta` was marked pending and `last_good` left untouched.
+    /// `transcript.json` differs from `meta.transcript_sha` and is not plain `last_good`: it
+    /// is an unaccepted edit. The session is pending with `rollback_tried_with_tail` cleared
+    /// and anchors pruned; `last_good` is untouched.
     PendingEdit,
-    /// `transcript.json` was missing or unparsable; `last_good` was restored and pending
-    /// state cleared.
+    /// `transcript.json` was missing or unparsable; `last_good` was restored and the session
+    /// is clean.
     RestoredLastGood,
 }
 
-/// Whether `pending_tail.json` still belongs to the current `last_good`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TailState {
-    None,
-    Current,
-    Stale,
+/// On-disk form of `.state/pending_tail.json`.
+#[derive(Debug, Deserialize)]
+struct TailFile {
+    /// The current edit's tail: what Stage 1 appends to `last_good`.
+    items: Vec<Value>,
+    /// Items not yet saved to `transcript.json` when this file was written.
+    #[serde(default)]
+    unsaved: Vec<Value>,
+    /// SHA-256 of the `transcript.json` that contains `unsaved`, once `commit` writes it.
+    #[serde(default)]
+    transcript_sha: Option<String>,
 }
 
 type CrashHook = Box<dyn FnMut(CrashPoint) -> bool + Send>;
@@ -130,15 +158,12 @@ pub struct TranscriptStore {
     pub saved_len: usize,
     pub saved_bytes: usize,
     pub context_est: Option<u64>,
-    /// Items past `saved_len` already recorded in `pending_tail.json` by an adopted edit
-    /// that has not been saved yet, so a second edit never records them twice.
+    /// The pending edit's tail, mirrored in `pending_tail.json`.
+    tail: Vec<Value>,
+    /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`.
     tail_recorded: usize,
     /// Token estimate of the accepted transcript while an edit is pending.
     baseline_tokens: Option<u64>,
-    /// Raw items last adopted from disk, before snapshots were injected into `items`.
-    /// Compared against the file until the next `save` so a reformat of an unsaved
-    /// adoption is a no-op and never re-reads live image bytes.
-    disk_baseline: Option<Vec<Value>>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -157,9 +182,9 @@ impl TranscriptStore {
             saved_len: 0,
             saved_bytes: 0,
             context_est: None,
+            tail: Vec::new(),
             tail_recorded: 0,
             baseline_tokens: None,
-            disk_baseline: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -179,8 +204,7 @@ impl TranscriptStore {
     }
 
     /// Reports that an atomic rename for `point` just completed. A no-op unless a test
-    /// installed a crash hook. Callers invoke it with [`CrashPoint::Meta`] after persisting
-    /// `meta.json`.
+    /// installed a crash hook.
     pub fn checkpoint(&self, point: CrashPoint) -> Result<(), SessionError> {
         let mut guard = self.crash_hook.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hook) = guard.as_mut()
@@ -195,7 +219,6 @@ impl TranscriptStore {
 
     /// Serializes `items` as `{"items": [...]}` with 1-space indentation and a trailing newline.
     pub fn serialize_items(items: &[Value]) -> Result<Vec<u8>, SessionError> {
-        use serde::Serialize;
         let doc = json!({ "items": items });
         let mut out = Vec::new();
         let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
@@ -205,30 +228,27 @@ impl TranscriptStore {
         Ok(out)
     }
 
-    /// Writes `transcript.json` atomically and updates the saved-state bookkeeping.
-    ///
-    /// Promotes `last_good` through a second atomic write (never `fs::copy`) only when
-    /// `good && !meta.transcript_edit_pending`.
-    ///
-    /// A crash between the `transcript.json` and `last_good` renames leaves the new
-    /// transcript, the old `last_good`, and the old `meta.transcript_sha`. Recovery treats
-    /// that as a pending edit even though the turn was good. This is lossy but safe, and
-    /// `TranscriptLifecycle.tla` allows it (`CrashMidTurn` in `saving_good_lg`, then the
-    /// `StartResume` branch for `d_tr # d_meta_sha` and `d_tr # d_lg`): a later rollback
-    /// returns to the previous accepted transcript rather than promoting anything unaccepted.
+    /// Writes `transcript.json` atomically and updates the saved-state bookkeeping, then
+    /// promotes `last_good` through a second atomic write (never `fs::copy`) only when
+    /// `good && !meta.transcript_edit_pending`. Use [`Self::commit`], which orders this
+    /// against `meta.json`.
     pub fn save(&mut self, good: bool, meta: &Meta) -> Result<(), SessionError> {
         let bytes = Self::serialize_items(&self.items)?;
-        write_bytes_atomic(&self.path, &bytes)?;
-        self.checkpoint(CrashPoint::Transcript)?;
-        self.transcript_sha = sha256_hex(&bytes);
-        self.saved_len = self.items.len();
-        self.saved_bytes = bytes.len();
-        self.tail_recorded = 0;
-        self.disk_baseline = None;
+        self.write_transcript(&bytes)?;
         if good && !meta.transcript_edit_pending {
             write_bytes_atomic(&self.last_good_path, &bytes)?;
             self.checkpoint(CrashPoint::LastGood)?;
         }
+        Ok(())
+    }
+
+    fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+        write_bytes_atomic(&self.path, bytes)?;
+        self.checkpoint(CrashPoint::Transcript)?;
+        self.transcript_sha = sha256_hex(bytes);
+        self.saved_len = self.items.len();
+        self.saved_bytes = bytes.len();
+        self.tail_recorded = 0;
         Ok(())
     }
 
@@ -238,9 +258,14 @@ impl TranscriptStore {
         self.checkpoint(CrashPoint::Meta)
     }
 
-    /// Step 10 persistence in crash-safe order: `meta.json` first when an edit is pending,
-    /// then `transcript.json` (and `last_good` when `good` and not pending), then `meta.json`
-    /// with the new `transcript_sha`, then `inflight.json` is cleared.
+    /// Saves `self.items` and `meta` in crash-safe order and clears `inflight.json`.
+    ///
+    /// While an edit is pending: `meta.json` marked pending with a blank `transcript_sha`,
+    /// then `pending_tail.json` tagged with the SHA of the transcript about to be written,
+    /// then `transcript.json`, then `meta.json` with the new SHA. Because the blank SHA comes
+    /// first, `meta.transcript_sha` equals the tag only once this commit has finished.
+    /// Otherwise: `transcript.json`, `last_good` when `good`, `meta.json`, and only then is
+    /// `pending_tail.json` removed.
     pub fn commit(
         &mut self,
         good: bool,
@@ -248,14 +273,21 @@ impl TranscriptStore {
         meta_path: &Path,
     ) -> Result<(), SessionError> {
         if meta.transcript_edit_pending {
+            let bytes = Self::serialize_items(&self.items)?;
+            let sha = sha256_hex(&bytes);
+            meta.transcript_sha.clear();
             self.persist_meta(meta, meta_path)?;
-        }
-        self.save(good, meta)?;
-        meta.transcript_sha = self.transcript_sha.clone();
-        self.persist_meta(meta, meta_path)?;
-        if !meta.transcript_edit_pending {
-            // Only once the clean meta.json is durable is the tail safe to drop.
+            let unsaved = &self.items[self.saved_len.min(self.items.len())..];
+            self.write_tail(&self.tail, unsaved, Some(&sha))?;
+            self.write_transcript(&bytes)?;
+            meta.transcript_sha = sha;
+            self.persist_meta(meta, meta_path)?;
+        } else {
+            self.save(good, meta)?;
+            meta.transcript_sha = self.transcript_sha.clone();
+            self.persist_meta(meta, meta_path)?;
             remove_if_exists(&self.pending_tail_path)?;
+            self.tail.clear();
         }
         self.clear_inflight()
     }
@@ -280,48 +312,32 @@ impl TranscriptStore {
 
     /// Reads the items of `.state/pending_tail.json`; empty when absent.
     pub fn read_pending_tail(&self) -> Result<Vec<Value>, SessionError> {
-        Ok(read_item_file(&self.pending_tail_path)?.unwrap_or_default())
+        Ok(self.read_tail_file()?.map(|t| t.items).unwrap_or_default())
     }
 
-    /// Identity of the accepted transcript a tail belongs to: the SHA-256 of
-    /// `transcript.last_good.json`. Accepting an edit rewrites `last_good`, so a tail whose
-    /// `base` no longer matches was already accepted and is stale.
-    fn last_good_base(&self) -> String {
-        std::fs::read(&self.last_good_path)
-            .map(|b| sha256_hex(&b))
-            .unwrap_or_default()
-    }
-
-    /// Reads `(base, len)` from `pending_tail.json`: the `last_good` it was recorded against
-    /// and the in-memory transcript length when it was written. `None` when absent or
-    /// written in the bare-array form.
-    fn read_tail_header(&self) -> Option<(String, usize)> {
-        let raw = std::fs::read(&self.pending_tail_path).ok()?;
-        let v: Value = serde_json::from_slice(&raw).ok()?;
-        let base = v.get("base")?.as_str()?.to_owned();
-        let len = usize::try_from(v.get("len")?.as_u64()?).ok()?;
-        Some((base, len))
-    }
-
-    fn tail_state(&self) -> TailState {
-        if !self.pending_tail_path.exists() {
-            return TailState::None;
-        }
-        match self.read_tail_header() {
-            Some((base, _)) if base == self.last_good_base() => TailState::Current,
-            Some(_) => TailState::Stale,
-            None => TailState::Current,
+    fn read_tail_file(&self) -> Result<Option<TailFile>, SessionError> {
+        match std::fs::read(&self.pending_tail_path) {
+            Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|e| {
+                SessionError::Io(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("{}: {e}", self.pending_tail_path.display()),
+                ))
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
-    /// Writes `pending_tail.json` tagged with its `last_good` base and `total_len`, the length
-    /// the in-memory transcript has once `tail` is part of it. `total_len` lets recovery
-    /// replay by position, so an older identical message never hides a queued one.
-    fn write_pending_tail(&self, tail: &[Value], total_len: usize) -> Result<(), SessionError> {
+    fn write_tail(
+        &self,
+        items: &[Value],
+        unsaved: &[Value],
+        transcript_sha: Option<&str>,
+    ) -> Result<(), SessionError> {
         let doc = json!({
-            "base": self.last_good_base(),
-            "len": total_len,
-            "items": tail,
+            "items": items,
+            "unsaved": unsaved,
+            "transcript_sha": transcript_sha,
         });
         let mut bytes = serde_json::to_vec_pretty(&doc)?;
         bytes.push(b'\n');
@@ -333,12 +349,15 @@ impl TranscriptStore {
     /// message submitted while an edit is pending survives Stage 1 rollback. The caller
     /// still calls `commit` to persist `transcript.json`.
     pub fn append_pending_tail(&mut self, item: &Value) -> Result<(), SessionError> {
-        let mut tail = self.read_pending_tail()?;
-        // Flush turn output not yet recorded, so `item` never lands after a gap.
+        // Record turn output not yet in the tail first, so `item` never lands after a gap.
         let start = (self.saved_len + self.tail_recorded).min(self.items.len());
+        let mut tail = self.tail.clone();
         tail.extend(self.items[start..].iter().cloned());
         tail.push(item.clone());
-        self.write_pending_tail(&tail, self.items.len() + 1)?;
+        let mut unsaved = self.items[self.saved_len.min(self.items.len())..].to_vec();
+        unsaved.push(item.clone());
+        self.write_tail(&tail, &unsaved, None)?;
+        self.tail = tail;
         self.items.push(item.clone());
         self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
         Ok(())
@@ -373,7 +392,6 @@ impl TranscriptStore {
         if sha == self.transcript_sha {
             return Ok(EditOutcome::Unchanged);
         }
-        let saved_len = self.saved_len.min(self.items.len());
         let mut parsed = match parse_items(&raw) {
             Ok(items) => items,
             Err(error) => {
@@ -381,68 +399,44 @@ impl TranscriptStore {
                 return Ok(EditOutcome::Invalid { error });
             }
         };
-        let baseline: Vec<Value> = self
-            .disk_baseline
-            .clone()
-            .unwrap_or_else(|| self.items[..saved_len].to_vec());
-        if parsed == baseline {
+        let saved_len = self.saved_len.min(self.items.len());
+        let old_items = self.items[..saved_len].to_vec();
+        // `snapshot` fields are harness-owned, so the disk copy of an unsaved adoption (which
+        // lacks them) still matches the in-memory items.
+        let (prefix, suffix) = common_ends(&old_items, &parsed);
+        if prefix == old_items.len() && prefix == parsed.len() {
             self.transcript_sha = sha;
             return Ok(EditOutcome::NoOpReformat);
         }
-        let raw_parsed = parsed.clone();
-        // Unchanged items keep their pinned snapshots instead of re-reading live files,
-        // even when an insertion or deletion shifted their index. Duplicates are matched
-        // in order of occurrence.
-        let mut pinned: BTreeMap<String, VecDeque<Value>> = BTreeMap::new();
-        for (raw_old, enriched) in baseline.iter().zip(&self.items) {
-            if let Ok(key) = serde_json::to_string(raw_old) {
-                pinned.entry(key).or_default().push_back(enriched.clone());
-            }
-        }
-        for new in parsed.iter_mut() {
-            if let Ok(key) = serde_json::to_string(&*new)
-                && let Some(enriched) = pinned.get_mut(&key).and_then(VecDeque::pop_front)
-            {
-                *new = enriched;
-            }
-        }
-
-        let tail = self.items[saved_len..].to_vec();
-        let unrecorded = tail[self.tail_recorded.min(tail.len())..].to_vec();
-        let old_items = self.items[..saved_len].to_vec();
-        let first_changed_idx = first_difference(&baseline, &raw_parsed);
+        // Unchanged items at either end keep their in-memory form and pinned snapshots; only
+        // the changed middle is snapshotted from live files.
+        let (old_len, new_len) = (old_items.len(), parsed.len());
+        parsed[..prefix].clone_from_slice(&old_items[..prefix]);
+        parsed[new_len - suffix..].clone_from_slice(&old_items[old_len - suffix..]);
+        snapshot_path_images(&mut parsed, workdir, &self.images_dir, max_image_bytes);
+        let first_changed_idx = prefix;
 
         let was_pending = meta.transcript_edit_pending;
+        let unsaved = self.items[saved_len..].to_vec();
+        let tail = if was_pending {
+            let mut tail = self.tail.clone();
+            tail.extend_from_slice(&unsaved[self.tail_recorded.min(unsaved.len())..]);
+            tail
+        } else {
+            unsaved.clone()
+        };
         let prev_cache_anchors = if was_pending {
             meta.prev_cache_anchors.clone()
         } else {
             meta.cache_anchors.clone()
         };
 
-        snapshot_path_images(&mut parsed, workdir, &self.images_dir, max_image_bytes);
-
-        let total_len = parsed.len() + tail.len();
-        if was_pending {
-            // A tail left by an already accepted edit is stale and must not be reused.
-            let mut pending = if self.tail_state() == TailState::Stale {
-                Vec::new()
-            } else {
-                self.read_pending_tail()?
-            };
-            pending.extend(unrecorded);
-            self.write_pending_tail(&pending, total_len)?;
-        } else {
-            self.write_pending_tail(&tail, total_len)?;
-        }
-
-        let bytes_before = self.saved_bytes;
         let bytes_after = Self::serialize_items(&parsed)?.len();
         let tokens_before = self.context_est;
         let tokens_after_est = tokens_before.map(|prior| scale_tokens(prior, &old_items, &parsed));
         // While an earlier edit is unconfirmed, growth is judged against the accepted
-        // `last_good`, so a shrink below it clears the flag and a grow-then-shrink above it
-        // keeps it. Otherwise compare with the transcript before this edit.
-        // Token estimates win when an accepted baseline exists; bytes are the fallback.
+        // transcript, so a shrink below it clears the flag. Token estimates win when an
+        // accepted baseline exists; serialized bytes are the fallback.
         let accepted_tokens = if was_pending {
             self.baseline_tokens
         } else {
@@ -452,7 +446,7 @@ impl TranscriptStore {
             (Some(before), Some(after)) => after > before,
             _ => match read_item_file(&self.last_good_path)? {
                 Some(good) if was_pending => bytes_after > Self::serialize_items(&good)?.len(),
-                _ => bytes_after > bytes_before,
+                _ => bytes_after > self.saved_bytes,
             },
         };
         let images_before = count_images(&old_items);
@@ -461,13 +455,16 @@ impl TranscriptStore {
             .then(|| viewed_images(&old_items, &parsed, &self.images_dir, max_image_bytes))
             .flatten();
 
+        // Last fallible step; nothing in memory or `meta` has changed yet.
+        self.write_tail(&tail, &unsaved, None)?;
+
         let new_items = parsed.clone();
+        self.tail = tail;
         self.saved_bytes = bytes_after;
         self.saved_len = parsed.len();
-        self.disk_baseline = Some(raw_parsed);
         self.items = parsed;
-        self.items.extend(tail.iter().cloned());
-        self.tail_recorded = tail.len();
+        self.items.extend_from_slice(&unsaved);
+        self.tail_recorded = unsaved.len();
         self.transcript_sha = sha;
         self.context_est = tokens_after_est;
         self.baseline_tokens = accepted_tokens;
@@ -484,7 +481,7 @@ impl TranscriptStore {
             old_items,
             new_items,
             first_changed_idx,
-            tail_kept: tail.len(),
+            tail_kept: unsaved.len(),
             grew_context,
             tokens_before,
             tokens_after_est,
@@ -503,14 +500,12 @@ impl TranscriptStore {
     /// Two-stage rollback. Returns `kept_tail`.
     ///
     /// Stage 1 restores `last_good + pending_tail` and `prev_cache_anchors` and marks
-    /// `rollback_tried_with_tail`. Stage 2 restores bare `last_good` and clears all pending
-    /// state. Does nothing (returns `false`) when no edit is pending.
+    /// `rollback_tried_with_tail`. Stage 2 restores bare `last_good`, clears all pending
+    /// state, and removes `pending_tail.json`. Does nothing (returns `false`) when no edit is
+    /// pending. Persist the result with `commit(false, ...)`.
     ///
-    /// Only in-memory state and `pending_tail.json` change here. Persist the result with
-    /// `commit(false, ...)`, which orders the `meta.json` and `transcript.json` writes safely
-    /// for both stages; persisting `meta.json` alone first would leave Stage 2 looking
-    /// accepted while `transcript.json` still holds the rejected edit. A crash after Stage 2
-    /// removes `pending_tail.json` but before the commit falls back to Stage 2 on restart.
+    /// Stage 2 removes the tail before the commit: a crash in between leaves a pending
+    /// session with no tail, which rolls back to Stage 2 again.
     pub fn rollback_pending(&mut self, meta: &mut Meta) -> Result<bool, SessionError> {
         if !meta.transcript_edit_pending {
             return Ok(false);
@@ -523,242 +518,155 @@ impl TranscriptStore {
         })?;
         meta.cache_anchors = meta.prev_cache_anchors.clone();
         self.context_est = None;
-        let tail = self.read_pending_tail()?;
-        if !meta.rollback_tried_with_tail && !tail.is_empty() {
+        let stage1 = !meta.rollback_tried_with_tail && !self.tail.is_empty();
+        if stage1 {
+            meta.rollback_tried_with_tail = true;
+            self.items = [good, self.tail.clone()].concat();
+        } else {
+            remove_if_exists(&self.pending_tail_path)?;
+            self.tail.clear();
+            self.baseline_tokens = None;
             self.items = good;
-            self.items.extend(tail);
-            self.saved_len = self.items.len();
-            self.tail_recorded = 0;
-            self.disk_baseline = None;
-            meta.set_edit_state(EditState::Pending {
-                grew_context: meta.edit_grew_context,
-                tried_with_tail: true,
-                prev_cache_anchors: meta.prev_cache_anchors.clone(),
-            });
-            return Ok(true);
+            meta.set_edit_state(EditState::Clean);
         }
-        self.items = good;
+        // The restored transcript replaces the file rather than extending it.
         self.saved_len = self.items.len();
         self.tail_recorded = 0;
-        self.disk_baseline = None;
+        Ok(stage1)
+    }
+
+    /// Records that the API accepted the transcript: persists the clean `meta.json`, removes
+    /// `pending_tail.json`, then saves with `good = true`, which promotes `last_good`.
+    pub fn confirm_accepted(
+        &mut self,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
         self.baseline_tokens = None;
         meta.set_edit_state(EditState::Clean);
+        self.persist_meta(meta, meta_path)?;
         remove_if_exists(&self.pending_tail_path)?;
-        Ok(false)
+        self.tail.clear();
+        self.commit(true, meta, meta_path)
     }
 
-    /// Clears pending state after an API call succeeds. `pending_tail.json` is removed by
-    /// the next `commit`, after the clean `meta.json` is on disk: removing it here would
-    /// leave a crash window with `meta.json` still pending, the tail gone, and a
-    /// transcript matching `meta.transcript_sha`, so a later rollback would lose the tail.
+    /// `start()` recovery: classifies the files on disk into one of the `StartResume`
+    /// branches of `TranscriptLifecycle.tla`, takes that branch's action, merges
+    /// `inflight.json`, snapshots path images, and saves the result with `commit(false)`.
     ///
-    /// Phase 4 ordering requirement: persist with `commit(true, ...)`, never with
-    /// `persist_meta` plus `save` by hand, so the accepted transcript reaches `last_good`
-    /// and the tail is removed last.
-    pub fn confirm_accepted(&mut self, meta: &mut Meta) -> Result<(), SessionError> {
-        self.baseline_tokens = None;
-        meta.set_edit_state(EditState::Clean);
-        Ok(())
-    }
-
-    /// `start()` recovery. If valid `transcript.json` differs from both
-    /// `meta.transcript_sha` and `last_good`, it is an unconfirmed edit: mark `meta` pending
-    /// (keeping the first `prev_cache_anchors`), prune all anchors, merge `inflight.json`
-    /// into `pending_tail.json`, and never touch `last_good`.
+    /// - `transcript.json` missing or unparsable: restore `last_good`, clean.
+    /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`.
+    /// - otherwise, if it equals `last_good`: clean, unless a pending tail is outstanding, in
+    ///   which case the tail is appended after it (as Stage 1 would) and the edit stays
+    ///   pending.
+    /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
+    ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
     ///
-    /// Loads `self.items` from disk. The caller persists `meta.json` afterwards. A leftover
-    /// `inflight.json` is left in place when `transcript.json` is consistent so Phase 4 can
-    /// repair tool pairs from it.
+    /// `pending_tail.json` is outstanding unless `meta.json` is clean and matches the
+    /// transcript. Its `unsaved` items are appended unless `transcript.json` or `meta.json`
+    /// already carries the SHA it was tagged with. `inflight.json` calls are
+    /// appended when missing and, while pending, added to the tail. `last_good` is never
+    /// written here; Phase 4 promotes it after repairing tool pairs.
     pub fn recover_on_start(
         &mut self,
         meta: &mut Meta,
+        meta_path: &Path,
         workdir: &Path,
         max_image_bytes: usize,
     ) -> Result<StartRecovery, SessionError> {
-        let raw = match std::fs::read(&self.path) {
-            Ok(raw) => Some(raw),
+        let last_good = read_item_file(&self.last_good_path)?;
+        let tail_file = self.read_tail_file()?;
+        let inflight = self.read_inflight()?.unwrap_or_default();
+        let disk = match std::fs::read(&self.path) {
+            Ok(raw) => parse_items(&raw)
+                .ok()
+                .map(|items| (sha256_hex(&raw), items)),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let parsed = raw.as_deref().and_then(|r| parse_items(r).ok());
-        let (Some(raw), Some(raw_items)) = (raw, parsed) else {
-            return self.restore_last_good(meta);
-        };
-        let sha = sha256_hex(&raw);
-        // Pin any path image that was added just before the crash. The enriched items reach
-        // disk with the caller's next `commit`; until then the raw items stay the baseline.
-        let mut items = raw_items.clone();
-        snapshot_path_images(&mut items, workdir, &self.images_dir, max_image_bytes);
-        self.saved_bytes = Self::serialize_items(&items)?.len();
-        self.disk_baseline = (items != raw_items).then_some(raw_items);
-        self.items = items;
-        self.transcript_sha = sha.clone();
-        self.saved_len = self.items.len();
-        self.tail_recorded = 0;
-        self.baseline_tokens = None;
 
-        let last_good_items = read_item_file(&self.last_good_path).ok().flatten();
-
-        // Which accepted transcript does the tail belong to? A tail recorded against an
-        // older `last_good` was accepted (acceptance promotes `last_good`) and is only
-        // leftover bookkeeping. A tail against the current one is outstanding even when the
-        // metadata is still clean: its adoption was interrupted before `meta.json` was saved.
-        let mut tail_state = self.tail_state();
-        if tail_state == TailState::Stale {
-            if meta.transcript_edit_pending {
-                // Interrupted acceptance: keep the pruned anchors.
+        let mut tail = Vec::new();
+        let (outcome, mut live, disk_len) = match disk {
+            None => {
+                let good = last_good.ok_or_else(|| {
+                    SessionError::Io(std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "transcript.json is unusable and transcript.last_good.json is missing",
+                    ))
+                })?;
+                // The pruned anchors stay: they are valid for `last_good` too.
                 meta.set_edit_state(EditState::Clean);
+                (StartRecovery::RestoredLastGood, good, 0)
             }
-            remove_if_exists(&self.pending_tail_path)?;
-            tail_state = TailState::None;
-        }
-        let tail = if tail_state == TailState::Current {
-            self.read_pending_tail()?
-        } else {
-            Vec::new()
-        };
-        if !meta.transcript_edit_pending && tail_state == TailState::Current && tail.is_empty() {
-            remove_if_exists(&self.pending_tail_path)?;
-        }
-        let adopt_tail = !meta.transcript_edit_pending && !tail.is_empty();
-        let pending = meta.transcript_edit_pending || adopt_tail;
-
-        // The Stage 1 marker is only valid when the loaded transcript holds the restoration.
-        let tried_valid = pending
-            && meta.transcript_edit_pending
-            && meta.rollback_tried_with_tail
-            && last_good_items.as_ref().is_some_and(|good| {
-                self.items
-                    .starts_with(&[good.clone(), tail.clone()].concat())
-            });
-        if meta.transcript_edit_pending && meta.rollback_tried_with_tail && !tried_valid {
-            meta.rollback_tried_with_tail = false;
-            meta.cache_anchors.clear();
-        }
-
-        let at_last_good = last_good_items.as_ref() == Some(&self.items);
-        if sha == meta.transcript_sha || at_last_good {
-            if !pending {
-                let outcome = if sha == meta.transcript_sha {
+            Some((sha, mut live)) => {
+                let disk_len = live.len();
+                let trusted = sha == meta.transcript_sha;
+                let at_last_good = last_good.as_ref() == Some(&live);
+                let current = tail_file.filter(|_| meta.transcript_edit_pending || !trusted);
+                if let Some(t) = current {
+                    let saved = t
+                        .transcript_sha
+                        .as_ref()
+                        .is_some_and(|s| *s == sha || *s == meta.transcript_sha);
+                    if !trusted && at_last_good {
+                        live.extend_from_slice(&t.items);
+                    } else if !saved {
+                        live.extend(t.unsaved);
+                    }
+                    tail = t.items;
+                }
+                let outcome = if trusted {
                     StartRecovery::Consistent
-                } else {
+                } else if last_good.as_ref() == Some(&live) {
+                    meta.set_edit_state(EditState::Clean);
                     StartRecovery::CommittedLastGood
-                };
-                meta.transcript_sha = sha;
-                return Ok(outcome);
-            }
-            if adopt_tail {
-                self.enter_pending(meta, &last_good_items, false)?;
-            }
-            if !tried_valid {
-                if at_last_good {
-                    // The transcript was reverted to `last_good` while a tail is outstanding:
-                    // the tail is not part of it, whatever its recorded length says.
-                    self.append_tail_unconditionally(&tail);
                 } else {
-                    self.replay_missing_tail(&tail)?;
-                }
+                    let was_pending = meta.transcript_edit_pending;
+                    let grew_context = match &last_good {
+                        Some(good) => {
+                            Self::serialize_items(&live)?.len() > Self::serialize_items(good)?.len()
+                        }
+                        None => was_pending && meta.edit_grew_context,
+                    };
+                    let prev_cache_anchors = if was_pending {
+                        meta.prev_cache_anchors.clone()
+                    } else {
+                        meta.cache_anchors.clone()
+                    };
+                    meta.cache_anchors.clear();
+                    meta.set_edit_state(EditState::Pending {
+                        grew_context,
+                        tried_with_tail: false,
+                        prev_cache_anchors,
+                    });
+                    StartRecovery::PendingEdit
+                };
+                (outcome, live, disk_len)
             }
-            let outcome = if sha == meta.transcript_sha {
-                StartRecovery::Consistent
-            } else {
-                StartRecovery::CommittedLastGood
-            };
-            meta.transcript_sha = sha;
-            return Ok(outcome);
-        }
+        };
 
-        self.enter_pending(meta, &last_good_items, tried_valid)?;
-        meta.transcript_sha = sha;
-        if !tried_valid {
-            self.replay_missing_tail(&tail)?;
+        let pending = meta.transcript_edit_pending;
+        if !pending {
+            tail.clear();
         }
-        if let Some(inflight) = self.read_inflight()? {
-            let mut tail = self.read_pending_tail()?;
-            let before = tail.len();
-            // A crash after `pending_tail.json` was written leaves the same call in both files.
-            for item in inflight {
-                if !tail.contains(&item) && !self.items.contains(&item) {
-                    tail.push(item.clone());
-                    self.items.push(item);
-                }
+        for item in inflight {
+            if pending && !tail.contains(&item) {
+                tail.push(item.clone());
             }
-            if tail.len() != before {
-                self.write_pending_tail(&tail, self.items.len())?;
-                self.tail_recorded = self.items.len() - self.saved_len;
+            if !live.contains(&item) {
+                live.push(item);
             }
-            // `inflight.json` stays until the caller's `commit` has saved the merged items.
         }
-        Ok(StartRecovery::PendingEdit)
-    }
+        snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
 
-    /// Marks `meta` pending for a recovered edit: growth is judged on one serialization
-    /// basis against `last_good`, the first pre-edit anchors are kept, and the rest pruned.
-    fn enter_pending(
-        &mut self,
-        meta: &mut Meta,
-        last_good_items: &Option<Vec<Value>>,
-        tried_with_tail: bool,
-    ) -> Result<(), SessionError> {
-        let was_pending = meta.transcript_edit_pending;
-        let grew_context = match last_good_items {
-            Some(good) => self.saved_bytes > Self::serialize_items(good)?.len(),
-            None => was_pending && meta.edit_grew_context,
-        };
-        let prev_cache_anchors = if was_pending {
-            meta.prev_cache_anchors.clone()
-        } else {
-            meta.cache_anchors.clone()
-        };
-        if !tried_with_tail {
-            meta.cache_anchors.clear();
-        }
-        meta.set_edit_state(EditState::Pending {
-            grew_context,
-            tried_with_tail,
-            prev_cache_anchors,
-        });
-        Ok(())
-    }
-
-    fn append_tail_unconditionally(&mut self, tail: &[Value]) {
-        let disk_len = self.items.len();
-        self.items.extend(tail.iter().cloned());
-        self.saved_len = disk_len;
-        self.tail_recorded = tail.len();
-    }
-
-    /// Appends the tail entries the loaded transcript lacks, by position: `pending_tail.json`
-    /// records the in-memory transcript length once the tail was part of it, so the number of
-    /// missing entries is that length minus the loaded one. An older identical message never
-    /// hides a queued one.
-    fn replay_missing_tail(&mut self, tail: &[Value]) -> Result<(), SessionError> {
-        let Some((_, total_len)) = self.read_tail_header() else {
-            return Ok(());
-        };
-        let missing = total_len.saturating_sub(self.items.len()).min(tail.len());
-        if missing > 0 {
-            self.append_tail_unconditionally(&tail[tail.len() - missing..]);
-        }
-        Ok(())
-    }
-
-    fn restore_last_good(&mut self, meta: &mut Meta) -> Result<StartRecovery, SessionError> {
-        let good = read_item_file(&self.last_good_path)?.ok_or_else(|| {
-            SessionError::Io(std::io::Error::new(
-                ErrorKind::NotFound,
-                "transcript.json is unusable and transcript.last_good.json is missing",
-            ))
-        })?;
-        self.items = good;
-        // The pruned anchors stay: `last_good` may be an accepted edit, and pruned anchors
-        // are valid for both it and the pre-edit transcript.
-        meta.set_edit_state(EditState::Clean);
-        remove_if_exists(&self.pending_tail_path)?;
-        // `inflight.json` is left for Phase 4 to repair tool pairs.
-        self.save(false, meta)?;
-        meta.transcript_sha = self.transcript_sha.clone();
-        Ok(StartRecovery::RestoredLastGood)
+        self.items = live;
+        self.saved_len = disk_len.min(self.items.len());
+        self.tail = tail;
+        self.tail_recorded = 0;
+        self.context_est = None;
+        self.baseline_tokens = None;
+        self.commit(false, meta, meta_path)?;
+        Ok(outcome)
     }
 }
 
@@ -800,13 +708,26 @@ fn remove_if_exists(path: &Path) -> Result<(), SessionError> {
     }
 }
 
-/// First index where `old` and `new` differ (a pure append or truncation differs at the
-/// shorter length).
-fn first_difference(old: &[Value], new: &[Value]) -> usize {
-    old.iter()
-        .zip(new)
-        .position(|(a, b)| a != b)
-        .unwrap_or_else(|| old.len().min(new.len()))
+/// Lengths of the common prefix and common suffix of `old` and `new`, where two items match
+/// when they are equal once harness-owned `snapshot` fields are ignored. The prefix length is
+/// the first changed index (a pure append or truncation differs at the shorter length).
+fn common_ends(old: &[Value], new: &[Value]) -> (usize, usize) {
+    let same = |a: &Value, b: &Value| a == b || without_snapshots(a) == without_snapshots(b);
+    let max = old.len().min(new.len());
+    let prefix = (0..max).find(|&i| !same(&old[i], &new[i])).unwrap_or(max);
+    let suffix = (0..max - prefix)
+        .find(|&j| !same(&old[old.len() - 1 - j], &new[new.len() - 1 - j]))
+        .unwrap_or(max - prefix);
+    (prefix, suffix)
+}
+
+/// Copy of `item` with the `snapshot` field removed from every image block.
+fn without_snapshots(item: &Value) -> Value {
+    strip_item(item, &|block| {
+        let mut block = block.clone();
+        block.remove("snapshot");
+        Value::Object(block)
+    })
 }
 
 fn is_image_block(obj: &Map<String, Value>) -> bool {
