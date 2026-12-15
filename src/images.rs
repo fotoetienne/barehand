@@ -37,6 +37,13 @@ struct Snapshot {
 
 /// Walks `items` and snapshots every image block with a `path` whose `snapshot.path` differs.
 ///
+/// A `snapshot.error` is permanent: a transient failure (for example a file that does not
+/// exist yet) stays pinned until `path` changes or the `snapshot` field is removed. The
+/// "image not sent" note tells the model how to retry.
+///
+/// `path` may be absolute or contain `..`. If it can originate from model output, the caller
+/// is responsible for deciding whether a workdir allowlist is needed.
+///
 /// Handles bare top-level image items and image blocks nested anywhere (message `content`,
 /// `tool_result.content`, `output` arrays).
 pub fn snapshot_path_images(
@@ -129,6 +136,7 @@ fn take_snapshot(
     let sha256 = sha256_hex(&bytes);
     let ext = mime.ext();
     let target = images_dir.join(format!("{sha256}.{ext}"));
+    // Always rewritten (idempotent): this also repairs a corrupt or truncated cache file.
     write_bytes_atomic(&target, &bytes).map_err(|e| format!("cannot store snapshot: {e}"))?;
     Ok(Snapshot { sha256, ext })
 }
@@ -218,6 +226,9 @@ fn snapshot_file(snapshot: &Value, images_dir: &Path) -> Option<(String, PathBuf
 /// Strips `snapshot` from the output, prefers the pinned `.state/images/` bytes, falls back
 /// to `path` only when the snapshot file is missing, and re-checks `max_bytes` on every call.
 /// Returns a `[harness] image not sent` text block when the image cannot be sent.
+///
+/// Falling back to the live `path` (snapshot file missing) can send different bytes than the
+/// original turn and bust the prompt cache; callers wiring this up should surface that drift.
 pub fn materialize_path_image(
     block: &Value,
     images_dir: &Path,
