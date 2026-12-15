@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use barehand::config::Meta;
 use barehand::session::{SessionError, sha256_hex};
-use barehand::transcript::{CrashPoint, EditOutcome, StartRecovery, TranscriptStore};
+use barehand::transcript::{
+    CrashPoint, EditOutcome, StartRecovery, TranscriptStore, viewed_images,
+};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1765,9 +1767,13 @@ fn interrupted_acceptance_with_unchanged_transcript_is_reconciled() {
     let (mut store, mut meta) = restart(&env);
     store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
     assert!(!meta.transcript_edit_pending);
+    // The tail stays until the caller's commit has made the clean meta.json durable.
+    assert!(store.pending_tail_path.exists());
+    assert_eq!(store.items.len(), 4, "no duplicated tail");
+    let meta_path = env.meta_path();
+    store.commit(true, &mut meta, &meta_path).unwrap();
     assert!(!store.pending_tail_path.exists());
     assert!(!store.rollback_pending(&mut meta).unwrap());
-    assert_eq!(store.items.len(), 4, "no duplicated tail");
 }
 
 #[test]
@@ -2113,6 +2119,273 @@ fn corrupt_or_legacy_tail_is_discarded_not_replayed() {
         let (mut store, mut meta) = restart(&env);
         store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
         assert!(!store.items.contains(&user("ghost")));
-        assert!(!store.pending_tail_path.exists());
+        // Invalid bookkeeping proves nothing about acceptance: the edit stays pending,
+        // a fresh tagged tail replaces the junk, and rollback still protects the history.
+        assert!(meta.transcript_edit_pending);
+        let doc: Value =
+            serde_json::from_slice(&fs::read(&store.pending_tail_path).unwrap()).unwrap();
+        assert!(doc["base"].is_string());
+        store.rollback_pending(&mut meta).unwrap();
+        assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 6
+// ---------------------------------------------------------------------------------------
+
+/// A pending edit (adopted mid-turn and saved) with a queued message.
+fn pending_with_queue() -> Env {
+    let mut env = Env::standard();
+    env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    env.store.append_pending_tail(&user("q")).unwrap();
+    env
+}
+
+#[test]
+fn acceptance_with_new_items_crashing_at_last_good_promotes_exactly_that_transcript() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.items.push(assistant("resp"));
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    let outcome = store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert_ne!(outcome, StartRecovery::PendingEdit);
+    assert!(!meta.transcript_edit_pending);
+    assert_eq!(env.last_good().last(), Some(&assistant("resp")));
+    assert!(!store.rollback_pending(&mut meta).unwrap());
+    assert_eq!(meta.cache_anchors, env.disk_meta().cache_anchors);
+}
+
+#[test]
+fn crash_before_the_accepted_transcript_is_saved_keeps_the_queued_input() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.items.push(assistant("resp"));
+    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.commit(true).unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    let good_before = env.last_good();
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(meta.transcript_edit_pending, "acceptance never landed");
+    assert!(store.items.contains(&user("q")));
+    assert!(store.read_pending_tail().unwrap().contains(&user("q")));
+    assert_eq!(env.last_good(), good_before);
+}
+
+#[test]
+fn crash_after_the_accepted_transcript_is_saved_finishes_the_acceptance() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.items.push(assistant("resp"));
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    env.commit(true).unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(!meta.transcript_edit_pending);
+    assert_eq!(env.last_good().last(), Some(&assistant("resp")));
+    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
+}
+
+#[test]
+fn acceptance_marker_does_not_promote_a_later_offline_edit() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.commit(true).unwrap_err();
+    let good_before = env.last_good();
+    env.external_write(&[user("a"), user("OFFLINE")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert_eq!(
+        env.last_good(),
+        good_before,
+        "unaccepted edit is never promoted"
+    );
+    assert!(meta.transcript_edit_pending);
+}
+
+#[test]
+fn acceptance_marker_survives_a_second_crash_before_the_caller_commits() {
+    let mut env = pending_with_queue();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+
+    // Two restarts, each reloading meta.json from disk and never committing.
+    for _ in 0..2 {
+        let (mut store, mut meta) = restart(&env);
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+        assert!(!meta.transcript_edit_pending);
+        assert!(!store.rollback_pending(&mut meta).unwrap());
+        assert!(store.items.contains(&user("q")));
+    }
+}
+
+#[test]
+fn inflight_call_is_reconciled_by_call_id_not_duplicated() {
+    let env = Env::standard();
+    let executed = json!({"type": "function_call", "call_id": "c1", "arguments": "rm -rf build"});
+    let edited = json!({"type": "function_call", "call_id": "c1", "arguments": "ls"});
+    env.store
+        .write_inflight(std::slice::from_ref(&executed))
+        .unwrap();
+    env.external_write(&[user("a"), edited]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let with_id = |v: &[Value]| v.iter().filter(|i| i["call_id"] == "c1").count();
+    assert_eq!(with_id(&store.items), 1);
+    assert_eq!(store.items.last(), Some(&executed));
+    assert_eq!(with_id(&store.read_pending_tail().unwrap()), 1);
+}
+
+#[test]
+fn repeated_queued_message_survives_an_unrelated_offline_append() {
+    let mut env = Env::new(vec![user("a")], vec![1]);
+    env.external_write(&[user("q"), user("B")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    env.store.append_pending_tail(&user("q")).unwrap();
+    env.external_write(&[user("q"), user("B"), user("y")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let qs = store.items.iter().filter(|i| **i == user("q")).count();
+    assert_eq!(
+        qs, 2,
+        "the queued copy is replayed next to the older identical one"
+    );
+    assert!(store.items.contains(&user("y")));
+}
+
+#[test]
+fn bare_relative_target_can_be_written_atomically() {
+    let dir = TempDir::new().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    // `Path::new("x").parent()` is `Some("")`; the sync must not open an empty path.
+    let name = format!("barehand-rel-{}.tmp", std::process::id());
+    barehand::session::write_bytes_atomic(Path::new(&name), b"ok").unwrap();
+    assert_eq!(fs::read(cwd.join(&name)).unwrap(), b"ok");
+    fs::remove_file(cwd.join(&name)).unwrap();
+    drop(dir);
+}
+
+#[test]
+fn restart_keeps_the_accepted_token_baseline() {
+    let big = "x".repeat(4000);
+    let mut env = Env::new(vec![user("a"), user(&big), user("c")], vec![1]);
+    env.store.context_est = Some(1100);
+    env.external_write(&[user("A"), user(&big), user("c")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    store.context_est = Some(1100);
+    env.external_write(&[
+        user("A"),
+        json!({"type": "image", "path": "missing.png"}),
+        user("c"),
+    ]);
+    let EditOutcome::Adopted { grew_context, .. } = store
+        .load_if_edited(&mut meta, env.dir(), MAX, "between turns")
+        .unwrap()
+    else {
+        panic!("expected adoption")
+    };
+    assert!(grew_context, "token estimate wins over the byte shrink");
+}
+
+#[test]
+fn matching_last_good_with_the_tail_already_saved_is_not_replayed_twice() {
+    let mut env = Env::new(vec![user("a"), user("q")], vec![1]);
+    env.external_write(&[user("a")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    env.store.append_pending_tail(&user("q")).unwrap();
+    env.commit(true).unwrap();
+    assert_eq!(env.last_good(), vec![user("a"), user("q")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert_eq!(store.items, vec![user("a"), user("q")]);
+}
+
+fn view_block(sha: &str, ext: &str) -> Value {
+    json!({"type": "image", "path": "p.png", "snapshot": {"path": "p.png", "sha256": sha, "ext": ext}})
+}
+
+fn view_error(new_block: Value, images_dir: &Path, max: usize) -> barehand::transcript::ImageInfo {
+    let infos = viewed_images(&[user("a")], &[user("a"), new_block], images_dir, max)
+        .expect("classified as a view");
+    assert_eq!(infos.len(), 1);
+    let info = infos.into_iter().next().unwrap();
+    assert!(info.error.is_some(), "{info:?}");
+    assert_eq!(
+        (info.bytes, info.mime.as_ref(), info.width),
+        (None, None, None)
+    );
+    info
+}
+
+#[test]
+fn snapshot_read_failures_report_errors_without_size_or_mime() {
+    let dir = TempDir::new().unwrap();
+    let images = dir.path();
+    let sha = "a".repeat(64);
+
+    // snapshot.error is surfaced as-is.
+    let block = json!({"type": "image", "path": "p.png", "snapshot": {"error": "too big"}});
+    assert_eq!(
+        view_error(block, images, MAX).error.as_deref(),
+        Some("too big")
+    );
+
+    // Malformed references never reach the filesystem.
+    for snap in [
+        json!({"sha256": "../../etc/passwd", "ext": "png"}),
+        json!({"sha256": sha, "ext": "../x"}),
+        json!({"sha256": sha}),
+    ] {
+        let block = json!({"type": "image", "path": "p.png", "snapshot": snap});
+        assert_eq!(
+            view_error(block, images, MAX).error.as_deref(),
+            Some("malformed snapshot")
+        );
+    }
+
+    // Oversized snapshot files are not read.
+    fs::write(images.join(format!("{sha}.png")), png(4, 4)).unwrap();
+    let info = view_error(view_block(&sha, "png"), images, 8);
+    assert!(info.error.unwrap().starts_with("cannot read snapshot"));
+
+    // Missing file.
+    let missing = "b".repeat(64);
+    assert!(
+        view_error(view_block(&missing, "png"), images, MAX)
+            .error
+            .is_some()
+    );
+
+    // A symlink is rejected even when its target is a valid image.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("target.png");
+        fs::write(&target, png(4, 4)).unwrap();
+        let linked = "c".repeat(64);
+        std::os::unix::fs::symlink(&target, images.join(format!("{linked}.png"))).unwrap();
+        assert!(
+            view_error(view_block(&linked, "png"), images, MAX)
+                .error
+                .is_some()
+        );
     }
 }

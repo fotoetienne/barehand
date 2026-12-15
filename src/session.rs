@@ -37,7 +37,11 @@ pub enum SessionError {
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    // A bare relative target has an empty parent, which is the current directory.
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".barehand.")

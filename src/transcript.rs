@@ -112,15 +112,22 @@ pub enum StartRecovery {
 enum TailState {
     None,
     Current,
+    /// Recorded against an older `last_good`: the edit was already accepted.
     Stale,
+    /// Marked accepted, and the loaded transcript is exactly the accepted candidate.
+    Accepted,
+    /// No readable header (corrupt or legacy): proves nothing about acceptance.
+    Invalid,
 }
 
 struct TailHeader {
     base: String,
     with_sha: String,
     without_sha: String,
+    without_len: usize,
     unsaved: usize,
-    accepted: bool,
+    /// Hash of the exact transcript `commit` is about to save as accepted.
+    accepted_sha: Option<String>,
 }
 
 type CrashHook = Box<dyn FnMut(CrashPoint) -> bool + Send>;
@@ -259,7 +266,8 @@ impl TranscriptStore {
             self.persist_meta(meta, meta_path)?;
         } else if good && self.pending_tail_path.exists() {
             // Acceptance: record it durably before `last_good` is promoted.
-            self.mark_tail_accepted()?;
+            let candidate = sha256_hex(&Self::serialize_items(&self.items)?);
+            self.mark_tail_accepted(&candidate)?;
         }
         self.save(good, meta)?;
         meta.transcript_sha = self.transcript_sha.clone();
@@ -316,20 +324,31 @@ impl TranscriptStore {
             base: text("base")?,
             with_sha: text("with_sha")?,
             without_sha: text("without_sha")?,
+            without_len: usize::try_from(v.get("without_len")?.as_u64()?).ok()?,
             unsaved: usize::try_from(v.get("unsaved")?.as_u64()?).ok()?,
-            accepted: v.get("accepted")?.as_bool()?,
+            accepted_sha: text("accepted_sha"),
         })
     }
 
-    /// A tail is stale when it has no readable header, was recorded against an older
-    /// `last_good`, or was explicitly marked accepted by `commit`.
-    fn tail_state(&self) -> Result<TailState, SessionError> {
+    /// Classifies `pending_tail.json`. `loaded_canon` is the canonical hash of the transcript
+    /// being recovered, if any: an acceptance marker only counts for that exact transcript.
+    fn tail_state(&self, loaded_canon: Option<&str>) -> Result<TailState, SessionError> {
         if !self.pending_tail_path.exists() {
             return Ok(TailState::None);
         }
-        Ok(match self.read_tail_header() {
-            Some(h) if !h.accepted && h.base == self.last_good_base()? => TailState::Current,
-            _ => TailState::Stale,
+        let Some(h) = self.read_tail_header() else {
+            return Ok(TailState::Invalid);
+        };
+        Ok(if h.base != self.last_good_base()? {
+            TailState::Stale
+        } else if h
+            .accepted_sha
+            .as_deref()
+            .is_some_and(|a| Some(a) == loaded_canon)
+        {
+            TailState::Accepted
+        } else {
+            TailState::Current
         })
     }
 
@@ -344,14 +363,15 @@ impl TranscriptStore {
         with: &[Value],
         without: &[Value],
         unsaved: usize,
-        accepted: bool,
+        accepted_sha: Option<&str>,
     ) -> Result<(), SessionError> {
         let doc = json!({
             "base": self.last_good_base()?,
             "with_sha": sha256_hex(&Self::serialize_items(with)?),
             "without_sha": sha256_hex(&Self::serialize_items(without)?),
+            "without_len": without.len(),
             "unsaved": unsaved,
-            "accepted": accepted,
+            "accepted_sha": accepted_sha,
             "items": tail,
         });
         let mut bytes = serde_json::to_vec_pretty(&doc)?;
@@ -360,20 +380,21 @@ impl TranscriptStore {
         self.checkpoint(CrashPoint::PendingTail)
     }
 
-    /// Marks the tail as accepted before `last_good` is promoted. The `last_good` digest
+    /// Marks the tail as accepted before `last_good` is promoted, bound to the hash of the
+    /// exact transcript about to be saved, so a later different transcript is never promoted. The `last_good` digest
     /// does not always change on acceptance, so this durable marker lets recovery finish an
     /// interrupted acceptance in every case.
-    fn mark_tail_accepted(&self) -> Result<(), SessionError> {
+    fn mark_tail_accepted(&self, accepted_sha: &str) -> Result<(), SessionError> {
         let Ok(raw) = std::fs::read(&self.pending_tail_path) else {
             return Ok(());
         };
         let Ok(mut doc) = serde_json::from_slice::<Value>(&raw) else {
             return Ok(());
         };
-        if doc.get("accepted").and_then(Value::as_bool) == Some(true) {
+        if doc.get("accepted_sha").and_then(Value::as_str) == Some(accepted_sha) {
             return Ok(());
         }
-        doc["accepted"] = Value::Bool(true);
+        doc["accepted_sha"] = Value::String(accepted_sha.to_owned());
         let mut bytes = serde_json::to_vec_pretty(&doc)?;
         bytes.push(b'\n');
         write_bytes_atomic(&self.pending_tail_path, &bytes)?;
@@ -399,7 +420,7 @@ impl TranscriptStore {
         let mut with = self.items.clone();
         with.push(item.clone());
         let unsaved = with.len() - self.saved_len.min(with.len());
-        self.write_pending_tail(&tail, &with, &self.disk_items(), unsaved, false)?;
+        self.write_pending_tail(&tail, &with, &self.disk_items(), unsaved, None)?;
         self.items.push(item.clone());
         self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
         Ok(())
@@ -485,15 +506,15 @@ impl TranscriptStore {
         let with = [parsed.clone(), tail.clone()].concat();
         if was_pending {
             // A tail left by an already accepted edit is stale and must not be reused.
-            let mut pending = if self.tail_state()? == TailState::Current {
+            let mut pending = if self.tail_state(None)? == TailState::Current {
                 self.read_pending_tail()?
             } else {
                 Vec::new()
             };
             pending.extend(unrecorded);
-            self.write_pending_tail(&pending, &with, &raw_parsed, tail.len(), false)?;
+            self.write_pending_tail(&pending, &with, &raw_parsed, tail.len(), None)?;
         } else {
-            self.write_pending_tail(&tail, &with, &raw_parsed, tail.len(), false)?;
+            self.write_pending_tail(&tail, &with, &raw_parsed, tail.len(), None)?;
         }
 
         let bytes_before = self.saved_bytes;
@@ -659,6 +680,7 @@ impl TranscriptStore {
         let raw_canon = sha256_hex(&Self::serialize_items(&raw_items)?);
         // Pin any path image that was added just before the crash. The enriched items reach
         // disk with the caller's next `commit`; until then the raw items stay the baseline.
+        let loaded = raw_items.clone();
         let mut items = raw_items.clone();
         snapshot_path_images(&mut items, workdir, &self.images_dir, max_image_bytes);
         self.saved_bytes = Self::serialize_items(&items)?.len();
@@ -669,25 +691,41 @@ impl TranscriptStore {
         self.tail_recorded = 0;
         self.baseline_tokens = None;
 
-        let last_good_items = read_item_file(&self.last_good_path).ok().flatten();
+        let mut last_good_items = read_item_file(&self.last_good_path).ok().flatten();
 
         // Which accepted transcript does the tail belong to? A tail recorded against an
         // older `last_good` was accepted (acceptance promotes `last_good`) and is only
         // leftover bookkeeping. A tail against the current one is outstanding even when the
         // metadata is still clean: its adoption was interrupted before `meta.json` was saved.
-        let mut tail_state = self.tail_state()?;
-        if tail_state == TailState::Stale {
-            let accepted = self.read_tail_header().is_some_and(|h| h.accepted);
-            if meta.transcript_edit_pending {
-                // Interrupted acceptance: keep the pruned anchors.
-                meta.set_edit_state(EditState::Clean);
+        let mut tail_state = self.tail_state(Some(&raw_canon))?;
+        match tail_state {
+            TailState::Stale | TailState::Accepted => {
+                if tail_state == TailState::Accepted
+                    && std::fs::read(&self.last_good_path).ok().as_deref() != Some(&raw)
+                {
+                    // The accepted transcript never reached `last_good`; finish the promotion.
+                    write_bytes_atomic(&self.last_good_path, &raw)?;
+                }
+                if tail_state == TailState::Accepted {
+                    last_good_items = Some(self.items.clone());
+                }
+                if meta.transcript_edit_pending {
+                    // Interrupted acceptance: keep the pruned anchors. The tail (and its
+                    // acceptance marker) stays until the caller's `commit` has made the clean
+                    // `meta.json` durable, so a second crash recovers the same way.
+                    meta.set_edit_state(EditState::Clean);
+                } else {
+                    remove_if_exists(&self.pending_tail_path)?;
+                }
+                tail_state = TailState::None;
             }
-            if accepted && last_good_items.as_ref() != Some(&self.items) {
-                // The accepted transcript never reached `last_good`; finish the promotion.
-                write_bytes_atomic(&self.last_good_path, &Self::serialize_items(&self.items)?)?;
+            TailState::Invalid => {
+                // Unreadable bookkeeping proves nothing about acceptance: pending state is
+                // kept, and a fresh tagged tail is written below when still pending.
+                remove_if_exists(&self.pending_tail_path)?;
+                tail_state = TailState::None;
             }
-            remove_if_exists(&self.pending_tail_path)?;
-            tail_state = TailState::None;
+            TailState::None | TailState::Current => {}
         }
         let tail = if tail_state == TailState::Current {
             self.read_pending_tail()?
@@ -713,6 +751,10 @@ impl TranscriptStore {
             meta.cache_anchors.clear();
         }
 
+        if pending {
+            // The accepted token baseline is not persisted; rebuild it from `last_good`.
+            self.baseline_tokens = last_good_items.as_deref().map(estimate_items_tokens);
+        }
         let at_last_good = last_good_items.as_ref() == Some(&self.items);
         if sha == meta.transcript_sha || at_last_good {
             if !pending {
@@ -729,12 +771,21 @@ impl TranscriptStore {
             }
             if !tried_valid {
                 if at_last_good {
-                    // The transcript was reverted to `last_good` while a tail is outstanding:
-                    // the tail is not part of it, whatever its recorded length says.
-                    self.append_tail_unconditionally(&tail);
+                    // The transcript was reverted to `last_good` while a tail is outstanding.
+                    // It only already holds the tail when it is the version the header names
+                    // (`last_good = [a, q]` with `q` queued, for instance).
+                    let holds_tail = self
+                        .read_tail_header()
+                        .is_some_and(|h| h.with_sha == raw_canon);
+                    if !holds_tail {
+                        self.append_tail_unconditionally(&tail);
+                    }
                 } else {
-                    self.replay_missing_tail(&tail, &raw_canon);
+                    self.replay_missing_tail(&tail, &loaded);
                 }
+            }
+            if pending && !self.pending_tail_path.exists() {
+                self.write_pending_tail(&[], &self.items, &self.disk_items(), 0, None)?;
             }
             let outcome = if sha == meta.transcript_sha {
                 StartRecovery::Consistent
@@ -748,7 +799,7 @@ impl TranscriptStore {
         self.enter_pending(meta, &last_good_items, tried_valid)?;
         meta.transcript_sha = sha;
         if !tried_valid {
-            self.replay_missing_tail(&tail, &raw_canon);
+            self.replay_missing_tail(&tail, &loaded);
         }
         if let Some(inflight) = self.read_inflight()? {
             let mut tail = if self.pending_tail_path.exists() {
@@ -758,20 +809,34 @@ impl TranscriptStore {
             };
             let mut recorded = false;
             // A crash after `pending_tail.json` was written leaves the same call in both
-            // files, and a crash after `transcript.json` leaves it in the transcript too:
-            // record it in the tail and the live items independently.
+            // files, and a crash after `transcript.json` leaves it in the transcript too.
+            // Calls are matched by provider call ID, so an edited copy of the call is
+            // reconciled with the executed one instead of duplicating the ID.
             for item in inflight {
-                if !tail.contains(&item) {
-                    tail.push(item.clone());
-                    recorded = true;
+                let ids = call_ids(&item);
+                let same = |other: &Value| {
+                    *other == item
+                        || (!ids.is_empty() && call_ids(other).iter().any(|i| ids.contains(i)))
+                };
+                match tail.iter().position(&same) {
+                    None => {
+                        tail.push(item.clone());
+                        recorded = true;
+                    }
+                    Some(i) if tail[i] != item => {
+                        tail[i] = item.clone();
+                        recorded = true;
+                    }
+                    Some(_) => {}
                 }
-                if !self.items.contains(&item) {
-                    self.items.push(item);
+                match self.items.iter().position(&same) {
+                    None => self.items.push(item),
+                    Some(i) => self.items[i] = item,
                 }
             }
             if recorded {
                 let unsaved = self.items.len() - self.saved_len.min(self.items.len());
-                self.write_pending_tail(&tail, &self.items, &self.disk_items(), unsaved, false)?;
+                self.write_pending_tail(&tail, &self.items, &self.disk_items(), unsaved, None)?;
                 self.tail_recorded = unsaved;
             }
             // `inflight.json` stays until the caller's `commit` has saved the merged items.
@@ -779,7 +844,7 @@ impl TranscriptStore {
         if !self.pending_tail_path.exists() {
             // An edit discovered at startup still needs a base-tagged tail so that a crash
             // while it is being accepted can be recognised afterwards.
-            self.write_pending_tail(&[], &self.items, &self.disk_items(), 0, false)?;
+            self.write_pending_tail(&[], &self.items, &self.disk_items(), 0, None)?;
         }
         Ok(StartRecovery::PendingEdit)
     }
@@ -823,27 +888,46 @@ impl TranscriptStore {
     /// Appends the tail entries the loaded transcript lacks. The tail header ties replay to
     /// transcript versions rather than lengths: when the loaded file is the version with the
     /// tail nothing is missing, when it is the version without it the last `unsaved` entries
-    /// are appended, and when it was changed by something else only those of them not
-    /// already present are.
-    fn replay_missing_tail(&mut self, tail: &[Value], loaded_canon: &str) {
+    /// are appended, and when it was changed by something else each of them is matched by
+    /// occurrence against what the file gained after the recorded version (or, when that
+    /// prefix is gone, against the whole file), so an older identical message never hides a
+    /// newly queued one.
+    fn replay_missing_tail(&mut self, tail: &[Value], loaded: &[Value]) {
         let Some(h) = self.read_tail_header() else {
             return;
         };
-        if loaded_canon == h.with_sha {
+        let canon = |items: &[Value]| {
+            Self::serialize_items(items)
+                .ok()
+                .map(|bytes| sha256_hex(&bytes))
+        };
+        let loaded_canon = canon(loaded);
+        if loaded_canon.as_deref() == Some(h.with_sha.as_str()) {
             return;
         }
         let candidates = &tail[tail.len().saturating_sub(h.unsaved)..];
-        if loaded_canon == h.without_sha {
+        if loaded_canon.as_deref() == Some(h.without_sha.as_str()) {
             self.append_tail_unconditionally(candidates);
-        } else {
-            let mut missing = Vec::new();
-            for item in candidates {
-                if !self.items.contains(item) {
-                    missing.push(item.clone());
-                }
-            }
-            self.append_tail_unconditionally(&missing);
+            return;
         }
+        let start = if h.without_len <= loaded.len()
+            && canon(&loaded[..h.without_len]).as_deref() == Some(h.without_sha.as_str())
+        {
+            h.without_len
+        } else {
+            0
+        };
+        let mut pool = self.items[start.min(self.items.len())..].to_vec();
+        let mut missing = Vec::new();
+        for item in candidates {
+            match pool.iter().position(|p| p == item) {
+                Some(i) => {
+                    pool.remove(i);
+                }
+                None => missing.push(item.clone()),
+            }
+        }
+        self.append_tail_unconditionally(&missing);
     }
 
     fn restore_last_good(&mut self, meta: &mut Meta) -> Result<StartRecovery, SessionError> {
@@ -901,6 +985,29 @@ fn canonical_key(value: &Value) -> Result<String, serde_json::Error> {
         }
     }
     serde_json::to_string(&sorted(value))
+}
+
+/// Provider tool-call IDs carried by an item: `function_call.call_id`, `tool_use.id`, and the
+/// same inside message `content` blocks.
+fn call_ids(item: &Value) -> Vec<String> {
+    fn one(v: &Value, out: &mut Vec<String>) {
+        let key = match v.get("type").and_then(Value::as_str) {
+            Some("function_call") => "call_id",
+            Some("tool_use") => "id",
+            _ => return,
+        };
+        if let Some(id) = v.get(key).and_then(Value::as_str) {
+            out.push(id.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    one(item, &mut out);
+    if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            one(block, &mut out);
+        }
+    }
+    out
 }
 
 fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
