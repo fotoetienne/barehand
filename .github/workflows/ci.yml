@@ -102,3 +102,21 @@ jobs:
             echo "::error::Expected 'statically linked' in file output: ${INFO}" >&2
             exit 1
           fi
+
+  # The "Main" ruleset requires a check named "Static Linux musl build". This job
+  # reports that name for both matrix targets. It runs even when a target fails,
+  # because a skipped required check counts as passing.
+  musl-summary:
+    name: Static Linux musl build
+    needs: musl
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every musl target to succeed
+        env:
+          RESULT: ${{ needs.musl.result }}
+        run: |
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::musl matrix result: $RESULT"
+            exit 1
+          fi
