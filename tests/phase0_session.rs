@@ -3,8 +3,8 @@ use std::path::Path;
 use barehand::auth::{auth_file_path, resolve_api_key, save_api_key};
 use barehand::config::{
     BASE_PROMPT_TEMPLATE, CacheTtl, Config, ConfigError, HookSpec, HooksConfig, InterruptSignal,
-    PricingRate, ProviderKind, SessionStatus, USER_LEVEL_ONLY_KEYS, base_model, builtin_pricing,
-    estimate_call_cost, min_cache_tokens, render_prompt,
+    PricingModifiers, PricingRate, ProviderKind, SessionStatus, USER_LEVEL_ONLY_KEYS, base_model,
+    builtin_pricing, builtin_pricing_with, estimate_call_cost, min_cache_tokens, render_prompt,
 };
 use barehand::core::pricing::UsageTokens;
 use barehand::session::{
@@ -410,6 +410,133 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert!(rendered_chat.contains("native image_url parts"));
 }
 
+fn scaled(rate: &PricingRate, f: f64) -> PricingRate {
+    PricingRate {
+        input: rate.input * f,
+        cached_input: rate.cached_input * f,
+        cache_write: rate.cache_write.map(|v| v * f),
+        cache_write_1h: rate.cache_write_1h.map(|v| v * f),
+        output: rate.output * f,
+        long: rate.long.as_deref().map(|l| Box::new(scaled(l, f))),
+        long_above: rate.long_above,
+    }
+}
+
+#[test]
+fn anthropic_pricing_modifiers_apply_fast_geo_and_regional_premiums() {
+    let per = |n: f64| n / 1_000_000.0;
+    let fast = PricingModifiers {
+        fast: true,
+        inference_geo_us: false,
+    };
+    let geo = PricingModifiers {
+        fast: false,
+        inference_geo_us: true,
+    };
+    let both = PricingModifiers {
+        fast: true,
+        inference_geo_us: true,
+    };
+
+    // Fast mode: fast input/output rates, with the standard row's cache ratios preserved.
+    for (model, input, output, read) in [
+        ("claude-fable-5-2", 16.0, 80.0, 0.40),
+        ("claude-mythos-5-2", 16.0, 80.0, 0.40),
+        ("claude-opus-5-5", 8.0, 40.0, 0.40),
+        ("claude-opus-5", 10.0, 50.0, 1.0),
+    ] {
+        let r = builtin_pricing_with(model, fast).expect(model);
+        assert!((r.input - per(input)).abs() < 1e-15, "{model}");
+        assert!((r.output - per(output)).abs() < 1e-15, "{model}");
+        assert!((r.cached_input - per(read)).abs() < 1e-15, "{model}");
+        let std = builtin_pricing(model).unwrap();
+        let k = input / (std.input * 1_000_000.0);
+        assert!((r.cache_write.unwrap() - std.cache_write.unwrap() * k).abs() < 1e-15);
+        assert!((r.cache_write_1h.unwrap() - std.cache_write_1h.unwrap() * k).abs() < 1e-15);
+    }
+    // Case/whitespace tolerant parsing; non-matching values are ignored.
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("speed".to_string(), serde_json::json!("Fast"));
+    extra.insert("inference_geo".to_string(), serde_json::json!(" us "));
+    assert_eq!(PricingModifiers::from_request_extra(&extra), both);
+    extra.insert("speed".to_string(), serde_json::json!("standard"));
+    extra.insert("inference_geo".to_string(), serde_json::json!(true));
+    assert_eq!(
+        PricingModifiers::from_request_extra(&extra),
+        PricingModifiers::default()
+    );
+    // Models without fast rates ignore the flag.
+    assert_eq!(
+        builtin_pricing_with("claude-sonnet-4-6", fast),
+        builtin_pricing("claude-sonnet-4-6")
+    );
+
+    // inference_geo=us: 1.1x for 4.6+, including Haiku 5.5's long tier; not for 4.5.
+    let base = builtin_pricing("claude-haiku-5-5").unwrap();
+    assert!(base.long.is_some());
+    assert_eq!(
+        builtin_pricing_with("claude-haiku-5-5", geo),
+        Some(scaled(&base, 1.1))
+    );
+    assert_eq!(
+        builtin_pricing_with("claude-opus-4-6", geo),
+        Some(scaled(&builtin_pricing("claude-opus-4-6").unwrap(), 1.1))
+    );
+    for m in [
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-1",
+    ] {
+        assert_eq!(builtin_pricing_with(m, geo), builtin_pricing(m), "{m}");
+    }
+
+    // Regional profiles: 1.1x for 4.5+, none for older models or global profiles.
+    assert_eq!(
+        builtin_pricing("us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+        Some(scaled(&builtin_pricing("claude-sonnet-4-5").unwrap(), 1.1))
+    );
+    assert_eq!(
+        builtin_pricing("eu.anthropic.claude-opus-4-1-20250805-v1:0"),
+        builtin_pricing("claude-opus-4-1")
+    );
+    assert_eq!(
+        builtin_pricing("global.anthropic.claude-opus-5-5"),
+        builtin_pricing("claude-opus-5-5")
+    );
+
+    // Fast + geo stacks multiplicatively on the fast rate; geo + regional applies once.
+    let fast_rate = builtin_pricing_with("claude-opus-5-5", fast).unwrap();
+    assert_eq!(
+        builtin_pricing_with("claude-opus-5-5", both),
+        Some(scaled(&fast_rate, 1.1))
+    );
+    assert_eq!(
+        builtin_pricing_with("us.anthropic.claude-opus-5-5", geo),
+        builtin_pricing("us.anthropic.claude-opus-5-5")
+    );
+}
+
+#[test]
+fn estimate_call_cost_reads_speed_and_inference_geo_from_request_extra() {
+    let usage = UsageTokens {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    let mut cfg = Config::default();
+    let base = estimate_call_cost(&cfg, "claude-opus-5-5", &usage).unwrap();
+    cfg.request_extra.insert("speed".into(), "fast".into());
+    let fast = estimate_call_cost(&cfg, "claude-opus-5-5", &usage).unwrap();
+    assert!(
+        (base - 4.0).abs() < 1e-9 && (fast - 8.0).abs() < 1e-9,
+        "{base} {fast}"
+    );
+    cfg.request_extra
+        .insert("inference_geo".into(), "us".into());
+    let both = estimate_call_cost(&cfg, "claude-opus-5-5", &usage).unwrap();
+    assert!((both - 8.8).abs() < 1e-9, "{both}");
+}
+
 #[test]
 fn anthropic_builtin_pricing_table_matches_listed_rates() {
     // (input, cache_write_5m, cache_write_1h, cache_read, output) in USD per MTok.
@@ -540,9 +667,18 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
         ("US.Anthropic.Claude-Opus-5-5", "claude-opus-5-5"),
     ];
     for (prefixed, canonical) in gateway_equivalents {
+        // Regional and multi-region profiles carry a 10% premium over global rates.
+        let lower = prefixed.to_ascii_lowercase();
+        let regional = ["us.", "eu.", "apac.", "au.", "jp.", "us-gov."]
+            .iter()
+            .any(|r| lower.starts_with(r) || lower.contains(&format!("/{r}")));
+        let mut expected = builtin_pricing(canonical).expect("canonical");
+        if regional {
+            expected = scaled(&expected, 1.1);
+        }
         assert_eq!(
             builtin_pricing(prefixed),
-            builtin_pricing(canonical),
+            Some(expected),
             "{prefixed} should resolve to {canonical}"
         );
     }

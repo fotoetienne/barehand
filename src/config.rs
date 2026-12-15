@@ -905,8 +905,110 @@ fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
     }
 }
 
-/// Returns the built-in per-token pricing table entry for a logical model name.
+/// Request-level pricing modifiers that are not encoded in the model ID.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PricingModifiers {
+    /// Fast mode (`speed: "fast"`). Only some models have fast-mode rates; others ignore it.
+    pub fast: bool,
+    /// `inference_geo: "us"`: 1.1x on all token categories for Claude 4.6+.
+    pub inference_geo_us: bool,
+}
+
+impl PricingModifiers {
+    /// Reads `speed` and `inference_geo` from the extra request body fields.
+    pub fn from_request_extra(extra: &BTreeMap<String, Value>) -> Self {
+        let is = |key: &str, want: &str| {
+            extra
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(want))
+        };
+        Self {
+            fast: is("speed", "fast"),
+            inference_geo_us: is("inference_geo", "us"),
+        }
+    }
+}
+
+/// Fast-mode base rates in USD per MTok as (input, output); cache rates scale with input.
+/// Verified against https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-15:
+/// caching multipliers apply on top of fast input pricing (write 1.25x/2x; read 0.025x for
+/// Fable/Mythos 5.2, 0.05x for Opus 5.5, 0.1x for Opus 5), which the scaled standard rows match.
+/// Fast mode does not alter any `long` tier (none of the fast-capable models has one).
+fn fast_mode_rates(prefix: &str) -> Option<(f64, f64)> {
+    match prefix {
+        "claude-fable-5-2" | "claude-mythos-5-2" => Some((16.0, 80.0)),
+        "claude-opus-5-5" => Some((8.0, 40.0)),
+        "claude-opus-5" => Some((10.0, 50.0)),
+        _ => None,
+    }
+}
+
+/// Claude 4.5+ models carry the 10% regional / multi-region endpoint premium.
+fn has_regional_premium(prefix: &str) -> bool {
+    !matches!(
+        prefix,
+        "claude-opus-4" | "claude-opus-4-1" | "claude-sonnet-4"
+    )
+}
+
+/// Claude 4.6+ models carry the `inference_geo` 1.1x multiplier.
+fn has_inference_geo_premium(prefix: &str) -> bool {
+    has_regional_premium(prefix)
+        && !matches!(
+            prefix,
+            "claude-opus-4-5" | "claude-sonnet-4-5" | "claude-haiku-4-5"
+        )
+}
+
+/// True for Bedrock-style regional or multi-region profiles (`us.anthropic.*`,
+/// `eu.anthropic.*`, `apac.anthropic.*`, bare `us.`/`eu.`/`apac.`), but not `global.`.
+fn is_regional_profile(model: &str) -> bool {
+    let trimmed = model.trim();
+    let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let after_colon = after_slash.split(':').next().unwrap_or(after_slash);
+    let Some((region, rest)) = after_colon.split_once('.') else {
+        return false;
+    };
+    if region.is_empty()
+        || region.eq_ignore_ascii_case("anthropic")
+        || region.eq_ignore_ascii_case("global")
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    strip_prefix_ignore_ascii_case(rest, "anthropic.").is_some()
+        || ["us", "eu", "apac"]
+            .iter()
+            .any(|r| region.eq_ignore_ascii_case(r))
+}
+
+fn scale_rate(rate: &mut PricingRate, factor: f64) {
+    rate.input *= factor;
+    rate.cached_input *= factor;
+    rate.output *= factor;
+    if let Some(v) = rate.cache_write.as_mut() {
+        *v *= factor;
+    }
+    if let Some(v) = rate.cache_write_1h.as_mut() {
+        *v *= factor;
+    }
+    if let Some(long) = rate.long.as_deref_mut() {
+        scale_rate(long, factor);
+    }
+}
+
+/// Returns the built-in per-token pricing table entry for a logical model name, including
+/// the regional-endpoint premium implied by Bedrock-style `us.`/`eu.`/... profile IDs.
 pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
+    builtin_pricing_with(model, PricingModifiers::default())
+}
+
+/// Like [`builtin_pricing`], also applying request-level modifiers (fast mode,
+/// `inference_geo`). The 1.1x geo/regional premium is applied at most once.
+pub fn builtin_pricing_with(model: &str, mods: PricingModifiers) -> Option<PricingRate> {
     let m = base_model(model).to_ascii_lowercase();
     // At most one row can match: `matches_anthropic_prefix` only accepts a date, `vN`,
     // or `latest` after the prefix, so `claude-opus-5-5` never matches the
@@ -915,7 +1017,28 @@ pub fn builtin_pricing(model: &str) -> Option<PricingRate> {
         .iter()
         .find(|entry| matches_anthropic_prefix(&m, entry.prefix))
     {
-        return Some(entry.standard.into_pricing_rate(entry.long));
+        let mut standard = entry.standard;
+        if mods.fast
+            && let Some((input, output)) = fast_mode_rates(entry.prefix)
+        {
+            // Keep each model's own cache ratios: scale the standard row by the
+            // fast/standard input ratio (output scales by its own ratio).
+            let k = input / standard.input;
+            standard = TierUsdPerMtok::new(
+                input,
+                standard.cache_write_5m * k,
+                standard.cache_write_1h * k,
+                standard.cache_read * k,
+                output,
+            );
+        }
+        let mut rate = standard.into_pricing_rate(entry.long);
+        let geo = mods.inference_geo_us && has_inference_geo_premium(entry.prefix);
+        let regional = is_regional_profile(model) && has_regional_premium(entry.prefix);
+        if geo || regional {
+            scale_rate(&mut rate, 1.1);
+        }
+        return Some(rate);
     }
 
     let per_m = |n: f64| n / 1_000_000.0;
@@ -1022,7 +1145,10 @@ pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Opt
     let rate = match lookup_pricing_override(&cfg.pricing_per_token, model) {
         Some(rate) => rate,
         None => {
-            owned = builtin_pricing(model)?;
+            owned = builtin_pricing_with(
+                model,
+                PricingModifiers::from_request_extra(&cfg.request_extra),
+            )?;
             &owned
         }
     };
@@ -1112,6 +1238,54 @@ fn single_pass_substitute(template: &str, transcript_path: &str, image_part: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_pricing_row_has_an_explicit_premium_classification() {
+        // (prefix, regional 4.5+, inference_geo 4.6+). A new table row must be added here,
+        // so its premium flags are decided deliberately.
+        let expected: &[(&str, bool, bool)] = &[
+            ("claude-fable-5-2", true, true),
+            ("claude-mythos-5-2", true, true),
+            ("claude-fable-5-1", true, true),
+            ("claude-mythos-5-1", true, true),
+            ("claude-fable-5", true, true),
+            ("claude-mythos-5", true, true),
+            ("claude-opus-5-5", true, true),
+            ("claude-opus-5", true, true),
+            ("claude-opus-4-8", true, true),
+            ("claude-opus-4-7", true, true),
+            ("claude-opus-4-6", true, true),
+            ("claude-opus-4-5", true, false),
+            ("claude-opus-4-1", false, false),
+            ("claude-opus-4", false, false),
+            ("claude-sonnet-5-5", true, true),
+            ("claude-sonnet-5", true, true),
+            ("claude-sonnet-4-6", true, true),
+            ("claude-sonnet-4-5", true, false),
+            ("claude-sonnet-4", false, false),
+            ("claude-haiku-5-5", true, true),
+            ("claude-haiku-4-5", true, false),
+        ];
+        assert_eq!(expected.len(), ANTHROPIC_PRICING.len(), "table/test drift");
+        for entry in ANTHROPIC_PRICING {
+            let (_, regional, geo) = expected
+                .iter()
+                .find(|(p, _, _)| *p == entry.prefix)
+                .unwrap_or_else(|| panic!("{} missing from premium classification", entry.prefix));
+            assert_eq!(
+                has_regional_premium(entry.prefix),
+                *regional,
+                "{}",
+                entry.prefix
+            );
+            assert_eq!(
+                has_inference_geo_premium(entry.prefix),
+                *geo,
+                "{}",
+                entry.prefix
+            );
+        }
+    }
 
     #[test]
     fn each_anthropic_pricing_row_is_matched_only_by_its_own_ids() {
