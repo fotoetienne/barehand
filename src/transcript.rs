@@ -33,8 +33,8 @@
 //! - edit adoption, `load_if_edited` and `append_pending_tail`: `pending_tail.json` (untagged).
 //! - pending save, `commit`: `meta.json` (pending, blank SHA) → `pending_tail.json` (tagged)
 //!   → `transcript.json` → `meta.json` (new SHA), then remove `inflight.json`.
-//! - acceptance, `confirm_accepted`: `meta.json` (clean) → remove `pending_tail.json` → clean
-//!   save with `good = true`.
+//! - acceptance, `confirm_accepted`: pending save of any unsaved items → `meta.json` (clean)
+//!   → remove `pending_tail.json` → `last_good` (the accepted items).
 //! - Stage 2, `rollback_pending`: remove `pending_tail.json`, then the caller's clean save.
 //!
 //! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
@@ -315,14 +315,11 @@ impl TranscriptStore {
         Ok(self.read_tail_file()?.map(|t| t.items).unwrap_or_default())
     }
 
+    /// Reads `pending_tail.json`; `None` when absent or unreadable (corrupt or an older
+    /// layout), which recovery treats as an empty tail.
     fn read_tail_file(&self) -> Result<Option<TailFile>, SessionError> {
         match std::fs::read(&self.pending_tail_path) {
-            Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|e| {
-                SessionError::Io(std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{}: {e}", self.pending_tail_path.display()),
-                ))
-            }),
+            Ok(raw) => Ok(serde_json::from_slice(&raw).ok()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -535,19 +532,26 @@ impl TranscriptStore {
         Ok(stage1)
     }
 
-    /// Records that the API accepted the transcript: persists the clean `meta.json`, removes
-    /// `pending_tail.json`, then saves with `good = true`, which promotes `last_good`.
+    /// Records that the API accepted `self.items` (call it before appending the response).
+    /// Unsaved items are first saved with the pending `commit`; then the clean `meta.json`
+    /// is persisted, `pending_tail.json` removed, and the accepted items promoted to
+    /// `last_good`. `transcript.json` is not rewritten once `meta.json` is clean, so every
+    /// crash point leaves either the pending edit or the accepted, consistent transcript.
     pub fn confirm_accepted(
         &mut self,
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        if meta.transcript_edit_pending && self.saved_len < self.items.len() {
+            self.commit(false, meta, meta_path)?;
+        }
         self.baseline_tokens = None;
         meta.set_edit_state(EditState::Clean);
         self.persist_meta(meta, meta_path)?;
         remove_if_exists(&self.pending_tail_path)?;
         self.tail.clear();
-        self.commit(true, meta, meta_path)
+        write_bytes_atomic(&self.last_good_path, &Self::serialize_items(&self.items)?)?;
+        self.checkpoint(CrashPoint::LastGood)
     }
 
     /// `start()` recovery: classifies the files on disk into one of the `StartResume`
@@ -564,9 +568,10 @@ impl TranscriptStore {
     ///
     /// `pending_tail.json` is outstanding unless `meta.json` is clean and matches the
     /// transcript. Its `unsaved` items are appended unless `transcript.json` or `meta.json`
-    /// already carries the SHA it was tagged with. `inflight.json` calls are
-    /// appended when missing and, while pending, added to the tail. `last_good` is never
-    /// written here; Phase 4 promotes it after repairing tool pairs.
+    /// already carries the SHA it was tagged with. Each `inflight.json` call replaces the
+    /// item carrying its provider call ID (an edited copy) or is appended, in the live
+    /// transcript and, while pending, in the tail. `last_good` is never written here;
+    /// Phase 4 promotes it after repairing tool pairs.
     pub fn recover_on_start(
         &mut self,
         meta: &mut Meta,
@@ -588,7 +593,7 @@ impl TranscriptStore {
         let mut tail = Vec::new();
         let (outcome, mut live, disk_len) = match disk {
             None => {
-                let good = last_good.ok_or_else(|| {
+                let good = last_good.clone().ok_or_else(|| {
                     SessionError::Io(std::io::Error::new(
                         ErrorKind::NotFound,
                         "transcript.json is unusable and transcript.last_good.json is missing",
@@ -649,12 +654,10 @@ impl TranscriptStore {
         if !pending {
             tail.clear();
         }
-        for item in inflight {
-            if pending && !tail.contains(&item) {
-                tail.push(item.clone());
-            }
-            if !live.contains(&item) {
-                live.push(item);
+        for call in &inflight {
+            merge_call(&mut live, call);
+            if pending {
+                merge_call(&mut tail, call);
             }
         }
         snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
@@ -664,7 +667,10 @@ impl TranscriptStore {
         self.tail = tail;
         self.tail_recorded = 0;
         self.context_est = None;
-        self.baseline_tokens = None;
+        // Growth of a later edit is judged against the accepted transcript.
+        self.baseline_tokens = pending
+            .then(|| last_good.as_deref().map(estimate_items_tokens))
+            .flatten();
         self.commit(false, meta, meta_path)?;
         Ok(outcome)
     }
@@ -685,6 +691,45 @@ fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
         return Err(format!("item {i} is not a JSON object"));
     }
     Ok(items)
+}
+
+/// Provider tool-call IDs carried by an item: Responses `function_call.call_id`, Anthropic
+/// `tool_use.id` in message content, and Chat `tool_calls[].id`.
+fn call_ids(item: &Value) -> Vec<&str> {
+    fn one<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        let key = match v.get("type").and_then(Value::as_str) {
+            Some("function_call") => "call_id",
+            Some("tool_use" | "function") => "id",
+            _ => return,
+        };
+        out.extend(v.get(key).and_then(Value::as_str));
+    }
+    let mut out = Vec::new();
+    one(item, &mut out);
+    for key in ["content", "tool_calls"] {
+        for block in item
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            one(block, &mut out);
+        }
+    }
+    out
+}
+
+/// Puts an executed in-flight call into `items`: it replaces an equal item or one carrying
+/// any of its call IDs (an edited copy, so what ran stays visible), else it is appended.
+fn merge_call(items: &mut Vec<Value>, call: &Value) {
+    let ids = call_ids(call);
+    let found = items
+        .iter()
+        .position(|i| i == call || call_ids(i).iter().any(|id| ids.contains(id)));
+    match found {
+        Some(pos) => items[pos] = call.clone(),
+        None => items.push(call.clone()),
+    }
 }
 
 fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
