@@ -438,20 +438,33 @@ fn anthropic_pricing_modifiers_apply_fast_geo_and_regional_premiums() {
         inference_geo_us: true,
     };
 
-    // Fast mode: base rates, with cache multipliers on top.
-    for (model, input, output) in [
-        ("claude-fable-5-2", 16.0, 80.0),
-        ("claude-mythos-5-2", 16.0, 80.0),
-        ("claude-opus-5-5", 8.0, 40.0),
-        ("claude-opus-5", 10.0, 50.0),
+    // Fast mode: fast input/output rates, with the standard row's cache ratios preserved.
+    for (model, input, output, read) in [
+        ("claude-fable-5-2", 16.0, 80.0, 0.40),
+        ("claude-mythos-5-2", 16.0, 80.0, 0.40),
+        ("claude-opus-5-5", 8.0, 40.0, 0.40),
+        ("claude-opus-5", 10.0, 50.0, 1.0),
     ] {
         let r = builtin_pricing_with(model, fast).expect(model);
-        assert_eq!(r.input, per(input), "{model}");
-        assert_eq!(r.output, per(output), "{model}");
-        assert_eq!(r.cache_write, Some(per(input * 1.25)), "{model}");
-        assert_eq!(r.cache_write_1h, Some(per(input * 2.0)), "{model}");
-        assert_eq!(r.cached_input, per(input * 0.1), "{model}");
+        assert!((r.input - per(input)).abs() < 1e-15, "{model}");
+        assert!((r.output - per(output)).abs() < 1e-15, "{model}");
+        assert!((r.cached_input - per(read)).abs() < 1e-15, "{model}");
+        let std = builtin_pricing(model).unwrap();
+        let k = input / (std.input * 1_000_000.0);
+        assert!((r.cache_write.unwrap() - std.cache_write.unwrap() * k).abs() < 1e-15);
+        assert!((r.cache_write_1h.unwrap() - std.cache_write_1h.unwrap() * k).abs() < 1e-15);
     }
+    // Case/whitespace tolerant parsing; non-matching values are ignored.
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("speed".to_string(), serde_json::json!("Fast"));
+    extra.insert("inference_geo".to_string(), serde_json::json!(" us "));
+    assert_eq!(PricingModifiers::from_request_extra(&extra), both);
+    extra.insert("speed".to_string(), serde_json::json!("standard"));
+    extra.insert("inference_geo".to_string(), serde_json::json!(true));
+    assert_eq!(
+        PricingModifiers::from_request_extra(&extra),
+        PricingModifiers::default()
+    );
     // Models without fast rates ignore the flag.
     assert_eq!(
         builtin_pricing_with("claude-sonnet-4-6", fast),

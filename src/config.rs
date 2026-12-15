@@ -930,8 +930,8 @@ impl PricingModifiers {
     }
 }
 
-/// Fast-mode base rates in USD per MTok as (input, output); cache multipliers
-/// (1.25x / 2x write, 0.1x read) apply on top of the fast input rate.
+/// Fast-mode base rates in USD per MTok as (input, output); cache rates scale with input.
+/// Fast mode does not alter any `long` tier (none of the fast-capable models has one).
 fn fast_mode_rates(prefix: &str) -> Option<(f64, f64)> {
     match prefix {
         "claude-fable-5-2" | "claude-mythos-5-2" => Some((16.0, 80.0)),
@@ -1018,7 +1018,16 @@ pub fn builtin_pricing_with(model: &str, mods: PricingModifiers) -> Option<Prici
         if mods.fast
             && let Some((input, output)) = fast_mode_rates(entry.prefix)
         {
-            standard = TierUsdPerMtok::new(input, input * 1.25, input * 2.0, input * 0.1, output);
+            // Keep each model's own cache ratios: scale the standard row by the
+            // fast/standard input ratio (output scales by its own ratio).
+            let k = input / standard.input;
+            standard = TierUsdPerMtok::new(
+                input,
+                standard.cache_write_5m * k,
+                standard.cache_write_1h * k,
+                standard.cache_read * k,
+                output,
+            );
         }
         let mut rate = standard.into_pricing_rate(entry.long);
         let geo = mods.inference_geo_us && has_inference_geo_premium(entry.prefix);
