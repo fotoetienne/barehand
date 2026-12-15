@@ -654,10 +654,12 @@ fn confirm_accepted_clears_state_and_tail() {
     assert!(!env.meta.edit_grew_context);
     assert!(!env.meta.rollback_tried_with_tail);
     assert!(env.meta.prev_cache_anchors.is_empty());
-    assert!(!env.store.pending_tail_path.exists());
+    // The tail survives until the clean meta.json is persisted.
+    assert!(env.store.pending_tail_path.exists());
 
     env.commit(true).unwrap();
     assert_eq!(env.last_good().len(), 4, "accepted edit is promoted");
+    assert!(!env.store.pending_tail_path.exists());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1368,6 +1370,9 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             if model.corrupt_disk {
                 assert_eq!(outcome, StartRecovery::RestoredLastGood, "{label}");
                 model.items = model.last_good.clone();
+                if model.pending {
+                    model.anchors = model.prev.clone();
+                }
                 model.clear_pending();
                 env.commit(false).unwrap();
             } else if env.store.transcript_sha == disk_meta.transcript_sha {

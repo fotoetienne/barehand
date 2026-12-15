@@ -191,6 +191,13 @@ impl TranscriptStore {
     ///
     /// Promotes `last_good` through a second atomic write (never `fs::copy`) only when
     /// `good && !meta.transcript_edit_pending`.
+    ///
+    /// A crash between the `transcript.json` and `last_good` renames leaves the new
+    /// transcript, the old `last_good`, and the old `meta.transcript_sha`. Recovery treats
+    /// that as a pending edit even though the turn was good. This is lossy but safe, and
+    /// `TranscriptLifecycle.tla` allows it (`CrashMidTurn` in `saving_good_lg`, then the
+    /// `StartResume` branch for `d_tr # d_meta_sha` and `d_tr # d_lg`): a later rollback
+    /// returns to the previous accepted transcript rather than promoting anything unaccepted.
     pub fn save(&mut self, good: bool, meta: &Meta) -> Result<(), SessionError> {
         let bytes = Self::serialize_items(&self.items)?;
         write_bytes_atomic(&self.path, &bytes)?;
@@ -227,6 +234,10 @@ impl TranscriptStore {
         self.save(good, meta)?;
         meta.transcript_sha = self.transcript_sha.clone();
         self.persist_meta(meta, meta_path)?;
+        if !meta.transcript_edit_pending {
+            // Only once the clean meta.json is durable is the tail safe to drop.
+            remove_if_exists(&self.pending_tail_path)?;
+        }
         self.clear_inflight()
     }
 
@@ -436,11 +447,17 @@ impl TranscriptStore {
         Ok(false)
     }
 
-    /// Clears pending state and removes `pending_tail.json` after an API call succeeds.
-    /// Persist with `commit(true, ...)` so the accepted transcript reaches `last_good`.
+    /// Clears pending state after an API call succeeds. `pending_tail.json` is removed by
+    /// the next `commit`, after the clean `meta.json` is on disk: removing it here would
+    /// leave a crash window with `meta.json` still pending, the tail gone, and a
+    /// transcript matching `meta.transcript_sha`, so a later rollback would lose the tail.
+    ///
+    /// Phase 4 ordering requirement: persist with `commit(true, ...)`, never with
+    /// `persist_meta` plus `save` by hand, so the accepted transcript reaches `last_good`
+    /// and the tail is removed last.
     pub fn confirm_accepted(&mut self, meta: &mut Meta) -> Result<(), SessionError> {
         meta.set_edit_state(EditState::Clean);
-        remove_if_exists(&self.pending_tail_path)
+        Ok(())
     }
 
     /// `start()` recovery. If valid `transcript.json` differs from both
@@ -505,6 +522,8 @@ impl TranscriptStore {
             prev_cache_anchors,
         });
         if let Some(inflight) = self.read_inflight()? {
+            // An existing tail is kept even when `!was_pending`: a crash right after
+            // `load_if_edited` wrote a fresh tail looks identical to a stale one.
             let mut tail = self.read_pending_tail()?;
             let before = tail.len();
             // A crash after `pending_tail.json` was written leaves the same call in both files.
@@ -529,8 +548,12 @@ impl TranscriptStore {
             ))
         })?;
         self.items = good;
+        if meta.transcript_edit_pending {
+            meta.cache_anchors = meta.prev_cache_anchors.clone();
+        }
         meta.set_edit_state(EditState::Clean);
         remove_if_exists(&self.pending_tail_path)?;
+        // `inflight.json` is left for Phase 4 to repair tool pairs.
         self.save(false, meta)?;
         meta.transcript_sha = self.transcript_sha.clone();
         Ok(StartRecovery::RestoredLastGood)
