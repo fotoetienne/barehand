@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod bash;
+pub mod calltrace;
 pub mod config;
 pub mod hooks;
 pub mod session;
