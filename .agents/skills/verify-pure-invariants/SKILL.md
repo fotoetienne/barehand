@@ -9,13 +9,14 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Covered code and sync record
 
-- **Status:** Phase 1 active. CI runs `cargo kani -p barehand-core` on every push and pull request.
+- **Status:** Phase 2 images active. CI runs `cargo kani -p barehand-core` on every push and pull request.
 - **sync_commit:** `21e06df` (all 7 harnesses pass with Kani 0.68.0, 0 missed mutants)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
+  - `crates/barehand-core/src/images.rs`: `sniff_image_mime`, `parse_image_dimensions`, `jpeg_segment_end` (`verify_image_sniff_mime_total`, `verify_image_parse_png_gif_webp_total`, `verify_image_parse_jpeg_sof_terminates`)
   - `crates/barehand-core/src/truncate.rs`: `split_middle_utf8_bounds`, `split_middle_utf8`, `split_halves_utf8`, `middle_truncate_utf8` (`verify_bash_middle_truncate_utf8_bounds`, `verify_bash_middle_truncate_utf8`, `verify_split_halves_utf8`)
 
-Expand this coverage record as Phases 2, 3, and 5 add `images.rs`, `retry.rs`, and `cache_points.rs`.
+Expand this coverage record as Phases 3 and 5 add `retry.rs` and `cache_points.rs`.
 
 ## Properties and harm
 
@@ -28,6 +29,12 @@ Expand this coverage record as Phases 2, 3, and 5 add `images.rs`, `retry.rs`, a
 - **Property:** `split_middle_utf8_bounds`, `split_middle_utf8`, and `split_halves_utf8` land exclusively on UTF-8 char boundaries, never panic, preserve input verbatim when `chars <= max_chars`, preserve the seam between pre-split head/tail halves, and preserve exact `head_chars + tail_chars == max_chars` when truncated.
 - **Harm:** Multi-byte CJK or emoji command output crossing the truncation limit crashes the harness mid-turn and loses tool output, or byte-capped output places its omission marker at EOF instead of the byte-skip seam.
 - **Bounds and exclusions:** `verify_bash_middle_truncate_utf8_bounds` checks all combinations of 0..=6 characters across 1-, 2-, 3-, and 4-byte UTF-8 widths (up to 24 bytes) with `max_chars <= 8`; `verify_bash_middle_truncate_utf8` checks `&str` slicing across empty, single-char, and mixed multi-byte literals with `max_chars <= 10`; `verify_split_halves_utf8` checks all pairs of representative halves with `max_chars <= 12`. Excludes the 4 MB file-seek I/O wrapper in `src/bash.rs` (covered by `tests/phase1_bash.rs`).
+
+### Phase 2: Image header sniffing and dimension parsing (`crates/barehand-core/src/images.rs`)
+- **Property:** `sniff_image_mime` returns `Some` only on exact PNG, JPEG, GIF, or WEBP signatures. `parse_image_dimensions` (PNG `IHDR`, GIF LSD, WEBP `VP8 `/`VP8L`/`VP8X`, JPEG SOF `0xFFC0..=0xFFCF` minus `0xFFC4`, `0xFFC8`, `0xFFCC`) never panics, indexes out of bounds, overflows, or loops forever, and returns only non-zero dimensions. The JPEG walker rejects segment lengths `< 2` (`jpeg_segment_end` returns at least `pos + 2`, at most `len`), so every iteration advances.
+- **Harm:** A corrupt or crafted image referenced in `transcript.json` crashes or hangs the harness during adoption or edit classification.
+- **Bounds and exclusions:** Slices up to 16 (`verify_image_sniff_mime_total`), 48 (`verify_image_parse_png_gif_webp_total`), and 64 bytes with `#[kani::unwind(66)]` (`verify_image_parse_jpeg_sof_terminates`). Signature matching uses a byte-wise loop instead of slice `==`, because the `memcmp` lowering did not finish in 10 minutes. The PNG/GIF/WEBP harness forces the signature prefix onto the symbolic buffer so each parser is reached. Excludes filesystem checks, snapshotting, and base64 in `src/images.rs` (covered by `tests/phase2_images.rs`).
+- **Scratch break:** Removing the `seg_len < 2` check in `jpeg_segment_end` makes `verify_image_parse_jpeg_sof_terminates` fail.
 
 ## How to run
 

@@ -1,0 +1,304 @@
+//! Immutable image snapshotting and the provider wire materializer.
+//!
+//! `{"type": "image", "path": p}` blocks are pinned to `.state/images/<sha256>.<ext>` so later
+//! edits or deletions of `p` never change earlier turns or bust the prompt cache. This module
+//! has no CLI-only dependencies.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use barehand_core::images::{ImageMime, sniff_image_mime};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Map, Value, json};
+
+use crate::config::ProviderKind;
+use crate::session::{sha256_hex, write_bytes_atomic};
+
+/// Counts reported to the transcript store after a snapshot pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotSummary {
+    /// Blocks successfully pinned to `.state/images/`.
+    pub snapshotted: usize,
+    /// Blocks that recorded `snapshot.error`.
+    pub failed: usize,
+}
+
+impl SnapshotSummary {
+    pub fn total(&self) -> usize {
+        self.snapshotted + self.failed
+    }
+}
+
+struct Snapshot {
+    sha256: String,
+    ext: &'static str,
+}
+
+/// Walks `items` and snapshots every image block with a `path` whose `snapshot.path` differs.
+///
+/// Handles bare top-level image items and image blocks nested anywhere (message `content`,
+/// `tool_result.content`, `output` arrays).
+pub fn snapshot_path_images(
+    items: &mut [Value],
+    workdir: &Path,
+    images_dir: &Path,
+    max_bytes: usize,
+) -> SnapshotSummary {
+    let mut summary = SnapshotSummary::default();
+    for item in items {
+        walk(item, workdir, images_dir, max_bytes, &mut summary);
+    }
+    summary
+}
+
+fn walk(
+    value: &mut Value,
+    workdir: &Path,
+    images_dir: &Path,
+    max_bytes: usize,
+    summary: &mut SnapshotSummary,
+) {
+    match value {
+        Value::Array(arr) => {
+            for v in arr {
+                walk(v, workdir, images_dir, max_bytes, summary);
+            }
+        }
+        Value::Object(obj) => {
+            if is_path_image(obj) {
+                snapshot_block(obj, workdir, images_dir, max_bytes, summary);
+            } else {
+                for v in obj.values_mut() {
+                    walk(v, workdir, images_dir, max_bytes, summary);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_path_image(obj: &Map<String, Value>) -> bool {
+    obj.get("type").and_then(Value::as_str) == Some("image")
+        && obj.get("path").is_some_and(Value::is_string)
+}
+
+fn snapshot_block(
+    obj: &mut Map<String, Value>,
+    workdir: &Path,
+    images_dir: &Path,
+    max_bytes: usize,
+    summary: &mut SnapshotSummary,
+) {
+    let Some(path) = obj.get("path").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let pinned = obj
+        .get("snapshot")
+        .and_then(|s| s.get("path"))
+        .and_then(Value::as_str)
+        == Some(path.as_str());
+    if pinned {
+        return;
+    }
+    let snapshot = match take_snapshot(&path, workdir, images_dir, max_bytes) {
+        Ok(s) => {
+            summary.snapshotted += 1;
+            json!({"path": path, "sha256": s.sha256, "ext": s.ext})
+        }
+        Err(error) => {
+            summary.failed += 1;
+            json!({"path": path, "error": error})
+        }
+    };
+    obj.insert("snapshot".into(), snapshot);
+}
+
+fn take_snapshot(
+    path: &str,
+    workdir: &Path,
+    images_dir: &Path,
+    max_bytes: usize,
+) -> Result<Snapshot, String> {
+    let (bytes, mime) = read_validated(path, workdir, max_bytes)?;
+    let sha256 = sha256_hex(&bytes);
+    let ext = mime.ext();
+    let target = images_dir.join(format!("{sha256}.{ext}"));
+    write_bytes_atomic(&target, &bytes).map_err(|e| format!("cannot store snapshot: {e}"))?;
+    Ok(Snapshot { sha256, ext })
+}
+
+fn resolve(path: &str, workdir: &Path) -> Result<PathBuf, String> {
+    if path.contains('\0') {
+        return Err("path contains a NUL byte".into());
+    }
+    let p = Path::new(path);
+    Ok(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workdir.join(p)
+    })
+}
+
+fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
+    if len > max_bytes {
+        Err(format!(
+            "image is {len} bytes, over the {max_bytes} byte limit"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads `path` from disk and validates it as a sendable image.
+fn read_validated(
+    path: &str,
+    workdir: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, ImageMime), String> {
+    let resolved = resolve(path, workdir)?;
+    let meta = std::fs::metadata(&resolved).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    if let Ok(len) = usize::try_from(meta.len()) {
+        check_size(len, max_bytes)?;
+    }
+    let file = std::fs::File::open(&resolved).map_err(|e| format!("cannot read {path}: {e}"))?;
+    // Cap the read so a file growing after `metadata` cannot exhaust memory.
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    check_size(bytes.len(), max_bytes)?;
+    let mime = sniff_image_mime(&bytes)
+        .ok_or_else(|| format!("{path} is not a PNG, JPEG, GIF, or WEBP image"))?;
+    Ok((bytes, mime))
+}
+
+fn not_sent_text(provider: ProviderKind, reason: &str, cache_control: Option<&Value>) -> Value {
+    let text_type = match provider {
+        ProviderKind::OpenaiResponses => "input_text",
+        ProviderKind::Anthropic | ProviderKind::OpenaiChat => "text",
+    };
+    let mut block = json!({
+        "type": text_type,
+        "text": format!(
+            "[harness] image not sent: {reason} (change path or remove the snapshot field to retry)"
+        ),
+    });
+    if let (Some(cc), Some(obj)) = (cache_control, block.as_object_mut()) {
+        obj.insert("cache_control".into(), cc.clone());
+    }
+    block
+}
+
+/// Valid cached snapshot reference: lowercase 64-hex digest and a known extension.
+/// The transcript is editable, so these fields must never reach a path unchecked.
+fn snapshot_file(snapshot: &Value, images_dir: &Path) -> Option<(String, PathBuf)> {
+    let sha = snapshot.get("sha256")?.as_str()?;
+    let ext = snapshot.get("ext")?.as_str()?;
+    let valid_sha = sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid_sha || ImageMime::from_ext(ext).is_none() {
+        return None;
+    }
+    Some((sha.to_owned(), images_dir.join(format!("{sha}.{ext}"))))
+}
+
+/// Encodes a path-based image block as the provider's native wire block.
+///
+/// Strips `snapshot` from the output, prefers the pinned `.state/images/` bytes, falls back
+/// to `path` only when the snapshot file is missing, and re-checks `max_bytes` on every call.
+/// Returns a `[harness] image not sent` text block when the image cannot be sent.
+pub fn materialize_path_image(
+    block: &Value,
+    images_dir: &Path,
+    workdir: &Path,
+    provider: ProviderKind,
+    max_bytes: usize,
+) -> Value {
+    let cache_control = block.get("cache_control");
+    match load_image_bytes(block, images_dir, workdir, max_bytes) {
+        Ok((bytes, mime)) => encode(provider, mime, &bytes, cache_control),
+        Err(reason) => not_sent_text(provider, &reason, cache_control),
+    }
+}
+
+fn load_image_bytes(
+    block: &Value,
+    images_dir: &Path,
+    workdir: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, ImageMime), String> {
+    let snapshot = block.get("snapshot");
+    if let Some(err) = snapshot.and_then(|s| s.get("error")) {
+        let reason = err.as_str().unwrap_or("unreadable image");
+        return Err(reason.to_owned());
+    }
+    if let Some(snapshot) = snapshot
+        && snapshot.get("sha256").is_some()
+    {
+        match snapshot_file(snapshot, images_dir) {
+            None => return Err("snapshot field is malformed".into()),
+            Some((sha, file)) => {
+                if let Ok(bytes) = std::fs::read(&file)
+                    && sha256_hex(&bytes) == sha
+                {
+                    check_size(bytes.len(), max_bytes)?;
+                    let mime =
+                        sniff_image_mime(&bytes).ok_or("snapshot is not a supported image")?;
+                    return Ok((bytes, mime));
+                }
+                // Missing or corrupt cache file: fall through to `path`.
+            }
+        }
+    }
+    let path = block
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("image block has no path")?;
+    read_validated(path, workdir, max_bytes)
+}
+
+fn encode(
+    provider: ProviderKind,
+    mime: ImageMime,
+    bytes: &[u8],
+    cache_control: Option<&Value>,
+) -> Value {
+    let b64 = STANDARD.encode(bytes);
+    let mut block = match provider {
+        ProviderKind::OpenaiResponses => json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{b64}", mime.mime()),
+        }),
+        ProviderKind::Anthropic => json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": mime.mime(), "data": b64},
+        }),
+        ProviderKind::OpenaiChat => json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{};base64,{b64}", mime.mime())},
+        }),
+    };
+    // Only Anthropic accepts `cache_control` on image blocks.
+    if provider == ProviderKind::Anthropic
+        && let (Some(cc), Some(obj)) = (cache_control, block.as_object_mut())
+    {
+        obj.insert("cache_control".into(), cc.clone());
+    }
+    block
+}
+
+/// Wraps a bare top-level `{"type": "image", ...}` item as a user message for the wire copy.
+/// Any other item is returned unchanged.
+pub fn wrap_bare_image_item(item: &Value) -> Value {
+    if item.get("type").and_then(Value::as_str) == Some("image") && item.get("role").is_none() {
+        json!({"role": "user", "content": [item]})
+    } else {
+        item.clone()
+    }
+}
