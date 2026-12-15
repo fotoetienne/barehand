@@ -331,7 +331,8 @@ fn load_image_bytes(
             Some((sha, file)) => {
                 // Only a missing cache file falls back to `path`. Any other state (corrupt,
                 // unreadable, a directory or FIFO) must never be swapped for live disk bytes.
-                match std::fs::metadata(&file) {
+                // `symlink_metadata`: a symlinked cache entry may alias a mutable source file.
+                match std::fs::symlink_metadata(&file) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(format!("cannot read snapshot: {e}")),
                     Ok(meta) => {

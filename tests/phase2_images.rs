@@ -551,3 +551,20 @@ fn aliased_cache_entries_are_replaced_with_independent_copies() {
         env.write("src.png", &bytes);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_cache_entry_is_not_a_pinned_snapshot() {
+    let env = Env::new();
+    let bytes = png(5, 5, 5);
+    env.write("s.png", &bytes);
+    let mut items = vec![json!({"type": "image", "path": "s.png"})];
+    env.snap(&mut items);
+    let sha = items[0]["snapshot"]["sha256"].as_str().unwrap().to_owned();
+    let cached = env.images().join(format!("{sha}.png"));
+    fs::remove_file(&cached).unwrap();
+    std::os::unix::fs::symlink(env.work().join("s.png"), &cached).unwrap();
+    let out = env.mat(&items[0], ProviderKind::OpenaiChat, MAX);
+    assert!(is_unsent(&out), "{out}");
+    assert!(out["text"].as_str().unwrap().contains("not a regular file"));
+}
