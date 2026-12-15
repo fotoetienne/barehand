@@ -167,14 +167,32 @@ fn take_snapshot(
     Ok(Snapshot { sha256, ext })
 }
 
+/// True when `target` is an independent regular file already holding exactly these bytes.
+/// Symlinks and hard-linked files are refused so a cache entry can never alias the source
+/// (overwriting the source would otherwise change the "immutable" snapshot).
 fn cache_matches(target: &Path, sha256: &str, len: usize) -> bool {
-    let Ok(meta) = std::fs::metadata(target) else {
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
         return false;
     };
-    if !meta.is_file() || usize::try_from(meta.len()).ok() != Some(len) {
+    if !meta.is_file() || usize::try_from(meta.len()).ok() != Some(len) || has_other_links(&meta) {
         return false;
     }
-    matches!(std::fs::read(target), Ok(existing) if sha256_hex(&existing) == sha256)
+    // The file may have grown since `metadata`: read at most `len + 1` bytes and re-check.
+    matches!(
+        read_capped(target, len),
+        Ok(existing) if existing.len() == len && sha256_hex(&existing) == sha256
+    )
+}
+
+#[cfg(unix)]
+fn has_other_links(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() != 1
+}
+
+#[cfg(not(unix))]
+fn has_other_links(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn resolve(path: &str, workdir: &Path) -> Result<PathBuf, String> {

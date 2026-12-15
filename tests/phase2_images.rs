@@ -517,3 +517,37 @@ fn unrecognized_locations_and_chat_tool_results_are_untouched() {
     assert_eq!(items[1], before[1]);
     assert!(items[2]["output"][0]["snapshot"]["sha256"].is_string());
 }
+
+#[cfg(unix)]
+#[test]
+fn aliased_cache_entries_are_replaced_with_independent_copies() {
+    let env = Env::new();
+    let bytes = png(6, 6, 6);
+    env.write("src.png", &bytes);
+    let sha = {
+        let mut probe = vec![json!({"type": "image", "path": "src.png"})];
+        env.snap(&mut probe);
+        probe[0]["snapshot"]["sha256"].as_str().unwrap().to_owned()
+    };
+    let cached = env.images().join(format!("{sha}.png"));
+
+    for hard in [true, false] {
+        fs::remove_file(&cached).unwrap();
+        if hard {
+            fs::hard_link(env.work().join("src.png"), &cached).unwrap();
+        } else {
+            std::os::unix::fs::symlink(env.work().join("src.png"), &cached).unwrap();
+        }
+        let mut items = vec![json!({"type": "image", "path": "src.png"})];
+        assert_eq!(env.snap(&mut items).snapshotted, 1);
+        // Overwriting the source must not change the snapshot.
+        env.write("src.png", &png(9, 9, 9));
+        assert_eq!(fs::read(&cached).unwrap(), bytes);
+        let out = env.mat(&items[0], ProviderKind::OpenaiChat, MAX);
+        assert_eq!(
+            out["image_url"]["url"],
+            format!("data:image/png;base64,{}", b64(&bytes))
+        );
+        env.write("src.png", &bytes);
+    }
+}
