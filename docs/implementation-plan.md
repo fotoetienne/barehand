@@ -255,9 +255,7 @@ Key behaviors in `TranscriptStore` (passing `&mut Meta` for `transcript_edit_pen
 
 ### `pending_tail.json` format (Phase 2)
 
-**`pending_tail.json` format.** A JSON object with three fields: `items` (the turn's tail, which Stage 1 restores after `last_good`), `unsaved` (the items `transcript.json` does not hold yet), and `transcript_sha` (the SHA-256 of the transcript that will hold them, set by a pending `commit` just before it writes that transcript). A bare array or unparseable file is read as no tail. Phase 4 must read and write the tail only through `TranscriptStore`.
-
-`TranscriptStore` keeps three rules, and `recover_on_start` decides from them alone: `meta.json` describes `transcript.json` only when `meta.transcript_sha` matches it (otherwise `rollback_tried_with_tail` and `cache_anchors` are untrusted); `last_good` changes only while `meta.json` is clean; and the tail is current unless `meta.json` is clean and matches `transcript.json`. Write orders: clean save is `transcript.json` → `last_good` (when accepted) → `meta.json` → remove the tail and `inflight.json`; edit adoption writes only the tail; pending save is `meta.json` (pending, blank SHA) → tagged tail → `transcript.json` → `meta.json` (new SHA) → remove `inflight.json`; acceptance (`confirm_accepted`) is a pending save of any unsaved items → clean `meta.json` → remove the tail → `last_good` := the accepted items; Stage 2 removes the tail before the caller's clean save. Recovery appends `unsaved` unless `transcript.json` or `meta.json` already carries the tail's SHA, merges `inflight.json` calls by provider call ID (`function_call.call_id`, `tool_use.id`, Chat `tool_calls[*].id`), saves what it recovered, and never writes `last_good`.
+`TranscriptStore` implements the protocol in `docs/design-spec.md` §4, "`pending_tail.json` format and crash recovery": the three-field tail (`items`, `unsaved`, `transcript_sha`), the three rules, every write order, and startup recovery. Phase 4 must read and write the tail only through `TranscriptStore` and call `recover_on_start` from `start()`.
 
 ### Provider dispatch, `SendContext`, and normalized response (`src/providers/mod.rs`)
 

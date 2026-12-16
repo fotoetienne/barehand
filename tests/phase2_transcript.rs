@@ -796,9 +796,10 @@ fn start_does_not_flag_reformatted_accepted_transcript() {
     let env = Env::standard();
     env.external_write(&[user("a"), user("b"), user("c")]);
     let (mut store, mut meta) = restart(&env);
+    // Same content as the committed file, so meta.json still describes it.
     assert_eq!(
         recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::CommittedLastGood
+        StartRecovery::Consistent
     );
     assert!(!meta.transcript_edit_pending);
 }
@@ -1344,7 +1345,22 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
         }
         Op::Edit { m, tail, bare } => apply_edit(env, model, m, tail, *bare),
         Op::Reformat => {
-            write_external(env, &env.store.items.clone(), false);
+            // Keys reversed: the same items, but neither the raw nor the canonical SHA match.
+            let reversed: Vec<Value> = env
+                .store
+                .items
+                .iter()
+                .map(|i| match i {
+                    Value::Object(o) => Value::Object(
+                        o.iter()
+                            .rev()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                })
+                .collect();
+            write_external(env, &reversed, false);
             let outcome = env.load("mid-turn");
             assert!(
                 matches!(outcome, EditOutcome::NoOpReformat | EditOutcome::Unchanged),
@@ -1904,8 +1920,9 @@ fn accepted_tail_left_behind_is_not_reused_for_a_new_edit() {
     env.external_write(&[user("a"), user("B"), user("c")]);
     adopted(env.load("mid-turn"));
     env.commit(true).unwrap();
-    // Accept and crash right after the clean meta.json, before the tail is removed.
-    env.store.set_crash_hook(|p| p == CrashPoint::Meta);
+    // Accept and crash right after the clean meta.json (after the pending save's two),
+    // before the tail is removed.
+    env.store.set_crash_hook(crash_at_nth(CrashPoint::Meta, 3));
     env.accept().unwrap_err();
     assert!(!env.disk_meta().transcript_edit_pending);
     assert!(env.store.pending_tail_path.exists());
@@ -1984,7 +2001,7 @@ fn snapshot_pins_survive_an_insertion_before_the_image() {
 }
 
 #[test]
-fn start_snapshot_recovery_keeps_the_raw_baseline() {
+fn removing_a_saved_snapshot_after_recovery_repins_the_image() {
     let env = Env::standard();
     fs::write(env.dir().join("shot.png"), png(4, 4)).unwrap();
     let edited = vec![user("a"), json!({"type": "image", "path": "shot.png"})];
@@ -1999,11 +2016,16 @@ fn start_snapshot_recovery_keeps_the_raw_baseline() {
         serde_json::to_vec_pretty(&json!({ "items": edited })).unwrap(),
     )
     .unwrap();
+    // Recovery saved the pin, so a file without it removed the snapshot: a retry.
     let outcome = store
         .load_if_edited(&mut meta, env.dir(), MAX, "between turns")
         .unwrap();
-    assert_eq!(outcome, EditOutcome::NoOpReformat);
-    assert_eq!(store.items[1]["snapshot"], pinned);
+    assert!(
+        matches!(outcome, EditOutcome::Adopted { .. }),
+        "{outcome:?}"
+    );
+    assert_ne!(store.items[1]["snapshot"], pinned);
+    assert_eq!(store.items[1]["snapshot"]["path"], "shot.png");
 }
 
 #[test]
@@ -3360,4 +3382,170 @@ fn stage2_interrupted_before_its_save_finishes_stage2_next_time() {
         "the next rejection is Stage 2, not Stage 1 again"
     );
     assert_eq!(store.items, vec![user("a")]);
+}
+
+#[test]
+fn offline_deletion_after_a_completed_commit_survives_a_recovery_crash() {
+    let mut env = pending_with_queue();
+    env.commit(true).unwrap();
+    // Offline, the queued message is deleted from the saved transcript.
+    env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
+    let (mut store, mut meta) = restart(&env);
+    store.set_crash_hook(|p| p == CrashPoint::Meta);
+    store
+        .recover_on_start(&mut meta, &env.meta_path(), env.dir(), MAX)
+        .unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    recover(&mut store, &mut meta, env.dir());
+    assert!(!store.items.contains(&user("q")), "the deletion stands");
+    assert!(store.read_pending_tail().unwrap().contains(&user("q")));
+}
+
+#[test]
+fn retried_commit_does_not_record_turn_output_twice() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a"), user("EDIT")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    env.store.items.push(assistant("result"));
+    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.commit(true).unwrap_err();
+    env.store.clear_crash_hook();
+    env.commit(true).unwrap();
+    let tail = env.store.read_pending_tail().unwrap();
+    assert_eq!(
+        tail.iter().filter(|i| **i == assistant("result")).count(),
+        1
+    );
+}
+
+#[test]
+fn stage1_crash_keeps_an_unsaved_queued_message() {
+    let mut env = pending_with_queue();
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.commit(false).unwrap_err();
+    assert!(!read_items(&env.store.path).contains(&user("q")));
+
+    let (mut store, mut meta) = restart(&env);
+    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
+    assert!(store.read_pending_tail().unwrap().contains(&user("q")));
+}
+
+#[test]
+fn accepting_an_unsaved_adoption_saves_it_first() {
+    let mut env = Env::standard();
+    fs::write(env.dir().join("shot.png"), png(4, 4)).unwrap();
+    env.external_write(&[user("a"), json!({"type": "image", "path": "shot.png"})]);
+    adopted(env.load("between turns"));
+    env.accept().unwrap();
+    let accepted = env.store.items.clone();
+
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::Consistent
+    );
+    assert!(!meta.transcript_edit_pending);
+    assert_eq!(store.items, accepted);
+    assert_eq!(env.last_good(), accepted);
+}
+
+#[test]
+fn reformat_of_a_crashed_pending_commit_does_not_replay_its_items() {
+    let mut env = pending_with_queue();
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    env.commit(true).unwrap_err();
+    let saved = read_items(&env.store.path);
+    assert!(saved.contains(&user("q")));
+    fs::write(
+        &env.store.path,
+        serde_json::to_vec(&json!({ "items": saved })).unwrap(),
+    )
+    .unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(store.items, saved);
+}
+
+#[test]
+fn offline_shrink_of_a_growing_edit_clears_the_growth_flag() {
+    let mut env = Env::standard();
+    let big = "x".repeat(4000);
+    env.external_write(&[user("a"), user("b"), user("c"), user(&big)]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    assert!(env.disk_meta().edit_grew_context);
+    env.external_write(&[user("a")]);
+
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::PendingEdit
+    );
+    assert!(!meta.edit_grew_context);
+}
+
+#[test]
+fn collapsed_call_copies_do_not_hide_a_replayed_message() {
+    let mut env = Env::standard();
+    let call = fn_call("c1", "run");
+    env.external_write(&[user("a"), fn_call("c1", "x"), fn_call("c1", "y")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    env.store.append_pending_tail(&user("q")).unwrap();
+    env.store
+        .write_inflight(std::slice::from_ref(&call))
+        .unwrap();
+    let (mut store, mut meta) = restart(&env);
+    store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    store
+        .recover_on_start(&mut meta, &env.meta_path(), env.dir(), MAX)
+        .unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(store.items, vec![user("a"), call, user("q")]);
+}
+
+#[test]
+fn an_older_equal_message_is_not_taken_for_the_inflight_response() {
+    let env = Env::new(
+        vec![user("hi"), assistant("ok"), user("now run it")],
+        vec![],
+    );
+    let call = fn_call("c1", "run");
+    env.store
+        .write_inflight(&[assistant("ok"), call.clone()])
+        .unwrap();
+    let (mut store, mut meta) = restart(&env);
+    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(
+        store.items,
+        vec![
+            user("hi"),
+            assistant("ok"),
+            user("now run it"),
+            assistant("ok"),
+            call
+        ]
+    );
+}
+
+#[test]
+fn removing_a_failed_snapshot_retries_the_image() {
+    let mut env = Env::standard();
+    let block = json!({"type": "image", "path": "later.png"});
+    env.external_write(&[user("a"), block.clone()]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    assert!(env.store.items[1]["snapshot"]["error"].is_string());
+    fs::write(env.dir().join("later.png"), png(4, 4)).unwrap();
+    // The model removes the snapshot field to retry.
+    env.external_write(&[user("a"), block]);
+    adopted(env.load("between turns"));
+    assert!(env.store.items[1]["snapshot"]["sha256"].is_string());
 }
