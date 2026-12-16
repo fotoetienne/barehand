@@ -35,7 +35,7 @@ Recovery trusts the facts in `meta.json` (`rollback_tried_with_tail`, `cache_anc
 - Clean save after acceptance: a crash between `transcript.json` and `last_good` is the model's own pending-edit branch (`CrashMidTurn` in `saving_good_lg`). The accepted history is already in `last_good`, so rollback returns to it.
 - Stage 1: before `transcript.json`, the blank SHA makes recovery take the pending-edit branch, which retries Stage 1. After it, the same.
 - Stage 2: `pending_tail.json` is removed first, so a crash before `transcript.json` leaves a pending edit with no tail (Stage 2 again), and a crash after it is the committed-`last_good` branch.
-- Pending branch with `d_tr = d_lg`: unreachable in the model. The code appends the outstanding tail after `last_good` (what Stage 1 would restore) and stays pending, so a revert never drops executed `bash` results.
+- Pending branch with `d_tr = d_lg`: unreachable in the model. The code appends the outstanding tail after `last_good` (what Stage 1 would restore) and stays pending, so a revert never drops executed `bash` results. The exception is a file the tagging pending commit wrote itself (the tail's `transcript_sha` equals it): that is the commit's own output, so nothing is replayed.
 
 If your change touches any of the files or functions above, or adds a new code path that writes `.state/meta.json`, `transcript.json`, `.state/transcript.last_good.json`, `.state/pending_tail.json`, or `.state/inflight.json`, run this skill before finishing.
 
