@@ -3333,3 +3333,31 @@ fn inflight_message_missing_from_the_edit_keeps_its_thinking() {
     assert_eq!(store.items, vec![user("a"), user("EDIT"), executed.clone()]);
     assert_eq!(store.read_pending_tail().unwrap(), vec![executed]);
 }
+
+#[test]
+fn stage2_interrupted_before_its_save_finishes_stage2_next_time() {
+    let mut env = Env::new(vec![user("a")], vec![1]);
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), user("EDIT")]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    env.commit(false).unwrap();
+    let stage1 = read_items(&env.store.path);
+    // Stage 2 removes the tail, then the process dies before the caller's save.
+    assert!(!env.store.rollback_pending(&mut env.meta).unwrap());
+    assert!(!env.store.pending_tail_path.exists());
+
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::Consistent
+    );
+    assert_eq!(store.items, stage1);
+    assert!(meta.transcript_edit_pending && meta.rollback_tried_with_tail);
+    assert!(
+        !store.rollback_pending(&mut meta).unwrap(),
+        "the next rejection is Stage 2, not Stage 1 again"
+    );
+    assert_eq!(store.items, vec![user("a")]);
+}
