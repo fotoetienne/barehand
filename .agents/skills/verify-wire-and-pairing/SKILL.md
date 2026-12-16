@@ -10,7 +10,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store active. Phases 3 to 5 (SSE framing, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
-- **sync_commit:** `c236203`
+- **sync_commit:** `f36c8b7`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
@@ -29,7 +29,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 - **Scratch breaks (both verified to fail, then reverted):**
   - In `TranscriptStore::commit`, remove the pending `persist_meta` (blank `transcript_sha`) that runs before `transcript.json`. `crashes_between_every_pair_of_renames_never_truncate_or_promote` fails (so do the state machine and `crash_during_stage1_commit_recovers_pending_and_rolls_back_to_last_good`).
   - In `TranscriptStore::commit_clean`, replace the `write_bytes_atomic(&self.last_good_path, ...)` promotion with `std::fs::copy`. `last_good_is_replaced_by_rename_never_rewritten_in_place` fails (most other tests fail too, because `fs::copy` does not create `.state/`).
-  - In `TranscriptStore::commit_clean`, skip the clean blank-SHA `persist_meta` that acceptance writes before `last_good`. `crashes_while_committing_rollback_or_accept_never_promote_the_edit` and five acceptance-crash regressions fail.
+  - In `TranscriptStore::commit_clean`, skip the clean blank-SHA `persist_meta` that acceptance writes before `last_good`. `crashes_while_committing_rollback_or_accept_never_promote_the_edit` and three acceptance-crash regressions fail (`failed_acceptance_retry_still_writes_clean_meta_before_last_good`, `interrupted_acceptance_with_unchanged_transcript_is_reconciled`, `recovered_edit_acceptance_crash_keeps_pruned_anchors`).
 
 ## How to run
 
