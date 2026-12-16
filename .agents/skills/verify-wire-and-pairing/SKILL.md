@@ -10,7 +10,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store active. Phases 3 to 5 (SSE framing, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
-- **sync_commit:** `865e7a5`
+- **sync_commit:** `a25fba2`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{save, commit, persist_meta, write_inflight, clear_inflight, load_if_edited, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
@@ -27,7 +27,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 - **Harm:** A crash promotes an unaccepted edit or truncates `last_good`, so rollback has nothing safe to return to.
 - **Bounds and exclusions:** The hook fires after each rename, not inside a write. In-place truncation is caught instead by `last_good_is_replaced_by_rename_never_rewritten_in_place` (hard-link and inode check, Unix only). The `crash-injection` feature is a self dev-dependency in `Cargo.toml`, so `cargo test` enables it and release builds do not.
 - **Scratch breaks (both verified to fail, then reverted):**
-  - In `TranscriptStore::commit`, remove the pending `persist_meta` that runs before `pending_tail.json` and `transcript.json`. `crashes_between_every_pair_of_renames_never_truncate_or_promote` fails.
+  - In `TranscriptStore::commit`, remove the pending `persist_meta` (blank `transcript_sha`) that runs before `transcript.json`. `crashes_between_every_pair_of_renames_never_truncate_or_promote` fails.
   - In `TranscriptStore::save`, replace the `write_bytes_atomic(&self.last_good_path, ...)` promotion with `std::fs::copy`. `last_good_is_replaced_by_rename_never_rewritten_in_place` fails.
 
 ## How to run

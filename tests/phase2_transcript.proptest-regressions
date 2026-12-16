@@ -13,3 +13,4 @@ cc a5e7b05931cd86fef053858483060755d182770a77e5f647388542becfddeb6c # shrinks to
 cc 7f23f40ad68f8d76b9c0e032cc2d5a275abee9714d9bfe183f8f508fa05d1a87 # shrinks to ops = [Edit { m: Append(0), tail: [2, 1], bare: false }, Edit { m: Replace(5, 0), tail: [], bare: false }, CrashEdit { m: Identity, tail: [1], at: 0 }]
 cc e3f075d5b65bdb296c2ca5fa950535b7b4961e6a8b77ab8aea67c6a30038b8c2 # shrinks to ops = [Edit { m: DropLast(1), tail: [0, 0], bare: false }, Rollback, CrashEdit { m: DropLast(2), tail: [], at: 5 }]
 cc 35a6bb3ae00358381d73f6428889c3dceab6dc20014c3dfa7ca5700d2d931a64 # shrinks to ops = [Restart { inflight: true }, CrashEdit { m: Replace(1, 0), tail: [], at: 1 }, Restart { inflight: true }]
+cc 9578b4a3a545eb5421a2a53f580b51ec36f42954f6da66d5ee84edbab7fdd171 # shrinks to ops = [Reformat, Restart { inflight: false }]
