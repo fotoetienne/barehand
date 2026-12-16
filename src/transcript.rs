@@ -261,7 +261,7 @@ impl TranscriptStore {
     /// Saves `self.items` and `meta` in crash-safe order and clears `inflight.json`.
     ///
     /// While an edit is pending: `meta.json` marked pending with a blank `transcript_sha`,
-    /// then `pending_tail.json` tagged with the SHA of the transcript about to be written,
+    /// then `pending_tail.json` (with any turn output not yet in it) tagged with the SHA of the transcript about to be written,
     /// then `transcript.json`, then `meta.json` with the new SHA. Because the blank SHA comes
     /// first, `meta.transcript_sha` equals the tag only once this commit has finished.
     /// Otherwise: `transcript.json`, `last_good` when `good`, `meta.json`, and only then is
@@ -277,7 +277,11 @@ impl TranscriptStore {
             let sha = sha256_hex(&bytes);
             meta.transcript_sha.clear();
             self.persist_meta(meta, meta_path)?;
-            let unsaved = &self.items[self.saved_len.min(self.items.len())..];
+            // Turn output added since the tail was last written joins it, so Stage 1 keeps it.
+            let saved = self.saved_len.min(self.items.len());
+            let recorded = (saved + self.tail_recorded).min(self.items.len());
+            self.tail.extend_from_slice(&self.items[recorded..]);
+            let unsaved = &self.items[saved..];
             self.write_tail(&self.tail, unsaved, Some(&sha))?;
             self.write_transcript(&bytes)?;
             meta.transcript_sha = sha;
@@ -315,11 +319,14 @@ impl TranscriptStore {
         Ok(self.read_tail_file()?.map(|t| t.items).unwrap_or_default())
     }
 
-    /// Reads `pending_tail.json`; `None` when absent or unreadable (corrupt or an older
-    /// layout), which recovery treats as an empty tail.
+    /// Reads `pending_tail.json`; `None` when absent or unparsable (corrupt, an older layout,
+    /// or items that are not objects), which recovery treats as an empty tail. Other I/O
+    /// errors are returned.
     fn read_tail_file(&self) -> Result<Option<TailFile>, SessionError> {
         match std::fs::read(&self.pending_tail_path) {
-            Ok(raw) => Ok(serde_json::from_slice(&raw).ok()),
+            Ok(raw) => Ok(serde_json::from_slice(&raw)
+                .ok()
+                .filter(|t: &TailFile| t.items.iter().chain(&t.unsaved).all(Value::is_object))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -441,10 +448,11 @@ impl TranscriptStore {
         };
         let grew_context = match (accepted_tokens, tokens_after_est) {
             (Some(before), Some(after)) => after > before,
-            _ => match read_item_file(&self.last_good_path)? {
-                Some(good) if was_pending => bytes_after > Self::serialize_items(&good)?.len(),
-                _ => bytes_after > self.saved_bytes,
+            _ if was_pending => match read_item_file(&self.last_good_path)? {
+                Some(good) => bytes_after > Self::serialize_items(&good)?.len(),
+                None => bytes_after > self.saved_bytes,
             },
+            _ => bytes_after > self.saved_bytes,
         };
         let images_before = count_images(&old_items);
         let images_after = count_images(&parsed);
@@ -568,9 +576,9 @@ impl TranscriptStore {
     ///
     /// `pending_tail.json` is outstanding unless `meta.json` is clean and matches the
     /// transcript. Its `unsaved` items are appended unless `transcript.json` or `meta.json`
-    /// already carries the SHA it was tagged with. Each `inflight.json` call replaces the
-    /// item carrying its provider call ID (an edited copy) or is appended, in the live
-    /// transcript and, while pending, in the tail. `last_good` is never written here;
+    /// already carries the SHA it was tagged with. The `inflight.json` items replace every
+    /// copy carrying their provider call IDs, in execution order, in the live transcript
+    /// and, while pending, in the tail (except calls `last_good` already holds). `last_good` is never written here;
     /// Phase 4 promotes it after repairing tool pairs.
     pub fn recover_on_start(
         &mut self,
@@ -609,11 +617,12 @@ impl TranscriptStore {
                 let at_last_good = last_good.as_ref() == Some(&live);
                 let current = tail_file.filter(|_| meta.transcript_edit_pending || !trusted);
                 if let Some(t) = current {
-                    let saved = t
-                        .transcript_sha
-                        .as_ref()
-                        .is_some_and(|s| *s == sha || *s == meta.transcript_sha);
-                    if !trusted && at_last_good {
+                    let tag = t.transcript_sha.as_deref();
+                    // The commit that tagged the tail wrote this very file.
+                    let wrote_this = tag == Some(sha.as_str());
+                    let saved = wrote_this || tag == Some(meta.transcript_sha.as_str());
+                    if !trusted && at_last_good && !wrote_this {
+                        // A revert to `last_good`: the tail comes back, as Stage 1 would.
                         live.extend_from_slice(&t.items);
                     } else if !saved {
                         live.extend(t.unsaved);
@@ -627,12 +636,15 @@ impl TranscriptStore {
                     StartRecovery::CommittedLastGood
                 } else {
                     let was_pending = meta.transcript_edit_pending;
-                    let grew_context = match &last_good {
-                        Some(good) => {
-                            Self::serialize_items(&live)?.len() > Self::serialize_items(good)?.len()
-                        }
-                        None => was_pending && meta.edit_grew_context,
-                    };
+                    // A persisted flag stays set: a reformat must not clear it.
+                    let grew_context = (was_pending && meta.edit_grew_context)
+                        || match &last_good {
+                            Some(good) => {
+                                Self::serialize_items(&live)?.len()
+                                    > Self::serialize_items(good)?.len()
+                            }
+                            None => false,
+                        };
                     let prev_cache_anchors = if was_pending {
                         meta.prev_cache_anchors.clone()
                     } else {
@@ -654,18 +666,24 @@ impl TranscriptStore {
         if !pending {
             tail.clear();
         }
-        for call in &inflight {
-            merge_call(&mut live, call);
-            if pending {
-                merge_call(&mut tail, call);
-            }
+        merge_inflight(&mut live, &inflight);
+        if pending {
+            // Calls `last_good` already holds stay out of the tail, or Stage 1 repeats them.
+            let good = last_good.as_deref().unwrap_or_default();
+            let fresh: Vec<Value> = inflight
+                .iter()
+                .filter(|call| !good.iter().any(|i| same_call(i, call)))
+                .cloned()
+                .collect();
+            merge_inflight(&mut tail, &fresh);
         }
         snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
 
         self.items = live;
         self.saved_len = disk_len.min(self.items.len());
         self.tail = tail;
-        self.tail_recorded = 0;
+        // Everything past the disk copy is already in the tail (or not part of the edit).
+        self.tail_recorded = self.items.len() - self.saved_len;
         self.context_est = None;
         // Growth of a later edit is judged against the accepted transcript.
         self.baseline_tokens = pending
@@ -719,17 +737,44 @@ fn call_ids(item: &Value) -> Vec<&str> {
     out
 }
 
-/// Puts an executed in-flight call into `items`: it replaces an equal item or one carrying
-/// any of its call IDs (an edited copy, so what ran stays visible), else it is appended.
-fn merge_call(items: &mut Vec<Value>, call: &Value) {
+/// Whether `item` is `call` or carries one of its provider call IDs.
+fn same_call(item: &Value, call: &Value) -> bool {
     let ids = call_ids(call);
-    let found = items
-        .iter()
-        .position(|i| i == call || call_ids(i).iter().any(|id| ids.contains(id)));
-    match found {
-        Some(pos) => items[pos] = call.clone(),
-        None => items.push(call.clone()),
+    item == call || call_ids(item).iter().any(|id| ids.contains(id))
+}
+
+/// Puts the executed in-flight items into `items`, in execution order and once each: every
+/// copy (an equal item, or one carrying any of their call IDs) is removed, and the executed
+/// items go where the first copy was, else at the end. A copy that also carries other calls
+/// keeps them and loses only the in-flight blocks.
+fn merge_inflight(items: &mut Vec<Value>, inflight: &[Value]) {
+    if inflight.is_empty() {
+        return;
     }
+    let ids: Vec<&str> = inflight.iter().flat_map(call_ids).collect();
+    let mut at = None;
+    let mut kept = Vec::with_capacity(items.len() + inflight.len());
+    for mut item in std::mem::take(items) {
+        let own = call_ids(&item);
+        let copy = inflight.contains(&item) || own.iter().any(|id| ids.contains(id));
+        let other_calls = own.iter().any(|id| !ids.contains(id));
+        if !copy {
+            kept.push(item);
+            continue;
+        }
+        at.get_or_insert(kept.len());
+        if other_calls {
+            for key in ["content", "tool_calls"] {
+                if let Some(Value::Array(blocks)) = item.get_mut(key) {
+                    blocks.retain(|b| !call_ids(b).iter().any(|id| ids.contains(id)));
+                }
+            }
+            kept.push(item);
+        }
+    }
+    let at = at.unwrap_or(kept.len());
+    kept.splice(at..at, inflight.iter().cloned());
+    *items = kept;
 }
 
 fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
@@ -923,20 +968,25 @@ fn image_key(obj: &Map<String, Value>) -> (String, String) {
     (path, pinned)
 }
 
+/// A string leaf, flagged `true` when it is wrapper metadata (`role` or `type`).
+type Leaf = (bool, String);
+
 /// Collects image blocks (as maps) and the string leaves of everything else, in document order.
-fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<String>) {
-    fn strings(v: &Value, out: &mut Vec<String>) {
+fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<Leaf>) {
+    fn strings(v: &Value, wrapper: bool, out: &mut Vec<Leaf>) {
         match v {
-            Value::Object(o) => o.values().for_each(|v| strings(v, out)),
-            Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
-            Value::String(s) => out.push(s.clone()),
+            Value::Object(o) => o
+                .iter()
+                .for_each(|(k, v)| strings(v, matches!(k.as_str(), "role" | "type"), out)),
+            Value::Array(a) => a.iter().for_each(|v| strings(v, wrapper, out)),
+            Value::String(s) => out.push((wrapper, s.clone())),
             _ => {}
         }
     }
     let images = items.iter().flat_map(image_blocks).collect();
     let mut texts = Vec::new();
     for item in items {
-        strings(&strip_item(item, &|_| Value::Null), &mut texts);
+        strings(&strip_item(item, &|_| Value::Null), false, &mut texts);
     }
     (images, texts)
 }
@@ -983,14 +1033,18 @@ pub fn viewed_images(
         return None;
     }
 
-    // Every old string must still be present; the rest is added label text.
+    // Every old string must still be present; the rest is new wrappers and label text.
     let mut unmatched = counts(new_texts.into_iter());
     for text in &old_texts {
         if !take(&mut unmatched, text) {
             return None;
         }
     }
-    let added: usize = unmatched.iter().map(|(t, n)| t.chars().count() * n).sum();
+    let added: usize = unmatched
+        .iter()
+        .filter(|((wrapper, _), _)| !wrapper)
+        .map(|((_, t), n)| t.chars().count() * n)
+        .sum();
     if added > VIEW_LABEL_CHARS {
         return None;
     }
@@ -1027,11 +1081,14 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> 
         info.error = Some(error.to_owned());
         return info;
     }
-    let Some((_, file)) = snapshot_file(snapshot, images_dir) else {
+    let Some((digest, file)) = snapshot_file(snapshot, images_dir) else {
         info.error = Some("malformed snapshot".into());
         return info;
     };
     match read_snapshot_capped(&file, max_bytes) {
+        Ok(bytes) if sha256_hex(&bytes) != digest => {
+            info.error = Some("snapshot digest mismatch".into());
+        }
         Ok(bytes) => {
             info.bytes = Some(bytes.len());
             info.mime = sniff_image_mime(&bytes).map(|m| m.mime().to_owned());
