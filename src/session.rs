@@ -169,10 +169,6 @@ impl Session {
         self.state_dir().join("transcript.last_good.json")
     }
 
-    pub fn pending_tail_path(&self) -> PathBuf {
-        self.state_dir().join("pending_tail.json")
-    }
-
     pub fn inflight_path(&self) -> PathBuf {
         self.state_dir().join("inflight.json")
     }
@@ -323,16 +319,16 @@ impl Session {
         }
         meta.prompt_transcript_path = Some(child_transcript);
 
-        // The child inherits the parent's `meta.json`, including `transcript_edit_pending`
-        // and the rollback flags, so it needs the rollback files those flags refer to.
-        // Without `pending_tail.json`, a Stage 1 rollback in the child would fall through
-        // to Stage 2 and drop the pending turn's tail.
-        for rel in ["transcript.last_good.json", "pending_tail.json"] {
-            let src = parent_dir.join(".state").join(rel);
-            if src.exists() {
-                let bytes = std::fs::read(&src)?;
-                write_bytes_atomic(&new_dir.join(".state").join(rel), &bytes)?;
-            }
+        // The child inherits the parent's `meta.json`, including `transcript_edit_pending`,
+        // so it needs the rollback target those flags refer to. (A pending edit's tail lives
+        // only in the parent's memory; the child rolls back to bare `last_good`.)
+        let last_good = parent_dir.join(".state").join("transcript.last_good.json");
+        if last_good.exists() {
+            let bytes = std::fs::read(&last_good)?;
+            write_bytes_atomic(
+                &new_dir.join(".state").join("transcript.last_good.json"),
+                &bytes,
+            )?;
         }
 
         let parent_images = parent_dir.join(".state").join("images");

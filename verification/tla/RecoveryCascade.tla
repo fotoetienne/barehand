@@ -28,7 +28,7 @@ VARIABLES
     edited_pending,          \* meta.transcript_edit_pending
     edit_grew,               \* meta.edit_grew_context
     tried_s1,                \* meta.rollback_tried_with_tail
-    has_pending_tail,        \* .state/pending_tail.json non-empty
+    has_pending_tail,        \* in-memory pending tail non-empty
     compacted_this_turn,     \* Compaction already ran on this turn
     has_unpaired,            \* Transcript has unpaired tool calls
     has_images,              \* Transcript has image parts

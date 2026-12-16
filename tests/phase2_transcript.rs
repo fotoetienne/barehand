@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use barehand::config::Meta;
 use barehand::session::{SessionError, sha256_hex};
 use barehand::transcript::{
-    CrashPoint, EditOutcome, ImageInfo, StartRecovery, TranscriptStore, viewed_images,
+    CrashPoint, EditOutcome, ImageInfo, Recovered, StartRecovery, TranscriptStore, viewed_images,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -89,12 +89,9 @@ impl Env {
         read_items(&self.store.last_good_path)
     }
 
-    fn tail_file(&self) -> Vec<Value> {
-        if self.store.pending_tail_path.exists() {
-            read_items(&self.store.pending_tail_path)
-        } else {
-            Vec::new()
-        }
+    /// The pending edit's in-memory tail.
+    fn tail(&self) -> Vec<Value> {
+        self.store.pending_tail().to_vec()
     }
 
     fn disk_meta(&self) -> Meta {
@@ -119,10 +116,15 @@ fn read_meta(path: &Path) -> Meta {
 }
 
 /// Runs `start()` recovery for the session in `dir`, which also persists its result.
-fn recover(store: &mut TranscriptStore, meta: &mut Meta, dir: &Path) -> StartRecovery {
+fn recover_full(store: &mut TranscriptStore, meta: &mut Meta, dir: &Path) -> Recovered {
     store
         .recover_on_start(meta, &dir.join(".state/meta.json"), dir, MAX)
         .unwrap()
+}
+
+/// [`recover_full`], keeping only the branch taken.
+fn recover(store: &mut TranscriptStore, meta: &mut Meta, dir: &Path) -> StartRecovery {
+    recover_full(store, meta, dir).branch
 }
 
 fn adopted(outcome: EditOutcome) -> EditOutcome {
@@ -218,7 +220,7 @@ fn inflight_roundtrip() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn mid_turn_edit_persists_pending_tail_and_keeps_tail() {
+fn mid_turn_edit_keeps_the_turn_output_as_tail() {
     let mut env = Env::standard();
     env.meta.cache_anchors = vec![1, 2, 3];
     env.store.items.push(assistant("tool result"));
@@ -238,7 +240,7 @@ fn mid_turn_edit_persists_pending_tail_and_keeps_tail() {
     assert_eq!(new_items, vec![user("a"), user("B"), user("c")]);
     assert_eq!(first_changed_idx, 1);
     assert_eq!(tail_kept, 1);
-    assert_eq!(env.tail_file(), vec![assistant("tool result")]);
+    assert_eq!(env.tail(), vec![assistant("tool result")]);
     assert_eq!(
         env.store.items,
         vec![user("a"), user("B"), user("c"), assistant("tool result")]
@@ -255,15 +257,15 @@ fn mid_turn_edit_persists_pending_tail_and_keeps_tail() {
 }
 
 #[test]
-fn between_turn_edit_writes_empty_tail_file() {
+fn between_turn_edit_has_an_empty_tail() {
     let mut env = Env::standard();
     env.external_write(&[user("a")]);
     let EditOutcome::Adopted { tail_kept, .. } = adopted(env.load("between turns")) else {
         unreachable!()
     };
     assert_eq!(tail_kept, 0);
-    assert_eq!(env.tail_file(), Vec::<Value>::new());
-    assert!(env.store.pending_tail_path.exists());
+    assert_eq!(env.tail(), Vec::<Value>::new());
+    assert!(env.meta.transcript_edit_pending);
 }
 
 #[test]
@@ -281,7 +283,7 @@ fn second_edit_and_queued_user_message_append_to_pending_tail() {
     env.store.items.push(assistant("t2"));
     env.external_write(&[user("a"), user("B"), user("C")]);
     adopted(env.load("mid-turn"));
-    assert_eq!(env.tail_file(), vec![assistant("t1"), assistant("t2")]);
+    assert_eq!(env.tail(), vec![assistant("t1"), assistant("t2")]);
     // The pre-edit snapshot survives consecutive unconfirmed edits.
     assert_eq!(env.meta.prev_cache_anchors, prev);
     assert_eq!(env.meta.transcript_edits, 2);
@@ -289,13 +291,13 @@ fn second_edit_and_queued_user_message_append_to_pending_tail() {
     // A second edit with no new output leaves the tail alone.
     env.external_write(&[user("a"), user("X"), user("C")]);
     adopted(env.load("between turns"));
-    assert_eq!(env.tail_file(), vec![assistant("t1"), assistant("t2")]);
+    assert_eq!(env.tail(), vec![assistant("t1"), assistant("t2")]);
 
     // A queued user message survives too.
     let queued = user("queued");
-    env.store.append_pending_tail(&queued).unwrap();
+    env.store.append_pending_tail(&queued);
     assert_eq!(
-        env.tail_file(),
+        env.tail(),
         vec![assistant("t1"), assistant("t2"), user("queued")]
     );
 }
@@ -309,7 +311,7 @@ fn edit_before_commit_does_not_lose_tail_on_second_edit() {
     adopted(env.load("mid-turn"));
     env.external_write(&[user("a"), user("B"), user("D")]);
     adopted(env.load("mid-turn"));
-    assert_eq!(env.tail_file(), vec![assistant("t1")]);
+    assert_eq!(env.tail(), vec![assistant("t1")]);
     assert_eq!(
         env.store.items,
         vec![user("a"), user("B"), user("D"), assistant("t1")]
@@ -476,7 +478,7 @@ fn whitespace_or_key_order_reformat_is_a_noop() {
     assert!(!env.meta.transcript_edit_pending);
     assert_eq!(env.meta.transcript_edits, 0);
     assert_eq!(env.meta.cache_anchors, vec![1]);
-    assert!(!env.store.pending_tail_path.exists());
+    assert!(env.tail().is_empty());
 }
 
 #[test]
@@ -497,7 +499,7 @@ fn invalid_json_warns_once() {
         assert_eq!(env.load("mid-turn"), EditOutcome::Unchanged, "{bad}");
         assert_eq!(env.store.items.len(), 3);
         assert!(!env.meta.transcript_edit_pending);
-        assert!(!env.store.pending_tail_path.exists());
+        assert!(env.tail().is_empty());
         // The next save overwrites the broken file.
         env.commit(true).unwrap();
         assert_eq!(read_items(&env.store.path).len(), 3);
@@ -606,7 +608,7 @@ fn stage1_restores_last_good_plus_tail_and_anchors_then_stage2_falls_back() {
     env.external_write(&[user("a"), user("B"), user("c")]);
     adopted(env.load("mid-turn"));
     let queued = user("queued");
-    env.store.append_pending_tail(&queued).unwrap();
+    env.store.append_pending_tail(&queued);
     env.commit(true).unwrap();
     assert_eq!(env.meta.cache_anchors, vec![1]);
 
@@ -625,7 +627,7 @@ fn stage1_restores_last_good_plus_tail_and_anchors_then_stage2_falls_back() {
     assert_eq!(env.meta.cache_anchors, vec![1, 2, 3]);
     assert!(env.meta.transcript_edit_pending);
     assert!(env.meta.rollback_tried_with_tail);
-    assert!(env.store.pending_tail_path.exists());
+    assert_eq!(env.tail(), vec![assistant("t1"), user("queued")]);
     env.commit(false).unwrap();
     assert_eq!(read_items(&env.store.path).len(), 5);
     assert_eq!(env.last_good().len(), 3, "stage 1 never promotes");
@@ -638,7 +640,7 @@ fn stage1_restores_last_good_plus_tail_and_anchors_then_stage2_falls_back() {
     assert!(!env.meta.edit_grew_context);
     assert!(!env.meta.rollback_tried_with_tail);
     assert!(env.meta.prev_cache_anchors.is_empty());
-    assert!(!env.store.pending_tail_path.exists());
+    assert!(env.tail().is_empty());
     env.commit(false).unwrap();
     assert_eq!(read_items(&env.store.path), env.last_good());
 }
@@ -670,7 +672,7 @@ fn confirm_accepted_clears_state_and_tail() {
     assert!(env.meta.prev_cache_anchors.is_empty());
     assert!(!env.disk_meta().transcript_edit_pending);
     assert_eq!(env.last_good().len(), 4, "accepted edit is promoted");
-    assert!(!env.store.pending_tail_path.exists());
+    assert!(env.tail().is_empty());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -690,32 +692,28 @@ fn start_treats_unknown_valid_transcript_as_pending_edit() {
     let (mut store, mut meta) = restart(&env);
     assert_eq!(meta.cache_anchors, vec![1, 2, 3]);
 
-    let outcome = recover(&mut store, &mut meta, env.dir());
-    assert_eq!(outcome, StartRecovery::PendingEdit);
+    let recovered = recover_full(&mut store, &mut meta, env.dir());
+    assert_eq!(recovered.branch, StartRecovery::PendingEdit);
     assert!(meta.transcript_edit_pending);
     assert_eq!(meta.prev_cache_anchors, vec![1, 2, 3]);
     assert!(meta.cache_anchors.is_empty());
     assert!(!meta.rollback_tried_with_tail);
-    // The in-flight call is merged into the tail and replayed into the live transcript.
-    assert_eq!(
-        store.items,
-        vec![user("a"), user("EDIT"), assistant("call")]
-    );
+    // The in-flight call is reported, not merged: the live items are the disk transcript.
+    assert_eq!(recovered.interrupted, vec![assistant("call")]);
+    assert_eq!(store.items, vec![user("a"), user("EDIT")]);
     assert_eq!(meta.transcript_sha, store.transcript_sha);
-    assert_eq!(store.read_pending_tail().unwrap(), vec![assistant("call")]);
-    // Recovery saved the merged items before removing inflight.json.
+    assert!(store.pending_tail().is_empty(), "the tail does not survive");
     assert!(!store.inflight_path.exists());
     assert_eq!(env.disk_meta().transcript_sha, store.transcript_sha);
-    assert_eq!(read_items(&store.path).len(), 3);
+    assert!(env.disk_meta().transcript_edit_pending);
+    assert_eq!(read_items(&store.path), store.items);
     assert_eq!(read_items(&store.last_good_path).len(), 3);
 
-    // Stage 1 now brings back last_good + the in-flight call.
-    assert!(store.rollback_pending(&mut meta).unwrap());
-    assert_eq!(
-        store.items,
-        vec![user("a"), user("b"), user("c"), assistant("call")]
-    );
+    // With no tail, the first rollback is Stage 2: bare last_good.
+    assert!(!store.rollback_pending(&mut meta).unwrap());
+    assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
     assert_eq!(meta.cache_anchors, vec![1, 2, 3]);
+    assert!(!meta.transcript_edit_pending);
 }
 
 #[test]
@@ -772,7 +770,7 @@ fn start_restores_last_good_for_corrupt_or_missing_transcript() {
             StartRecovery::RestoredLastGood
         );
         assert!(!meta.transcript_edit_pending);
-        assert!(!store.pending_tail_path.exists());
+        assert!(store.pending_tail().is_empty());
         assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
         assert_eq!(read_items(&path), store.items);
         assert_eq!(meta.transcript_sha, store.transcript_sha);
@@ -802,6 +800,89 @@ fn start_does_not_flag_reformatted_accepted_transcript() {
         StartRecovery::Consistent
     );
     assert!(!meta.transcript_edit_pending);
+}
+
+#[test]
+fn restart_reports_inflight_calls_without_merging_them() {
+    let env = Env::standard();
+    let call = json!({"type": "function_call", "call_id": "c1", "arguments": "ls"});
+    env.store
+        .write_inflight(std::slice::from_ref(&call))
+        .unwrap();
+
+    // The first recovery crashes before its save finishes, so inflight.json is still there
+    // and the next start reports the same calls.
+    let (mut store, mut meta) = restart(&env);
+    store.set_crash_hook(|p| p == CrashPoint::Meta);
+    store
+        .recover_on_start(&mut meta, &env.meta_path(), env.dir(), MAX)
+        .unwrap_err();
+    assert!(env.store.inflight_path.exists());
+
+    let (mut store, mut meta) = restart(&env);
+    let recovered = recover_full(&mut store, &mut meta, env.dir());
+    assert_eq!(recovered.branch, StartRecovery::Consistent);
+    assert_eq!(recovered.interrupted, vec![call]);
+    assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
+    assert_eq!(read_items(&store.path), store.items);
+    assert!(
+        !store.inflight_path.exists(),
+        "the recovery save removes it"
+    );
+
+    // Reported once: the next start has nothing to report.
+    let (mut store, mut meta) = restart(&env);
+    assert!(
+        recover_full(&mut store, &mut meta, env.dir())
+            .interrupted
+            .is_empty()
+    );
+}
+
+/// A pending mid-turn edit, saved, whose tail is the turn's output plus a queued message.
+fn pending_with_turn_output_and_queue() -> Env {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("t1"));
+    env.external_write(&[user("a"), user("B"), user("c")]);
+    adopted(env.load("mid-turn"));
+    env.store.append_pending_tail(&user("q"));
+    env.commit(true).unwrap();
+    assert_eq!(env.tail(), vec![assistant("t1"), user("q")]);
+    env
+}
+
+#[test]
+fn stage1_keeps_the_tail_in_process_but_a_restart_rolls_back_to_last_good() {
+    // In process: Stage 1 restores last_good plus the tail.
+    let mut env = pending_with_turn_output_and_queue();
+    assert!(
+        env.store.rollback_pending(&mut env.meta).unwrap(),
+        "stage 1"
+    );
+    assert_eq!(
+        env.store.items,
+        vec![user("a"), user("b"), user("c"), assistant("t1"), user("q")]
+    );
+    env.commit(false).unwrap();
+    assert!(env.disk_meta().rollback_tried_with_tail);
+
+    // After a restart the edit is still pending, but the tail is gone: Stage 2.
+    let env = pending_with_turn_output_and_queue();
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::Consistent
+    );
+    assert!(meta.transcript_edit_pending);
+    assert_eq!(
+        store.items,
+        vec![user("a"), user("B"), user("c"), assistant("t1"), user("q")]
+    );
+    assert!(store.pending_tail().is_empty());
+    assert!(!store.rollback_pending(&mut meta).unwrap(), "stage 2");
+    assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
+    assert!(!meta.transcript_edit_pending);
+    assert_eq!(meta.cache_anchors, vec![1, 2, 3]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -899,7 +980,6 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
         }
         if scenario == Scenario::MidTurnEdit {
             assert!(points.contains(&CrashPoint::Inflight));
-            assert!(points.contains(&CrashPoint::PendingTail));
         }
 
         for k in 0..points.len() {
@@ -935,23 +1015,27 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
 
             // After recovery, which saves what it recovered.
             let inflight = env.store.read_inflight().unwrap().unwrap_or_default();
+            let disk_before = read_items(&env.store.path);
             let (mut store, mut meta) = restart(&env);
-            recover(&mut store, &mut meta, env.dir());
+            let recovered = recover_full(&mut store, &mut meta, env.dir());
             assert_eq!(read_items(&store.last_good_path), last_good, "{label}");
             let tr = read_items(&store.path);
             assert_eq!(tr, store.items, "{label}");
+            // inflight.json is reported, not merged, and removed by the recovery save.
+            assert_eq!(recovered.interrupted, inflight, "{label}: interrupted");
+            assert_eq!(tr, disk_before, "{label}: recovery changed the transcript");
             assert!(!store.inflight_path.exists(), "{label}");
-            // StartedCallsVisibleAfterRestart, and Stage 1 can reach them while pending.
-            for call in &inflight {
-                assert!(tr.contains(call), "{label}: lost started call");
-                if meta.transcript_edit_pending {
-                    assert!(store.read_pending_tail().unwrap().contains(call), "{label}");
-                }
-            }
+            assert!(
+                store.pending_tail().is_empty(),
+                "{label}: tail after restart"
+            );
+            assert!(
+                tr == last_good || meta.transcript_edit_pending,
+                "{label}: unaccepted transcript not pending"
+            );
             if editing {
-                let merged = [before_last_good.clone(), inflight.clone()].concat();
                 assert!(
-                    tr == before_last_good || tr == merged || meta.transcript_edit_pending,
+                    tr == before_last_good || meta.transcript_edit_pending,
                     "{label}: unaccepted edit not pending"
                 );
                 assert!(
@@ -959,46 +1043,17 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
                     "{label}"
                 );
             }
-            if meta.transcript_edit_pending && scenario == Scenario::MidTurnEdit {
-                // Stage 1 must still reach the turn's side effects when they were recorded.
-                if matches!(
-                    crashed_at,
-                    CrashPoint::PendingTail | CrashPoint::Meta | CrashPoint::Transcript
-                ) {
-                    let tail = store.read_pending_tail().unwrap();
-                    assert!(tail.contains(&user("result")), "{label}: tail {tail:?}");
-                    assert!(store.items.contains(&user("result")), "{label}");
-                }
-            }
             // Recovery is idempotent.
             let (mut store2, mut meta2) = (TranscriptStore::new(env.dir()), meta.clone());
-            recover(&mut store2, &mut meta2, env.dir());
+            let again = recover_full(&mut store2, &mut meta2, env.dir());
             assert_eq!(
                 meta2.transcript_edit_pending, meta.transcript_edit_pending,
                 "{label}"
             );
             assert_eq!(store2.items, store.items, "{label}");
-            assert_eq!(
-                store2.read_pending_tail().unwrap(),
-                store.read_pending_tail().unwrap(),
-                "{label}"
-            );
+            assert!(again.interrupted.is_empty(), "{label}");
         }
     }
-}
-
-#[test]
-fn crash_after_pending_tail_with_inflight_dedupes_the_call() {
-    let mut env = setup_scenario(Scenario::MidTurnEdit);
-    let _log = install_hook(&mut env, Some(1)); // Inflight, then PendingTail.
-    run_scenario(&mut env, Scenario::MidTurnEdit).unwrap_err();
-    let (mut store, mut meta) = restart(&env);
-    assert_eq!(
-        recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::PendingEdit
-    );
-    let tail = store.read_pending_tail().unwrap();
-    assert_eq!(tail, vec![assistant("call"), user("result")]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1198,11 +1253,11 @@ fn check(env: &Env, model: &Model, label: &str) {
         disk_meta.prev_cache_anchors, model.prev,
         "{label}: prev anchors"
     );
-    assert_eq!(env.tail_file(), model.tail, "{label}: pending_tail");
+    assert_eq!(env.tail(), model.tail, "{label}: pending_tail");
 
     // CleanTerminalState: no pending state without an edit.
     if !model.pending {
-        assert!(!env.store.pending_tail_path.exists(), "{label}: stray tail");
+        assert!(env.tail().is_empty(), "{label}: stray tail");
         assert!(
             !disk_meta.edit_grew_context && !disk_meta.rollback_tried_with_tail,
             "{label}"
@@ -1280,23 +1335,22 @@ fn apply_edit(env: &mut Env, model: &mut Model, m: &Mutation, tail: &[u8], bare:
     model.saved();
 }
 
-/// Restarts the session. Recovery saves its result; when it merged `inflight.json` into a
-/// clean session, Phase 4's `start()` then repairs tool pairs and saves with `good = true`
-/// (the `StartResume` inflight branch), which this simulates and records as accepted.
-fn restart_env(env: &mut Env, model: &mut Model) -> StartRecovery {
-    let had_inflight = env.store.inflight_path.exists();
+/// Restarts the session from disk. Recovery saves its result, reports `inflight.json` in
+/// `interrupted` without merging it, and removes the file.
+fn restart_env(env: &mut Env, label: &str) -> Recovered {
+    let inflight = env.store.read_inflight().unwrap().unwrap_or_default();
     let mut store = TranscriptStore::new(env.dir());
     let mut meta = env.disk_meta();
-    let outcome = recover(&mut store, &mut meta, env.dir());
+    let recovered = recover_full(&mut store, &mut meta, env.dir());
     env.store = store;
     env.meta = meta;
-    if had_inflight && !env.meta.transcript_edit_pending {
-        env.commit(true).unwrap();
-        if !model.accepted.contains(&env.store.items) {
-            model.accepted.push(env.store.items.clone());
-        }
-    }
-    outcome
+    assert_eq!(recovered.interrupted, inflight, "{label}: interrupted");
+    assert!(
+        !env.store.inflight_path.exists(),
+        "{label}: inflight.json left"
+    );
+    assert!(env.tail().is_empty(), "{label}: tail survived a restart");
+    recovered
 }
 
 fn resync(env: &Env, model: &mut Model, label: &str) {
@@ -1306,7 +1360,7 @@ fn resync(env: &Env, model: &mut Model, label: &str) {
         "{label}: crash promoted unaccepted last_good {last_good:?}"
     );
     let tr = read_items(&env.dir().join("transcript.json"));
-    assert!(env.store.items.starts_with(&tr), "{label}");
+    assert_eq!(env.store.items, tr, "{label}");
     assert!(
         tr == last_good || env.meta.transcript_edit_pending,
         "{label}: unaccepted transcript not pending after recovery"
@@ -1315,12 +1369,11 @@ fn resync(env: &Env, model: &mut Model, label: &str) {
     model.last_good = last_good;
     model.pending = env.meta.transcript_edit_pending;
     model.tried = env.meta.rollback_tried_with_tail;
-    model.tail = env.tail_file();
+    model.tail = env.tail();
     model.anchors = env.meta.cache_anchors.clone();
     model.prev = env.meta.prev_cache_anchors.clone();
     model.saved();
     if !model.pending {
-        // Recovery may leave a stale tail only when pending.
         assert!(model.tail.is_empty(), "{label}: stale pending_tail");
     }
 }
@@ -1392,7 +1445,7 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                 return;
             }
             let item = user(&format!("q{}", letter(*t)));
-            env.store.append_pending_tail(&item).unwrap();
+            env.store.append_pending_tail(&item);
             model.tail.push(item.clone());
             model.items.push(item);
             env.commit(true).unwrap();
@@ -1429,29 +1482,23 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             model.saved();
         }
         Op::Restart { inflight } => {
-            let call = assistant("call");
             if *inflight {
-                env.store
-                    .write_inflight(std::slice::from_ref(&call))
-                    .unwrap();
+                env.store.write_inflight(&[assistant("call")]).unwrap();
             }
-            // Predict the `StartResume` branch from what is on disk.
+            // Predict the `StartResume` branch from what is on disk. In-flight calls are
+            // reported, never merged, so they do not change the items; the tail is lost.
+            model.tail.clear();
             let expected = if model.corrupt_disk {
                 model.items = model.last_good.clone();
                 model.clear_pending();
                 StartRecovery::RestoredLastGood
             } else if !model.reformatted {
                 StartRecovery::Consistent
-            } else if model.items == model.last_good && model.tail.is_empty() {
+            } else if model.items == model.last_good {
                 model.clear_pending();
                 StartRecovery::CommittedLastGood
             } else {
-                // A transcript meta.json does not describe is an unaccepted edit; a revert to
-                // last_good with an outstanding tail gets the tail back, as Stage 1 would.
-                if model.items == model.last_good {
-                    let tail = model.tail.clone();
-                    model.items.extend(tail);
-                }
+                // A transcript meta.json does not describe is an unaccepted edit.
                 if !model.pending {
                     model.prev = model.anchors.clone();
                 }
@@ -1460,21 +1507,8 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                 model.anchors.clear();
                 StartRecovery::PendingEdit
             };
-            if *inflight {
-                // A call `last_good` already holds stays out of the tail.
-                if model.pending && !model.tail.contains(&call) && !model.last_good.contains(&call)
-                {
-                    model.tail.push(call.clone());
-                }
-                if !model.items.contains(&call) {
-                    model.items.push(call);
-                }
-            }
-            let outcome = restart_env(env, model);
-            assert_eq!(outcome, expected, "{label}");
-            if *inflight && !model.pending {
-                model.accept_current();
-            }
+            let recovered = restart_env(env, label);
+            assert_eq!(recovered.branch, expected, "{label}");
             model.saved();
         }
         Op::CrashEdit { m, tail, at } => {
@@ -1483,12 +1517,11 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             let mutated = mutate(&base, m);
             if mutated == base && !model.pending {
                 // A no-op edit on a clean session is a good save: it may reach last_good.
-                let candidate = [base, tail_v.clone()].concat();
+                let candidate = [base.clone(), tail_v.clone()].concat();
                 if !model.accepted.contains(&candidate) {
                     model.accepted.push(candidate);
                 }
             }
-            let tail_before = env.tail_file();
             let counter = Arc::new(AtomicUsize::new(0));
             let crash_at = *at;
             env.store
@@ -1510,42 +1543,29 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                     model.accepted.contains(&last_good),
                     "{label}: crash promoted unaccepted last_good {last_good:?}"
                 );
-                let pre_tail = env.tail_file();
-                let pre_inflight = env.store.read_inflight().unwrap().unwrap_or_default();
                 let raw = fs::read(env.dir().join("transcript.json")).unwrap();
-                let disk: Option<Value> = serde_json::from_slice(&raw).ok();
-                // A revert to last_good that meta.json does not describe was found by recovery
-                // itself (not adopted by the live process), so the tail must come back.
-                let reverted = disk.is_some_and(|d| d["items"] == json!(last_good))
-                    && sha256_hex(&raw) != env.disk_meta().transcript_sha;
-                restart_env(env, model);
-                let tail = env.tail_file();
-                let live = &env.store.items;
-                // Every started call is visible after restart, and in the tail while pending.
-                for item in &pre_inflight {
-                    assert!(live.contains(item), "{label}: lost started call {item:?}");
-                    // A call `last_good` already holds stays out of the tail.
-                    if env.meta.transcript_edit_pending && !last_good.contains(item) {
-                        assert!(tail.contains(item), "{label}: call not in tail {item:?}");
-                    }
+                let disk: Option<Vec<Value>> = serde_json::from_slice::<Value>(&raw)
+                    .ok()
+                    .and_then(|d| d["items"].as_array().cloned());
+                // The pending save marks meta.json pending before it writes the edited
+                // transcript.
+                let edited = [mutated.clone(), tail_v.clone()].concat();
+                if (mutated != base || model.pending)
+                    && disk.as_ref() == Some(&edited)
+                    && edited != last_good
+                {
+                    assert!(
+                        env.disk_meta().transcript_edit_pending,
+                        "{label}: transcript.json written before meta.json marked it pending"
+                    );
                 }
-                if env.meta.transcript_edit_pending {
-                    // Everything durably recorded stays in the tail for Stage 1. What this turn
-                    // recorded is back in the live transcript; after a revert to last_good that
-                    // recovery found, the whole tail is.
-                    let recorded_now = pre_tail
-                        .strip_prefix(tail_before.as_slice())
-                        .unwrap_or(&pre_tail);
-                    for item in &pre_tail {
-                        assert!(tail.contains(item), "{label}: lost recorded {item:?}");
-                        if reverted {
-                            assert!(live.contains(item), "{label}: not replayed {item:?}");
-                        }
-                    }
-                    for item in recorded_now {
-                        assert!(live.contains(item), "{label}: not replayed {item:?}");
-                    }
-                }
+                restart_env(env, label);
+                // Recovery keeps exactly what is on disk (or last_good if it is unusable).
+                assert_eq!(
+                    env.store.items,
+                    disk.unwrap_or_else(|| last_good.clone()),
+                    "{label}: recovered items"
+                );
             }
             resync(env, model, label);
         }
@@ -1695,16 +1715,18 @@ fn crashes_while_committing_rollback_or_accept_never_promote_the_edit() {
                         || (accept && tr == accepting),
                     "{label}: unaccepted transcript not pending"
                 );
-                // An interrupted acceptance never leaves the accepted tail both in last_good
-                // and pending, where Stage 1 would append it a second time.
+                // An acceptance that already promoted last_good never leaves the session
+                // pending: the pending state in meta.json (prev_cache_anchors, growth) describes
+                // the previous last_good, so a later rollback would pair it with the new one.
                 assert!(
                     !(meta.transcript_edit_pending
                         && read_items(&store.last_good_path) == accepting),
-                    "{label}: accepted tail still pending"
+                    "{label}: accepted transcript still pending"
                 );
-                if !meta.transcript_edit_pending {
-                    assert!(!store.pending_tail_path.exists(), "{label}: stale tail");
-                }
+                assert!(
+                    store.pending_tail().is_empty(),
+                    "{label}: tail after restart"
+                );
             }
             assert!(
                 total >= 2,
@@ -1721,15 +1743,15 @@ fn queued_message_flushes_unrecorded_output_first() {
     env.external_write(&[user("a"), user("B"), user("c")]);
     adopted(env.load("mid-turn"));
     env.store.items.push(assistant("t2"));
-    env.store.append_pending_tail(&user("q")).unwrap();
+    env.store.append_pending_tail(&user("q"));
     assert_eq!(
-        env.tail_file(),
+        env.tail(),
         vec![assistant("t1"), assistant("t2"), user("q")]
     );
     env.external_write(&[user("a"), user("B"), user("D")]);
     adopted(env.load("mid-turn"));
     assert_eq!(
-        env.tail_file(),
+        env.tail(),
         vec![assistant("t1"), assistant("t2"), user("q")],
         "no duplicates, nothing lost"
     );
@@ -1751,26 +1773,7 @@ fn shrinking_below_last_good_clears_growth_flag() {
 }
 
 #[test]
-fn queued_message_recorded_only_in_tail_is_replayed_on_start() {
-    let mut env = Env::standard();
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("a"), user("B"), user("c")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    // Crash right after the pending-tail rename, before the transcript was saved.
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    env.store.append_pending_tail(&user("q")).unwrap_err();
-    let (mut store, mut meta) = restart(&env);
-    assert_eq!(
-        recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::Consistent
-    );
-    assert_eq!(store.items.last(), Some(&user("q")));
-    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
-}
-
-#[test]
-fn crash_during_stage1_commit_does_not_skip_the_tail_retry() {
+fn crash_during_stage1_commit_recovers_pending_and_rolls_back_to_last_good() {
     let mut env = Env::standard();
     env.store.items.push(assistant("t1"));
     env.external_write(&[user("a"), user("B"), user("c")]);
@@ -1783,12 +1786,14 @@ fn crash_during_stage1_commit_does_not_skip_the_tail_retry() {
     assert!(env.disk_meta().rollback_tried_with_tail);
 
     let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.rollback_tried_with_tail);
-    assert!(
-        store.rollback_pending(&mut meta).unwrap(),
-        "stage 1 retried"
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::PendingEdit
     );
+    assert!(!meta.rollback_tried_with_tail);
+    // The tail did not survive the restart, so the next rejection is Stage 2.
+    assert!(!store.rollback_pending(&mut meta).unwrap(), "stage 2");
+    assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
 }
 
 #[test]
@@ -1833,40 +1838,21 @@ fn interrupted_acceptance_with_unchanged_transcript_is_reconciled() {
     env.external_write(&[user("a"), user("B"), user("c")]);
     adopted(env.load("mid-turn"));
     env.commit(true).unwrap();
-    // Accept, then crash right after last_good is promoted. The clean meta.json was
-    // written before last_good, so last_good never holds a tail meta.json calls pending.
+    // Accept, then crash right after last_good is promoted, before the clean meta.json.
     env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
     env.accept().unwrap_err();
-    assert!(!env.disk_meta().transcript_edit_pending);
     assert_eq!(env.last_good().len(), 4);
 
     let (mut store, mut meta) = restart(&env);
     recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.transcript_edit_pending);
-    assert!(!store.pending_tail_path.exists());
+    assert!(!meta.transcript_edit_pending, "the acceptance landed");
+    assert!(store.pending_tail().is_empty());
     assert!(!store.rollback_pending(&mut meta).unwrap());
     assert_eq!(store.items.len(), 4, "no duplicated tail");
 }
 
 #[test]
-fn queued_message_equal_to_an_older_one_is_replayed_by_position() {
-    let mut env = Env::new(vec![user("q"), user("b")], vec![1]);
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("q"), user("B")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    env.store.items.push(assistant("tool"));
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    env.store.append_pending_tail(&user("q")).unwrap_err();
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    // The older "q" at index 0 must not hide the new submission.
-    assert_eq!(store.items.last(), Some(&user("q")));
-    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 2);
-}
-
-#[test]
-fn pending_tail_is_replayed_after_external_reversion_to_last_good() {
+fn external_reversion_to_last_good_is_clean_on_start() {
     let mut env = Env::standard();
     env.store.items.push(assistant("t1"));
     env.external_write(&[user("a"), user("B"), user("c")]);
@@ -1876,86 +1862,13 @@ fn pending_tail_is_replayed_after_external_reversion_to_last_good() {
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
         recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::PendingEdit
+        StartRecovery::CommittedLastGood
     );
-    assert!(meta.transcript_edit_pending);
-    assert_eq!(
-        store.items,
-        vec![user("a"), user("b"), user("c"), assistant("t1")]
-    );
+    assert!(!meta.transcript_edit_pending);
+    assert!(meta.prev_cache_anchors.is_empty());
+    assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
     assert_eq!(read_items(&store.path), store.items);
-}
-
-#[test]
-fn stage1_marker_is_dropped_when_reformat_precedes_a_crashed_rollback() {
-    let mut env = Env::standard();
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("a"), user("B"), user("c")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    // The model reformats the file, then the API rejects the edit.
-    fs::write(
-        env.dir().join("transcript.json"),
-        serde_json::to_vec(&json!({"items": read_items(&env.store.path)})).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(env.load("mid-turn"), EditOutcome::NoOpReformat);
-    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
-    env.store.set_crash_hook(|p| p == CrashPoint::Meta);
-    env.commit(false).unwrap_err();
-    let (mut store, mut meta) = restart(&env);
-    assert!(meta.rollback_tried_with_tail);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.rollback_tried_with_tail);
-    assert!(
-        store.rollback_pending(&mut meta).unwrap(),
-        "stage 1 retried"
-    );
-}
-
-#[test]
-fn accepted_tail_left_behind_is_not_reused_for_a_new_edit() {
-    let mut env = Env::standard();
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("a"), user("B"), user("c")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    // Accept and crash right after the clean meta.json (after the pending save's two),
-    // before the tail is removed.
-    env.store.set_crash_hook(crash_at_nth(CrashPoint::Meta, 3));
-    env.accept().unwrap_err();
-    assert!(!env.disk_meta().transcript_edit_pending);
-    assert!(env.store.pending_tail_path.exists());
-    // A new external edit lands before startup.
-    env.external_write(&[user("a"), user("B"), user("NEW")]);
-    let (mut store, mut meta) = restart(&env);
-    assert_eq!(
-        recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::PendingEdit
-    );
-    assert!(!meta.rollback_tried_with_tail);
-    // last_good was not promoted yet, so the leftover tail still extends it: Stage 1 never
-    // appends an entry last_good already holds.
-    assert!(!env.last_good().contains(&assistant("t1")));
-    assert!(store.rollback_pending(&mut meta).unwrap());
-    let t1 = store
-        .items
-        .iter()
-        .filter(|i| **i == assistant("t1"))
-        .count();
-    assert_eq!(t1, 1, "{:?}", store.items);
-}
-
-#[test]
-fn failed_adoption_leaves_anchors_untouched() {
-    let mut env = Env::standard();
-    env.external_write(&[user("a")]);
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    env.store
-        .load_if_edited(&mut env.meta, env.dir.path(), MAX, "between turns")
-        .unwrap_err();
-    assert_eq!(env.meta.cache_anchors, vec![1, 2, 3]);
-    assert!(!env.meta.transcript_edit_pending);
+    assert!(store.pending_tail().is_empty());
 }
 
 #[test]
@@ -2067,7 +1980,7 @@ fn unusable_prior_text_estimate_falls_back_to_characters() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn clean_turn_crash_before_last_good_keeps_the_call_for_stage1() {
+fn clean_turn_crash_before_last_good_is_pending_and_reports_the_call() {
     let mut env = Env::standard();
     env.store.write_inflight(&[assistant("call")]).unwrap();
     env.store.items.push(assistant("call"));
@@ -2076,76 +1989,22 @@ fn clean_turn_crash_before_last_good_keeps_the_call_for_stage1() {
     env.commit(true).unwrap_err();
     let (mut store, mut meta) = restart(&env);
     // transcript.json is ahead of both meta.json and last_good: an unaccepted transcript.
-    assert_eq!(
-        recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::PendingEdit
-    );
-    assert_eq!(store.read_pending_tail().unwrap(), vec![assistant("call")]);
-    assert!(store.rollback_pending(&mut meta).unwrap(), "stage 1");
-    assert_eq!(store.items.last(), Some(&assistant("call")));
-}
-
-#[test]
-fn queued_message_survives_an_offline_append_after_the_crash() {
-    let mut env = Env::standard();
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("a"), user("B"), user("c")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    env.store.append_pending_tail(&user("q")).unwrap_err();
-    // Something appends to transcript.json while the process is down.
-    let mut disk = read_items(&env.store.path);
-    disk.push(user("offline"));
-    env.external_write(&disk);
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert_eq!(store.items.last(), Some(&user("q")));
-    assert!(store.items.contains(&user("offline")));
-}
-
-#[test]
-fn saved_tail_is_not_replayed_after_an_offline_edit() {
-    let mut env = Env::standard();
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("a"), user("B"), user("c")]);
-    adopted(env.load("mid-turn"));
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.commit(true).unwrap();
-    // Offline, earlier history is deleted; the saved tail entries stay where they were.
-    env.external_write(&[user("B"), user("c"), assistant("t1"), user("q")]);
-    let (mut store, mut meta) = restart(&env);
-    assert_eq!(
-        recover(&mut store, &mut meta, env.dir()),
-        StartRecovery::PendingEdit
-    );
+    let recovered = recover_full(&mut store, &mut meta, env.dir());
+    assert_eq!(recovered.branch, StartRecovery::PendingEdit);
+    assert_eq!(recovered.interrupted, vec![assistant("call")]);
     assert_eq!(
         store.items,
-        vec![user("B"), user("c"), assistant("t1"), user("q")],
-        "no duplicated tail"
+        vec![
+            user("a"),
+            user("b"),
+            user("c"),
+            assistant("call"),
+            user("result")
+        ]
     );
-    assert_eq!(
-        store.read_pending_tail().unwrap(),
-        vec![assistant("t1"), user("q")]
-    );
-}
-
-#[test]
-fn byte_identical_acceptance_crash_does_not_duplicate_the_tail() {
-    let mut env = Env::new(vec![user("a"), user("q")], vec![1, 2]);
-    env.external_write(&[user("a")]);
-    adopted(env.load("between turns"));
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.commit(true).unwrap();
-    // The accepted transcript has the same bytes as the old last_good.
-    assert_eq!(read_items(&env.store.path), env.last_good());
-    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
-    env.accept().unwrap_err();
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.transcript_edit_pending);
-    assert_eq!(store.items, vec![user("a"), user("q")]);
-    assert!(!store.rollback_pending(&mut meta).unwrap());
+    assert!(store.pending_tail().is_empty());
+    assert!(!store.rollback_pending(&mut meta).unwrap(), "stage 2");
+    assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
 }
 
 #[test]
@@ -2158,24 +2017,24 @@ fn recovered_edit_acceptance_crash_keeps_pruned_anchors() {
         recover(&mut store, &mut meta, env.dir()),
         StartRecovery::PendingEdit
     );
-    assert!(
-        store.pending_tail_path.exists(),
-        "pending session has a tail file"
-    );
+    // The acceptance promotes last_good = [a], then crashes before the clean meta.json.
     store.set_crash_hook(|p| p == CrashPoint::LastGood);
     store
         .confirm_accepted(&mut meta, &env.meta_path())
         .unwrap_err();
+    assert_eq!(env.last_good(), vec![user("a")]);
     let (mut store, mut meta) = restart(&env);
     recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.transcript_edit_pending);
+    assert_eq!(store.items, vec![user("a")]);
+    // A rejection after the restart must not restore anchors of the old [a, b, c].
+    store.rollback_pending(&mut meta).unwrap();
     assert_eq!(store.items, vec![user("a")]);
     assert!(
         meta.cache_anchors.iter().all(|&a| a <= 1),
         "{:?}",
         meta.cache_anchors
     );
-    assert!(!store.rollback_pending(&mut meta).unwrap());
+    assert!(!meta.transcript_edit_pending);
 }
 
 #[test]
@@ -2198,36 +2057,13 @@ fn reordered_keys_keep_the_pinned_snapshot_of_an_unsaved_adoption() {
     assert_eq!(env.store.items[1]["snapshot"], pinned);
 }
 
-#[test]
-fn corrupt_or_legacy_tail_is_discarded_not_replayed() {
-    for junk in ["not json", r#"[{"role":"user","content":"ghost"}]"#] {
-        let mut env = Env::standard();
-        env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
-        adopted(env.load("mid-turn"));
-        env.commit(true).unwrap();
-        fs::write(&env.store.pending_tail_path, junk).unwrap();
-
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        assert!(!store.items.contains(&user("ghost")));
-        // Unreadable bookkeeping proves nothing about acceptance: the edit stays pending,
-        // a fresh tail replaces the junk, and rollback still protects the history.
-        assert!(meta.transcript_edit_pending);
-        let doc: Value =
-            serde_json::from_slice(&fs::read(&store.pending_tail_path).unwrap()).unwrap();
-        assert!(doc["transcript_sha"].is_string(), "{doc}");
-        store.rollback_pending(&mut meta).unwrap();
-        assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
-    }
-}
-
 /// A pending edit (adopted mid-turn and saved) with a queued message not yet saved.
 fn pending_with_queue() -> Env {
     let mut env = Env::standard();
     env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
     adopted(env.load("mid-turn"));
     env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
+    env.store.append_pending_tail(&user("q"));
     env
 }
 
@@ -2253,15 +2089,17 @@ fn acceptance_then_a_turn_crashing_at_last_good_is_clean() {
 fn acceptance_crash_before_the_queued_input_is_saved_keeps_it() {
     let mut env = pending_with_queue();
     let good_before = env.last_good();
-    // Acceptance first saves the unsaved queued message with a pending commit.
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    // Acceptance writes transcript.json (with the queued message) before last_good.
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
     env.accept().unwrap_err();
 
     let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::PendingEdit
+    );
     assert!(meta.transcript_edit_pending, "acceptance never landed");
-    assert!(store.items.contains(&user("q")));
-    assert!(store.read_pending_tail().unwrap().contains(&user("q")));
+    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
     assert_eq!(env.last_good(), good_before);
 }
 
@@ -2288,7 +2126,7 @@ fn turn_after_acceptance_crashing_at_transcript_keeps_the_accepted_history() {
 #[test]
 fn interrupted_acceptance_does_not_promote_a_later_offline_edit() {
     let mut env = pending_with_queue();
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
     env.accept().unwrap_err();
     let good_before = env.last_good();
     env.external_write(&[user("a"), user("OFFLINE")]);
@@ -2301,68 +2139,6 @@ fn interrupted_acceptance_does_not_promote_a_later_offline_edit() {
         "unaccepted edit is never promoted"
     );
     assert!(meta.transcript_edit_pending);
-}
-
-#[test]
-fn interrupted_acceptance_survives_a_second_crash() {
-    let mut env = pending_with_queue();
-    // Crash points: pending commit's two meta writes, then the clean meta.json.
-    let mut seen = 0;
-    env.store.set_crash_hook(move |p| {
-        seen += usize::from(p == CrashPoint::Meta);
-        seen == 3
-    });
-    env.accept().unwrap_err();
-
-    // Two restarts, each reloading meta.json from disk.
-    for _ in 0..2 {
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        assert!(!meta.transcript_edit_pending);
-        assert!(!store.rollback_pending(&mut meta).unwrap());
-        assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
-    }
-}
-
-#[test]
-fn inflight_call_is_reconciled_by_call_id_not_duplicated() {
-    let env = Env::standard();
-    let executed = json!({"type": "function_call", "call_id": "c1", "arguments": "rm -rf build"});
-    let edited = json!({"type": "function_call", "call_id": "c1", "arguments": "ls"});
-    env.store
-        .write_inflight(std::slice::from_ref(&executed))
-        .unwrap();
-    env.external_write(&[user("a"), edited]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let with_id = |v: &[Value]| v.iter().filter(|i| i["call_id"] == "c1").count();
-    assert_eq!(with_id(&store.items), 1);
-    assert_eq!(
-        store.items.last(),
-        Some(&executed),
-        "what ran stays visible"
-    );
-    assert_eq!(with_id(&store.read_pending_tail().unwrap()), 1);
-}
-
-#[test]
-fn repeated_queued_message_survives_an_unrelated_offline_append() {
-    let mut env = Env::new(vec![user("a")], vec![1]);
-    env.external_write(&[user("q"), user("B")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.external_write(&[user("q"), user("B"), user("y")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let qs = store.items.iter().filter(|i| **i == user("q")).count();
-    assert_eq!(
-        qs, 2,
-        "the queued copy is replayed next to the older identical one"
-    );
-    assert!(store.items.contains(&user("y")));
 }
 
 #[test]
@@ -2399,21 +2175,6 @@ fn restart_keeps_the_accepted_token_baseline() {
         panic!("expected adoption")
     };
     assert!(grew_context, "token estimate wins over the byte shrink");
-}
-
-#[test]
-fn matching_last_good_with_the_tail_already_saved_is_not_replayed_twice() {
-    let mut env = Env::new(vec![user("a"), user("q")], vec![1]);
-    env.external_write(&[user("a")]);
-    adopted(env.load("between turns"));
-    env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.commit(true).unwrap();
-    assert_eq!(env.last_good(), vec![user("a"), user("q")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert_eq!(store.items, vec![user("a"), user("q")]);
 }
 
 fn view_block(sha: &str, ext: &str) -> Value {
@@ -2491,34 +2252,6 @@ fn snapshot_read_failures_report_errors_without_size_or_mime() {
 // Regressions ported from the parallel implementation's review rounds 7-9
 // ---------------------------------------------------------------------------------------
 
-fn fn_call(id: &str, args: &str) -> Value {
-    json!({"type": "function_call", "call_id": id, "arguments": args})
-}
-
-/// Crash hook that fails at the `n`th checkpoint equal to `point` (1-based).
-fn crash_at_nth(point: CrashPoint, n: usize) -> impl FnMut(CrashPoint) -> bool + Send + 'static {
-    let mut seen = 0;
-    move |p| {
-        seen += usize::from(p == point);
-        p == point && seen == n
-    }
-}
-
-#[test]
-fn unreadable_tail_is_an_error_not_discarded_bookkeeping() {
-    let mut env = pending_with_queue();
-    env.commit(true).unwrap();
-    // A directory in place of the tail: reading fails with an I/O error, not bad JSON.
-    fs::remove_file(&env.store.pending_tail_path).unwrap();
-    fs::create_dir(&env.store.pending_tail_path).unwrap();
-
-    let (mut store, mut meta) = restart(&env);
-    store
-        .recover_on_start(&mut meta, &env.meta_path(), env.dir(), MAX)
-        .unwrap_err();
-    assert!(store.pending_tail_path.exists(), "nothing was deleted");
-}
-
 #[test]
 fn offline_rewrite_after_an_acceptance_crash_is_a_new_edit() {
     let mut env = pending_with_queue();
@@ -2545,29 +2278,6 @@ fn offline_rewrite_after_an_acceptance_crash_is_a_new_edit() {
 }
 
 #[test]
-fn stage1_restoration_must_have_been_saved_not_merely_a_prefix() {
-    let mut env = Env::new(vec![user("a")], vec![1]);
-    env.store.items.push(assistant("t1"));
-    env.external_write(&[user("a"), assistant("t1"), user("extra")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
-    // Crash after meta.json (tried = true) but before the restoration is saved; the rejected
-    // transcript `[a, t1, extra, t1]` still starts with `last_good + tail`.
-    env.store.set_crash_hook(|p| p == CrashPoint::Meta);
-    env.commit(false).unwrap_err();
-    assert!(env.disk_meta().rollback_tried_with_tail);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.rollback_tried_with_tail);
-    assert!(
-        store.rollback_pending(&mut meta).unwrap(),
-        "stage 1 retried"
-    );
-}
-
-#[test]
 fn saved_stage1_restoration_keeps_its_marker_across_restart() {
     let mut env = Env::new(vec![user("a")], vec![1]);
     env.store.items.push(assistant("t1"));
@@ -2584,71 +2294,6 @@ fn saved_stage1_restoration_keeps_its_marker_across_restart() {
         !store.rollback_pending(&mut meta).unwrap(),
         "stage 2 follows stage 1"
     );
-}
-
-#[test]
-fn key_order_reformat_after_an_acceptance_crash_stays_pending_without_duplicates() {
-    let mut env = pending_with_queue();
-    // Acceptance saves the queued message (two Meta checkpoints), then writes the clean
-    // meta.json (the third); crash there, before last_good is promoted.
-    env.store.set_crash_hook(crash_at_nth(CrashPoint::Meta, 3));
-    env.accept().unwrap_err();
-    assert!(!env.disk_meta().transcript_edit_pending);
-    // An editor rewrites every item with its keys reversed.
-    let items = read_items(&env.dir().join("transcript.json"));
-    assert!(items.contains(&user("q")));
-    let reversed: Vec<String> = items
-        .iter()
-        .map(|i| format!(r#"{{"content":{},"role":{}}}"#, i["content"], i["role"]))
-        .collect();
-    fs::write(
-        env.dir().join("transcript.json"),
-        format!(r#"{{"items":[{}]}}"#, reversed.join(",")),
-    )
-    .unwrap();
-
-    let before = env.last_good();
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    // meta.json no longer describes the file, and last_good still lags, so recovery cannot
-    // tell this from an unaccepted edit: it stays pending (the next accepted call clears
-    // it), never promotes, and does not replay the already-saved queued message.
-    assert!(meta.transcript_edit_pending);
-    assert_eq!(env.last_good(), before);
-    assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
-}
-
-#[test]
-fn older_identical_message_never_satisfies_an_unsaved_queued_one() {
-    let mut env = Env::new(vec![user("a")], vec![1]);
-    env.external_write(&[user("q"), user("B")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
-    // The file is rewritten so that the recorded prefix no longer matches.
-    env.external_write(&[user("q"), user("C")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let qs = store.items.iter().filter(|i| **i == user("q")).count();
-    assert_eq!(qs, 2);
-    assert!(store.items.contains(&user("C")));
-}
-
-#[test]
-fn accepting_with_a_non_object_tail_does_not_panic() {
-    let mut env = Env::standard();
-    env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    fs::write(
-        &env.store.pending_tail_path,
-        r#"[{"role":"user","content":"z"}]"#,
-    )
-    .unwrap();
-    env.accept().unwrap();
-    env.commit(true).unwrap();
-    assert!(!env.store.pending_tail_path.exists());
 }
 
 #[test]
@@ -2710,76 +2355,6 @@ fn restart_compares_tokens_on_the_calibrated_basis() {
 }
 
 #[test]
-fn call_blocks_are_reconciled_across_split_messages() {
-    let env = Env::standard();
-    let block = |id: &str, cmd: &str| json!({"type": "tool_use", "id": id, "input": {"cmd": cmd}});
-    let executed =
-        json!({"role": "assistant", "content": [block("c1", "run1"), block("c2", "run2")]});
-    env.store
-        .write_inflight(std::slice::from_ref(&executed))
-        .unwrap();
-    // The edit split the message and changed both commands.
-    env.external_write(&[
-        user("a"),
-        json!({"role": "assistant", "content": [block("c1", "edited1")]}),
-        json!({"role": "assistant", "content": [block("c2", "edited2")]}),
-    ]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let text = serde_json::to_string(&store.items).unwrap();
-    for (id, cmd) in [("c1", "run1"), ("c2", "run2")] {
-        assert_eq!(text.matches(&format!(r#""id":"{id}""#)).count(), 1, "{id}");
-        assert!(text.contains(cmd), "{cmd}");
-    }
-    assert!(!text.contains("edited"));
-}
-
-#[test]
-fn chat_completions_call_ids_are_reconciled() {
-    let env = Env::standard();
-    let call = |args: &str| {
-        json!({"role": "assistant", "tool_calls": [
-            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": args}}
-        ]})
-    };
-    env.store
-        .write_inflight(std::slice::from_ref(&call("rm -rf build")))
-        .unwrap();
-    env.external_write(&[user("a"), call("ls")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let with_calls: Vec<&Value> = store
-        .items
-        .iter()
-        .filter(|i| i.get("tool_calls").is_some())
-        .collect();
-    assert_eq!(with_calls.len(), 1);
-    assert_eq!(
-        with_calls[0]["tool_calls"][0]["function"]["arguments"],
-        "rm -rf build"
-    );
-}
-
-#[test]
-fn deleted_saved_tail_entry_is_not_replayed() {
-    let mut env = pending_with_queue();
-    env.commit(true).unwrap();
-    assert!(env.last_good().len() < 5);
-    // The user deletes the saved `q` and the file returns to the pre-queue version.
-    env.external_write(&[user("a"), user("b"), user("c"), user("x")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!store.items.contains(&user("q")));
-    assert!(
-        store.read_pending_tail().unwrap().contains(&user("q")),
-        "kept for Stage 1"
-    );
-}
-
-#[test]
 fn modified_snapshot_bytes_are_not_reported_as_a_view() {
     let dir = TempDir::new().unwrap();
     let claimed = "d".repeat(64);
@@ -2798,127 +2373,6 @@ fn modified_snapshot_bytes_are_not_reported_as_a_view() {
     .unwrap();
     assert_eq!(infos[0].error, None);
     assert_eq!(infos[0].width, Some(4));
-}
-
-#[test]
-fn inflight_is_merged_on_the_consistent_pending_path_and_survives_repeated_crashes() {
-    let mut env = Env::standard();
-    env.external_write(&[user("a"), fn_call("c1", "edited")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    // The transcript still matches meta.json; the executed call was never recorded.
-    let executed = fn_call("c1", "ls");
-    env.store
-        .write_inflight(std::slice::from_ref(&executed))
-        .unwrap();
-
-    for crash_next_commit in [true, false] {
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        assert_eq!(store.items.last(), Some(&executed));
-        assert_eq!(store.read_pending_tail().unwrap(), vec![executed.clone()]);
-        if crash_next_commit {
-            store.set_crash_hook(|p| p == CrashPoint::Meta);
-            let meta_path = env.meta_path();
-            store.commit(false, &mut meta, &meta_path).unwrap_err();
-        }
-    }
-}
-
-#[test]
-fn committed_calls_stay_out_of_the_rollback_tail() {
-    let mut env = Env::standard();
-    let call = assistant("call");
-    env.store.items.push(call.clone());
-    env.store
-        .write_inflight(std::slice::from_ref(&call))
-        .unwrap();
-    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
-    env.commit(true).unwrap_err();
-    // An offline edit lands before the leftover inflight.json was cleared.
-    env.external_write(&[user("a"), user("z")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!store.read_pending_tail().unwrap().contains(&call));
-    store.rollback_pending(&mut meta).unwrap();
-    assert_eq!(store.items.iter().filter(|i| **i == call).count(), 1);
-}
-
-#[test]
-fn recovery_records_the_actual_unsaved_entries_across_a_second_restart() {
-    let mut env = Env::standard();
-    let call = fn_call("c1", "ls");
-    env.external_write(&[user("a"), user("b"), user("c"), call.clone()]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.store
-        .write_inflight(std::slice::from_ref(&call))
-        .unwrap();
-
-    // The first recovery replays `q`, then crashes while recording the call that is already
-    // on disk.
-    let (mut store, mut meta) = restart(&env);
-    store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    store
-        .recover_on_start(&mut meta, &env.meta_path(), env.dir(), MAX)
-        .unwrap_err();
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let count = |v: &Value| store.items.iter().filter(|i| *i == v).count();
-    assert_eq!(count(&user("q")), 1, "queued input survives");
-    assert_eq!(count(&call), 1, "no duplicate call");
-    // The tail is in recording order; a started call it lacks is recorded last.
-    assert_eq!(store.read_pending_tail().unwrap(), vec![user("q"), call]);
-}
-
-fn tail_with_items(broken: &Value) {
-    {
-        let mut env = pending_with_queue();
-        env.commit(true).unwrap();
-        let mut doc: Value =
-            serde_json::from_slice(&fs::read(&env.store.pending_tail_path).unwrap()).unwrap();
-        doc["items"] = broken.clone();
-        fs::write(
-            &env.store.pending_tail_path,
-            serde_json::to_vec(&doc).unwrap(),
-        )
-        .unwrap();
-
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        assert!(meta.transcript_edit_pending, "{broken}");
-        assert_eq!(
-            store.read_pending_tail().unwrap(),
-            Vec::<Value>::new(),
-            "{broken}"
-        );
-    }
-}
-
-#[test]
-fn tail_without_a_valid_item_list_is_invalid_bookkeeping() {
-    for broken in [json!(null), json!("x")] {
-        tail_with_items(&broken);
-    }
-}
-
-#[test]
-fn tail_with_non_object_items_is_invalid_bookkeeping() {
-    tail_with_items(&json!([1, 2]));
-}
-
-#[test]
-fn unreadable_tail_blocks_acceptance_before_anything_is_saved() {
-    let mut env = pending_with_queue();
-    env.commit(true).unwrap();
-    let before = fs::read(env.dir().join("transcript.json")).unwrap();
-    fs::remove_file(&env.store.pending_tail_path).unwrap();
-    fs::create_dir(&env.store.pending_tail_path).unwrap();
-    env.accept().unwrap_err();
-    assert_eq!(fs::read(env.dir().join("transcript.json")).unwrap(), before);
 }
 
 #[test]
@@ -2983,12 +2437,14 @@ fn stage1_marker_is_dropped_when_an_offline_edit_changes_the_restored_transcript
     env.external_write(&[user("a"), assistant("t1"), user("REJECTED")]);
 
     let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(!meta.rollback_tried_with_tail);
-    assert!(
-        store.rollback_pending(&mut meta).unwrap(),
-        "stage 1 runs again"
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::PendingEdit
     );
+    assert!(!meta.rollback_tried_with_tail);
+    // Without a tail after the restart, the next rejection is Stage 2.
+    assert!(!store.rollback_pending(&mut meta).unwrap());
+    assert_eq!(store.items, vec![user("a")]);
 }
 
 #[test]
@@ -3037,61 +2493,6 @@ fn whitespace_rewrite_of_a_pending_edit_keeps_the_growth_flag() {
     assert!(meta.edit_grew_context, "a structural no-op keeps the flag");
 }
 
-/// Provider call IDs of `tool_use` blocks across message `content` arrays, in order.
-fn tool_use_order(items: &[Value]) -> Vec<String> {
-    items
-        .iter()
-        .flat_map(|i| i["content"].as_array().cloned().unwrap_or_default())
-        .filter_map(|b| b["id"].as_str().map(str::to_owned))
-        .collect()
-}
-
-fn tool_use_msg(ids: &[&str]) -> Value {
-    let blocks: Vec<Value> = ids
-        .iter()
-        .map(|id| json!({"type": "tool_use", "id": id, "input": {}}))
-        .collect();
-    json!({"role": "assistant", "content": blocks})
-}
-
-fn recovered_calls_keep_order(inflight: Vec<Value>, edited: Vec<Value>) {
-    {
-        let env = Env::standard();
-        env.store.write_inflight(&inflight).unwrap();
-        env.external_write(&[vec![user("a")], edited].concat());
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        assert_eq!(
-            tool_use_order(&store.items),
-            vec!["c1", "c2"],
-            "{inflight:?}"
-        );
-        assert_eq!(
-            tool_use_order(&store.read_pending_tail().unwrap()),
-            vec!["c1", "c2"],
-            "{inflight:?}"
-        );
-    }
-}
-
-#[test]
-fn recovered_calls_keep_their_execution_order() {
-    // One message [c1, c2] whose edited copy kept only c2.
-    recovered_calls_keep_order(
-        vec![tool_use_msg(&["c1", "c2"])],
-        vec![tool_use_msg(&["c2"])],
-    );
-}
-
-#[test]
-fn recovered_calls_in_separate_messages_keep_their_execution_order() {
-    // Two messages [c1], [c2] executed; the edit kept only [c2].
-    recovered_calls_keep_order(
-        vec![tool_use_msg(&["c1"]), tool_use_msg(&["c2"])],
-        vec![tool_use_msg(&["c2"])],
-    );
-}
-
 #[test]
 fn turn_output_pushed_while_pending_reaches_the_tail_on_commit() {
     let mut env = Env::standard();
@@ -3099,70 +2500,18 @@ fn turn_output_pushed_while_pending_reaches_the_tail_on_commit() {
     adopted(env.load("between turns"));
     env.commit(true).unwrap();
     // A pending turn: output is appended and committed without a new adoption.
+    assert!(env.tail().is_empty());
     env.store.items.push(assistant("result"));
     env.commit(true).unwrap();
-    assert!(
-        env.store
-            .read_pending_tail()
-            .unwrap()
-            .contains(&assistant("result"))
-    );
+    assert_eq!(env.tail(), vec![assistant("result")]);
+    // A second commit with nothing new does not record it again.
+    env.commit(true).unwrap();
+    assert_eq!(env.tail(), vec![assistant("result")]);
     assert!(env.store.rollback_pending(&mut env.meta).unwrap());
     assert!(
         env.store.items.contains(&assistant("result")),
         "stage 1 keeps it"
     );
-}
-
-#[test]
-fn clean_commit_after_interrupted_acceptance_clears_the_stale_marker() {
-    let mut env = Env::standard();
-    env.external_write(&[user("a")]);
-    adopted(env.load("between turns"));
-    env.commit(true).unwrap();
-    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
-    env.accept().unwrap_err();
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let meta_path = env.meta_path();
-    store.commit(false, &mut meta, &meta_path).unwrap();
-    // A later edit must not inherit the marker: crash at its first Meta checkpoint.
-    let edited = vec![user("a"), user("later")];
-    fs::write(
-        env.dir().join("transcript.json"),
-        TranscriptStore::serialize_items(&edited).unwrap(),
-    )
-    .unwrap();
-    meta.transcript_sha = store.transcript_sha.clone();
-    store
-        .load_if_edited(&mut meta, env.dir(), MAX, "between turns")
-        .unwrap();
-    store.set_crash_hook(|p| p == CrashPoint::Meta);
-    store.commit(true, &mut meta, &meta_path).unwrap_err();
-    let durable_prev = env.disk_meta().prev_cache_anchors;
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert!(meta.transcript_edit_pending);
-    assert_eq!(meta.prev_cache_anchors, durable_prev);
-}
-
-#[test]
-fn byte_identical_acceptance_then_offline_edit_is_not_replayed() {
-    let mut env = Env::new(vec![user("a"), user("q")], vec![1]);
-    env.external_write(&[user("a")]);
-    adopted(env.load("between turns"));
-    env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
-    env.accept().unwrap_err();
-    env.external_write(&[user("a"), user("q"), user("z")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    store.rollback_pending(&mut meta).unwrap();
-    assert_eq!(store.items, vec![user("a"), user("q")], "no [a, q, q]");
 }
 
 #[test]
@@ -3194,45 +2543,6 @@ fn first_commit_crash_after_recovery_keeps_the_durable_anchors() {
 }
 
 #[test]
-fn replayed_partly_saved_call_message_never_duplicates_a_call_id() {
-    let mut env = Env::standard();
-    let both = tool_use_msg(&["c1", "c2"]);
-    let only_c1 = tool_use_msg(&["c1"]);
-    env.external_write(&[user("a"), user("b"), user("c"), only_c1]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    // The whole message is unsaved although `c1` is already on disk.
-    env.store.items.push(both.clone());
-    env.store
-        .write_inflight(std::slice::from_ref(&both))
-        .unwrap();
-
-    for _ in 0..2 {
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        let text = serde_json::to_string(&store.items).unwrap();
-        assert_eq!(text.matches(r#""id":"c1""#).count(), 1);
-        assert_eq!(text.matches(r#""id":"c2""#).count(), 1);
-    }
-}
-
-#[test]
-fn externally_duplicated_call_ids_are_reduced_to_one() {
-    let env = Env::standard();
-    env.store.write_inflight(&[fn_call("c1", "run")]).unwrap();
-    env.external_write(&[user("a"), fn_call("c1", "edited"), fn_call("c1", "copy")]);
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    let calls: Vec<&Value> = store
-        .items
-        .iter()
-        .filter(|i| i["call_id"] == "c1")
-        .collect();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0]["arguments"], "run");
-}
-
-#[test]
 fn corruption_fallback_crash_is_finished_on_the_next_start() {
     let mut env = Env::standard();
     env.external_write(&[user("a")]);
@@ -3252,24 +2562,6 @@ fn corruption_fallback_crash_is_finished_on_the_next_start() {
     let outcome = recover(&mut store, &mut meta, env.dir());
     assert_ne!(outcome, StartRecovery::PendingEdit);
     assert!(!meta.transcript_edit_pending);
-}
-
-#[test]
-fn call_order_is_rebuilt_at_block_granularity() {
-    // [c1, c2, c3] executed; the edit kept [c1, c3] in one message, or reversed them.
-    for edited in [
-        tool_use_msg(&["c1", "c3"]),
-        tool_use_msg(&["c3", "c2", "c1"]),
-    ] {
-        let env = Env::standard();
-        env.store
-            .write_inflight(&[tool_use_msg(&["c1", "c2", "c3"])])
-            .unwrap();
-        env.external_write(&[user("a"), edited]);
-        let (mut store, mut meta) = restart(&env);
-        recover(&mut store, &mut meta, env.dir());
-        assert_eq!(tool_use_order(&store.items), vec!["c1", "c2", "c3"]);
-    }
 }
 
 #[test]
@@ -3317,7 +2609,7 @@ fn queued_input_that_matches_the_old_last_good_survives_every_acceptance_crash()
         env.external_write(&[user("a")]);
         adopted(env.load("between turns"));
         env.commit(true).unwrap();
-        env.store.append_pending_tail(&user("q")).unwrap();
+        env.store.append_pending_tail(&user("q"));
         let mut seen = 0;
         env.store.set_crash_hook(move |_| {
             seen += 1;
@@ -3338,25 +2630,6 @@ fn queued_input_that_matches_the_old_last_good_survives_every_acceptance_crash()
 }
 
 #[test]
-fn inflight_message_missing_from_the_edit_keeps_its_thinking() {
-    let env = Env::standard();
-    let executed = json!({"role": "assistant", "content": [
-        {"type": "thinking", "thinking": "plan", "signature": "sig"},
-        {"type": "text", "text": "running"},
-        {"type": "tool_use", "id": "c1", "input": {"cmd": "ls"}},
-    ]});
-    env.store
-        .write_inflight(std::slice::from_ref(&executed))
-        .unwrap();
-    env.external_write(&[user("a"), user("EDIT")]);
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert_eq!(store.items, vec![user("a"), user("EDIT"), executed.clone()]);
-    assert_eq!(store.read_pending_tail().unwrap(), vec![executed]);
-}
-
-#[test]
 fn stage2_interrupted_before_its_save_finishes_stage2_next_time() {
     let mut env = Env::new(vec![user("a")], vec![1]);
     env.store.items.push(assistant("t1"));
@@ -3366,9 +2639,9 @@ fn stage2_interrupted_before_its_save_finishes_stage2_next_time() {
     assert!(env.store.rollback_pending(&mut env.meta).unwrap());
     env.commit(false).unwrap();
     let stage1 = read_items(&env.store.path);
-    // Stage 2 removes the tail, then the process dies before the caller's save.
+    // Stage 2 drops the tail, then the process dies before the caller's save.
     assert!(!env.store.rollback_pending(&mut env.meta).unwrap());
-    assert!(!env.store.pending_tail_path.exists());
+    assert!(env.tail().is_empty());
 
     let (mut store, mut meta) = restart(&env);
     assert_eq!(
@@ -3399,7 +2672,7 @@ fn offline_deletion_after_a_completed_commit_survives_a_recovery_crash() {
     let (mut store, mut meta) = restart(&env);
     recover(&mut store, &mut meta, env.dir());
     assert!(!store.items.contains(&user("q")), "the deletion stands");
-    assert!(store.read_pending_tail().unwrap().contains(&user("q")));
+    assert!(meta.transcript_edit_pending);
 }
 
 #[test]
@@ -3409,11 +2682,12 @@ fn retried_commit_does_not_record_turn_output_twice() {
     adopted(env.load("between turns"));
     env.commit(true).unwrap();
     env.store.items.push(assistant("result"));
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    // The pending commit records the tail, then crashes at its first meta.json write.
+    env.store.set_crash_hook(|p| p == CrashPoint::Meta);
     env.commit(true).unwrap_err();
     env.store.clear_crash_hook();
     env.commit(true).unwrap();
-    let tail = env.store.read_pending_tail().unwrap();
+    let tail = env.tail();
     assert_eq!(
         tail.iter().filter(|i| **i == assistant("result")).count(),
         1
@@ -3421,17 +2695,24 @@ fn retried_commit_does_not_record_turn_output_twice() {
 }
 
 #[test]
-fn stage1_crash_keeps_an_unsaved_queued_message() {
+fn stage1_crash_after_its_transcript_write_keeps_the_queued_message() {
     let mut env = pending_with_queue();
     assert!(env.store.rollback_pending(&mut env.meta).unwrap());
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    assert_eq!(
+        env.store.items,
+        vec![user("a"), user("b"), user("c"), user("q")]
+    );
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
     env.commit(false).unwrap_err();
-    assert!(!read_items(&env.store.path).contains(&user("q")));
+    assert!(env.disk_meta().transcript_edit_pending);
 
     let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::PendingEdit
+    );
     assert_eq!(store.items.iter().filter(|i| **i == user("q")).count(), 1);
-    assert!(store.read_pending_tail().unwrap().contains(&user("q")));
+    assert!(store.pending_tail().is_empty());
 }
 
 #[test]
@@ -3490,52 +2771,6 @@ fn offline_shrink_of_a_growing_edit_clears_the_growth_flag() {
 }
 
 #[test]
-fn collapsed_call_copies_do_not_hide_a_replayed_message() {
-    let mut env = Env::standard();
-    let call = fn_call("c1", "run");
-    env.external_write(&[user("a"), fn_call("c1", "x"), fn_call("c1", "y")]);
-    adopted(env.load("mid-turn"));
-    env.commit(true).unwrap();
-    env.store.append_pending_tail(&user("q")).unwrap();
-    env.store
-        .write_inflight(std::slice::from_ref(&call))
-        .unwrap();
-    let (mut store, mut meta) = restart(&env);
-    store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    store
-        .recover_on_start(&mut meta, &env.meta_path(), env.dir(), MAX)
-        .unwrap_err();
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert_eq!(store.items, vec![user("a"), call, user("q")]);
-}
-
-#[test]
-fn an_older_equal_message_is_not_taken_for_the_inflight_response() {
-    let env = Env::new(
-        vec![user("hi"), assistant("ok"), user("now run it")],
-        vec![],
-    );
-    let call = fn_call("c1", "run");
-    env.store
-        .write_inflight(&[assistant("ok"), call.clone()])
-        .unwrap();
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert_eq!(
-        store.items,
-        vec![
-            user("hi"),
-            assistant("ok"),
-            user("now run it"),
-            assistant("ok"),
-            call
-        ]
-    );
-}
-
-#[test]
 fn removing_a_failed_snapshot_retries_the_image() {
     let mut env = Env::standard();
     let block = json!({"type": "image", "path": "later.png"});
@@ -3548,21 +2783,6 @@ fn removing_a_failed_snapshot_retries_the_image() {
     env.external_write(&[user("a"), block]);
     adopted(env.load("between turns"));
     assert!(env.store.items[1]["snapshot"]["sha256"].is_string());
-}
-
-#[test]
-fn an_older_save_of_the_same_content_does_not_vouch_for_a_new_tail() {
-    let mut env = Env::new(vec![user("a"), user("q")], vec![1]);
-    env.external_write(&[user("a")]);
-    adopted(env.load("between turns"));
-    env.store.append_pending_tail(&user("q")).unwrap();
-    // The next save targets `[a, q]`, the content meta.json already names.
-    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
-    env.commit(true).unwrap_err();
-
-    let (mut store, mut meta) = restart(&env);
-    recover(&mut store, &mut meta, env.dir());
-    assert_eq!(store.items, vec![user("a"), user("q")]);
 }
 
 #[test]
