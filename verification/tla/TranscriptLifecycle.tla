@@ -60,6 +60,8 @@ vars == <<
 
 EditVersions == {"e_shrink", "e_grow", "e_2", "corrupt"}
 AllVersions  == {"v0", "v1", "s1"} \cup EditVersions
+\* meta.json's transcript_sha while a pending save is in progress: matches no transcript.
+BlankSha     == "blank"
 
 Init ==
     /\ lock_holder = "none"
@@ -256,8 +258,9 @@ WritePendingMetaFirst ==
     /\ d_meta_tried_s1' = FALSE
     /\ d_meta_anchor' = 0
     /\ d_meta_prev_anchor' = mem_prev_anchor
+    /\ d_meta_sha' = BlankSha
     /\ phase' = "saving_pend_tr"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_meta_sha,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
@@ -349,7 +352,10 @@ StartResume ==
     \* Process A re-acquires SessionLock and runs start() recovery. The tail was
     \* in memory and is gone (mem_pt is already FALSE after the crash), so the
     \* side effects it recorded can no longer reach Stage 1. inflight.json is
-    \* returned to the caller for a harness note, not merged, then removed.
+    \* returned to the caller for a harness note, not merged. In code the file is
+    \* removed by the caller's next commit, which saves that note; this action folds
+    \* that commit in, since a crash before it only repeats StartResume with
+    \* d_inflight still TRUE (the calls are reported again).
     /\ lock_holder = "none"
     /\ phase = "crashed"
     /\ lock_holder' = "procA"

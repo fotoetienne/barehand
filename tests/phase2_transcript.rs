@@ -703,7 +703,10 @@ fn start_treats_unknown_valid_transcript_as_pending_edit() {
     assert_eq!(store.items, vec![user("a"), user("EDIT")]);
     assert_eq!(meta.transcript_sha, store.transcript_sha);
     assert!(store.pending_tail().is_empty(), "the tail does not survive");
-    assert!(!store.inflight_path.exists());
+    assert!(
+        store.inflight_path.exists(),
+        "inflight.json stays until the next commit"
+    );
     assert_eq!(env.disk_meta().transcript_sha, store.transcript_sha);
     assert!(env.disk_meta().transcript_edit_pending);
     assert_eq!(read_items(&store.path), store.items);
@@ -822,21 +825,28 @@ fn restart_reports_inflight_calls_without_merging_them() {
     let (mut store, mut meta) = restart(&env);
     let recovered = recover_full(&mut store, &mut meta, env.dir());
     assert_eq!(recovered.branch, StartRecovery::Consistent);
-    assert_eq!(recovered.interrupted, vec![call]);
+    assert_eq!(recovered.interrupted, vec![call.clone()]);
     assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
     assert_eq!(read_items(&store.path), store.items);
     assert!(
-        !store.inflight_path.exists(),
-        "the recovery save removes it"
+        store.inflight_path.exists(),
+        "kept until the caller has saved its note"
     );
 
-    // Reported once: the next start has nothing to report.
+    // A crash before the caller's next commit: the calls are reported again.
     let (mut store, mut meta) = restart(&env);
-    assert!(
-        recover_full(&mut store, &mut meta, env.dir())
-            .interrupted
-            .is_empty()
-    );
+    let again = recover_full(&mut store, &mut meta, env.dir());
+    assert_eq!(again.interrupted, vec![call]);
+
+    // The caller's next commit (carrying the note) removes inflight.json, and the next
+    // start has nothing to report.
+    store.items.push(user("[harness] note"));
+    store.commit(false, &mut meta, &env.meta_path()).unwrap();
+    assert!(!store.inflight_path.exists());
+    let (mut store, mut meta) = restart(&env);
+    let after = recover_full(&mut store, &mut meta, env.dir());
+    assert!(after.interrupted.is_empty());
+    assert_eq!(store.items.last(), Some(&user("[harness] note")));
 }
 
 /// A pending mid-turn edit, saved, whose tail is the turn's output plus a queued message.
@@ -1014,6 +1024,7 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
             }
 
             // After recovery, which saves what it recovered.
+            let had_inflight = env.store.inflight_path.exists();
             let inflight = env.store.read_inflight().unwrap().unwrap_or_default();
             let disk_before = read_items(&env.store.path);
             let (mut store, mut meta) = restart(&env);
@@ -1021,10 +1032,11 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
             assert_eq!(read_items(&store.last_good_path), last_good, "{label}");
             let tr = read_items(&store.path);
             assert_eq!(tr, store.items, "{label}");
-            // inflight.json is reported, not merged, and removed by the recovery save.
+            // inflight.json is reported, not merged, and left for the caller's next commit
+            // (which saves the caller's note about it).
             assert_eq!(recovered.interrupted, inflight, "{label}: interrupted");
             assert_eq!(tr, disk_before, "{label}: recovery changed the transcript");
-            assert!(!store.inflight_path.exists(), "{label}");
+            assert_eq!(store.inflight_path.exists(), had_inflight, "{label}");
             assert!(
                 store.pending_tail().is_empty(),
                 "{label}: tail after restart"
@@ -1051,7 +1063,13 @@ fn crashes_between_every_pair_of_renames_never_truncate_or_promote() {
                 "{label}"
             );
             assert_eq!(store2.items, store.items, "{label}");
-            assert!(again.interrupted.is_empty(), "{label}");
+            assert_eq!(
+                again.interrupted, inflight,
+                "{label}: reported until a commit"
+            );
+            // The caller's next commit (carrying its note) removes inflight.json.
+            store2.commit(false, &mut meta2, &env.meta_path()).unwrap();
+            assert!(!store2.inflight_path.exists(), "{label}");
         }
     }
 }
@@ -1345,11 +1363,14 @@ fn restart_env(env: &mut Env, label: &str) -> Recovered {
     env.store = store;
     env.meta = meta;
     assert_eq!(recovered.interrupted, inflight, "{label}: interrupted");
+    assert!(env.tail().is_empty(), "{label}: tail survived a restart");
+    // Phase 4 saves its note about the interrupted calls with the next commit, which is
+    // what removes inflight.json.
+    env.commit(false).unwrap();
     assert!(
         !env.store.inflight_path.exists(),
-        "{label}: inflight.json left"
+        "{label}: inflight.json left after the next commit"
     );
-    assert!(env.tail().is_empty(), "{label}: tail survived a restart");
     recovered
 }
 
@@ -1495,7 +1516,9 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             } else if !model.reformatted {
                 StartRecovery::Consistent
             } else if model.items == model.last_good {
+                // meta.json describes another transcript, so its anchors are dropped.
                 model.clear_pending();
+                model.anchors.clear();
                 StartRecovery::CommittedLastGood
             } else {
                 // A transcript meta.json does not describe is an unaccepted edit.
@@ -2798,4 +2821,70 @@ fn accepting_items_changed_in_place_saves_them_first() {
     );
     assert_eq!(store.items, vec![user("a"), user("b")]);
     assert_eq!(env.last_good(), store.items);
+}
+
+#[test]
+fn failed_acceptance_retry_still_writes_clean_meta_before_last_good() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a"), user("B")]);
+    adopted(env.load("between turns"));
+    env.commit(false).unwrap();
+    // The first attempt fails at its first write; memory still says pending, as disk does.
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    env.accept().unwrap_err();
+    assert!(env.meta.transcript_edit_pending);
+    // The retry crashes right after promoting last_good: meta.json must already be clean,
+    // so no pending meta.json carries anchors for the old last_good.
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.accept().unwrap_err();
+    assert_eq!(env.last_good(), vec![user("a"), user("B")]);
+    assert!(!env.disk_meta().transcript_edit_pending);
+    assert!(env.disk_meta().prev_cache_anchors.is_empty());
+}
+
+#[test]
+fn committed_last_good_after_a_crash_drops_anchors_meta_no_longer_vouches_for() {
+    let mut env = Env::standard();
+    // A clean good save that shortens the transcript crashes after promoting last_good,
+    // before meta.json (anchors [1, 2, 3]) is rewritten.
+    env.store.items.truncate(1);
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::CommittedLastGood
+    );
+    assert!(meta.cache_anchors.is_empty());
+    assert!(env.disk_meta().cache_anchors.is_empty());
+}
+
+#[test]
+fn image_views_allow_replacement_but_not_reordering() {
+    let dir = TempDir::new().unwrap();
+    let a = sha256_hex(&png(4, 4));
+    let b = sha256_hex(&png(5, 5));
+    fs::write(dir.path().join(format!("{a}.png")), png(4, 4)).unwrap();
+    fs::write(dir.path().join(format!("{b}.png")), png(5, 5)).unwrap();
+    let with = |block: Value| json!({"role": "user", "content": [block]});
+    let path_block = |path: &str, sha: &str| json!({"type": "image", "path": path, "snapshot": {"path": path, "sha256": sha, "ext": "png"}});
+
+    // Replacing an image's path (and so its pinned bytes) is a view of the new image.
+    let old = [user("a"), with(path_block("one.png", &a))];
+    let new = [user("a"), with(path_block("two.png", &b))];
+    let infos = viewed_images(&old, &new, dir.path(), MAX).expect("a view");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].path, "two.png");
+    assert_eq!(infos[0].width, Some(5));
+
+    // Replacing a native inline image's payload is a view too.
+    let native = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+    let old = [user("a"), with(native("AAAA"))];
+    let new = [user("a"), with(native("BBBB"))];
+    assert!(viewed_images(&old, &new, dir.path(), MAX).is_some());
+
+    // Reordering the conversation is not, even with a new image appended.
+    let old = [user("a"), user("b")];
+    let new = [user("b"), user("a"), with(path_block("one.png", &a))];
+    assert!(viewed_images(&old, &new, dir.path(), MAX).is_none());
 }

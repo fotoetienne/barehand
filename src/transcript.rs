@@ -34,7 +34,8 @@
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
 //! rolls back to bare `last_good`. `inflight.json` is not merged back either: recovery
-//! returns the calls it records so the caller can tell the model they may have run.
+//! returns the calls it records so the caller can tell the model they may have run, and
+//! the file stays until the caller's next commit, which saves that note.
 //!
 //! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
 //! `StartResume` branches of the TLA+ model and takes that branch's one action.
@@ -228,20 +229,6 @@ impl TranscriptStore {
         Ok(out)
     }
 
-    /// Writes `transcript.json` atomically and updates the saved-state bookkeeping, then
-    /// promotes `last_good` through a second atomic write (never `fs::copy`) only when
-    /// `good && !meta.transcript_edit_pending`. Use [`Self::commit`], which orders this
-    /// against `meta.json`.
-    pub fn save(&mut self, good: bool, meta: &Meta) -> Result<(), SessionError> {
-        let bytes = Self::serialize_items(&self.items)?;
-        self.write_transcript(&bytes)?;
-        if good && !meta.transcript_edit_pending {
-            write_bytes_atomic(&self.last_good_path, &bytes)?;
-            self.checkpoint(CrashPoint::LastGood)?;
-        }
-        Ok(())
-    }
-
     fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         write_bytes_atomic(&self.path, bytes)?;
         self.checkpoint(CrashPoint::Transcript)?;
@@ -271,6 +258,17 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        self.save_files(good, meta, meta_path)?;
+        self.clear_inflight()
+    }
+
+    /// [`Self::commit`] without removing `inflight.json`.
+    fn save_files(
+        &mut self,
+        good: bool,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
         if meta.transcript_edit_pending {
             self.record_tail();
             let bytes = Self::serialize_items(&self.items)?;
@@ -282,7 +280,7 @@ impl TranscriptStore {
         } else {
             self.commit_clean(good, false, meta, meta_path)?;
         }
-        self.clear_inflight()
+        Ok(())
     }
 
     /// Clean save. With `clean_first` (the files still say pending), a clean `meta.json`
@@ -517,7 +515,9 @@ impl TranscriptStore {
         Ok(stage1)
     }
 
-    /// Records that the API accepted `self.items` (call it before appending the response):
+    /// Records that the API accepted `self.items` (call it before appending the response, and
+    /// push the request's cache anchor afterwards, so the interim `meta.json` holds only
+    /// anchors that fit both the old and the new `last_good`):
     /// clears the edit state and the tail, then saves clean and promotes `last_good`. If an
     /// edit was pending, the order is `transcript.json` → `meta.json` (clean, blank SHA) →
     /// `last_good` → `meta.json` (SHA): a crash before the clean `meta.json` leaves the
@@ -528,25 +528,29 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        // Work on a copy: if a write fails, `meta` still says what is on disk, so a retry
+        // writes the clean `meta.json` before `last_good` again.
+        let mut accepted = meta.clone();
+        accepted.set_edit_state(EditState::Clean);
+        self.commit_clean(true, meta.transcript_edit_pending, &mut accepted, meta_path)?;
+        *meta = accepted;
         self.baseline_tokens = None;
-        let was_pending = meta.transcript_edit_pending;
-        meta.set_edit_state(EditState::Clean);
-        self.commit_clean(true, was_pending, meta, meta_path)?;
         self.clear_inflight()
     }
 
     /// `start()` recovery: classifies the files on disk into one of the `StartResume`
     /// branches of `TranscriptLifecycle.tla`, takes that branch's action, snapshots path
-    /// images, and saves the result with `commit(false)`.
+    /// images, and saves the result like `commit(false)`, except that `inflight.json` stays.
     ///
     /// - `transcript.json` missing or unparsable: restore `last_good`, clean.
     /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`.
-    /// - otherwise, if it equals `last_good`: clean.
+    /// - otherwise, if it equals `last_good`: clean, with cache anchors cleared.
     /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
     ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
     ///
-    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged, and removed by
-    /// the save. `last_good` is never written here.
+    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged. It is left in
+    /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
+    /// caller's note about those calls. `last_good` is never written here.
     pub fn recover_on_start(
         &mut self,
         meta: &mut Meta,
@@ -583,7 +587,9 @@ impl TranscriptStore {
                 let branch = if sha == meta.transcript_sha || canon == meta.transcript_sha {
                     StartRecovery::Consistent
                 } else if last_good.as_ref() == Some(&live) {
+                    // `meta.json` describes another transcript, so its anchors may not fit.
                     meta.set_edit_state(EditState::Clean);
+                    meta.cache_anchors.clear();
                     StartRecovery::CommittedLastGood
                 } else {
                     let was_pending = meta.transcript_edit_pending;
@@ -621,7 +627,9 @@ impl TranscriptStore {
             .transcript_edit_pending
             .then(|| last_good.as_deref().map(estimate_items_tokens))
             .flatten();
-        self.commit(false, meta, meta_path)?;
+        // `inflight.json` stays until the caller's next commit, which carries the note about
+        // the interrupted calls, so a second crash before that note is saved reports them again.
+        self.save_files(false, meta, meta_path)?;
         Ok(Recovered {
             branch,
             interrupted,
@@ -828,12 +836,12 @@ fn scale_tokens(prior_total: u64, old: &[Value], new: &[Value]) -> u64 {
 }
 
 /// Identity of an image block: its path and pinned snapshot (or recorded error).
+/// Identifies an image occurrence: the block without its `snapshot` field (the path, or a
+/// native block's payload), plus the pinned digest or error.
 fn image_key(obj: &Map<String, Value>) -> (String, String) {
-    let path = obj
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let mut block = obj.clone();
+    block.remove("snapshot");
+    let source = serde_json::to_string(&block).unwrap_or_default();
     let pinned = obj
         .get("snapshot")
         .map(|s| {
@@ -844,7 +852,7 @@ fn image_key(obj: &Map<String, Value>) -> (String, String) {
                 .to_owned()
         })
         .unwrap_or_default();
-    (path, pinned)
+    (source, pinned)
 }
 
 /// A string leaf, flagged `true` when it is wrapper metadata (`role` or `type`).
@@ -870,73 +878,46 @@ fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<Leaf>) {
     (images, texts)
 }
 
-/// Classifies an edit as an image view: new image blocks appeared, no old image or text
-/// disappeared, and at most 400 characters of text were added. Returns the new images'
-/// sizes, or `None` for any other edit.
+/// Classifies an edit as an image view: at least one image block is new (added, or an
+/// existing block's path or payload replaced), the old non-image text appears in the new
+/// transcript in the same order, and at most 400 characters of non-wrapper text were added.
+/// Returns the new images' sizes, or `None` for any other edit.
 pub fn viewed_images(
     old: &[Value],
     new: &[Value],
     images_dir: &Path,
     max_bytes: usize,
 ) -> Option<Vec<ImageInfo>> {
-    fn counts<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, usize> {
-        let mut map = BTreeMap::new();
-        for k in keys {
-            *map.entry(k).or_insert(0) += 1;
-        }
-        map
-    }
-    /// Removes one occurrence of `key`; false when none is left.
-    fn take<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) -> bool {
-        match map.get_mut(key) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                true
-            }
-            Some(_) => map.remove(key).is_some(),
-            None => false,
-        }
-    }
-
     let (old_images, old_texts) = flatten(old);
     let (new_images, new_texts) = flatten(new);
 
-    // Every old image must still be present; whatever is left over is new.
-    let mut remaining = counts(new_images.iter().map(|o| image_key(o)));
+    // Old text must survive in order; anything else in the new text was inserted.
+    let mut old_iter = old_texts.iter().peekable();
+    let mut added = 0usize;
+    for leaf in &new_texts {
+        if old_iter.peek() == Some(&leaf) {
+            old_iter.next();
+        } else if !leaf.0 {
+            added += leaf.1.chars().count();
+        }
+    }
+    if old_iter.next().is_some() || added > VIEW_LABEL_CHARS {
+        return None;
+    }
+
+    // Images whose key the old transcript did not have, counting repeats.
+    let mut old_keys: BTreeMap<(String, String), usize> = BTreeMap::new();
     for o in &old_images {
-        if !take(&mut remaining, &image_key(o)) {
-            return None;
-        }
+        *old_keys.entry(image_key(o)).or_insert(0) += 1;
     }
-    if remaining.is_empty() {
-        return None;
-    }
-
-    // Every old string must still be present; the rest is new wrappers and label text.
-    let mut unmatched = counts(new_texts.into_iter());
-    for text in &old_texts {
-        if !take(&mut unmatched, text) {
-            return None;
-        }
-    }
-    let added: usize = unmatched
-        .iter()
-        .filter(|((wrapper, _), _)| !wrapper)
-        .map(|((_, t), n)| t.chars().count() * n)
-        .sum();
-    if added > VIEW_LABEL_CHARS {
-        return None;
-    }
-
-    let mut taken = counts(old_images.iter().map(|o| image_key(o)));
     let mut infos = Vec::new();
     for obj in &new_images {
-        if take(&mut taken, &image_key(obj)) {
-            continue;
+        match old_keys.get_mut(&image_key(obj)) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => infos.push(image_info(obj, images_dir, max_bytes)),
         }
-        infos.push(image_info(obj, images_dir, max_bytes));
     }
-    Some(infos)
+    (!infos.is_empty()).then_some(infos)
 }
 
 fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> ImageInfo {
