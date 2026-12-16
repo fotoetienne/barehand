@@ -116,6 +116,9 @@ enum TailState {
     Stale,
     /// Marked accepted, and the loaded transcript is exactly the accepted candidate.
     Accepted,
+    /// Marked accepted and `last_good` already is the accepted candidate (a byte-identical
+    /// promotion changes no digest), whatever the loaded transcript is.
+    Promoted,
     /// No readable header (corrupt or legacy): proves nothing about acceptance.
     Invalid,
 }
@@ -130,9 +133,10 @@ struct TailHeader {
     /// Indices into the tail of the entries that exist only in the tail file, not yet in
     /// `transcript.json` (not always the trailing ones after a recovery).
     unsaved_idx: Vec<usize>,
-    /// The on-disk `meta.json` predates this tail: an interrupted acceptance was finished by
-    /// recovery and the new edit's metadata is not durable yet. Cleared by the first commit.
-    meta_stale: bool,
+    /// Fingerprint of the on-disk `meta.json` this tail supersedes: an interrupted acceptance
+    /// was finished by recovery, and only that exact metadata version predates the tail.
+    /// Once a different `meta.json` is durable the marker is obsolete. Cleared by commit.
+    stale_meta: Option<String>,
     /// Set once `transcript.json` holds the Stage 1 restoration (`last_good + tail`).
     restored_saved: bool,
     /// Hash of the exact transcript `commit` is about to save as accepted.
@@ -162,8 +166,8 @@ pub struct TranscriptStore {
     /// Set when a restart lost the calibrated baseline: it is rebuilt from `last_good` on
     /// the same basis as the next edit's estimate.
     baseline_recovered: bool,
-    /// Mirrors `TailHeader::meta_stale` for every tail rewrite until a commit clears it.
-    meta_stale: bool,
+    /// Mirrors `TailHeader::stale_meta` for every tail rewrite until a commit clears it.
+    stale_meta: Option<String>,
     /// Raw items last adopted from disk, before snapshots were injected into `items`.
     /// Compared against the file until the next `save` so a reformat of an unsaved
     /// adoption is a no-op and never re-reads live image bytes.
@@ -189,7 +193,7 @@ impl TranscriptStore {
             tail_recorded: 0,
             baseline_tokens: None,
             baseline_recovered: false,
-            meta_stale: false,
+            stale_meta: None,
             disk_baseline: None,
             crash_hook: Mutex::new(None),
         }
@@ -285,6 +289,9 @@ impl TranscriptStore {
             let candidate = canon_hash(&self.items)?;
             self.mark_tail_accepted(&candidate)?;
         }
+        if meta.transcript_edit_pending {
+            self.flush_unrecorded_into_tail()?;
+        }
         self.save(good, meta)?;
         if meta.transcript_edit_pending {
             self.acknowledge_tail_saved(meta.rollback_tried_with_tail)?;
@@ -294,8 +301,37 @@ impl TranscriptStore {
         if !meta.transcript_edit_pending {
             // Only once the clean meta.json is durable is the tail safe to drop.
             remove_if_exists(&self.pending_tail_path)?;
+            self.stale_meta = None;
         }
         self.clear_inflight()
+    }
+
+    /// Records items added since the tail was last written (turn output pushed after an
+    /// adoption) as unsaved tail entries, before `save` advances `saved_len` past them, so
+    /// Stage 1 keeps the pending turn's history.
+    fn flush_unrecorded_into_tail(&mut self) -> Result<(), SessionError> {
+        let start = (self.saved_len + self.tail_recorded).min(self.items.len());
+        let Some(header) = self.read_tail_header()? else {
+            return Ok(());
+        };
+        if start >= self.items.len() {
+            return Ok(());
+        }
+        let mut tail = self.read_pending_tail()?;
+        let mut unsaved = header.unsaved_idx;
+        let first_new = tail.len();
+        tail.extend(self.items[start..].iter().cloned());
+        unsaved.extend(first_new..tail.len());
+        self.write_pending_tail(
+            &tail,
+            &self.items,
+            &self.disk_items(),
+            &unsaved,
+            None,
+            false,
+        )?;
+        self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
+        Ok(())
     }
 
     /// Records in the tail header that `transcript.json` now holds every tail entry, so a
@@ -311,7 +347,7 @@ impl TranscriptStore {
             && read_item_file(&self.last_good_path)?
                 .is_some_and(|good| self.items.starts_with(&[good, tail.clone()].concat()));
         // The new metadata is durable by now (`commit` writes it first).
-        self.meta_stale = false;
+        self.stale_meta = None;
         self.write_pending_tail(&tail, &self.items, &self.items, &[], None, restored)
     }
 
@@ -381,10 +417,7 @@ impl TranscriptStore {
                     .iter()
                     .map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()))
                     .collect::<Option<Vec<_>>>()?,
-                meta_stale: v
-                    .get("meta_stale")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                stale_meta: text("stale_meta"),
                 restored_saved: v.get("restored_saved")?.as_bool()?,
                 accepted_sha: text("accepted_sha"),
             })
@@ -414,6 +447,14 @@ impl TranscriptStore {
             .is_some_and(|a| Some(a) == loaded_canon)
         {
             TailState::Accepted
+        } else if let Some(a) = h.accepted_sha.as_deref()
+            && read_item_file(&self.last_good_path)?
+                .map(|good| canon_hash(&good))
+                .transpose()?
+                .as_deref()
+                == Some(a)
+        {
+            TailState::Promoted
         } else {
             TailState::Current
         })
@@ -443,7 +484,7 @@ impl TranscriptStore {
             "without_sha": canon_hash(without)?,
             "without_keys": keys,
             "unsaved_idx": unsaved,
-            "meta_stale": self.meta_stale,
+            "stale_meta": self.stale_meta,
             "restored_saved": restored_saved,
             "accepted_sha": accepted_sha,
             "items": tail,
@@ -589,16 +630,21 @@ impl TranscriptStore {
                 }
             }
         }
-        for new in parsed.iter_mut() {
+        // Whole-item matches are reserved first, so a block-only match can never use up a pin
+        // that a later unchanged copy of the same message is entitled to.
+        let mut matched = vec![false; parsed.len()];
+        for (slot, new) in matched.iter_mut().zip(parsed.iter_mut()) {
             if let Ok(key) = canonical_key(&*new)
                 && let Some((idx, enriched)) = pinned.get_mut(&key).and_then(VecDeque::pop_front)
             {
                 *new = enriched;
+                *slot = true;
                 for queue in pinned_blocks.values_mut() {
                     queue.retain(|(i, _)| *i != idx);
                 }
-                continue;
             }
+        }
+        for (new, _) in parsed.iter_mut().zip(&matched).filter(|(_, m)| !**m) {
             for block in image_blocks_mut(new) {
                 if let Ok(key) = canonical_key(&Value::Object(block.clone()))
                     && let Some((_, Value::Object(enriched))) =
@@ -836,7 +882,7 @@ impl TranscriptStore {
         let mut tail_state = self.tail_state(Some(&raw_canon))?;
         let mut replace_tail = false;
         match tail_state {
-            TailState::Stale | TailState::Accepted => {
+            TailState::Stale | TailState::Accepted | TailState::Promoted => {
                 if tail_state == TailState::Accepted {
                     if std::fs::read(&self.last_good_path).ok().as_deref() != Some(&raw) {
                         // The accepted transcript never reached `last_good`; finish the
@@ -850,6 +896,7 @@ impl TranscriptStore {
                     // Interrupted acceptance: keep the pruned anchors. The tail (and its
                     // acceptance marker) stays until the caller's `commit` has made the
                     // clean `meta.json` durable, so a second crash recovers the same way.
+                    self.stale_meta = Some(meta_fingerprint(meta)?);
                     meta.set_edit_state(EditState::Clean);
                     // From here on the promoted transcript is the accepted one: judge the
                     // loaded file against it, not against the old pending checksum, and
@@ -859,7 +906,6 @@ impl TranscriptStore {
                         meta.transcript_sha = base;
                     }
                     replace_tail = true;
-                    self.meta_stale = true;
                 } else {
                     remove_if_exists(&self.pending_tail_path)?;
                 }
@@ -878,16 +924,18 @@ impl TranscriptStore {
         } else {
             None
         };
-        if header.as_ref().is_some_and(|h| h.meta_stale) {
+        if let Some(fp) = header.as_ref().and_then(|h| h.stale_meta.clone())
+            && meta.transcript_edit_pending
+            && meta_fingerprint(meta)? == fp
+        {
             // An earlier recovery finished an interrupted acceptance but the new edit's
-            // metadata never became durable: the pending flag on disk predates this tail.
-            self.meta_stale = true;
-            if meta.transcript_edit_pending {
-                meta.set_edit_state(EditState::Clean);
-                let base = self.last_good_base()?;
-                if !base.is_empty() {
-                    meta.transcript_sha = base;
-                }
+            // metadata never became durable: this exact pending `meta.json` predates the
+            // tail. A different (newer) `meta.json` ignores the marker.
+            self.stale_meta = Some(fp);
+            meta.set_edit_state(EditState::Clean);
+            let base = self.last_good_base()?;
+            if !base.is_empty() {
+                meta.transcript_sha = base;
             }
         }
         let tail = if tail_state == TailState::Current {
@@ -898,7 +946,7 @@ impl TranscriptStore {
         if !meta.transcript_edit_pending
             && tail_state == TailState::Current
             && tail.is_empty()
-            && !self.meta_stale
+            && self.stale_meta.is_none()
         {
             remove_if_exists(&self.pending_tail_path)?;
         }
@@ -932,13 +980,7 @@ impl TranscriptStore {
         let mut unsaved: Vec<usize> = Vec::new();
         if sha == meta.transcript_sha || at_last_good {
             if !pending {
-                let outcome = if sha == meta.transcript_sha {
-                    StartRecovery::Consistent
-                } else {
-                    StartRecovery::CommittedLastGood
-                };
-                meta.transcript_sha = sha;
-                return Ok(outcome);
+                return Ok(settle_checksum(meta, sha));
             }
             if adopt_tail {
                 self.enter_pending(meta, &last_good_items, false, false)?;
@@ -962,13 +1004,7 @@ impl TranscriptStore {
             }
             // Started calls belong in the rollback tail on this path too.
             self.merge_inflight(&last_good_items, &mut unsaved)?;
-            let outcome = if sha == meta.transcript_sha {
-                StartRecovery::Consistent
-            } else {
-                StartRecovery::CommittedLastGood
-            };
-            meta.transcript_sha = sha;
-            return Ok(outcome);
+            return Ok(settle_checksum(meta, sha));
         }
 
         // An edit discovered with clean metadata has no persisted baseline either.
@@ -1031,14 +1067,17 @@ impl TranscriptStore {
                 ids.iter().all(|id| have.contains(id))
             }
         };
-        let recorded = reconcile_all(&mut tail, Some(&mut flags), &inflight, &mut |msg| {
-            if covers(&committed, msg) {
-                None
-            } else {
-                Some(!covers(&on_disk, msg))
-            }
+        // Committed calls are in `last_good` already; only the rest belongs in the tail.
+        let for_tail: Vec<Value> = inflight
+            .iter()
+            .filter(|m| !covers(&committed, m))
+            .cloned()
+            .collect();
+        let recorded = reconcile_all(&mut tail, Some(&mut flags), &for_tail, &mut |msg| {
+            !covers(&on_disk, msg)
         });
-        reconcile_all(&mut self.items, None, &inflight, &mut |_| Some(true));
+        reconcile_all(&mut self.items, None, &inflight, &mut |_| true);
+        dedupe_call_ids(&mut self.items);
         if recorded {
             *unsaved = flags
                 .iter()
@@ -1083,11 +1122,32 @@ impl TranscriptStore {
         Ok(())
     }
 
+    /// Appends replayed tail entries after the loaded transcript. A call block whose ID the
+    /// transcript already holds is replaced in place by the replayed copy instead of being
+    /// appended again, so replay never duplicates a provider call ID (a message recorded as
+    /// wholly unsaved may be partly on disk).
     fn append_tail_unconditionally(&mut self, tail: &[Value]) {
         let disk_len = self.items.len();
-        self.items.extend(tail.iter().cloned());
+        for item in tail {
+            let blocks = call_blocks(item);
+            if blocks.is_empty() {
+                self.items.push(item.clone());
+                continue;
+            }
+            let mut missing = Vec::new();
+            for (id, block) in &blocks {
+                if replace_call_block(&mut self.items, id, block).is_none() {
+                    missing.push(id.clone());
+                }
+            }
+            if missing.len() == blocks.len() {
+                self.items.push(item.clone());
+            } else if !missing.is_empty() {
+                self.items.push(only_calls(item, &missing));
+            }
+        }
         self.saved_len = disk_len;
-        self.tail_recorded = tail.len();
+        self.tail_recorded = self.items.len() - disk_len;
     }
 
     /// Appends the tail entries the loaded transcript lacks. The tail header ties replay to
@@ -1156,7 +1216,13 @@ impl TranscriptStore {
         // The pruned anchors stay: `last_good` may be an accepted edit, and pruned anchors
         // are valid for both it and the pre-edit transcript.
         meta.set_edit_state(EditState::Clean);
-        remove_if_exists(&self.pending_tail_path)?;
+        // Durable record of the fallback, written before the transcript is replaced: a
+        // crash before the caller's commit leaves `last_good` with a tail whose acceptance
+        // marker names exactly it, so the next startup finishes the transition (clean
+        // metadata, pruned anchors kept) instead of treating `last_good` as a new edit.
+        let marker = canon_hash(&self.items)?;
+        self.stale_meta = None;
+        self.write_pending_tail(&[], &self.items, &self.items, &[], Some(&marker), false)?;
         // `inflight.json` is left for Phase 4 to repair tool pairs.
         self.save(false, meta)?;
         meta.transcript_sha = self.transcript_sha.clone();
@@ -1179,6 +1245,23 @@ fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
         return Err(format!("item {i} is not a JSON object"));
     }
     Ok(items)
+}
+
+/// Recovery transition for a transcript that is already consistent: reports whether it
+/// matched `meta.transcript_sha` or only `last_good`, then adopts its checksum.
+fn settle_checksum(meta: &mut Meta, sha: String) -> StartRecovery {
+    let outcome = if sha == meta.transcript_sha {
+        StartRecovery::Consistent
+    } else {
+        StartRecovery::CommittedLastGood
+    };
+    meta.transcript_sha = sha;
+    outcome
+}
+
+/// Fingerprint of a `meta.json` version, used to bind recovery markers to it.
+fn meta_fingerprint(meta: &Meta) -> Result<String, SessionError> {
+    Ok(sha256_hex(&serde_json::to_vec(meta)?))
 }
 
 /// Indices of the last `n` of `len` entries.
@@ -1309,107 +1392,205 @@ fn only_calls(item: &Value, ids: &[String]) -> Value {
     out
 }
 
+/// Removes every call block whose ID `drop` accepts from `items` (bare call items, message
+/// `content` blocks and Chat `tool_calls`), dropping messages left without content. Returns
+/// the index of the first item that held such a block and whether that item survived.
+/// `flags` runs parallel to `items`.
+fn strip_calls(
+    items: &mut Vec<Value>,
+    flags: Option<&mut Vec<bool>>,
+    drop: &dyn Fn(&str) -> bool,
+) -> Option<(usize, bool)> {
+    let call_id = |v: &Value| -> Option<String> {
+        let key = match v.get("type").and_then(Value::as_str) {
+            Some("function_call") => "call_id",
+            Some("tool_use") => "id",
+            _ => return None,
+        };
+        v.get(key).and_then(Value::as_str).map(str::to_owned)
+    };
+    let mut first: Option<(usize, bool)> = None;
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut out_flags: Vec<bool> = Vec::new();
+    for (idx, mut item) in std::mem::take(items).into_iter().enumerate() {
+        let flag = flags.as_deref().map(|f| f[idx]);
+        let mut touched = false;
+        let mut keep = true;
+        if call_id(&item).is_some_and(|id| drop(&id)) {
+            touched = true;
+            keep = false;
+        } else {
+            if let Some(arr) = item.get_mut("content").and_then(Value::as_array_mut) {
+                let before = arr.len();
+                arr.retain(|b| !call_id(b).is_some_and(|id| drop(&id)));
+                touched |= arr.len() != before;
+            }
+            if let Some(arr) = item.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                let before = arr.len();
+                arr.retain(|c| !c.get("id").and_then(Value::as_str).is_some_and(drop));
+                touched |= arr.len() != before;
+            }
+            if touched {
+                let empty = |k: &str| match item.get(k) {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Array(a)) => a.is_empty(),
+                    Some(Value::String(t)) => t.is_empty(),
+                    Some(_) => false,
+                };
+                keep = !(empty("content") && empty("tool_calls"));
+            }
+        }
+        if touched && first.is_none() {
+            first = Some((out.len(), keep));
+        }
+        if keep {
+            out.push(item);
+            if let Some(f) = flag {
+                out_flags.push(f);
+            }
+        }
+    }
+    *items = out;
+    if let Some(f) = flags {
+        *f = out_flags;
+    }
+    first
+}
+
+/// Merges the executed in-flight items into `items`, rebuilding the executed call sequence at
+/// call-block granularity. When the calls already sit in `items` in execution order, each
+/// block is only replaced by its executed version. Otherwise every block of an in-flight ID
+/// (edited, moved, reordered or duplicated) is lifted out of its message, which keeps its
+/// other content, and the executed messages are re-inserted in order where the first one
+/// was. Items without call blocks are appended unless present. `flags` runs parallel to
+/// `items`; inserted messages get `flag_for(msg)`. Returns whether `items` changed.
+fn reconcile_all(
+    items: &mut Vec<Value>,
+    mut flags: Option<&mut Vec<bool>>,
+    inflight: &[Value],
+    flag_for: &mut dyn FnMut(&Value) -> bool,
+) -> bool {
+    let before = items.clone();
+    let mut wanted: Vec<String> = Vec::new();
+    for item in inflight {
+        let blocks = call_blocks(item);
+        if blocks.is_empty() {
+            if !items.contains(item) {
+                let flag = flag_for(item);
+                items.push(item.clone());
+                if let Some(f) = flags.as_deref_mut() {
+                    f.push(flag);
+                }
+            }
+        } else {
+            wanted.extend(blocks.into_iter().map(|(id, _)| id));
+        }
+    }
+    if wanted.is_empty() {
+        return *items != before;
+    }
+    let located: Vec<String> = items
+        .iter()
+        .flat_map(call_blocks)
+        .map(|(id, _)| id)
+        .filter(|id| wanted.contains(id))
+        .collect();
+    if located == wanted {
+        for item in inflight {
+            for (id, block) in call_blocks(item) {
+                replace_call_block(items, &id, &block);
+            }
+        }
+        return *items != before;
+    }
+    let first = strip_calls(items, flags.as_deref_mut(), &|id| {
+        wanted.iter().any(|w| w == id)
+    });
+    // With no existing call to anchor on, a call that is already saved goes before the entries
+    // that only exist in the tail, which were queued after it ran.
+    let saved_first = flags
+        .as_deref()
+        .map(|f| f.iter().position(|u| *u).unwrap_or(items.len()));
+    let mut pos = match first {
+        Some((idx, survived)) => idx + usize::from(survived),
+        None => items.len(),
+    };
+    let anchored = first.is_some();
+    let mut first_insert = true;
+    for item in inflight {
+        let blocks = call_blocks(item);
+        if blocks.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = blocks.into_iter().map(|(id, _)| id).collect();
+        let msg = only_calls(item, &ids);
+        let flag = flag_for(&msg);
+        if first_insert
+            && !anchored
+            && !flag
+            && let Some(at) = saved_first
+        {
+            pos = pos.min(at);
+        }
+        first_insert = false;
+        items.insert(pos, msg);
+        if let Some(f) = flags.as_deref_mut() {
+            f.insert(pos, flag);
+        }
+        pos += 1;
+    }
+    *items != before
+}
+
+/// Reduces `items` to one occurrence per provider call ID: the last copy (the executed one,
+/// which replay appends after any edited copy) takes the place of the first, and later copies
+/// are removed. Returns whether anything changed.
+fn dedupe_call_ids(items: &mut Vec<Value>) -> bool {
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last: BTreeMap<String, Value> = BTreeMap::new();
+    for item in items.iter() {
+        for (id, block) in call_blocks(item) {
+            *count.entry(id.clone()).or_default() += 1;
+            last.insert(id, block);
+        }
+    }
+    let dups: Vec<String> = count
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(id, _)| id)
+        .collect();
+    if dups.is_empty() {
+        return false;
+    }
+    for id in &dups {
+        replace_call_block(items, id, &last[id]);
+    }
+    // Drop every occurrence after the first by lifting all and re-adding the first in place.
+    for id in dups {
+        let first = locate_call(items, &id).expect("duplicate id is located");
+        let kept = items[first].clone();
+        let original = std::mem::take(items);
+        let mut rebuilt: Vec<Value> = Vec::new();
+        for (idx, item) in original.into_iter().enumerate() {
+            if idx == first {
+                rebuilt.push(kept.clone());
+                continue;
+            }
+            let mut single = vec![item];
+            // Remove copies of `id` from every later message.
+            strip_calls(&mut single, None, &|i| i == id);
+            rebuilt.extend(single);
+        }
+        *items = rebuilt;
+    }
+    true
+}
+
 /// Index of the first item carrying a call block with `id`.
 fn locate_call(items: &[Value], id: &str) -> Option<usize> {
     items
         .iter()
         .position(|it| call_blocks(it).iter().any(|(i, _)| i == id))
-}
-
-/// Merges the executed in-flight items into `items` in execution order. Each call block
-/// replaces the block with the same ID wherever an edit moved it; blocks no item carries are
-/// inserted as messages of their own next to their neighbours in the executed sequence (after
-/// the previous call, else before the next one, else at the end), so an edit that kept only a
-/// later call never reverses the order. Items without call blocks are appended unless
-/// present. `flags` runs parallel to `items` and receives the flag `decide` returns for each
-/// inserted message; `decide` returning `None` skips the insertion. Returns whether `items`
-/// changed.
-fn reconcile_all(
-    items: &mut Vec<Value>,
-    mut flags: Option<&mut Vec<bool>>,
-    inflight: &[Value],
-    decide: &mut dyn FnMut(&Value) -> Option<bool>,
-) -> bool {
-    struct Block {
-        src: usize,
-        id: String,
-        block: Value,
-        done: bool,
-    }
-    let mut changed = false;
-    let mut seq: Vec<Block> = Vec::new();
-    for (src, item) in inflight.iter().enumerate() {
-        let blocks = call_blocks(item);
-        if blocks.is_empty() {
-            if !items.contains(item)
-                && let Some(flag) = decide(item)
-            {
-                items.push(item.clone());
-                if let Some(f) = flags.as_deref_mut() {
-                    f.push(flag);
-                }
-                changed = true;
-            }
-            continue;
-        }
-        for (id, block) in blocks {
-            seq.push(Block {
-                src,
-                id,
-                block,
-                done: false,
-            });
-        }
-    }
-    for b in &mut seq {
-        if let Some(c) = replace_call_block(items, &b.id, &b.block) {
-            changed |= c;
-            b.done = true;
-        }
-    }
-    let mut i = 0;
-    while i < seq.len() {
-        if seq[i].done {
-            i += 1;
-            continue;
-        }
-        let src = seq[i].src;
-        let mut j = i;
-        while j < seq.len() && !seq[j].done && seq[j].src == src {
-            j += 1;
-        }
-        let ids: Vec<String> = seq[i..j].iter().map(|b| b.id.clone()).collect();
-        let item = &inflight[src];
-        let msg = if ids.len() == call_blocks(item).len() {
-            item.clone()
-        } else {
-            only_calls(item, &ids)
-        };
-        let after_prev = i
-            .checked_sub(1)
-            .and_then(|p| locate_call(items, &seq[p].id))
-            .map(|p| p + 1);
-        let before_next = seq.get(j).and_then(|b| locate_call(items, &b.id));
-        let anchored = after_prev.or(before_next);
-        if let Some(flag) = decide(&msg) {
-            // Without a neighbour, a call that is already saved goes before the entries that
-            // only exist in the tail, which were queued after it ran.
-            let pos = anchored.unwrap_or_else(|| match flags.as_deref() {
-                Some(f) if !flag => f.iter().position(|u| *u).unwrap_or(items.len()),
-                _ => items.len(),
-            });
-            items.insert(pos, msg);
-            if let Some(f) = flags.as_deref_mut() {
-                f.insert(pos, flag);
-            }
-            changed = true;
-        }
-        for b in &mut seq[i..j] {
-            b.done = true;
-        }
-        i = j;
-    }
-    changed
 }
 
 fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
@@ -1618,23 +1799,38 @@ fn image_key(obj: &Map<String, Value>) -> (String, String) {
                 .to_owned()
         })
         .unwrap_or_default();
+    // Inline (payload-carrying) images have no path: their content is the identity.
+    let pinned = if path.is_empty() && pinned.is_empty() {
+        sha256_hex(
+            canonical_key(&Value::Object(obj.clone()))
+                .unwrap_or_default()
+                .as_bytes(),
+        )
+    } else {
+        pinned
+    };
     (path, pinned)
 }
 
-/// Collects image blocks (as maps) and the string leaves of everything else, in document order.
-fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<String>) {
-    fn strings(v: &Value, out: &mut Vec<String>) {
+/// A string leaf and whether it is actual text content (not wrapper metadata).
+type LabelledText = (String, bool);
+
+/// Collects image blocks (as maps) and the string leaves of everything else, in document
+/// order. Each string is tagged with whether it is actual text content (`text`, `content` or
+/// `output` values) rather than structural metadata such as `role` or `type`.
+fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<LabelledText>) {
+    fn strings(v: &Value, key: &str, out: &mut Vec<LabelledText>) {
         match v {
-            Value::Object(o) => o.values().for_each(|v| strings(v, out)),
-            Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
-            Value::String(s) => out.push(s.clone()),
+            Value::Object(o) => o.iter().for_each(|(k, v)| strings(v, k, out)),
+            Value::Array(a) => a.iter().for_each(|v| strings(v, key, out)),
+            Value::String(s) => out.push((s.clone(), matches!(key, "text" | "content" | "output"))),
             _ => {}
         }
     }
     let images = items.iter().flat_map(image_blocks).collect();
     let mut texts = Vec::new();
     for item in items {
-        strings(&strip_item(item, &|_| Value::Null), &mut texts);
+        strings(&strip_item(item, &|_| Value::Null), "", &mut texts);
     }
     (images, texts)
 }
@@ -1688,7 +1884,12 @@ pub fn viewed_images(
             return None;
         }
     }
-    let added: usize = unmatched.iter().map(|(t, n)| t.chars().count() * n).sum();
+    // Only actual text counts as label text; wrapper metadata (`role`, `type`) does not.
+    let added: usize = unmatched
+        .iter()
+        .filter(|((_, label), _)| *label)
+        .map(|((t, _), n)| t.chars().count() * n)
+        .sum();
     if added > VIEW_LABEL_CHARS {
         return None;
     }
@@ -1702,6 +1903,26 @@ pub fn viewed_images(
         infos.push(image_info(obj, images_dir, max_bytes));
     }
     Some(infos)
+}
+
+/// Decodes a native inline image payload: Responses `input_image.image_url` data URI, Chat
+/// `image_url.url` data URI, or Anthropic `source.data` base64. `None` when it is absent, not
+/// base64, or larger than `max_bytes`.
+fn inline_image_bytes(obj: &Map<String, Value>, max_bytes: usize) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let uri = obj
+        .get("image_url")
+        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)));
+    let b64 = match uri {
+        Some(uri) => uri.strip_prefix("data:")?.split_once(";base64,")?.1,
+        None => obj.get("source")?.get("data")?.as_str()?,
+    };
+    // Decoded size is at most 3/4 of the encoded length: refuse before allocating.
+    if b64.len() / 4 * 3 > max_bytes.saturating_add(3) {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    (bytes.len() <= max_bytes).then_some(bytes)
 }
 
 fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> ImageInfo {
@@ -1718,7 +1939,18 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> 
         error: None,
     };
     let Some(snapshot) = obj.get("snapshot") else {
-        info.error = Some("not snapshotted".into());
+        if obj.get("path").is_none()
+            && let Some(bytes) = inline_image_bytes(obj, max_bytes)
+        {
+            info.bytes = Some(bytes.len());
+            info.mime = sniff_image_mime(&bytes).map(|m| m.mime().to_owned());
+            if let Some((w, h)) = parse_image_dimensions(&bytes) {
+                info.width = Some(w);
+                info.height = Some(h);
+            }
+        } else {
+            info.error = Some("not snapshotted".into());
+        }
         return info;
     };
     if let Some(error) = snapshot.get("error").and_then(Value::as_str) {

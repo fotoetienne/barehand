@@ -765,6 +765,10 @@ fn start_restores_last_good_for_corrupt_or_missing_transcript() {
             StartRecovery::RestoredLastGood
         );
         assert!(!meta.transcript_edit_pending);
+        // The fallback marker stays until the caller's commit makes the clean meta durable.
+        assert!(store.pending_tail_path.exists());
+        let meta_path = env.meta_path();
+        store.commit(false, &mut meta, &meta_path).unwrap();
         assert!(!store.pending_tail_path.exists());
         assert_eq!(store.items, vec![user("a"), user("b"), user("c")]);
         assert_eq!(read_items(&path), store.items);
@@ -1210,8 +1214,11 @@ fn apply_edit(env: &mut Env, model: &mut Model, m: &Mutation, tail: &[u8], bare:
             matches!(outcome, EditOutcome::NoOpReformat | EditOutcome::Unchanged),
             "{outcome:?}"
         );
-        model.items = [base, tail].concat();
-        if !model.pending {
+        model.items = [base, tail.clone()].concat();
+        if model.pending {
+            // Turn output pushed while an edit is pending is recorded in the tail on commit.
+            model.tail.extend(tail);
+        } else {
             model.accept_current();
         }
     } else {
@@ -2968,4 +2975,267 @@ fn recovered_calls_keep_their_execution_order() {
         assert_eq!(order(&store.items), vec!["c1", "c2"]);
         assert_eq!(order(&store.read_pending_tail().unwrap()), vec!["c1", "c2"]);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 9
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn turn_output_pushed_while_pending_reaches_the_tail_on_commit() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a"), user("EDIT")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    // A pending turn: output is appended and committed without a new adoption.
+    env.store.items.push(assistant("result"));
+    env.commit(true).unwrap();
+    assert!(
+        env.store
+            .read_pending_tail()
+            .unwrap()
+            .contains(&assistant("result"))
+    );
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    assert!(
+        env.store.items.contains(&assistant("result")),
+        "stage 1 keeps it"
+    );
+}
+
+#[test]
+fn clean_commit_after_interrupted_acceptance_clears_the_stale_marker() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let meta_path = env.meta_path();
+    store.commit(false, &mut meta, &meta_path).unwrap();
+    // A later edit must not inherit the marker: crash at its first Meta checkpoint.
+    let edited = vec![user("a"), user("later")];
+    fs::write(
+        env.dir().join("transcript.json"),
+        TranscriptStore::serialize_items(&edited).unwrap(),
+    )
+    .unwrap();
+    meta.transcript_sha = store.transcript_sha.clone();
+    store
+        .load_if_edited(&mut meta, env.dir(), MAX, "between turns")
+        .unwrap();
+    store.set_crash_hook(|p| p == CrashPoint::Meta);
+    store.commit(true, &mut meta, &meta_path).unwrap_err();
+    let durable_prev = env.disk_meta().prev_cache_anchors;
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(meta.transcript_edit_pending);
+    assert_eq!(meta.prev_cache_anchors, durable_prev);
+}
+
+#[test]
+fn byte_identical_acceptance_then_offline_edit_is_not_replayed() {
+    let mut env = Env::new(vec![user("a"), user("q")], vec![1]);
+    env.external_write(&[user("a")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    env.store.append_pending_tail(&user("q")).unwrap();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+    env.external_write(&[user("a"), user("q"), user("z")]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    store.rollback_pending(&mut meta).unwrap();
+    assert_eq!(store.items, vec![user("a"), user("q")], "no [a, q, q]");
+}
+
+#[test]
+fn first_commit_crash_after_recovery_keeps_the_durable_anchors() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    env.store.confirm_accepted(&mut env.meta).unwrap();
+    env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+    env.commit(true).unwrap_err();
+    env.external_write(&[user("a"), user("z")]);
+
+    // Recovery, then the caller's first commit crashes right after the new pending meta.json.
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let meta_path = env.meta_path();
+    store.set_crash_hook(|p| p == CrashPoint::Meta);
+    store.commit(true, &mut meta, &meta_path).unwrap_err();
+    assert_eq!(env.disk_meta().prev_cache_anchors, vec![1]);
+
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert!(meta.transcript_edit_pending);
+    assert_eq!(
+        meta.prev_cache_anchors,
+        vec![1],
+        "not rebuilt from pruned anchors"
+    );
+}
+
+#[test]
+fn replayed_partly_saved_call_message_never_duplicates_a_call_id() {
+    let mut env = Env::standard();
+    let block = |id: &str| json!({"type": "tool_use", "id": id, "input": {}});
+    let both = json!({"role": "assistant", "content": [block("c1"), block("c2")]});
+    let only_c1 = json!({"role": "assistant", "content": [block("c1")]});
+    env.external_write(&[user("a"), user("b"), user("c"), only_c1.clone()]);
+    adopted(env.load("mid-turn"));
+    env.commit(true).unwrap();
+    // The tail records the whole message as unsaved although `c1` is already on disk.
+    env.store.items.push(both.clone());
+    env.store
+        .write_inflight(std::slice::from_ref(&both))
+        .unwrap();
+
+    for _ in 0..2 {
+        let (mut store, mut meta) = restart(&env);
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+        let text = serde_json::to_string(&store.items).unwrap();
+        assert_eq!(text.matches(r#""id":"c1""#).count(), 1);
+        assert_eq!(text.matches(r#""id":"c2""#).count(), 1);
+    }
+}
+
+#[test]
+fn externally_duplicated_call_ids_are_reduced_to_one() {
+    let env = Env::standard();
+    let call = |args: &str| json!({"type": "function_call", "call_id": "c1", "arguments": args});
+    env.store.write_inflight(&[call("run")]).unwrap();
+    env.external_write(&[user("a"), call("edited"), call("copy")]);
+    let (mut store, mut meta) = restart(&env);
+    store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    let calls: Vec<&Value> = store
+        .items
+        .iter()
+        .filter(|i| i["call_id"] == "c1")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["arguments"], "run");
+}
+
+#[test]
+fn corruption_fallback_crash_is_finished_on_the_next_start() {
+    let mut env = Env::standard();
+    env.external_write(&[user("a")]);
+    adopted(env.load("between turns"));
+    env.commit(true).unwrap();
+    fs::write(env.dir().join("transcript.json"), "{truncated").unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    store
+        .recover_on_start(&mut meta, env.dir(), MAX)
+        .unwrap_err();
+    // `last_good` is back in place but meta.json still says pending.
+    assert!(env.disk_meta().transcript_edit_pending);
+
+    let (mut store, mut meta) = restart(&env);
+    let outcome = store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+    assert_ne!(outcome, StartRecovery::PendingEdit);
+    assert!(!meta.transcript_edit_pending);
+}
+
+#[test]
+fn call_order_is_rebuilt_at_block_granularity() {
+    let block = |id: &str| json!({"type": "tool_use", "id": id, "input": {}});
+    let msg = |ids: &[&str]| json!({"role": "assistant", "content": ids.iter().map(|i| block(i)).collect::<Vec<_>>()});
+    let order = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .flat_map(|i| i["content"].as_array().cloned().unwrap_or_default())
+            .filter_map(|b| b["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    // [c1, c2, c3] executed; the edit kept [c1, c3] in one message, or reversed them.
+    for edited in [msg(&["c1", "c3"]), msg(&["c3", "c2", "c1"])] {
+        let env = Env::standard();
+        env.store
+            .write_inflight(&[msg(&["c1", "c2", "c3"])])
+            .unwrap();
+        env.external_write(&[user("a"), edited]);
+        let (mut store, mut meta) = restart(&env);
+        store.recover_on_start(&mut meta, env.dir(), MAX).unwrap();
+        assert_eq!(order(&store.items), vec!["c1", "c2", "c3"]);
+    }
+}
+
+#[test]
+fn block_only_match_cannot_use_up_a_pin_reserved_for_a_whole_item() {
+    let mut env = Env::standard();
+    fs::write(env.dir().join("shot.png"), png(4, 4)).unwrap();
+    let image = json!({"type": "image", "path": "shot.png"});
+    let message =
+        |t: &str| json!({"role": "user", "content": [{"type": "text", "text": t}, image.clone()]});
+    env.external_write(&[user("a"), message("one")]);
+    let EditOutcome::Adopted { new_items, .. } = adopted(env.load("between turns")) else {
+        unreachable!()
+    };
+    let pinned = new_items[1]["content"][1]["snapshot"].clone();
+    fs::write(env.dir().join("shot.png"), png(9, 9)).unwrap();
+    // A changed copy comes first, the unchanged one second.
+    env.external_write(&[user("a"), message("changed"), message("one")]);
+    adopted(env.load("between turns"));
+    assert_eq!(env.store.items[2]["content"][1]["snapshot"], pinned);
+    assert_ne!(env.store.items[1]["content"][1]["snapshot"], pinned);
+}
+
+#[test]
+fn view_label_limit_counts_text_not_wrapper_metadata() {
+    let dir = TempDir::new().unwrap();
+    let real = sha256_hex(&png(4, 4));
+    fs::write(dir.path().join(format!("{real}.png")), png(4, 4)).unwrap();
+    let label = "x".repeat(400);
+    let new_msg = json!({"role": "user", "content": [
+        {"type": "text", "text": label},
+        view_block(&real, "png"),
+    ]});
+    assert!(viewed_images(&[user("a")], &[user("a"), new_msg.clone()], dir.path(), MAX).is_some());
+    let longer = json!({"role": "user", "content": [
+        {"type": "text", "text": "x".repeat(401)},
+        view_block(&real, "png"),
+    ]});
+    assert!(viewed_images(&[user("a")], &[user("a"), longer], dir.path(), MAX).is_none());
+}
+
+#[test]
+fn inline_image_payloads_report_dimensions() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png(7, 5));
+    let dir = TempDir::new().unwrap();
+    let blocks = [
+        json!({"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")}),
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}),
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}),
+    ];
+    for block in blocks {
+        let infos = viewed_images(&[user("a")], &[user("a"), block], dir.path(), MAX).unwrap();
+        assert_eq!(infos[0].error, None, "{infos:?}");
+        assert_eq!((infos[0].width, infos[0].height), (Some(7), Some(5)));
+        assert_eq!(infos[0].mime.as_deref(), Some("image/png"));
+    }
+    // Over the size cap: reported, not decoded.
+    let infos = viewed_images(
+        &[user("a")],
+        &[
+            user("a"),
+            json!({"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")}),
+        ],
+        dir.path(),
+        4,
+    )
+    .unwrap();
+    assert!(infos[0].error.is_some());
 }
