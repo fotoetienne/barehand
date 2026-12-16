@@ -576,8 +576,10 @@ impl TranscriptStore {
                         "transcript.json is unusable and transcript.last_good.json is missing",
                     ))
                 })?;
-                // The pruned anchors stay: they are valid for `last_good` too.
+                // Anchors that fit inside `last_good` stay; a crashed save that shortened
+                // the history can leave longer ones behind.
                 meta.set_edit_state(EditState::Clean);
+                meta.cache_anchors.retain(|&a| a <= good.len());
                 (StartRecovery::RestoredLastGood, good)
             }
             Some((sha, live)) => {
@@ -599,11 +601,15 @@ impl TranscriptStore {
                         }
                         None => was_pending && meta.edit_grew_context,
                     };
-                    let prev_cache_anchors = if was_pending {
+                    let mut prev_cache_anchors = if was_pending {
                         meta.prev_cache_anchors.clone()
                     } else {
                         meta.cache_anchors.clone()
                     };
+                    // Rollback restores these onto `last_good`; drop any that cannot fit it.
+                    if let Some(good) = &last_good {
+                        prev_cache_anchors.retain(|&a| a <= good.len());
+                    }
                     meta.cache_anchors.clear();
                     meta.set_edit_state(EditState::Pending {
                         grew_context,

@@ -1441,7 +1441,12 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                 "{label}: {outcome:?}"
             );
             model.corrupt_disk = false;
-            model.reformatted = true;
+            // meta.json still describes the file if its raw or canonical digest matches
+            // (an empty transcript has no keys to reverse, so it can still match).
+            let raw = fs::read(env.dir().join("transcript.json")).unwrap();
+            let canon = TranscriptStore::serialize_items(&read_items(&env.store.path)).unwrap();
+            let meta_sha = env.disk_meta().transcript_sha;
+            model.reformatted = sha256_hex(&raw) != meta_sha && sha256_hex(&canon) != meta_sha;
         }
         Op::Corrupt(t) => {
             fs::write(
@@ -1656,6 +1661,21 @@ fn state_machine_smoke_sequences() {
         },
         Rollback,
         Reformat,
+    ]);
+    // Reformatting an emptied transcript leaves its canonical digest unchanged: Consistent.
+    run_ops(&[
+        Edit {
+            m: DropLast(1),
+            tail: vec![],
+            bare: false,
+        },
+        Edit {
+            m: DropLast(2),
+            tail: vec![],
+            bare: false,
+        },
+        Reformat,
+        Restart { inflight: false },
     ]);
 }
 
@@ -2887,4 +2907,39 @@ fn image_views_allow_replacement_but_not_reordering() {
     let old = [user("a"), user("b")];
     let new = [user("b"), user("a"), with(path_block("one.png", &a))];
     assert!(viewed_images(&old, &new, dir.path(), MAX).is_none());
+}
+
+#[test]
+fn recovery_never_restores_anchors_past_the_end_of_last_good() {
+    // A clean good save that shortens the history crashes after promoting last_good, so
+    // meta.json still holds anchors [1, 2, 3] for the longer transcript.
+    let crashed = || {
+        let mut env = Env::standard();
+        env.store.items.truncate(1);
+        env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+        env.commit(true).unwrap_err();
+        env
+    };
+
+    // Then transcript.json is corrupted: the fallback to last_good keeps only anchor 1.
+    let env = crashed();
+    fs::write(env.dir().join("transcript.json"), "{ broken").unwrap();
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::RestoredLastGood
+    );
+    assert_eq!(meta.cache_anchors, vec![1]);
+
+    // Or edited offline: the pending edit's rollback anchors fit last_good.
+    let env = crashed();
+    env.external_write(&[user("A")]);
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::PendingEdit
+    );
+    assert_eq!(meta.prev_cache_anchors, vec![1]);
+    assert!(!store.rollback_pending(&mut meta).unwrap(), "stage 2");
+    assert_eq!(meta.cache_anchors, vec![1]);
 }

@@ -387,13 +387,16 @@ StartResume ==
                                      mem_grew, mem_prev_anchor, s1_restored_side_fx,
                                      procB_sha, procB_false_edit, accepted>>
                  ELSE \* Unconfirmed transcript distinct from last_good: mark pending.
+                      \* Growth is recomputed from the recovered transcript against
+                      \* last_good, as the code compares their sizes.
                       /\ d_meta_pending' = TRUE
+                      /\ d_meta_grew' = (d_tr = "e_grow")
                       /\ mem_tr' = d_tr
                       /\ d_meta_sha' = d_tr
                       /\ d_meta_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
                       /\ d_meta_anchor' = 0
                       /\ phase' = "ready_api"
-                      /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_meta_grew, d_meta_tried_s1,
+                      /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_meta_tried_s1,
                                      mem_grew, mem_prev_anchor,
                                      s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
             ELSE \* meta.json describes transcript.json: keep it.
