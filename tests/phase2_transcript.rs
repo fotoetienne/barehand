@@ -3549,3 +3549,33 @@ fn removing_a_failed_snapshot_retries_the_image() {
     adopted(env.load("between turns"));
     assert!(env.store.items[1]["snapshot"]["sha256"].is_string());
 }
+
+#[test]
+fn an_older_save_of_the_same_content_does_not_vouch_for_a_new_tail() {
+    let mut env = Env::new(vec![user("a"), user("q")], vec![1]);
+    env.external_write(&[user("a")]);
+    adopted(env.load("between turns"));
+    env.store.append_pending_tail(&user("q")).unwrap();
+    // The next save targets `[a, q]`, the content meta.json already names.
+    env.store.set_crash_hook(|p| p == CrashPoint::PendingTail);
+    env.commit(true).unwrap_err();
+
+    let (mut store, mut meta) = restart(&env);
+    recover(&mut store, &mut meta, env.dir());
+    assert_eq!(store.items, vec![user("a"), user("q")]);
+}
+
+#[test]
+fn accepting_items_changed_in_place_saves_them_first() {
+    let mut env = Env::standard();
+    env.store.items.truncate(2);
+    env.accept().unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    assert_eq!(
+        recover(&mut store, &mut meta, env.dir()),
+        StartRecovery::Consistent
+    );
+    assert_eq!(store.items, vec![user("a"), user("b")]);
+    assert_eq!(env.last_good(), store.items);
+}

@@ -27,6 +27,8 @@
 //!    by `commit` just before it writes that transcript). It is only discarded once
 //!    `meta.json` is clean and matches `transcript.json`; acceptance removes it before
 //!    promoting `last_good`, so a leftover tail never duplicates entries of `last_good`.
+//!    The one exception is Stage 2, which removes it before its clean save: a crash in
+//!    between leaves a pending session with no tail, which rolls back to Stage 2 again.
 //!
 //! Write orders (each arrow is one atomic rename, each a [`CrashPoint`]):
 //!
@@ -34,7 +36,8 @@
 //!   remove `pending_tail.json` and `inflight.json`.
 //! - edit adoption, `load_if_edited` and `append_pending_tail`: `pending_tail.json` (untagged).
 //! - pending save, `commit`: `pending_tail.json` (tagged) → `meta.json` (pending, blank SHA)
-//!   → `transcript.json` → `meta.json` (new SHA), then remove `inflight.json`.
+//!   → `transcript.json` → `meta.json` (new SHA), then remove `inflight.json`. When
+//!   `meta.json` already names the new SHA, the blank `meta.json` goes before the tail.
 //! - acceptance, `confirm_accepted`: a save unless the files already describe the items →
 //!   `meta.json` (clean) → remove `pending_tail.json` → `last_good` (the accepted items).
 //! - Stage 2, `rollback_pending`: remove `pending_tail.json`, then the caller's clean save.
@@ -302,11 +305,21 @@ impl TranscriptStore {
             let mut tail = self.tail.clone();
             tail.extend_from_slice(&self.items[recorded..]);
             let unsaved = unsaved.unwrap_or_else(|| self.items[saved..].to_vec());
+            // When `meta.json` already names the target (an older save of the same content),
+            // it is blanked before the tail, so it never vouches for the new tag before
+            // `transcript.json` holds it. Otherwise the tail goes first.
+            let blank_first = meta.transcript_sha == sha;
+            if blank_first {
+                meta.transcript_sha.clear();
+                self.persist_meta(meta, meta_path)?;
+            }
             self.write_tail(&tail, &unsaved, Some(&sha))?;
             self.tail = tail;
             self.tail_recorded = self.items.len() - saved;
-            meta.transcript_sha.clear();
-            self.persist_meta(meta, meta_path)?;
+            if !blank_first {
+                meta.transcript_sha.clear();
+                self.persist_meta(meta, meta_path)?;
+            }
             self.write_transcript(&bytes)?;
             meta.transcript_sha = sha;
             self.persist_meta(meta, meta_path)?;
@@ -584,7 +597,8 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
-        if meta.transcript_edit_pending || self.saved_len < self.items.len() || self.pins_unsaved {
+        let described = sha256_hex(&Self::serialize_items(&self.items)?) == meta.transcript_sha;
+        if meta.transcript_edit_pending || !described {
             self.commit(false, meta, meta_path)?;
         }
         self.baseline_tokens = None;
@@ -1169,16 +1183,30 @@ fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> 
 fn read_snapshot_capped(file: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let meta = std::fs::symlink_metadata(file)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Never follow a symlink or block on a FIFO swapped in after any earlier check; the
+    // opened handle itself is then validated.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(file)?.is_symlink() {
+        return Err(std::io::Error::other(
+            "not a regular file within the size cap",
+        ));
+    }
+    let handle = options.open(file)?;
+    let meta = handle.metadata()?;
     if !meta.is_file() || meta.len() > cap {
         return Err(std::io::Error::other(
             "not a regular file within the size cap",
         ));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(file)?
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    handle.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
         return Err(std::io::Error::other("file grew past the size cap"));
     }
