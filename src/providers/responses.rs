@@ -68,6 +68,7 @@ impl ResponsesProvider {
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
         let stream = cfg.stream;
+        let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
 
         run_with_retry(cfg, observer, &cancel, async |started| {
             let mut req = self
@@ -89,9 +90,8 @@ impl ResponsesProvider {
             if let Some(id) = &session_id {
                 req = req.header("session_id", id);
             }
-            let resp = req
-                .send()
-                .await
+            let resp = within(idle, "response headers", req.send())
+                .await?
                 .map_err(|e| connection_error(&e, loopback))?;
             let status = resp.status();
             if !status.is_success() {
@@ -100,9 +100,8 @@ impl ResponsesProvider {
                     .get(RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| parse_retry_after(v, SystemTime::now()));
-                let body = resp
-                    .text()
-                    .await
+                let body = within(idle, "error body", resp.text())
+                    .await?
                     .map_err(|e| connection_error(&e, loopback))?;
                 let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
                 return Err(ModelError::new(ModelErrorKind::HttpStatus {
@@ -114,12 +113,18 @@ impl ResponsesProvider {
             if stream {
                 read_stream(resp, cfg, &cancel, observer, &started).await
             } else {
-                let bytes = resp.bytes().await.map_err(|e| {
-                    ModelError::new(ModelErrorKind::StreamInterrupted {
-                        message: format!("reading response body: {}", e.without_url()),
-                    })
-                })?;
-                parse_non_stream(&bytes)
+                let bytes = within(idle, "response body", resp.bytes())
+                    .await?
+                    .map_err(|e| {
+                        ModelError::new(ModelErrorKind::StreamInterrupted {
+                            message: format!("reading response body: {}", e.without_url()),
+                        })
+                    })?;
+                let parsed = parse_non_stream(&bytes)?;
+                if let Some(obs) = observer {
+                    obs(StreamEvent::Completed);
+                }
+                Ok(parsed)
             }
         })
         .await
@@ -207,6 +212,19 @@ impl ResponsesProvider {
         }
         out
     }
+}
+
+/// Await `fut`, failing as an interrupted stream if nothing arrives within `idle`.
+async fn within<T>(
+    idle: std::time::Duration,
+    what: &str,
+    fut: impl Future<Output = T>,
+) -> Result<T, ModelError> {
+    tokio::time::timeout(idle, fut).await.map_err(|_| {
+        ModelError::new(ModelErrorKind::StreamInterrupted {
+            message: format!("no {what} received for {idle:?}"),
+        })
+    })
 }
 
 /// `call_id`s of `function_call` items with no `function_call_output` in their
@@ -575,6 +593,7 @@ pub fn parse_non_stream(bytes: &[u8]) -> Result<NormalizedResponse, ModelError> 
         return Err(stream_failure(Some(err), &text));
     }
     let status = match obj.get("status").and_then(Value::as_str) {
+        Some("failed") => return Err(stream_failure(None, &text)),
         Some("completed") => ResponseStatus::Completed,
         Some("incomplete") => ResponseStatus::Incomplete,
         other => {

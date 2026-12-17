@@ -949,6 +949,23 @@ mod responses {
         );
     }
 
+    #[tokio::test]
+    async fn incomplete_event_carrying_the_output_array_uses_it() {
+        let call = json!({"type": "function_call", "status": "incomplete", "call_id": "c9",
+            "name": "bash", "arguments": "{\"command\":\"ca"});
+        let done = json!({"type": "function_call", "status": "completed", "call_id": "c8",
+            "name": "bash", "arguments": "{}"});
+        let data = json!({"type": "response.incomplete", "response": {
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [done, call]}});
+        let sse = format!("event: response.incomplete\ndata: {data}\n\n");
+        let server = MockServer::start(vec![Reply::sse_bytes(sse.as_bytes())]).await;
+        let resp = Harness::new().ok(&cfg_for(&server), &[user("go")]).await;
+        let calls = ResponsesProvider::digest(&resp, true).tool_calls;
+        assert_eq!(calls[0].invalid_reason, None);
+        assert_eq!(calls[1].invalid_reason.as_deref(), Some(CUT_OFF_REASON));
+    }
+
     #[test]
     fn completed_responses_never_tag_calls_and_digest_drops_reasoning_on_request() {
         let resp = NormalizedResponse {
@@ -1051,6 +1068,10 @@ mod responses {
         assert!(matches!(
             parse_non_stream(b"not json").unwrap_err().kind,
             ModelErrorKind::JsonDecode { .. }
+        ));
+        assert!(matches!(
+            kind(json!({"status": "failed", "error": null, "output": []})),
+            ModelErrorKind::StreamFailure { .. }
         ));
         // A null `error` field is how successful replies look.
         let ok = parse_non_stream(
