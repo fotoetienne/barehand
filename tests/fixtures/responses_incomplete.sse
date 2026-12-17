@@ -1,0 +1,27 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_synthetic_001","object":"response","status":"in_progress","model":"gpt-5.4-2026-03-05"},"sequence_number":0}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_1","name":"bash","arguments":""}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"bash","arguments":"{\"command\":\"ls\"}"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_3","type":"function_call","status":"in_progress","call_id":"call_3","name":"bash","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_3","delta":"{\"command\":\"cat"}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_4","type":"function_call","status":"in_progress","call_id":"call_4","name":"bash","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":2,"item_id":"fc_4","delta":"{\"command\":"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_4","type":"function_call","status":"incomplete","call_id":"call_4","name":"bash","arguments":"{\"command\":"}}
+
+event: response.incomplete
+data: {"type":"response.incomplete","response":{"id":"resp_synthetic_001","object":"response","status":"incomplete","model":"gpt-5.4-2026-03-05","usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":64},"output_tokens":30,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":150},"incomplete_details":{"reason":"max_output_tokens"}}}
+
