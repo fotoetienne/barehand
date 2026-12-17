@@ -1,7 +1,7 @@
 //! OpenAI Responses provider: request building, wire sanitization, the SSE
 //! state machine, non-stream validation, digesting, and call pairing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::SystemTime;
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
@@ -296,27 +296,38 @@ fn is_call_item(item: &Value) -> bool {
 
 /// `(index, call_id)` of each call not answered by a later output, in
 /// transcript order. An output only answers calls that precede it, and one
-/// output answers every earlier pending call with the same id.
+/// output answers every earlier call with the same id. Linear in `items`.
 fn open_call_positions(items: &[Value]) -> Vec<(usize, String)> {
-    let mut pending: Vec<(usize, String)> = Vec::new();
-    let mut run_start = 0;
-    for (i, item) in items.iter().enumerate() {
-        if !is_call_item(item) {
-            run_start = i + 1;
-        }
+    // Reverse pass: which calls have a later output with their id.
+    let mut later_outputs: HashSet<&str> = HashSet::new();
+    let mut unanswered = vec![false; items.len()];
+    for (i, item) in items.iter().enumerate().rev() {
         let Some(id) = item.get("call_id").and_then(Value::as_str) else {
             continue;
         };
         match item_type(item) {
-            // A repeat of a call in the same run shares one placeholder.
-            Some("function_call") if !pending.iter().any(|(at, p)| *at >= run_start && p == id) => {
-                pending.push((i, id.to_string()));
+            Some("function_call_output") => {
+                later_outputs.insert(id);
             }
-            Some("function_call_output") => pending.retain(|(_, p)| p != id),
+            Some("function_call") => unanswered[i] = !later_outputs.contains(id),
             _ => {}
         }
     }
-    pending
+    // Forward pass: a repeat of an unanswered id in the same run shares one
+    // placeholder.
+    let mut open = Vec::new();
+    let mut in_run: HashSet<&str> = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        if !is_call_item(item) {
+            in_run.clear();
+        } else if unanswered[i]
+            && let Some(id) = item.get("call_id").and_then(Value::as_str)
+            && in_run.insert(id)
+        {
+            open.push((i, id.to_string()));
+        }
+    }
+    open
 }
 
 fn item_type(item: &Value) -> Option<&str> {
