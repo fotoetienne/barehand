@@ -1623,4 +1623,91 @@ mod responses {
             ]
         );
     }
+
+    fn kinds(items: &[Value]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{}:{}",
+                    i["type"].as_str().unwrap(),
+                    i["call_id"].as_str().unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_calls_match_outputs_across_runs() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
+        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
+        let reasoning = json!({"type": "reasoning", "summary": [], "encrypted_content": "e"});
+        let items = vec![call("A"), reasoning, call("B"), out("A"), out("B")];
+        assert!(open_calls(&items).is_empty());
+        assert_eq!(ResponsesProvider::pair_calls(&items), items);
+    }
+
+    #[test]
+    fn orphaned_earlier_output_does_not_mask_later_call() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
+        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
+        let items = vec![out("A"), call("A")];
+        assert_eq!(open_calls(&items), ["A"]);
+        let paired = ResponsesProvider::pair_calls(&items);
+        assert_eq!(
+            kinds(&paired),
+            [
+                "function_call_output:A",
+                "function_call:A",
+                "function_call_output:A"
+            ]
+        );
+        assert!(open_calls(&paired).is_empty());
+    }
+
+    #[test]
+    fn missing_output_in_interleaved_transcript_lands_after_its_run() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
+        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
+        let reasoning = json!({"type": "reasoning", "summary": [], "encrypted_content": "e"});
+        let items = vec![call("A"), reasoning, call("B"), out("B")];
+        let paired = ResponsesProvider::pair_calls(&items);
+        assert_eq!(
+            kinds(&paired),
+            [
+                "function_call:A",
+                "function_call_output:A",
+                "reasoning:",
+                "function_call:B",
+                "function_call_output:B"
+            ]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn open_calls_are_exactly_calls_without_a_later_output(
+            items in prop::collection::vec(call_item_strategy(), 0..14),
+        ) {
+            let mut expected: Vec<String> = Vec::new();
+            for (i, it) in items.iter().enumerate() {
+                if it["type"] == "function_call" {
+                    let id = it["call_id"].as_str().unwrap();
+                    let answered = items[i + 1..].iter().any(|o| {
+                        o["type"] == "function_call_output" && o["call_id"] == id
+                    });
+                    if !answered && !expected.iter().any(|e| e == id) {
+                        // a later duplicate call counts once while pending
+                        expected.push(id.to_string());
+                    }
+                }
+            }
+            let mut got = open_calls(&items);
+            got.sort();
+            expected.sort();
+            expected.dedup();
+            got.dedup();
+            prop_assert_eq!(got, expected);
+        }
+    }
 }
