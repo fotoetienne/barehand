@@ -9,11 +9,13 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 
 ## Covered code and sync record
 
-- **Status:** Phase 2 transcript store active. Phases 3 to 5 (SSE framing, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
-- **sync_commit:** `a049e1b`
+- **Status:** Phase 2 transcript store and Phase 3 SSE framing active. The rest of Phases 3 to 5 (`canonicalize_json`, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
+- **sync_commit:** `5d3475e`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
+  - `src/providers/sse.rs`: `SseReader::{next_frame, drain_lines, flush_eof, process_line}`
+  - `tests/phase3_responses.rs`: SSE unit tests and the chunking `proptest`
 
 ## Properties and harm
 
@@ -33,10 +35,17 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
   - In `TranscriptStore::confirm_accepted`, pass `true` instead of `!edited_in_flight` as `write_live`. `acceptance_keeps_an_edit_made_while_the_request_was_in_flight` and `a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted` fail.
   - In `TranscriptStore::confirm_accepted`, drop the `raw != Self::serialize_items(&self.items)?` clause, so a retry reads the store's own earlier write as an edit. `acceptance_retry_after_its_own_rename_is_not_an_edit` fails.
 
+### Phase 3: SSE chunking equivalence
+- **Property:** `chunking_never_changes_frames` generates LF or CRLF SSE byte streams (optional BOM, `data`, `event`, `id`, comment, blank, and `event: ping` lines, multi-byte UTF-8, with or without a trailing newline) and splits them at arbitrary byte offsets, including inside `\r\n`, inside multi-byte characters, and inside the BOM. The `Vec<SseFrame>` must equal single-chunk delivery. Unit tests cover keepalive `ping` not leaking, BOM stripping, byte-by-byte UTF-8, EOF flush, and distinct idle-timeout and cancel errors.
+- **Harm:** A split-sensitive framer corrupts or drops provider events depending on TCP chunking, or tags a frame with a stale event name.
+- **Bounds and exclusions:** Default 256 proptest cases, up to 20 lines of up to 6 text atoms. Bare `CR` is out of scope (the parser does not support it).
+- **Scratch break (verified to fail, then reverted):** In `SseReader::flush_eof`, return `None` instead of flushing `data_lines`. `data_at_eof_without_blank_line_is_flushed` fails.
+
 ## How to run
 
 ```bash
 cargo test --test phase2_transcript
+cargo test --test phase3_responses
 # Replay a shrunk failure: proptest writes tests/phase2_transcript.proptest-regressions
 cargo test --test phase2_transcript transcript_state_machine
 ```
