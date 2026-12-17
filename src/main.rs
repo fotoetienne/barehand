@@ -40,6 +40,16 @@ fn tls_check(url: &str) -> i32 {
                 0
             }
             Err(e) => {
+                println!(
+                    "error_kind={}",
+                    if e.is_connect() {
+                        "connect"
+                    } else if e.is_timeout() {
+                        "timeout"
+                    } else {
+                        "other"
+                    }
+                );
                 println!("error={e:?}");
                 1
             }
