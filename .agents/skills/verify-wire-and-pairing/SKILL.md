@@ -10,7 +10,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store active. Phases 3 to 5 (SSE framing, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
-- **sync_commit:** `229c1a1`
+- **sync_commit:** `a049e1b`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
@@ -31,6 +31,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
   - In `TranscriptStore::commit_clean`, replace the `write_bytes_atomic(&self.last_good_path, ...)` promotion with `std::fs::copy`. `last_good_is_replaced_by_rename_never_rewritten_in_place` fails (most other tests fail too, because `fs::copy` does not create `.state/`).
   - In `TranscriptStore::commit_clean`, skip the clean blank-SHA `persist_meta` that acceptance writes before `last_good`. `crashes_while_committing_rollback_or_accept_never_promote_the_edit` and three acceptance-crash regressions fail (`failed_acceptance_retry_still_writes_clean_meta_before_last_good`, `interrupted_acceptance_with_unchanged_transcript_is_reconciled`, `recovered_edit_acceptance_crash_keeps_pruned_anchors`).
   - In `TranscriptStore::confirm_accepted`, pass `true` instead of `!edited_in_flight` as `write_live`. `acceptance_keeps_an_edit_made_while_the_request_was_in_flight` and `a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted` fail.
+  - In `TranscriptStore::confirm_accepted`, drop the `raw != Self::serialize_items(&self.items)?` clause, so a retry reads the store's own earlier write as an edit. `acceptance_retry_after_its_own_rename_is_not_an_edit` fails.
 
 ## How to run
 
