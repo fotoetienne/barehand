@@ -16,6 +16,10 @@ fn tls_check(url: &str) -> i32 {
             return 2;
         }
     };
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        eprintln!("tls-check: URL must use https:// (got {url})");
+        return 2;
+    }
     rt.block_on(async {
         let (client, diag) = match build_client_with_diagnostics(url) {
             Ok(v) => v,
