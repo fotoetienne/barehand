@@ -70,6 +70,8 @@ pub struct ToolCall {
     pub name: String,
     pub arguments_json: String,
     /// Set when the call must not run (for example, a cut-off response).
+    /// Providers set it only for cut-off responses; the loop must still parse
+    /// `arguments_json` itself, since a completed response can carry invalid JSON.
     pub invalid_reason: Option<String>,
 }
 

@@ -75,7 +75,10 @@ pub fn build_client_with_diagnostics(
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .user_agent(user_agent())
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(CONNECT_TIMEOUT)
+        // A redirect would forward custom headers (such as the cache-key
+        // `session_id`) and re-POST the whole prompt to another host.
+        .redirect(reqwest::redirect::Policy::none());
     if is_loopback_api_base(api_base) {
         builder = builder.no_proxy();
     }

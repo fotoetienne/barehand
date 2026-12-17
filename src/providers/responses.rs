@@ -26,6 +26,9 @@ const DEFAULT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// Why a cut-off tool call must not run.
 pub const CUT_OFF_REASON: &str = "response cut off before tool arguments completed";
 
+/// Longest wait for a non-streamed reply (headers arrive only once generation ends).
+const NON_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
+
 const UNANSWERED_CALL_OUTPUT: &str =
     "[harness] tool call was interrupted before it produced a result";
 
@@ -69,6 +72,10 @@ impl ResponsesProvider {
         let observer = ctx.observer;
         let stream = cfg.stream;
         let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
+        // A non-stream server sends nothing until generation finishes, so the
+        // idle bound would cap total generation time. Use a long bound instead
+        // (the user can still cancel).
+        let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
 
         run_with_retry(cfg, observer, &cancel, async |started| {
             let mut req = self
@@ -90,7 +97,7 @@ impl ResponsesProvider {
             if let Some(id) = &session_id {
                 req = req.header("session_id", id);
             }
-            let resp = within(idle, "response headers", req.send())
+            let resp = within(first_byte_wait, "response headers", req.send())
                 .await?
                 .map_err(|e| connection_error(&e, loopback))?;
             let status = resp.status();
@@ -113,7 +120,7 @@ impl ResponsesProvider {
             if stream {
                 read_stream(resp, cfg, &cancel, observer, &started).await
             } else {
-                let bytes = within(idle, "response body", resp.bytes())
+                let bytes = within(first_byte_wait, "response body", resp.bytes())
                     .await?
                     .map_err(|e| {
                         ModelError::new(ModelErrorKind::StreamInterrupted {
@@ -301,6 +308,8 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     body.insert("instructions".into(), json!(ctx.system_prompt));
     body.insert("input".into(), Value::Array(wire_items(ctx)));
     body.insert("tools".into(), Value::Array(ctx.tools.to_vec()));
+    // TODO: the API may reject `parallel_tool_calls` when `tools` is empty;
+    // unverified, so it is sent unconditionally for now.
     body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
     let mut reasoning = Map::new();
     reasoning.insert(
@@ -526,6 +535,8 @@ impl StreamState {
         let mut items = std::mem::take(&mut self.done);
         // The terminal event carries the full output; fill any gaps from it.
         if let Some(output) = response.get("output").and_then(Value::as_array) {
+            // Array position equals `output_index` as long as the server never
+            // skips indices.
             for (i, item) in output.iter().enumerate() {
                 items.entry(i).or_insert_with(|| item.clone());
             }
