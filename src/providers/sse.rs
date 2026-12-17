@@ -23,6 +23,8 @@ pub enum SseError<E: std::error::Error + 'static> {
     IdleTimeout(Duration),
     #[error("cancelled")]
     Cancelled,
+    #[error("SSE line exceeded {0} bytes")]
+    LineTooLong(usize),
     #[error("stream error: {0}")]
     Stream(#[source] E),
 }
@@ -30,6 +32,8 @@ pub enum SseError<E: std::error::Error + 'static> {
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Compact the buffer only once this many consumed bytes pile up.
 const COMPACT_THRESHOLD: usize = 8 * 1024;
+/// Longest accepted line (without its newline).
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct SseReader<S> {
     stream: S,
@@ -37,6 +41,8 @@ pub struct SseReader<S> {
     cancel: CancellationToken,
     buf: Vec<u8>,
     cursor: usize,
+    /// Bytes after `cursor` already scanned for `\n`.
+    scanned: usize,
     bom_checked: bool,
     eof: bool,
     current_event: Option<String>,
@@ -56,6 +62,7 @@ where
             cancel,
             buf: Vec::new(),
             cursor: 0,
+            scanned: 0,
             bom_checked: false,
             eof: false,
             current_event: None,
@@ -66,7 +73,7 @@ where
     /// Next frame, or `Ok(None)` once the stream has ended and been flushed.
     pub async fn next_frame(&mut self) -> Result<Option<SseFrame>, SseError<E>> {
         loop {
-            if let Some(frame) = self.drain_lines() {
+            if let Some(frame) = self.drain_lines()? {
                 return Ok(Some(frame));
             }
             if self.eof {
@@ -101,26 +108,37 @@ where
     }
 
     /// Consume complete buffered lines until a frame is dispatched.
-    fn drain_lines(&mut self) -> Option<SseFrame> {
+    fn drain_lines(&mut self) -> Result<Option<SseFrame>, SseError<E>> {
         if !self.bom_checked {
             let pending = &self.buf[self.cursor..];
             if pending.len() < BOM.len() && !self.eof && BOM.starts_with(pending) {
-                return None; // might still be a split BOM
+                return Ok(None); // might still be a split BOM
             }
             if pending.starts_with(BOM) {
                 self.cursor += BOM.len();
             }
             self.bom_checked = true;
         }
-        while let Some(rel) = self.buf[self.cursor..].iter().position(|&b| b == b'\n') {
-            let end = self.cursor + rel;
-            let line = self.buf[self.cursor..end].to_vec();
-            self.cursor = end + 1;
+        loop {
+            let pending = &self.buf[self.cursor..];
+            let Some(rel) = pending[self.scanned..].iter().position(|&b| b == b'\n') else {
+                if pending.len() > MAX_LINE_BYTES {
+                    return Err(SseError::LineTooLong(MAX_LINE_BYTES));
+                }
+                self.scanned = pending.len();
+                return Ok(None);
+            };
+            let len = self.scanned + rel;
+            if len > MAX_LINE_BYTES {
+                return Err(SseError::LineTooLong(MAX_LINE_BYTES));
+            }
+            let line = pending[..len].to_vec();
+            self.cursor += len + 1;
+            self.scanned = 0;
             if let Some(frame) = self.process_line(&line) {
-                return Some(frame);
+                return Ok(Some(frame));
             }
         }
-        None
     }
 
     /// At EOF: treat an unterminated last line as a line, then flush data.
@@ -128,6 +146,7 @@ where
         if self.cursor < self.buf.len() {
             let line = self.buf[self.cursor..].to_vec();
             self.cursor = self.buf.len();
+            self.scanned = 0;
             if let Some(frame) = self.process_line(&line) {
                 return Some(frame);
             }
@@ -160,7 +179,8 @@ where
             None => (&*line, ""),
         };
         match field {
-            "event" => self.current_event = Some(value.to_string()),
+            // An empty event name means the default event, same as none.
+            "event" => self.current_event = (!value.is_empty()).then(|| value.to_string()),
             "data" => self.data_lines.push(value.to_string()),
             _ => {}
         }

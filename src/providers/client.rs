@@ -40,10 +40,30 @@ pub fn user_agent() -> String {
     format!("barehand/{}", env!("CARGO_PKG_VERSION"))
 }
 
-#[allow(deprecated)] // the plan pins the ring provider via `builder_with_provider`
+/// How the trust roots were chosen, for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootDiagnostics {
+    pub source: RootSource,
+    /// Errors hit while loading native certificates.
+    pub native_errors: usize,
+}
+
+/// Connect timeout applied to every request.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub fn build_client(api_base: &str) -> Result<reqwest::Client, reqwest::Error> {
+    build_client_with_diagnostics(api_base).map(|(c, _)| c)
+}
+
+/// Like [`build_client`], also reporting which roots were selected so callers
+/// can log a silent fallback to `webpki-roots` (which drops custom corporate CAs).
+#[allow(deprecated)] // the plan pins the ring provider via `builder_with_provider`
+pub fn build_client_with_diagnostics(
+    api_base: &str,
+) -> Result<(reqwest::Client, RootDiagnostics), reqwest::Error> {
     let native = rustls_native_certs::load_native_certs();
-    let (roots, _) = select_roots(native.certs);
+    let native_errors = native.errors.len();
+    let (roots, source) = select_roots(native.certs);
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -54,9 +74,16 @@ pub fn build_client(api_base: &str) -> Result<reqwest::Client, reqwest::Error> {
 
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
-        .user_agent(user_agent());
+        .user_agent(user_agent())
+        .connect_timeout(CONNECT_TIMEOUT);
     if is_loopback_api_base(api_base) {
         builder = builder.no_proxy();
     }
-    builder.build()
+    Ok((
+        builder.build()?,
+        RootDiagnostics {
+            source,
+            native_errors,
+        },
+    ))
 }

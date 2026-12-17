@@ -66,6 +66,22 @@ fn multibyte_utf8_split_across_chunks() {
 }
 
 #[test]
+fn empty_event_name_is_the_default_event() {
+    assert_eq!(frames(b"event:\ndata: x\n\n"), vec![f(None, "x")]);
+}
+
+#[tokio::test]
+async fn overlong_line_is_an_error() {
+    use barehand::providers::sse::MAX_LINE_BYTES;
+    let chunk = vec![b'a'; MAX_LINE_BYTES / 2 + 1];
+    let s = stream::iter(vec![Ok::<_, Infallible>(chunk.clone()), Ok(chunk)]);
+    let err = collect_frames(s, LONG, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SseError::LineTooLong(_)), "{err:?}");
+}
+
+#[test]
 fn data_at_eof_without_blank_line_is_flushed() {
     assert_eq!(frames(b"event: e\ndata: tail"), vec![f(Some("e"), "tail")]);
     assert_eq!(frames(b"data: tail\n"), vec![f(None, "tail")]);
