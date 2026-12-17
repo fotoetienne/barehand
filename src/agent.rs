@@ -349,7 +349,9 @@ impl Agent {
         &self.store.items
     }
 
-    /// Cancelling this token interrupts the current turn (model call, `bash`, hooks).
+    /// Cancelling this token interrupts the current turn (model call, `bash`, hooks). The
+    /// token stays cancelled, so an `Agent` that was interrupted should be dropped and
+    /// reopened.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -493,9 +495,25 @@ impl Agent {
             let item = self.provider.user_message(&[&first.0, &first.1]);
             self.push_item(item);
             self.commit(false)?;
+        } else if let Some(task) = self.task.clone() {
+            // Resuming with a new task: it follows the existing history.
+            let turn = self.session.meta.turn;
+            self.journal.emit(
+                turn,
+                "user",
+                json!({"text": task, "images": 0, "queued": false, "context_only": false}),
+            );
+            let item = self.provider.user_message(&[&task]);
+            self.push_item(item);
+            self.commit(false)?;
         }
         let outcome = self.run_turn(false).await?;
-        self.finish(&outcome)?;
+        // The run's status is already saved in `meta.json`; a failed `result.md` must not
+        // turn `done` or `interrupted` into an error.
+        if let Err(e) = self.finish(&outcome) {
+            let state = self.session.state_dir();
+            let _ = write_bytes_atomic(&state.join("last_error.txt"), e.to_string().as_bytes());
+        }
         Ok(outcome)
     }
 
@@ -552,7 +570,11 @@ impl Agent {
         let state = self.session.state_dir();
         let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
         self.session.meta.crashes += 1;
-        let _ = self.commit(false);
+        // Before `start` loaded the transcript, `items` is empty: saving it would overwrite
+        // the real history. Only `meta.json` is written then (by `finish`).
+        if self.started {
+            let _ = self.commit(false);
+        }
         let outcome = TurnOutcome {
             status: SessionStatus::Error,
             text,
@@ -570,6 +592,8 @@ impl Agent {
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
         self.session.meta.status = SessionStatus::Running;
+        let meta_path = self.session.meta_path();
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
 
         loop {
             // Step 1: budget and cancellation.
@@ -598,8 +622,8 @@ impl Agent {
 
             // Step 2: pre-call transcript sync, queued input, notes.
             self.sync_transcript("before the call")?;
-            self.drain_queue();
             self.flush_notes();
+            self.drain_queue();
             self.repair_tool_pairs();
 
             // Step 3: one increment per outer turn, never on a retry.

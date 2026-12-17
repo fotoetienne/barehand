@@ -257,7 +257,14 @@ fn main() {
         let url = args.next().unwrap_or_else(|| TLS_CHECK_DEFAULT_URL.into());
         std::process::exit(tls_check(&url));
     }
-    let cli = Cli::parse();
+    // Usage errors exit 1; exit code 2 is reserved for bounded stops.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            std::process::exit(if e.use_stderr() { 1 } else { 0 });
+        }
+    };
     if let Some(Cmd::Login { service }) = &cli.command {
         std::process::exit(login(service));
     }

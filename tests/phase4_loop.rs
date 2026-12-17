@@ -672,3 +672,34 @@ mod binary {
         interrupted_run(libc::SIGINT, 130).await;
     }
 }
+
+#[tokio::test]
+async fn a_failed_start_never_overwrites_the_saved_transcript() {
+    let env = Env::new(vec![say("ok")]).await;
+    let items = vec![user_text("precious history")];
+    let dir = saved_session(&env, &items);
+    // `inflight.json` that cannot be parsed makes `start` fail.
+    std::fs::write(dir.join(".state/inflight.json"), "{broken").unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(disk_items(&dir.join("transcript.json")), items);
+    assert!(dir.join(".state/last_error.txt").exists());
+}
+
+#[tokio::test]
+async fn a_new_task_on_an_existing_transcript_follows_the_history() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("old task")]);
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .task("new task")
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done);
+    let sent = env.server.requests()[0].json();
+    let text = flat(sent["input"].as_array().unwrap());
+    assert!(text.find("old task").unwrap() < text.find("new task").unwrap());
+}
