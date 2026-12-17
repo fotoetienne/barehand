@@ -1,0 +1,49 @@
+---
+name: verify-wire-and-pairing
+description: "Verify barehand's proptest suites, model-based TranscriptStore state machine, and crash failpoints (and, as later phases land, SSE framing, tool-call pairing, and the provider error golden table). Use whenever editing src/transcript.rs, tests/phase*_*.rs, or anything that writes transcript.json, .state/meta.json, or the .state/ transcript files."
+---
+
+# Verify wire formats, pairing, and transcript persistence with tests
+
+This skill runs the generated-input and failpoint tests under `tests/`. It starts with the Phase 2 transcript suites and grows through Phase 5 (see `docs/verification-plan.md`, section 5 and "Skills" list item 3).
+
+## Covered code and sync record
+
+- **Status:** Phase 2 transcript store active. Phases 3 to 5 (SSE framing, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
+- **sync_commit:** `a049e1b`
+- **Covered files and functions:**
+  - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
+  - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
+
+## Properties and harm
+
+### Phase 2: model-based `TranscriptStore` state machine
+- **Property:** `transcript_state_machine_preserves_lifecycle_invariants` generates sequences of turns, mid-turn and between-turn edits (object and bare-array forms), consecutive edits, queued user messages, reformats, corrupt files, stage 1 and stage 2 rollbacks, accepts, restarts (with and without `inflight.json`), and edits interrupted by a crash. After each step it compares memory, `meta.json`, `transcript.json`, `last_good`, and the in-memory tail with a model, and checks the `TranscriptLifecycle.tla` invariants: `LastGoodAlwaysAccepted`, `CleanTerminalState`, an unaccepted transcript is always pending, and `AnchorsConsistent`. For a restart the model predicts the `StartResume` branch (corrupt, consistent, committed `last_good`, pending edit) and its result, and checks that `recover_on_start` reports exactly the `inflight.json` items and starts with an empty tail, and that the next commit (Phase 4's note) removes the file. After a crash mid-edit it checks that `meta.json` was pending before the edited transcript was written, and that recovery keeps the transcript on disk (or `last_good` if that is unusable).
+- **Harm:** Breaking this loses the turn's `bash` side effects on rollback, promotes an unaccepted edit into `last_good`, or leaves a session that cannot start.
+- **Bounds and exclusions:** 32 cases by default (run with `PROPTEST_CASES=2000` after changing recovery) of up to 19 steps over a 3-letter item alphabet and a 3-item base transcript. Excludes image blocks (covered by `tests/phase2_images.rs` and the unit tests), and concurrent processes (`SessionLock`, Phase 4).
+
+### Phase 2: crash failpoints between atomic renames
+- **Property:** `crashes_between_every_pair_of_renames_never_truncate_or_promote` runs four scenarios (clean turn, mid-turn edit, between-turn edit, edit while pending) once per checkpoint, crashing after each of `inflight`, `meta`, `transcript`, and `last_good`. Then it checks that `last_good` always parses and never holds an unaccepted edit, that `meta.json` already says `transcript_edit_pending = true` whenever `transcript.json` or `last_good` was just written for an edit, and that `recover_on_start` keeps the transcript on disk, reports the `inflight.json` items and leaves the file for the next commit, marks every unaccepted transcript pending, and is idempotent (it reports the same items until a commit removes the file). `crashes_while_committing_rollback_or_accept_never_promote_the_edit` does the same for Stage 1, Stage 2, and acceptance, and checks that an interrupted acceptance never leaves `last_good` holding the accepted transcript while `meta.json` is still pending. `a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted` crashes acceptance at each checkpoint while a detached job's edit sits in `transcript.json`, and checks that recovery keeps the edit as pending.
+- **Harm:** A crash promotes an unaccepted edit or truncates `last_good`, so rollback has nothing safe to return to.
+- **Bounds and exclusions:** The hook fires after each rename, not inside a write. In-place truncation is caught instead by `last_good_is_replaced_by_rename_never_rewritten_in_place` (hard-link and inode check, Unix only). The `crash-injection` feature is a self dev-dependency in `Cargo.toml`, so `cargo test` enables it and release builds do not.
+- **Scratch breaks (each verified to fail, then reverted):**
+  - In `TranscriptStore::commit`, remove the pending `persist_meta` (blank `transcript_sha`) that runs before `transcript.json`. `crashes_between_every_pair_of_renames_never_truncate_or_promote` fails (so do the state machine and `crash_during_stage1_commit_recovers_pending_and_rolls_back_to_last_good`).
+  - In `TranscriptStore::commit_clean`, replace the `write_bytes_atomic(&self.last_good_path, ...)` promotion with `std::fs::copy`. `last_good_is_replaced_by_rename_never_rewritten_in_place` fails (most other tests fail too, because `fs::copy` does not create `.state/`).
+  - In `TranscriptStore::commit_clean`, skip the clean blank-SHA `persist_meta` that acceptance writes before `last_good`. `crashes_while_committing_rollback_or_accept_never_promote_the_edit` and three acceptance-crash regressions fail (`failed_acceptance_retry_still_writes_clean_meta_before_last_good`, `interrupted_acceptance_with_unchanged_transcript_is_reconciled`, `recovered_edit_acceptance_crash_keeps_pruned_anchors`).
+  - In `TranscriptStore::confirm_accepted`, pass `true` instead of `!edited_in_flight` as `write_live`. `acceptance_keeps_an_edit_made_while_the_request_was_in_flight` and `a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted` fail.
+  - In `TranscriptStore::confirm_accepted`, drop the `raw != Self::serialize_items(&self.items)?` clause, so a retry reads the store's own earlier write as an edit. `acceptance_retry_after_its_own_rename_is_not_an_edit` fails.
+
+## How to run
+
+```bash
+cargo test --test phase2_transcript
+# Replay a shrunk failure: proptest writes tests/phase2_transcript.proptest-regressions
+cargo test --test phase2_transcript transcript_state_machine
+```
+
+## Judging failures and updating the suites
+
+1. **Never weaken an assertion to make a failing test pass.** Shrunk proptest output is the shortest op sequence; replay it by hand against `docs/design-spec.md` section 4.
+2. **Real bug or model drift:** If the sequence can happen against the real code, it is a bug (state the harm in one sentence). If the model's expectation contradicts the design spec, fix the model.
+3. **Moving `sync_commit`:** Advance it only after `cargo test --test phase2_transcript` passes and you re-ran the scratch breaks above against the new code and saw each fail. Commit verification updates separately from product code.
+4. **Adding later phases:** Add a section per phase with its test file, property, harm, bounds, and scratch break, matching the Phase 3 to 7 rows of `docs/verification-plan.md`.

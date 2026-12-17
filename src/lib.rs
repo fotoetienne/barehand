@@ -8,5 +8,6 @@ pub mod hooks;
 pub mod images;
 pub mod session;
 pub mod shellenv;
+pub mod transcript;
 
 pub use barehand_core as core;

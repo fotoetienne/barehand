@@ -1,0 +1,1034 @@
+//! Editable transcript store with two-stage rollback.
+//!
+//! `TranscriptStore` owns `transcript.json` plus `.state/transcript.last_good.json` (the last
+//! transcript the model API accepted) and `.state/inflight.json` (the tool calls of a batch
+//! in progress). The model can rewrite `transcript.json` mid-turn. The store detects that,
+//! decides whether it matters, keeps the turn's tail in memory, and can roll back in two
+//! stages. The lifecycle is modelled by `verification/tla/TranscriptLifecycle.tla`.
+//!
+//! # Crash safety
+//!
+//! Recovery never guesses which write was interrupted. Two rules hold across every write:
+//!
+//! 1. **`meta.json` describes `transcript.json` only when `meta.transcript_sha` matches it**
+//!    (its raw bytes, or its items in the canonical form every save writes, so a
+//!    whitespace-only reformat still matches). The per-transcript facts in `meta.json`
+//!    (`rollback_tried_with_tail`, `cache_anchors`) are trusted only then. While an edit is
+//!    pending, [`TranscriptStore::commit`] persists `meta.json` with a blank
+//!    `transcript_sha` before it replaces `transcript.json`, so a crash in between never
+//!    pairs a new marker with the old transcript.
+//! 2. **`last_good` only ever holds a transcript the API accepted**, and it is replaced by
+//!    atomic rename, never rewritten in place.
+//!
+//! Write orders (each arrow is one atomic rename, each a [`CrashPoint`]):
+//!
+//! - clean save, `commit`: `transcript.json` → `last_good` (when `good`) → `meta.json`, then
+//!   remove `inflight.json`.
+//! - pending save, `commit`: `meta.json` (pending, blank SHA) → `transcript.json` →
+//!   `meta.json` (new SHA), then remove `inflight.json`.
+//! - acceptance, `confirm_accepted`: a clean save that promotes `last_good`. If an edit was
+//!   pending, a clean `meta.json` with a blank SHA goes between `transcript.json` and
+//!   `last_good`, so `last_good` never changes while `meta.json` on disk is pending (a
+//!   pending `meta.json` would otherwise carry `prev_cache_anchors` for the old `last_good`).
+//!
+//! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
+//! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
+//! rolls back to bare `last_good`. `inflight.json` is not merged back either: recovery
+//! returns the calls it records so the caller can tell the model they may have run, and
+//! the file stays until the caller's next commit, which saves that note.
+//!
+//! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
+//! `StartResume` branches of the TLA+ model and takes that branch's one action.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use barehand_core::images::{parse_image_dimensions, sniff_image_mime};
+use barehand_core::types::EditState;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value};
+
+use crate::config::Meta;
+use crate::images::{snapshot_file, snapshot_path_images};
+use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_json_atomic};
+
+/// Fixed token estimate for one image block.
+pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
+/// Rough characters per token for image-stripped JSON.
+const CHARS_PER_TOKEN: u64 = 4;
+/// Maximum text added alongside a new image for the edit to still count as a view.
+const VIEW_LABEL_CHARS: usize = 400;
+
+/// Atomic renames a crash can fall between, in the order a turn performs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrashPoint {
+    /// After `.state/inflight.json` is renamed into place.
+    Inflight,
+    /// After `.state/meta.json` is renamed into place.
+    Meta,
+    /// After `transcript.json` is renamed into place.
+    Transcript,
+    /// After `.state/transcript.last_good.json` is renamed into place.
+    LastGood,
+}
+
+/// Size and kind of an image the model just viewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub path: String,
+    pub mime: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bytes: Option<usize>,
+    /// Set when the block carries `snapshot.error` or its snapshot file is unreadable.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditOutcome {
+    Unchanged,
+    NoOpReformat,
+    Invalid {
+        error: String,
+    },
+    Adopted {
+        old_items: Vec<Value>,
+        new_items: Vec<Value>,
+        first_changed_idx: usize,
+        tail_kept: usize,
+        grew_context: bool,
+        tokens_before: Option<u64>,
+        tokens_after_est: Option<u64>,
+        images_before: usize,
+        images_after: usize,
+        viewed: Option<Vec<ImageInfo>>,
+    },
+}
+
+/// Which `StartResume` branch [`TranscriptStore::recover_on_start`] took. In every case the
+/// recovered state is already saved when it returns, `self.items` matches `transcript.json`,
+/// and `meta.transcript_edit_pending` says whether an edit is still unaccepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartRecovery {
+    /// `transcript.json` matches `meta.transcript_sha`, so `meta.json` is kept as it was.
+    Consistent,
+    /// `transcript.json` differs from `meta.transcript_sha` but equals `last_good`: a save
+    /// or Stage 2 finished writing it. The session is clean.
+    CommittedLastGood,
+    /// `transcript.json` differs from `meta.transcript_sha` and from `last_good`: it is an
+    /// unaccepted edit. The session is pending with `rollback_tried_with_tail` cleared and
+    /// anchors pruned; `last_good` is untouched.
+    PendingEdit,
+    /// `transcript.json` was missing or unparsable; `last_good` was restored and the session
+    /// is clean.
+    RestoredLastGood,
+}
+
+/// What [`TranscriptStore::recover_on_start`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recovered {
+    pub branch: StartRecovery,
+    /// The items of `inflight.json`: tool calls of a batch the previous process started and
+    /// may not have finished. They are not merged into the transcript; the caller should
+    /// tell the model these commands may have run.
+    pub interrupted: Vec<Value>,
+}
+
+type CrashHook = Box<dyn FnMut(CrashPoint) -> bool + Send>;
+
+pub struct TranscriptStore {
+    pub path: PathBuf,
+    pub last_good_path: PathBuf,
+    /// `.state/inflight.json`, written atomically before spawning bash.
+    pub inflight_path: PathBuf,
+    /// `.state/images/` for immutable `<sha256>.<ext>` snapshots.
+    pub images_dir: PathBuf,
+    pub items: Vec<Value>,
+    pub transcript_sha: String,
+    pub saved_len: usize,
+    pub saved_bytes: usize,
+    pub context_est: Option<u64>,
+    /// The pending edit's tail: what Stage 1 appends to `last_good`. Memory only.
+    tail: Vec<Value>,
+    /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`, or in
+    /// `last_good` when an acceptance left an edit made during the request on disk.
+    tail_recorded: usize,
+    /// An adoption pinned snapshots that `transcript.json` does not hold yet, so its disk copy
+    /// lacks `snapshot` fields that memory has.
+    pins_unsaved: bool,
+    /// Token estimate of the accepted transcript while an edit is pending.
+    baseline_tokens: Option<u64>,
+    crash_hook: Mutex<Option<CrashHook>>,
+}
+
+impl TranscriptStore {
+    /// An empty store rooted at `session_dir` (`transcript.json` plus `.state/`).
+    pub fn new(session_dir: &Path) -> Self {
+        let state = session_dir.join(".state");
+        Self {
+            path: session_dir.join("transcript.json"),
+            last_good_path: state.join("transcript.last_good.json"),
+            inflight_path: state.join("inflight.json"),
+            images_dir: state.join("images"),
+            items: Vec::new(),
+            transcript_sha: String::new(),
+            saved_len: 0,
+            saved_bytes: 0,
+            context_est: None,
+            tail: Vec::new(),
+            tail_recorded: 0,
+            pins_unsaved: false,
+            baseline_tokens: None,
+            crash_hook: Mutex::new(None),
+        }
+    }
+
+    /// Installs a crash-injection callback. It runs after every atomic rename; returning
+    /// `true` makes that operation fail with an injected-crash error, as if the process
+    /// died right after the rename.
+    #[cfg(any(test, feature = "crash-injection"))]
+    pub fn set_crash_hook(&mut self, hook: impl FnMut(CrashPoint) -> bool + Send + 'static) {
+        *self.crash_hook.get_mut().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Removes the crash-injection callback.
+    #[cfg(any(test, feature = "crash-injection"))]
+    pub fn clear_crash_hook(&mut self) {
+        *self.crash_hook.get_mut().unwrap() = None;
+    }
+
+    /// Reports that an atomic rename for `point` just completed. A no-op unless a test
+    /// installed a crash hook.
+    pub fn checkpoint(&self, point: CrashPoint) -> Result<(), SessionError> {
+        let mut guard = self.crash_hook.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hook) = guard.as_mut()
+            && hook(point)
+        {
+            return Err(SessionError::Io(std::io::Error::other(format!(
+                "injected crash after {point:?}"
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Serializes `items` as `{"items": [...]}` with 1-space indentation and a trailing newline.
+    pub fn serialize_items(items: &[Value]) -> Result<Vec<u8>, SessionError> {
+        // Borrowed, so the transcript is not deep-copied into a new `Value` first.
+        #[derive(Serialize)]
+        struct Doc<'a> {
+            items: &'a [Value],
+        }
+        let doc = Doc { items };
+        let mut out = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
+        let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
+        doc.serialize(&mut ser)?;
+        out.push(b'\n');
+        Ok(out)
+    }
+
+    fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+        write_bytes_atomic(&self.path, bytes)?;
+        self.checkpoint(CrashPoint::Transcript)?;
+        self.transcript_sha = sha256_hex(bytes);
+        self.saved_len = self.items.len();
+        self.saved_bytes = bytes.len();
+        self.tail_recorded = 0;
+        self.pins_unsaved = false;
+        Ok(())
+    }
+
+    /// Atomically writes `meta` to `meta_path` and reports [`CrashPoint::Meta`].
+    pub fn persist_meta(&self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
+        write_json_atomic(meta_path, meta)?;
+        self.checkpoint(CrashPoint::Meta)
+    }
+
+    /// Saves `self.items` and `meta` in crash-safe order and clears `inflight.json`.
+    ///
+    /// While an edit is pending: `meta.json` marked pending with a blank `transcript_sha`,
+    /// then `transcript.json`, then `meta.json` with the new SHA. Turn output added since the
+    /// tail was last extended joins the tail first, so Stage 1 keeps it. Otherwise:
+    /// `transcript.json`, `last_good` when `good`, then `meta.json`.
+    pub fn commit(
+        &mut self,
+        good: bool,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
+        self.save_files(good, meta, meta_path)?;
+        self.clear_inflight()
+    }
+
+    /// [`Self::commit`] without removing `inflight.json`.
+    fn save_files(
+        &mut self,
+        good: bool,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
+        if meta.transcript_edit_pending {
+            self.record_tail();
+            let bytes = Self::serialize_items(&self.items)?;
+            meta.transcript_sha.clear();
+            self.persist_meta(meta, meta_path)?;
+            self.write_transcript(&bytes)?;
+            meta.transcript_sha = self.transcript_sha.clone();
+            self.persist_meta(meta, meta_path)?;
+        } else {
+            self.commit_clean(good, false, true, meta, meta_path)?;
+        }
+        Ok(())
+    }
+
+    /// Clean save. With `clean_first` (the files still say pending), a clean `meta.json`
+    /// with a blank SHA goes between `transcript.json` and `last_good`, so `last_good`
+    /// never changes while `meta.json` on disk is pending. Without `write_live`,
+    /// `transcript.json` is left as it is and `meta.json` records the SHA of `self.items`,
+    /// which then no longer describes the file.
+    fn commit_clean(
+        &mut self,
+        good: bool,
+        clean_first: bool,
+        write_live: bool,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
+        let bytes = Self::serialize_items(&self.items)?;
+        if write_live {
+            self.write_transcript(&bytes)?;
+        } else {
+            // Items accepted but not yet on disk are in `last_good` now, so a later
+            // adoption keeps them in the live transcript but not in the tail.
+            self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
+        }
+        if good {
+            if clean_first {
+                meta.transcript_sha.clear();
+                self.persist_meta(meta, meta_path)?;
+            }
+            write_bytes_atomic(&self.last_good_path, &bytes)?;
+            self.checkpoint(CrashPoint::LastGood)?;
+        }
+        meta.transcript_sha = sha256_hex(&bytes);
+        self.persist_meta(meta, meta_path)?;
+        self.tail.clear();
+        Ok(())
+    }
+
+    /// Atomically writes `.state/inflight.json` before spawning `bash`.
+    pub fn write_inflight(&self, items: &[Value]) -> Result<(), SessionError> {
+        let mut bytes = serde_json::to_vec_pretty(items)?;
+        bytes.push(b'\n');
+        write_bytes_atomic(&self.inflight_path, &bytes)?;
+        self.checkpoint(CrashPoint::Inflight)
+    }
+
+    /// Removes `.state/inflight.json` once the turn's results are saved.
+    pub fn clear_inflight(&self) -> Result<(), SessionError> {
+        remove_if_exists(&self.inflight_path)
+    }
+
+    /// Reads `.state/inflight.json`; `None` when absent.
+    pub fn read_inflight(&self) -> Result<Option<Vec<Value>>, SessionError> {
+        read_item_file(&self.inflight_path)
+    }
+
+    /// The pending edit's tail (empty when no edit is pending or after a restart).
+    pub fn pending_tail(&self) -> &[Value] {
+        &self.tail
+    }
+
+    /// Extends the tail with turn output (`items` past `saved_len`) it does not hold yet.
+    fn record_tail(&mut self) {
+        let start = (self.saved_len + self.tail_recorded).min(self.items.len());
+        self.tail.extend_from_slice(&self.items[start..]);
+        self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
+    }
+
+    /// Appends `item` to the transcript and to the pending tail, so a queued user message
+    /// submitted while an edit is pending survives Stage 1 rollback. The caller still calls
+    /// `commit` to persist `transcript.json`.
+    pub fn append_pending_tail(&mut self, item: &Value) {
+        self.items.push(item.clone());
+        self.record_tail();
+    }
+
+    /// Detects an external edit of `transcript.json` and adopts it when it matters.
+    ///
+    /// `when` labels the edit site (`"between turns"` skips the image-view classifier).
+    /// On `Invalid`, `transcript_sha` is advanced so the same broken file warns once.
+    pub fn load_if_edited(
+        &mut self,
+        meta: &mut Meta,
+        workdir: &Path,
+        max_image_bytes: usize,
+        when: &str,
+    ) -> Result<EditOutcome, SessionError> {
+        let raw = match std::fs::read(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let sha = sha256_hex(b"");
+                if self.transcript_sha == sha {
+                    return Ok(EditOutcome::Unchanged);
+                }
+                self.transcript_sha = sha;
+                return Ok(EditOutcome::Invalid {
+                    error: "transcript.json is missing".into(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let sha = sha256_hex(&raw);
+        if sha == self.transcript_sha {
+            return Ok(EditOutcome::Unchanged);
+        }
+        let mut parsed = match parse_items(&raw) {
+            Ok(items) => items,
+            Err(error) => {
+                self.transcript_sha = sha;
+                return Ok(EditOutcome::Invalid { error });
+            }
+        };
+        let saved_len = self.saved_len.min(self.items.len());
+        let old_items = self.items[..saved_len].to_vec();
+        // Until an adoption is saved its disk copy lacks the pinned `snapshot` fields, so they
+        // are ignored then. Once saved, removing a `snapshot` is a deliberate retry.
+        let (prefix, suffix) = common_ends(&old_items, &parsed, self.pins_unsaved);
+        if prefix == old_items.len() && prefix == parsed.len() {
+            self.transcript_sha = sha;
+            return Ok(EditOutcome::NoOpReformat);
+        }
+        // Unchanged items at either end keep their in-memory form and pinned snapshots; only
+        // the changed middle is snapshotted from live files.
+        let (old_len, new_len) = (old_items.len(), parsed.len());
+        parsed[..prefix].clone_from_slice(&old_items[..prefix]);
+        parsed[new_len - suffix..].clone_from_slice(&old_items[old_len - suffix..]);
+        snapshot_path_images(&mut parsed, workdir, &self.images_dir, max_image_bytes);
+        let first_changed_idx = prefix;
+
+        let was_pending = meta.transcript_edit_pending;
+        let unsaved = self.items[saved_len..].to_vec();
+        // Unsaved items already in the tail (while pending) or already accepted into
+        // `last_good` (an edit made during a request) do not join it again.
+        let mut tail = self.tail.clone();
+        tail.extend_from_slice(&unsaved[self.tail_recorded.min(unsaved.len())..]);
+        let prev_cache_anchors = if was_pending {
+            meta.prev_cache_anchors.clone()
+        } else {
+            meta.cache_anchors.clone()
+        };
+
+        let bytes_after = Self::serialize_items(&parsed)?.len();
+        let tokens_before = self.context_est;
+        let tokens_after_est = tokens_before.map(|prior| scale_tokens(prior, &old_items, &parsed));
+        // While an earlier edit is unconfirmed, growth is judged against the accepted
+        // transcript, so a shrink below it clears the flag. Token estimates win when an
+        // accepted baseline exists; serialized bytes are the fallback.
+        let accepted_tokens = if was_pending {
+            self.baseline_tokens
+        } else {
+            tokens_before
+        };
+        let grew_context = match (accepted_tokens, tokens_after_est) {
+            (Some(before), Some(after)) => after > before,
+            _ if was_pending => match read_item_file(&self.last_good_path)? {
+                Some(good) => bytes_after > Self::serialize_items(&good)?.len(),
+                None => bytes_after > self.saved_bytes,
+            },
+            _ => bytes_after > self.saved_bytes,
+        };
+        let images_before = count_images(&old_items);
+        let images_after = count_images(&parsed);
+        let viewed = (when != "between turns")
+            .then(|| viewed_images(&old_items, &parsed, &self.images_dir, max_image_bytes))
+            .flatten();
+
+        let new_items = parsed.clone();
+        self.tail = tail;
+        self.saved_bytes = bytes_after;
+        self.saved_len = parsed.len();
+        self.items = parsed;
+        self.items.extend_from_slice(&unsaved);
+        self.tail_recorded = unsaved.len();
+        self.pins_unsaved = true;
+        self.transcript_sha = sha;
+        self.context_est = tokens_after_est;
+        self.baseline_tokens = accepted_tokens;
+
+        meta.cache_anchors.retain(|&a| a <= first_changed_idx);
+        meta.transcript_edits += 1;
+        meta.set_edit_state(EditState::Pending {
+            grew_context,
+            tried_with_tail: false,
+            prev_cache_anchors,
+        });
+
+        Ok(EditOutcome::Adopted {
+            old_items,
+            new_items,
+            first_changed_idx,
+            tail_kept: unsaved.len(),
+            grew_context,
+            tokens_before,
+            tokens_after_est,
+            images_before,
+            images_after,
+            viewed,
+        })
+    }
+
+    /// Estimates the context tokens of `self.items`: image-stripped JSON length divided by
+    /// four, plus [`IMAGE_TOKEN_ESTIMATE`] per image.
+    pub fn estimate_tokens(&self) -> u64 {
+        estimate_items_tokens(&self.items)
+    }
+
+    /// Two-stage rollback. Returns `kept_tail`.
+    ///
+    /// Stage 1 restores `last_good + tail` and `prev_cache_anchors` and marks
+    /// `rollback_tried_with_tail`. Stage 2 restores bare `last_good` and clears all pending
+    /// state. Stage 1 is skipped when the tail is empty (as after a restart). Does nothing
+    /// (returns `false`) when no edit is pending. Persist the result with `commit(false, ...)`.
+    pub fn rollback_pending(&mut self, meta: &mut Meta) -> Result<bool, SessionError> {
+        if !meta.transcript_edit_pending {
+            return Ok(false);
+        }
+        let good = read_item_file(&self.last_good_path)?.ok_or_else(|| {
+            SessionError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                "transcript.last_good.json is missing",
+            ))
+        })?;
+        self.record_tail();
+        meta.cache_anchors = meta.prev_cache_anchors.clone();
+        self.context_est = None;
+        let stage1 = !meta.rollback_tried_with_tail && !self.tail.is_empty();
+        if stage1 {
+            meta.rollback_tried_with_tail = true;
+            self.items = [good, self.tail.clone()].concat();
+        } else {
+            self.tail.clear();
+            self.baseline_tokens = None;
+            self.items = good;
+            meta.set_edit_state(EditState::Clean);
+        }
+        // The restored transcript replaces the file rather than extending it.
+        self.saved_len = self.items.len();
+        self.tail_recorded = 0;
+        Ok(stage1)
+    }
+
+    /// Records that the API accepted `self.items` (call it before appending the response, and
+    /// push the request's cache anchor afterwards, so the interim `meta.json` holds only
+    /// anchors that fit both the old and the new `last_good`):
+    /// clears the edit state and the tail, then saves clean and promotes `last_good`. If an
+    /// edit was pending, the order is `transcript.json` → `meta.json` (clean, blank SHA) →
+    /// `last_good` → `meta.json` (SHA): a crash before the clean `meta.json` leaves the
+    /// edit pending against the old `last_good`, and a crash after it is read as a pending
+    /// edit (anchors snapshotted afresh) or, once `last_good` is written, as committed.
+    ///
+    /// If `transcript.json` changed while the request was in flight (a detached job edited
+    /// it), the file is not rewritten: only `last_good` and `meta.json` are, and the next
+    /// [`Self::load_if_edited`] adopts the edit as pending against the new `last_good`, with
+    /// the accepted items the file lacks kept after it. A restart reads it as pending too,
+    /// but loads only the file: like the tail, the accepted items it lacks are then gone
+    /// from the live transcript, and the next acceptance drops them from `last_good`.
+    pub fn confirm_accepted(
+        &mut self,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
+        // Work on a copy: if a write fails, `meta` still says what is on disk, so a retry
+        // writes the clean `meta.json` before `last_good` again.
+        let mut accepted = meta.clone();
+        accepted.set_edit_state(EditState::Clean);
+        // A file holding exactly `self.items` is this store's own write (an earlier attempt
+        // failed after its rename), not an edit; rewriting it refreshes the bookkeeping.
+        let edited_in_flight = match std::fs::read(&self.path) {
+            Ok(raw) => {
+                sha256_hex(&raw) != self.transcript_sha
+                    && raw != Self::serialize_items(&self.items)?
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        self.commit_clean(
+            true,
+            meta.transcript_edit_pending,
+            !edited_in_flight,
+            &mut accepted,
+            meta_path,
+        )?;
+        *meta = accepted;
+        self.baseline_tokens = None;
+        self.clear_inflight()
+    }
+
+    /// `start()` recovery: classifies the files on disk into one of the `StartResume`
+    /// branches of `TranscriptLifecycle.tla`, takes that branch's action, snapshots path
+    /// images, and saves the result like `commit(false)`, except that `inflight.json` stays.
+    ///
+    /// - `transcript.json` missing or unparsable: restore `last_good`, clean.
+    /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`.
+    /// - otherwise, if it equals `last_good`: clean, with cache anchors cleared.
+    /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
+    ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
+    ///
+    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged. It is left in
+    /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
+    /// caller's note about those calls. `last_good` is never written here.
+    pub fn recover_on_start(
+        &mut self,
+        meta: &mut Meta,
+        meta_path: &Path,
+        workdir: &Path,
+        max_image_bytes: usize,
+    ) -> Result<Recovered, SessionError> {
+        let last_good = read_item_file(&self.last_good_path)?;
+        let interrupted = self.read_inflight()?.unwrap_or_default();
+        let disk = match std::fs::read(&self.path) {
+            Ok(raw) => parse_items(&raw)
+                .ok()
+                .map(|items| (sha256_hex(&raw), items)),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        let (branch, mut live) = match disk {
+            None => {
+                let good = last_good.clone().ok_or_else(|| {
+                    SessionError::Io(std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "transcript.json is unusable and transcript.last_good.json is missing",
+                    ))
+                })?;
+                // Anchors that fit inside `last_good` stay; a crashed save that shortened
+                // the history can leave longer ones behind.
+                meta.set_edit_state(EditState::Clean);
+                meta.cache_anchors.retain(|&a| a <= good.len());
+                (StartRecovery::RestoredLastGood, good)
+            }
+            Some((sha, live)) => {
+                // Saves hash the canonical serialization, so a whitespace-only reformat of a
+                // saved file still matches.
+                let canon = sha256_hex(&Self::serialize_items(&live)?);
+                let branch = if sha == meta.transcript_sha || canon == meta.transcript_sha {
+                    StartRecovery::Consistent
+                } else if last_good.as_ref() == Some(&live) {
+                    // `meta.json` describes another transcript, so its anchors may not fit.
+                    meta.set_edit_state(EditState::Clean);
+                    meta.cache_anchors.clear();
+                    StartRecovery::CommittedLastGood
+                } else {
+                    let was_pending = meta.transcript_edit_pending;
+                    let grew_context = match &last_good {
+                        Some(good) => {
+                            Self::serialize_items(&live)?.len() > Self::serialize_items(good)?.len()
+                        }
+                        None => was_pending && meta.edit_grew_context,
+                    };
+                    let mut prev_cache_anchors = if was_pending {
+                        meta.prev_cache_anchors.clone()
+                    } else {
+                        meta.cache_anchors.clone()
+                    };
+                    // Rollback restores these onto `last_good`; drop any that cannot fit it.
+                    if let Some(good) = &last_good {
+                        prev_cache_anchors.retain(|&a| a <= good.len());
+                    }
+                    meta.cache_anchors.clear();
+                    meta.set_edit_state(EditState::Pending {
+                        grew_context,
+                        tried_with_tail: false,
+                        prev_cache_anchors,
+                    });
+                    StartRecovery::PendingEdit
+                };
+                (branch, live)
+            }
+        };
+        snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
+
+        self.saved_len = live.len();
+        self.items = live;
+        self.tail.clear();
+        self.tail_recorded = 0;
+        self.context_est = None;
+        // Growth of a later edit is judged against the accepted transcript.
+        self.baseline_tokens = meta
+            .transcript_edit_pending
+            .then(|| last_good.as_deref().map(estimate_items_tokens))
+            .flatten();
+        // `inflight.json` stays until the caller's next commit, which carries the note about
+        // the interrupted calls, so a second crash before that note is saved reports them again.
+        self.save_files(false, meta, meta_path)?;
+        Ok(Recovered {
+            branch,
+            interrupted,
+        })
+    }
+}
+
+/// Parses `{"items": [...]}` or a bare array, requiring every element to be an object.
+fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
+    let value: Value = serde_json::from_slice(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let items = match value {
+        Value::Array(items) => items,
+        Value::Object(mut obj) => match obj.remove("items") {
+            Some(Value::Array(items)) => items,
+            _ => return Err("expected an \"items\" array".into()),
+        },
+        _ => return Err("expected an object with \"items\" or an array".into()),
+    };
+    if let Some(i) = items.iter().position(|item| !item.is_object()) {
+        return Err(format!("item {i} is not a JSON object"));
+    }
+    Ok(items)
+}
+
+fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
+    match std::fs::read(path) {
+        Ok(raw) => parse_items(&raw).map(Some).map_err(|e| {
+            SessionError::Io(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            ))
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Removes `path` if present and makes the removal durable, as `write_bytes_atomic` does for
+/// a rename.
+fn remove_if_exists(path: &Path) -> Result<(), SessionError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Lengths of the common prefix and common suffix of `old` and `new`, where two items match
+/// when they are equal (optionally ignoring harness-owned `snapshot` fields). The prefix length is
+/// the first changed index (a pure append or truncation differs at the shorter length).
+fn common_ends(old: &[Value], new: &[Value], ignore_snapshots: bool) -> (usize, usize) {
+    let same = |a: &Value, b: &Value| {
+        a == b || (ignore_snapshots && without_snapshots(a) == without_snapshots(b))
+    };
+    let max = old.len().min(new.len());
+    let prefix = (0..max).find(|&i| !same(&old[i], &new[i])).unwrap_or(max);
+    let suffix = (0..max - prefix)
+        .find(|&j| !same(&old[old.len() - 1 - j], &new[new.len() - 1 - j]))
+        .unwrap_or(max - prefix);
+    (prefix, suffix)
+}
+
+/// Copy of `item` with the `snapshot` field removed from every image block.
+fn without_snapshots(item: &Value) -> Value {
+    strip_item(item, &|block| {
+        let mut block = block.clone();
+        block.remove("snapshot");
+        Value::Object(block)
+    })
+}
+
+fn is_image_block(obj: &Map<String, Value>) -> bool {
+    matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("image" | "input_image" | "image_url")
+    )
+}
+
+/// Image blocks in the locations the wire serializer reads: a bare image item, a message's
+/// `content` array, `function_call_output.output`, and `tool_result.content`. Other objects
+/// that merely carry `type: "image"` (for example a `tool_use.input`) are plain data.
+fn image_blocks(item: &Value) -> Vec<&Map<String, Value>> {
+    fn blocks<'a>(arr: &'a [Value], out: &mut Vec<&'a Map<String, Value>>) {
+        for block in arr {
+            let Some(obj) = block.as_object() else {
+                continue;
+            };
+            if is_image_block(obj) {
+                out.push(obj);
+            } else if obj.get("type").and_then(Value::as_str) == Some("tool_result")
+                && let Some(Value::Array(inner)) = obj.get("content")
+            {
+                blocks(inner, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let Some(obj) = item.as_object() else {
+        return out;
+    };
+    if is_image_block(obj) {
+        out.push(obj);
+        return out;
+    }
+    if let Some(Value::Array(arr)) = obj.get(content_key(obj)) {
+        blocks(arr, &mut out);
+    }
+    out
+}
+
+/// The array that can hold image blocks for `obj`, or a key that never matches for Chat
+/// `role: "tool"` messages (flattened to text on the wire).
+fn content_key(obj: &Map<String, Value>) -> &'static str {
+    if obj.get("role").and_then(Value::as_str) == Some("tool") {
+        "\0"
+    } else if obj.get("type").and_then(Value::as_str) == Some("function_call_output") {
+        "output"
+    } else {
+        "content"
+    }
+}
+
+/// Copy of `item` with each image block (as found by [`image_blocks`]) replaced by `stub(block)`.
+fn strip_item(item: &Value, stub: &dyn Fn(&Map<String, Value>) -> Value) -> Value {
+    fn blocks(arr: &mut [Value], stub: &dyn Fn(&Map<String, Value>) -> Value) {
+        for block in arr {
+            let replacement = match block.as_object() {
+                Some(obj) if is_image_block(obj) => Some(stub(obj)),
+                _ => None,
+            };
+            if let Some(r) = replacement {
+                *block = r;
+            } else if let Some(obj) = block.as_object_mut()
+                && obj.get("type").and_then(Value::as_str) == Some("tool_result")
+                && let Some(Value::Array(inner)) = obj.get_mut("content")
+            {
+                blocks(inner, stub);
+            }
+        }
+    }
+    if let Some(obj) = item.as_object()
+        && is_image_block(obj)
+    {
+        return stub(obj);
+    }
+    let mut out = item.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let key = content_key(obj);
+        if let Some(Value::Array(arr)) = obj.get_mut(key) {
+            blocks(arr, stub);
+        }
+    }
+    out
+}
+
+fn count_images(items: &[Value]) -> usize {
+    items.iter().map(|i| image_blocks(i).len()).sum()
+}
+
+/// Length in characters of the JSON with every image block reduced to its type and path.
+fn stripped_chars(items: &[Value]) -> u64 {
+    let keep_type_and_path = |o: &Map<String, Value>| {
+        let mut stub = Map::new();
+        for key in ["type", "path"] {
+            if let Some(val) = o.get(key) {
+                stub.insert(key.into(), val.clone());
+            }
+        }
+        Value::Object(stub)
+    };
+    let stripped: Vec<Value> = items
+        .iter()
+        .map(|i| strip_item(i, &keep_type_and_path))
+        .collect();
+    serde_json::to_string(&stripped)
+        .map(|s| s.chars().count() as u64)
+        .unwrap_or(0)
+}
+
+fn estimate_items_tokens(items: &[Value]) -> u64 {
+    stripped_chars(items) / CHARS_PER_TOKEN + IMAGE_TOKEN_ESTIMATE * count_images(items) as u64
+}
+
+/// Scales the prior context estimate by the ratio of image-stripped JSON lengths, then adds
+/// the fixed per-image estimate.
+fn scale_tokens(prior_total: u64, old: &[Value], new: &[Value]) -> u64 {
+    let prior_images = IMAGE_TOKEN_ESTIMATE * count_images(old) as u64;
+    let prior_text = prior_total.saturating_sub(prior_images);
+    let (old_chars, new_chars) = (stripped_chars(old), stripped_chars(new));
+    // No usable prior text estimate (for example the prior total was only image charge):
+    // fall back to the character estimate instead of scaling zero.
+    let scaled = if old_chars == 0 || prior_text == 0 {
+        new_chars / CHARS_PER_TOKEN
+    } else {
+        (u128::from(prior_text) * u128::from(new_chars) / u128::from(old_chars)) as u64
+    };
+    scaled + IMAGE_TOKEN_ESTIMATE * count_images(new) as u64
+}
+
+/// Identity of an image block: its path and pinned snapshot (or recorded error).
+/// Identifies an image occurrence: the block without its `snapshot` field (the path, or a
+/// native block's payload), plus the pinned digest or error.
+fn image_key(obj: &Map<String, Value>) -> (String, String) {
+    let mut block = obj.clone();
+    block.remove("snapshot");
+    let source = serde_json::to_string(&block).unwrap_or_default();
+    let pinned = obj
+        .get("snapshot")
+        .map(|s| {
+            s.get("sha256")
+                .or_else(|| s.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap_or_default();
+    (source, pinned)
+}
+
+/// A string leaf, flagged `true` when it is wrapper metadata (`role` or `type`).
+type Leaf = (bool, String);
+
+/// Collects image blocks (as maps) and the string leaves of everything else, in document order.
+fn flatten(items: &[Value]) -> (Vec<&Map<String, Value>>, Vec<Leaf>) {
+    fn strings(v: &Value, wrapper: bool, out: &mut Vec<Leaf>) {
+        match v {
+            Value::Object(o) => o
+                .iter()
+                .for_each(|(k, v)| strings(v, matches!(k.as_str(), "role" | "type"), out)),
+            Value::Array(a) => a.iter().for_each(|v| strings(v, wrapper, out)),
+            Value::String(s) => out.push((wrapper, s.clone())),
+            _ => {}
+        }
+    }
+    let images = items.iter().flat_map(image_blocks).collect();
+    let mut texts = Vec::new();
+    for item in items {
+        strings(&strip_item(item, &|_| Value::Null), false, &mut texts);
+    }
+    (images, texts)
+}
+
+/// Classifies an edit as an image view: at least one image block is new (added, or an
+/// existing block's path or payload replaced), the old non-image text appears in the new
+/// transcript in the same order, and at most 400 characters of non-wrapper text were added.
+/// Returns the new images' sizes, or `None` for any other edit.
+pub fn viewed_images(
+    old: &[Value],
+    new: &[Value],
+    images_dir: &Path,
+    max_bytes: usize,
+) -> Option<Vec<ImageInfo>> {
+    let (old_images, old_texts) = flatten(old);
+    let (new_images, new_texts) = flatten(new);
+
+    // Old text must survive in order; anything else in the new text was inserted.
+    let mut old_iter = old_texts.iter().peekable();
+    let mut added = 0usize;
+    for leaf in &new_texts {
+        if old_iter.peek() == Some(&leaf) {
+            old_iter.next();
+        } else if !leaf.0 {
+            added += leaf.1.chars().count();
+        }
+    }
+    if old_iter.next().is_some() || added > VIEW_LABEL_CHARS {
+        return None;
+    }
+
+    // Images whose key the old transcript did not have, counting repeats.
+    let mut old_keys: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for o in &old_images {
+        *old_keys.entry(image_key(o)).or_insert(0) += 1;
+    }
+    let mut infos = Vec::new();
+    for obj in &new_images {
+        match old_keys.get_mut(&image_key(obj)) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => infos.push(image_info(obj, images_dir, max_bytes)),
+        }
+    }
+    (!infos.is_empty()).then_some(infos)
+}
+
+fn image_info(obj: &Map<String, Value>, images_dir: &Path, max_bytes: usize) -> ImageInfo {
+    let mut info = ImageInfo {
+        path: obj
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        mime: None,
+        width: None,
+        height: None,
+        bytes: None,
+        error: None,
+    };
+    let Some(snapshot) = obj.get("snapshot") else {
+        info.error = Some("not snapshotted".into());
+        return info;
+    };
+    if let Some(error) = snapshot.get("error").and_then(Value::as_str) {
+        info.error = Some(error.to_owned());
+        return info;
+    }
+    let Some((digest, file)) = snapshot_file(snapshot, images_dir) else {
+        info.error = Some("malformed snapshot".into());
+        return info;
+    };
+    match read_snapshot_capped(&file, max_bytes) {
+        Ok(bytes) if sha256_hex(&bytes) != digest => {
+            info.error = Some("snapshot digest mismatch".into());
+        }
+        Ok(bytes) => {
+            info.bytes = Some(bytes.len());
+            info.mime = sniff_image_mime(&bytes).map(|m| m.mime().to_owned());
+            if let Some((w, h)) = parse_image_dimensions(&bytes) {
+                info.width = Some(w);
+                info.height = Some(h);
+            }
+        }
+        Err(e) => info.error = Some(format!("cannot read snapshot: {e}")),
+    }
+    info
+}
+
+/// Reads a snapshot only if it is a regular file (not a symlink or FIFO) within `max_bytes`,
+/// the same limit that applied when the image was pinned.
+fn read_snapshot_capped(file: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Never follow a symlink or block on a FIFO swapped in after any earlier check; the
+    // opened handle itself is then validated.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(file)?.is_symlink() {
+        return Err(std::io::Error::other(
+            "not a regular file within the size cap",
+        ));
+    }
+    let handle = options.open(file)?;
+    let meta = handle.metadata()?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err(std::io::Error::other(
+            "not a regular file within the size cap",
+        ));
+    }
+    let mut bytes = Vec::new();
+    handle.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::other("file grew past the size cap"));
+    }
+    Ok(bytes)
+}

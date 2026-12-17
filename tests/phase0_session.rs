@@ -138,9 +138,9 @@ fn fork_creates_new_session_id_inherits_cache_key_and_copies_images() {
     let img_name = format!("{}.png", sha256_hex(img_bytes));
     write_bytes_atomic(&parent.images_dir().join(&img_name), img_bytes).expect("seed image");
 
-    // Seed a pending rollback tail; the child inherits meta.json, so it needs this too.
-    let tail = br#"[{"role":"user","content":"pending"}]"#;
-    write_bytes_atomic(&parent.pending_tail_path(), tail).expect("seed pending tail");
+    // Seed the rollback target; the child inherits meta.json, so it needs this too.
+    let last_good = br#"{"items":[{"role":"user","content":"accepted"}]}"#;
+    write_bytes_atomic(&parent.last_good_path(), last_good).expect("seed last_good");
 
     let child = Session::fork(&parent.dir, &sessions_root).expect("fork child");
     assert_ne!(child.session_id, parent.session_id);
@@ -152,8 +152,8 @@ fn fork_creates_new_session_id_inherits_cache_key_and_copies_images() {
         img_bytes
     );
     assert_eq!(
-        std::fs::read(child.pending_tail_path()).expect("copied pending tail"),
-        tail
+        std::fs::read(child.last_good_path()).expect("copied last_good"),
+        last_good
     );
 
     // The child's prompt must point the model at the child's transcript, not the parent's.

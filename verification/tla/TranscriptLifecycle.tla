@@ -1,10 +1,14 @@
 ------------------------- MODULE TranscriptLifecycle -------------------------
 (*
- * Models barehand's SessionLock mutual exclusion, five-file atomic persistence
- * (inflight.json, pending_tail.json, meta.json, transcript.json,
- * transcript.last_good.json), crash/restart recovery during bash or between
- * any two atomic renames, two-stage rollback, cache anchor snapshotting/pruning,
- * and lock-guarded cross-process sync.
+ * Models barehand's SessionLock mutual exclusion, atomic persistence of
+ * meta.json, transcript.json and transcript.last_good.json, the inflight.json
+ * checkpoint (reported on restart, not merged), crash/restart recovery during
+ * bash or between any two atomic renames, two-stage rollback with an in-memory
+ * tail, cache anchor snapshotting/pruning, and lock-guarded cross-process sync.
+ *
+ * The pending edit's tail lives only in process memory (mem_pt): a crash loses
+ * it, so a rejection after a restart rolls back to bare last_good. That is a
+ * design choice (docs/design-spec.md Section 4), not an omission.
  *
  * Design spec references:
  *   - docs/design-spec.md Section 2 (Persistence invariants & SessionLock)
@@ -25,7 +29,7 @@ VARIABLES
     phase,                   \* Control state of Process A
     d_tr,                    \* On-disk transcript.json
     d_lg,                    \* On-disk .state/transcript.last_good.json (atomic write)
-    d_pt,                    \* On-disk .state/pending_tail.json non-empty (BOOL)
+    mem_pt,                  \* Process A in-memory pending tail non-empty (BOOL; lost on crash)
     d_inflight,              \* On-disk .state/inflight.json present (BOOL)
     d_meta_sha,              \* On-disk .state/meta.json transcript_sha
     d_meta_pending,          \* On-disk .state/meta.json transcript_edit_pending
@@ -37,7 +41,7 @@ VARIABLES
     mem_grew,                \* Process A pending edit_grew_context before meta save
     mem_prev_anchor,         \* Process A pre-edit anchor snapshot before meta save
     call_started,            \* Ghost: bash tool call started and not yet saved to d_tr
-    restarted_call_visible,  \* Ghost: TRUE unless crash lost a started bash call
+    restarted_call_reported, \* Ghost: TRUE unless a crash lost all record of a started bash call
     side_effects_live,       \* Ghost: turn has bash side effects not yet accepted/dropped
     s1_restored_side_fx,     \* Ghost: TRUE unless Stage 1 lost live side effects
     procB_sha,               \* Process B in-memory transcript_sha
@@ -45,24 +49,26 @@ VARIABLES
     accepted                 \* Ghost: set of transcript versions accepted by API or harness
 
 vars == <<
-    lock_holder, phase, d_tr, d_lg, d_pt, d_inflight,
+    lock_holder, phase, d_tr, d_lg, mem_pt, d_inflight,
     d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
     d_meta_anchor, d_meta_prev_anchor,
     mem_tr, mem_grew, mem_prev_anchor,
-    call_started, restarted_call_visible,
+    call_started, restarted_call_reported,
     side_effects_live, s1_restored_side_fx,
     procB_sha, procB_false_edit, accepted
 >>
 
 EditVersions == {"e_shrink", "e_grow", "e_2", "corrupt"}
 AllVersions  == {"v0", "v1", "s1"} \cup EditVersions
+\* meta.json's transcript_sha while a pending save is in progress: matches no transcript.
+BlankSha     == "blank"
 
 Init ==
     /\ lock_holder = "none"
     /\ phase = "idle"
     /\ d_tr = "v0"
     /\ d_lg = "v0"
-    /\ d_pt = FALSE
+    /\ mem_pt = FALSE
     /\ d_inflight = FALSE
     /\ d_meta_sha = "v0"
     /\ d_meta_pending = FALSE
@@ -74,7 +80,7 @@ Init ==
     /\ mem_grew = FALSE
     /\ mem_prev_anchor = 0
     /\ call_started = FALSE
-    /\ restarted_call_visible = TRUE
+    /\ restarted_call_reported = TRUE
     /\ side_effects_live = FALSE
     /\ s1_restored_side_fx = TRUE
     /\ procB_sha = "v0"
@@ -89,11 +95,11 @@ AcquireLockProcA ==
     /\ lock_holder = "none"
     /\ phase = "idle"
     /\ lock_holder' = "procA"
-    /\ UNCHANGED <<phase, d_tr, d_lg, d_pt, d_inflight,
+    /\ UNCHANGED <<phase, d_tr, d_lg, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
@@ -101,11 +107,11 @@ ReleaseLockOnCommit ==
     /\ lock_holder = "procA"
     /\ phase = "committed"
     /\ lock_holder' = "none"
-    /\ UNCHANGED <<phase, d_tr, d_lg, d_pt, d_inflight,
+    /\ UNCHANGED <<phase, d_tr, d_lg, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
@@ -120,11 +126,11 @@ SyncOtherProcess ==
        ELSE /\ procB_sha' = d_tr
             /\ procB_false_edit' = TRUE
     /\ phase' = "done"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_pt, d_inflight,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    side_effects_live, s1_restored_side_fx, accepted>>
 
 \* ---------------------------------------------------------------------------
@@ -139,11 +145,11 @@ WriteInflightAndStartBash ==
     /\ d_inflight' = TRUE
     /\ call_started' = TRUE
     /\ phase' = "bash_running"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_pt,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   restarted_call_visible, side_effects_live,
+                   restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 \* ---------------------------------------------------------------------------
@@ -155,11 +161,11 @@ BashFinishNoEdit ==
     /\ phase = "bash_running"
     /\ mem_tr' = "v1"
     /\ phase' = "saving_good_tr"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_pt, d_inflight,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
@@ -169,11 +175,11 @@ WriteGoodTranscript ==
     /\ d_tr' = mem_tr
     /\ call_started' = FALSE
     /\ phase' = "saving_good_lg"
-    /\ UNCHANGED <<lock_holder, d_lg, d_pt, d_inflight,
+    /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   restarted_call_visible, side_effects_live,
+                   restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 PromoteLastGood ==
@@ -183,11 +189,11 @@ PromoteLastGood ==
     /\ ~d_meta_pending
     /\ d_lg' = d_tr
     /\ phase' = "saving_good_meta"
-    /\ UNCHANGED <<lock_holder, d_tr, d_pt, d_inflight,
+    /\ UNCHANGED <<lock_holder, d_tr, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
@@ -198,17 +204,18 @@ WriteGoodMetaAndClearInflight ==
     /\ d_meta_anchor' = 2
     /\ d_inflight' = FALSE
     /\ phase' = "committed"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_pt, d_meta_pending, d_meta_grew,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_meta_pending, d_meta_grew,
                    d_meta_tried_s1, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch B: Bash edits transcript.json mid-turn (with side effects)
-\* Step 10 writes pending_tail, then meta (pending=TRUE), then transcript.json,
-\* then meta (updated sha) + clears inflight.json.
+\* The turn's output joins the in-memory tail. Step 10 writes meta
+\* (pending=TRUE, blank sha), then transcript.json, then meta (updated sha) and
+\* clears inflight.json.
 \* ---------------------------------------------------------------------------
 
 BashFinishWithEditShrink ==
@@ -219,11 +226,12 @@ BashFinishWithEditShrink ==
     /\ mem_grew' = FALSE
     /\ mem_prev_anchor' = d_meta_anchor
     /\ side_effects_live' = TRUE
-    /\ phase' = "saving_pend_pt"
-    /\ UNCHANGED <<lock_holder, d_lg, d_pt, d_inflight,
+    /\ mem_pt' = TRUE
+    /\ phase' = "saving_pend_meta"
+    /\ UNCHANGED <<lock_holder, d_lg, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 BashFinishWithEditGrow ==
@@ -234,23 +242,12 @@ BashFinishWithEditGrow ==
     /\ mem_grew' = TRUE
     /\ mem_prev_anchor' = d_meta_anchor
     /\ side_effects_live' = TRUE
-    /\ phase' = "saving_pend_pt"
-    /\ UNCHANGED <<lock_holder, d_lg, d_pt, d_inflight,
-                   d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
-                   d_meta_anchor, d_meta_prev_anchor,
-                   call_started, restarted_call_visible,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
-
-WritePendingTail ==
-    /\ lock_holder = "procA"
-    /\ phase = "saving_pend_pt"
-    /\ d_pt' = TRUE
+    /\ mem_pt' = TRUE
     /\ phase' = "saving_pend_meta"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_inflight,
+    /\ UNCHANGED <<lock_holder, d_lg, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
-                   mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 WritePendingMetaFirst ==
@@ -261,10 +258,11 @@ WritePendingMetaFirst ==
     /\ d_meta_tried_s1' = FALSE
     /\ d_meta_anchor' = 0
     /\ d_meta_prev_anchor' = mem_prev_anchor
+    /\ d_meta_sha' = BlankSha
     /\ phase' = "saving_pend_tr"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_pt, d_inflight, d_meta_sha,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 WritePendingTranscript ==
@@ -273,11 +271,11 @@ WritePendingTranscript ==
     /\ d_tr' = mem_tr
     /\ call_started' = FALSE
     /\ phase' = "saving_pend_sha"
-    /\ UNCHANGED <<lock_holder, d_lg, d_pt, d_inflight,
+    /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   restarted_call_visible, side_effects_live,
+                   restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 WritePendingMetaShaAndClearInflight ==
@@ -286,15 +284,15 @@ WritePendingMetaShaAndClearInflight ==
     /\ d_meta_sha' = d_tr
     /\ d_inflight' = FALSE
     /\ phase' = "ready_api"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_pt, d_meta_pending, d_meta_grew,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_meta_pending, d_meta_grew,
                    d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch C: Between-turn edit (initial or consecutive while edit is pending)
-\* Preserves existing pending_tail.json and prev_cache_anchors when pending.
+\* Preserves the in-memory tail and prev_cache_anchors when pending.
 \* ---------------------------------------------------------------------------
 
 BetweenTurnEdit ==
@@ -306,13 +304,13 @@ BetweenTurnEdit ==
     /\ mem_tr' = "e_2"
     /\ mem_grew' = FALSE
     /\ mem_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
-    \* Consecutive edit with empty tail preserves existing pending_tail.json.
-    /\ d_pt' = IF d_meta_pending THEN d_pt ELSE FALSE
+    \* A consecutive edit adds nothing to the tail and keeps the existing one.
+    /\ mem_pt' = IF d_meta_pending THEN mem_pt ELSE FALSE
     /\ phase' = "saving_pend_meta"
     /\ UNCHANGED <<lock_holder, d_lg, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew,
                    d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 CorruptTranscriptBeforeCrash ==
@@ -322,11 +320,12 @@ CorruptTranscriptBeforeCrash ==
     /\ d_tr' = "corrupt"
     /\ lock_holder' = "none"
     /\ phase' = "crashed"
-    /\ UNCHANGED <<d_lg, d_pt, d_inflight,
+    /\ mem_pt' = FALSE
+    /\ UNCHANGED <<d_lg, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew,
                    d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 \* ---------------------------------------------------------------------------
@@ -337,22 +336,33 @@ CorruptTranscriptBeforeCrash ==
 CrashMidTurn ==
     /\ lock_holder = "procA"
     /\ phase \in {"bash_running", "saving_good_tr", "saving_good_lg",
-                  "saving_good_meta", "saving_pend_pt", "saving_pend_meta",
+                  "saving_good_meta", "saving_pend_meta",
                   "saving_pend_tr", "saving_pend_sha"}
     /\ lock_holder' = "none"
     /\ phase' = "crashed"
-    /\ UNCHANGED <<d_tr, d_lg, d_pt, d_inflight,
+    /\ mem_pt' = FALSE
+    /\ UNCHANGED <<d_tr, d_lg, d_inflight,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported, side_effects_live,
                    s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 StartResume ==
-    \* Process A re-acquires SessionLock and runs start() recovery.
+    \* Process A re-acquires SessionLock and runs start() recovery. The tail was
+    \* in memory and is gone (mem_pt is already FALSE after the crash), so the
+    \* side effects it recorded can no longer reach Stage 1. inflight.json is
+    \* returned to the caller for a harness note, not merged. In code the file is
+    \* removed by the caller's next commit, which saves that note; this action folds
+    \* that commit in, since a crash before it only repeats StartResume with
+    \* d_inflight still TRUE (the calls are reported again).
     /\ lock_holder = "none"
     /\ phase = "crashed"
     /\ lock_holder' = "procA"
+    /\ restarted_call_reported' = (call_started => d_inflight)
+    /\ d_inflight' = FALSE
+    /\ call_started' = FALSE
+    /\ side_effects_live' = FALSE
     /\ IF d_tr = "corrupt"
        THEN \* Fallback to transcript.last_good.json clears pending rollback state.
             /\ d_tr' = d_lg
@@ -362,73 +372,46 @@ StartResume ==
             /\ d_meta_grew' = FALSE
             /\ d_meta_tried_s1' = FALSE
             /\ d_meta_prev_anchor' = 0
-            /\ d_pt' = FALSE
-            /\ d_inflight' = FALSE
-            /\ call_started' = FALSE
-            /\ side_effects_live' = FALSE
             /\ phase' = "done"
-            /\ UNCHANGED <<d_lg, d_meta_anchor, mem_grew, mem_prev_anchor,
-                           restarted_call_visible, s1_restored_side_fx,
-                           procB_sha, procB_false_edit, accepted>>
+            /\ UNCHANGED <<d_lg, mem_pt, d_meta_anchor, mem_grew, mem_prev_anchor,
+                           s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
        ELSE IF d_tr # d_meta_sha
             THEN IF d_tr = d_lg
-                 THEN \* Crash happened after promoting last_good and before meta save.
+                 THEN \* A save or Stage 2 wrote last_good, then crashed before meta.
                       /\ d_meta_sha' = d_tr
                       /\ mem_tr' = d_tr
                       /\ d_meta_anchor' = 2
-                      /\ d_inflight' = FALSE
-                      /\ call_started' = FALSE
                       /\ phase' = "committed"
-                      /\ UNCHANGED <<d_tr, d_lg, d_pt, d_meta_pending, d_meta_grew,
+                      /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_meta_pending, d_meta_grew,
                                      d_meta_tried_s1, d_meta_prev_anchor,
-                                     mem_grew, mem_prev_anchor, restarted_call_visible,
-                                     side_effects_live, s1_restored_side_fx,
+                                     mem_grew, mem_prev_anchor, s1_restored_side_fx,
                                      procB_sha, procB_false_edit, accepted>>
-                 ELSE \* Unconfirmed transcript distinct from last_good: mark pending
-                      \* and merge .state/inflight.json into pending_tail if present.
-                      /\ restarted_call_visible' = (call_started => d_inflight)
+                 ELSE \* Unconfirmed transcript distinct from last_good: mark pending.
+                      \* Growth is recomputed from the recovered transcript against
+                      \* last_good, as the code compares their sizes: v1 (turn output
+                      \* appended) and s1 (last_good plus the tail) are longer than it.
                       /\ d_meta_pending' = TRUE
+                      /\ d_meta_grew' = (d_tr \in {"e_grow", "v1", "s1"})
                       /\ mem_tr' = d_tr
                       /\ d_meta_sha' = d_tr
                       /\ d_meta_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
                       /\ d_meta_anchor' = 0
-                      /\ d_pt' = (d_pt \/ d_inflight)
-                      /\ d_inflight' = FALSE
-                      /\ call_started' = FALSE
                       /\ phase' = "ready_api"
-                      /\ UNCHANGED <<d_tr, d_lg, d_meta_grew, d_meta_tried_s1,
-                                     mem_grew, mem_prev_anchor, side_effects_live,
+                      /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_meta_tried_s1,
+                                     mem_grew, mem_prev_anchor,
                                      s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
-            ELSE IF d_inflight
-                 THEN \* Crash happened during bash before editing transcript.json:
-                      \* merge .state/inflight.json + repair_tool_pairs() and commit.
-                      /\ restarted_call_visible' = TRUE
-                      /\ d_tr' = "v1"
-                      /\ mem_tr' = "v1"
-                      /\ d_lg' = IF d_meta_pending THEN d_lg ELSE "v1"
-                      /\ d_meta_sha' = "v1"
-                      /\ d_meta_anchor' = IF d_meta_pending THEN d_meta_anchor ELSE 2
-                      /\ d_inflight' = FALSE
-                      /\ call_started' = FALSE
-                      /\ phase' = IF d_meta_pending THEN "ready_api" ELSE "committed"
-                      /\ UNCHANGED <<d_pt, d_meta_pending, d_meta_grew, d_meta_tried_s1,
-                                     d_meta_prev_anchor, mem_grew, mem_prev_anchor,
-                                     side_effects_live, s1_restored_side_fx,
-                                     procB_sha, procB_false_edit, accepted>>
-                 ELSE \* Disk transcript matches meta_sha and no inflight.json.
-                      /\ restarted_call_visible' = ~call_started
-                      /\ mem_tr' = d_tr
-                      /\ call_started' = FALSE
-                      /\ phase' = IF d_meta_pending
-                                  THEN "ready_api"
-                                  ELSE IF d_meta_sha # procB_sha
-                                       THEN "committed"
-                                       ELSE "idle"
-                      /\ UNCHANGED <<d_tr, d_lg, d_pt, d_inflight,
-                                     d_meta_sha, d_meta_pending, d_meta_grew,
-                                     d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
-                                     mem_grew, mem_prev_anchor, side_effects_live,
-                                     s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+            ELSE \* meta.json describes transcript.json: keep it.
+                 /\ mem_tr' = d_tr
+                 /\ phase' = IF d_meta_pending
+                             THEN "ready_api"
+                             ELSE IF d_meta_sha # procB_sha
+                                  THEN "committed"
+                                  ELSE "idle"
+                 /\ UNCHANGED <<d_tr, d_lg, mem_pt,
+                                d_meta_sha, d_meta_pending, d_meta_grew,
+                                d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
+                                mem_grew, mem_prev_anchor,
+                                s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch E: API responses and two-stage rollback from ready_api
@@ -444,12 +427,12 @@ ApiAccept ==
     /\ d_meta_tried_s1' = FALSE
     /\ d_meta_prev_anchor' = 0
     /\ d_meta_anchor' = 2
-    /\ d_pt' = FALSE
+    /\ mem_pt' = FALSE
     /\ side_effects_live' = FALSE
     /\ lock_holder' = "none"
     /\ phase' = "done"
     /\ UNCHANGED <<d_tr, d_inflight, d_meta_sha, mem_tr, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, s1_restored_side_fx,
+                   call_started, restarted_call_reported, s1_restored_side_fx,
                    procB_sha, procB_false_edit>>
 
 ApiRejectConfig ==
@@ -457,10 +440,10 @@ ApiRejectConfig ==
     /\ phase = "ready_api"
     /\ lock_holder' = "none"
     /\ phase' = "stopped_error"
-    /\ UNCHANGED <<d_tr, d_lg, d_pt, d_inflight, d_meta_sha, d_meta_pending,
+    /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_inflight, d_meta_sha, d_meta_pending,
                    d_meta_grew, d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor, call_started,
-                   restarted_call_visible, side_effects_live, s1_restored_side_fx,
+                   restarted_call_reported, side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
 ApiRejectOverflowShrink ==
@@ -469,10 +452,10 @@ ApiRejectOverflowShrink ==
     /\ ~d_meta_grew
     /\ lock_holder' = "none"
     /\ phase' = "stopped_overflow"
-    /\ UNCHANGED <<d_tr, d_lg, d_pt, d_inflight, d_meta_sha, d_meta_pending,
+    /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_inflight, d_meta_sha, d_meta_pending,
                    d_meta_grew, d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor, call_started,
-                   restarted_call_visible, side_effects_live, s1_restored_side_fx,
+                   restarted_call_reported, side_effects_live, s1_restored_side_fx,
                    procB_sha, procB_false_edit, accepted>>
 
 RollbackStage1 ==
@@ -480,24 +463,24 @@ RollbackStage1 ==
     /\ phase = "ready_api"
     /\ d_meta_pending
     /\ ~d_meta_tried_s1
-    /\ d_pt
+    /\ mem_pt
     /\ d_tr' = "s1"
     /\ mem_tr' = "s1"
     /\ d_meta_sha' = "s1"
     /\ d_meta_anchor' = d_meta_prev_anchor
     /\ d_meta_tried_s1' = TRUE
-    /\ s1_restored_side_fx' = (side_effects_live => d_pt)
+    /\ s1_restored_side_fx' = (side_effects_live => mem_pt)
     /\ phase' = "ready_api"
-    /\ UNCHANGED <<lock_holder, d_lg, d_pt, d_inflight, d_meta_pending,
+    /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_meta_pending,
                    d_meta_grew, d_meta_prev_anchor, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible, side_effects_live,
+                   call_started, restarted_call_reported, side_effects_live,
                    procB_sha, procB_false_edit, accepted>>
 
 RollbackStage2 ==
     /\ lock_holder = "procA"
     /\ phase = "ready_api"
     /\ d_meta_pending
-    /\ (d_meta_tried_s1 \/ ~d_pt)
+    /\ (d_meta_tried_s1 \/ ~mem_pt)
     /\ s1_restored_side_fx' = IF (side_effects_live /\ ~d_meta_tried_s1) THEN FALSE ELSE s1_restored_side_fx
     /\ d_tr' = d_lg
     /\ mem_tr' = d_lg
@@ -507,12 +490,12 @@ RollbackStage2 ==
     /\ d_meta_grew' = FALSE
     /\ d_meta_tried_s1' = FALSE
     /\ d_meta_prev_anchor' = 0
-    /\ d_pt' = FALSE
+    /\ mem_pt' = FALSE
     /\ side_effects_live' = FALSE
     /\ lock_holder' = "none"
     /\ phase' = "done"
     /\ UNCHANGED <<d_lg, d_inflight, mem_grew, mem_prev_anchor,
-                   call_started, restarted_call_visible,
+                   call_started, restarted_call_reported,
                    procB_sha, procB_false_edit, accepted>>
 
 Done ==
@@ -530,7 +513,6 @@ Next ==
     \/ WriteGoodMetaAndClearInflight
     \/ BashFinishWithEditShrink
     \/ BashFinishWithEditGrow
-    \/ WritePendingTail
     \/ WritePendingMetaFirst
     \/ WritePendingTranscript
     \/ WritePendingMetaShaAndClearInflight
@@ -554,13 +536,13 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ lock_holder \in {"none", "procA", "procB"}
     /\ phase \in {"idle", "bash_running", "saving_good_tr", "saving_good_lg",
-                  "saving_good_meta", "committed", "saving_pend_pt",
+                  "saving_good_meta", "committed",
                   "saving_pend_meta", "saving_pend_tr", "saving_pend_sha",
                   "ready_api", "crashed", "done", "stopped_error",
                   "stopped_overflow"}
     /\ d_tr \in AllVersions
     /\ d_lg \in AllVersions
-    /\ d_pt \in BOOLEAN
+    /\ mem_pt \in BOOLEAN
     /\ d_inflight \in BOOLEAN
     /\ d_meta_pending \in BOOLEAN
     /\ d_meta_grew \in BOOLEAN
@@ -571,7 +553,7 @@ TypeOK ==
 \* 1. Process A holds SessionLock during every active turn/save phase; never overlapping.
 MutualExclusion ==
     /\ (phase \in {"bash_running", "saving_good_tr", "saving_good_lg",
-                   "saving_good_meta", "saving_pend_pt", "saving_pend_meta",
+                   "saving_good_meta", "saving_pend_meta",
                    "saving_pend_tr", "saving_pend_sha", "ready_api"}) =>
          (lock_holder = "procA")
     /\ (phase = "crashed") => (lock_holder = "none")
@@ -580,17 +562,18 @@ MutualExclusion ==
 LastGoodAlwaysAccepted ==
     d_lg \in accepted
 
-\* 3. Every bash call that started is visible after a crash and restart.
-StartedCallsVisibleAfterRestart ==
-    restarted_call_visible
+\* 3. Every bash call that started is reported after a crash and restart.
+StartedCallsReportedAfterRestart ==
+    restarted_call_reported
 
-\* 4. Mid-turn bash side effects always reach Stage 1 rollback before Stage 2.
+\* 4. Within one process, mid-turn bash side effects always reach Stage 1
+\*    rollback before Stage 2 (a restart drops the in-memory tail by design).
 SideEffectsSurviveStage1 ==
     s1_restored_side_fx
 
-\* 5. Reaching done clears pending rollback flags, pending_tail, and inflight.json.
+\* 5. Reaching done clears pending rollback flags, the tail, and inflight.json.
 CleanTerminalState ==
-    (phase = "done") => (~d_meta_pending /\ ~d_pt /\ ~d_inflight /\ ~d_meta_tried_s1)
+    (phase = "done") => (~d_meta_pending /\ ~mem_pt /\ ~d_inflight /\ ~d_meta_tried_s1)
 
 \* 6. Non-history config errors and shrink overflows preserve pending edits.
 NonHistoryErrorsPreserveEdit ==

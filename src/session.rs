@@ -37,7 +37,11 @@ pub enum SessionError {
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    // A bare relative target has an empty parent, which is the current directory.
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".barehand.")
@@ -46,6 +50,9 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionErro
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(target).map_err(|e| e.error)?;
+    // Make the rename itself durable; directories cannot be opened for sync on Windows.
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -160,10 +167,6 @@ impl Session {
 
     pub fn last_good_path(&self) -> PathBuf {
         self.state_dir().join("transcript.last_good.json")
-    }
-
-    pub fn pending_tail_path(&self) -> PathBuf {
-        self.state_dir().join("pending_tail.json")
     }
 
     pub fn inflight_path(&self) -> PathBuf {
@@ -316,16 +319,16 @@ impl Session {
         }
         meta.prompt_transcript_path = Some(child_transcript);
 
-        // The child inherits the parent's `meta.json`, including `transcript_edit_pending`
-        // and the rollback flags, so it needs the rollback files those flags refer to.
-        // Without `pending_tail.json`, a Stage 1 rollback in the child would fall through
-        // to Stage 2 and drop the pending turn's tail.
-        for rel in ["transcript.last_good.json", "pending_tail.json"] {
-            let src = parent_dir.join(".state").join(rel);
-            if src.exists() {
-                let bytes = std::fs::read(&src)?;
-                write_bytes_atomic(&new_dir.join(".state").join(rel), &bytes)?;
-            }
+        // The child inherits the parent's `meta.json`, including `transcript_edit_pending`,
+        // so it needs the rollback target those flags refer to. (A pending edit's tail lives
+        // only in the parent's memory; the child rolls back to bare `last_good`.)
+        let last_good = parent_dir.join(".state").join("transcript.last_good.json");
+        if last_good.exists() {
+            let bytes = std::fs::read(&last_good)?;
+            write_bytes_atomic(
+                &new_dir.join(".state").join("transcript.last_good.json"),
+                &bytes,
+            )?;
         }
 
         let parent_images = parent_dir.join(".state").join("images");

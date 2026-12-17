@@ -1,4 +1,4 @@
-export const title = "barehand: SessionLock, five-file crash recovery, and two-stage rollback";
+export const title = "barehand: SessionLock, crash recovery, and two-stage rollback";
 
 export const colors = {
   Normal: "blue",
@@ -19,7 +19,6 @@ export const group = (v) => {
     case "saving_good_tr":
     case "saving_good_lg":
     case "saving_good_meta":
-    case "saving_pend_pt":
     case "saving_pend_meta":
     case "saving_pend_tr":
     case "saving_pend_sha":
@@ -45,7 +44,6 @@ export const state = (v) => {
       return "Normal turn saving";
     case "committed":
       return "Committed (Process B stale)";
-    case "saving_pend_pt":
     case "saving_pend_meta":
     case "saving_pend_tr":
     case "saving_pend_sha":
@@ -53,7 +51,7 @@ export const state = (v) => {
     case "ready_api":
       return v.d_meta_tried_s1
         ? "Stage 1 rolled back (tail kept)"
-        : v.d_pt
+        : v.mem_pt
           ? "Edit pending (with bash tail)"
           : "Edit pending (no tail)";
     case "crashed":
@@ -89,8 +87,6 @@ export const step = (action, from, to) => {
     case "BashFinishWithEditShrink":
     case "BashFinishWithEditGrow":
       return "bash edits transcript mid-turn";
-    case "WritePendingTail":
-      return "write pending_tail.json";
     case "WritePendingMetaFirst":
       return "write meta.json (pending = true)";
     case "WritePendingTranscript":
@@ -109,8 +105,8 @@ export const step = (action, from, to) => {
         : to.phase === "idle"
           ? "resume recovers idle v0"
           : to.phase === "committed"
-            ? "resume repairs inflight or commits last_good"
-            : "resume preserves pending edit and inflight call";
+            ? "resume reports inflight, keeps or commits transcript"
+            : "resume keeps pending edit (tail lost), reports inflight";
     case "ApiAccept":
       return "API accepts transcript";
     case "ApiRejectConfig":
