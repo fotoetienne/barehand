@@ -44,6 +44,13 @@ impl ResponsesProvider {
 
     /// Send one request through the unified retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> Retried<NormalizedResponse> {
+        // Request prep reads, hashes and encodes images; skip it when cancelled.
+        if ctx.cancel.is_cancelled() {
+            return Retried {
+                result: Err(ModelError::cancelled()),
+                retry_sleep: std::time::Duration::ZERO,
+            };
+        }
         let body = build_body(ctx);
         let bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,
@@ -70,7 +77,11 @@ impl ResponsesProvider {
             .then(|| hyphenate_uuid(&ctx.meta.cache_key));
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
-        let stream = cfg.stream;
+        // `request_extra` may override `stream`, so read the final body.
+        let stream = body
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(cfg.stream);
         let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
         // A non-stream server sends nothing until generation finishes, so the
         // idle bound would cap total generation time. Use a long bound instead
@@ -97,8 +108,18 @@ impl ResponsesProvider {
             if let Some(id) = &session_id {
                 req = req.header("session_id", id);
             }
-            let resp = within(first_byte_wait, "response headers", req.send())
-                .await?
+            // A header timeout happens before any stream exists: it is a
+            // transient request failure, not a stream interruption.
+            let resp = tokio::time::timeout(first_byte_wait, req.send())
+                .await
+                .map_err(|_| {
+                    ModelError::new(ModelErrorKind::Connection {
+                        message: format!("no response headers received for {first_byte_wait:?}"),
+                        is_local_refused: false,
+                        is_tls_cert: false,
+                        is_network_down: false,
+                    })
+                })?
                 .map_err(|e| connection_error(&e, loopback))?;
             let status = resp.status();
             if !status.is_success() {
@@ -107,9 +128,13 @@ impl ResponsesProvider {
                     .get(RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| parse_retry_after(v, SystemTime::now()));
-                let body = within(idle, "error body", resp.text())
-                    .await?
-                    .map_err(|e| connection_error(&e, loopback))?;
+                // The status is already known; a failed body read must not
+                // replace it with a retryable transport error.
+                let body = match tokio::time::timeout(idle, resp.text()).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(e)) => format!("failed to read error body: {}", e.without_url()),
+                    Err(_) => format!("failed to read error body: stalled for {idle:?}"),
+                };
                 let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
                 return Err(ModelError::new(ModelErrorKind::HttpStatus {
                     status: status.as_u16(),
@@ -117,7 +142,11 @@ impl ResponsesProvider {
                     retry_after,
                 }));
             }
-            if stream {
+            let is_sse = match content_kind(resp.headers().get(CONTENT_TYPE)) {
+                Some(kind) => kind == ContentKind::Sse,
+                None => stream,
+            };
+            if is_sse {
                 read_stream(resp, cfg, &cancel, observer, &started).await
             } else {
                 let bytes = within(first_byte_wait, "response body", resp.bytes())
@@ -232,6 +261,25 @@ async fn within<T>(
             message: format!("no {what} received for {idle:?}"),
         })
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    Sse,
+    Json,
+}
+
+/// Decoder implied by a response `Content-Type`; `None` if absent or unrecognized.
+fn content_kind(value: Option<&reqwest::header::HeaderValue>) -> Option<ContentKind> {
+    let text = value?.to_str().ok()?;
+    let essence = text.split(';').next()?.trim().to_ascii_lowercase();
+    if essence == "text/event-stream" {
+        Some(ContentKind::Sse)
+    } else if essence == "application/json" || essence.ends_with("+json") {
+        Some(ContentKind::Json)
+    } else {
+        None
+    }
 }
 
 /// `call_id`s of `function_call` items with no `function_call_output` in their

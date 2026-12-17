@@ -1335,6 +1335,133 @@ mod responses {
     }
 
     #[tokio::test]
+    async fn effort_off_maps_to_none_on_the_wire() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.reasoning_effort = "off".into();
+        Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(server.requests()[0].json()["reasoning"]["effort"], "none");
+    }
+
+    #[tokio::test]
+    async fn failed_error_body_read_keeps_status_and_retry_after() {
+        // 429 with Retry-After: 601, then the body read resets.
+        let server = MockServer::start(vec![
+            Reply::status(429, "slow down")
+                .retry_after("601")
+                .abort_after_frames(0),
+        ])
+        .await;
+        let out = Harness::new()
+            .send(
+                &cfg_for(&server),
+                &[user("hi")],
+                &[],
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::HttpStatus { status: 429, retry_after: Some(d), .. } if d == Duration::from_secs(601)
+        ));
+        assert_eq!(server.request_count(), 1);
+
+        // A stalled 400 body stays a non-retryable 400.
+        let server = MockServer::start(vec![Reply::status(400, "bad").hang_after_frames(0)]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.stream_idle_timeout_ms = 200;
+        let err = Harness::new()
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await
+            .result
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            ModelErrorKind::HttpStatus { status: 400, .. }
+        ));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn header_timeout_uses_the_request_retry_cap() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_text.sse").delay(Duration::from_millis(600)),
+        ])
+        .await;
+        let mut cfg = cfg_for(&server);
+        cfg.stream_idle_timeout_ms = 100;
+        cfg.request_max_retries = 1;
+        cfg.stream_max_retries = 5;
+        let err = Harness::new()
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await
+            .result
+            .unwrap_err();
+        assert!(matches!(err.kind, ModelErrorKind::Connection { .. }));
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_extra_stream_override_drives_accept_and_decoder() {
+        // cfg.stream = true, but request_extra turns it off.
+        let server = MockServer::start(vec![Reply::json(&completed_json())]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.request_extra.insert("stream".into(), json!(false));
+        let resp = Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        let req = &server.requests()[0];
+        assert_eq!(req.json()["stream"], false);
+        assert_eq!(req.header("accept"), Some("application/json"));
+
+        // cfg.stream = false, but request_extra turns it on.
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let mut cfg = cfg_for(&server);
+        non_stream(&mut cfg);
+        cfg.request_extra.insert("stream".into(), json!(true));
+        let resp = Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        let req = &server.requests()[0];
+        assert_eq!(req.json()["stream"], true);
+        assert_eq!(req.header("accept"), Some("text/event-stream"));
+    }
+
+    #[tokio::test]
+    async fn response_content_type_selects_the_decoder() {
+        // Streaming requested, JSON returned.
+        let server = MockServer::start(vec![Reply::json(&completed_json())]).await;
+        let resp = Harness::new().ok(&cfg_for(&server), &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+
+        // Non-streaming requested, SSE returned.
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let mut cfg = cfg_for(&server);
+        non_stream(&mut cfg);
+        let resp = Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_send_skips_request_prep() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        std::fs::write(h.dir.path().join("shot.png"), png()).unwrap();
+        let items = vec![json!({"type": "image", "path": "shot.png"})];
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = h.send(&cfg_for(&server), &items, &[], cancel, None).await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::Cancelled
+        ));
+        assert_eq!(server.request_count(), 0);
+        assert!(
+            !h.dir.path().join("images").exists(),
+            "image prep must not run"
+        );
+    }
+
+    #[tokio::test]
     async fn final_wire_body_is_recorded_in_the_trace() {
         let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
         let h = Harness::new();
