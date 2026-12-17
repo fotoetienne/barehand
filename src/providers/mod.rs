@@ -115,10 +115,10 @@ fn inner_message(value: &Value) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Object(map) => {
             for key in ["error", "message", "detail"] {
-                if let Some(v) = map.get(key) {
-                    if let Some(found) = inner_message(v) {
-                        return Some(found);
-                    }
+                if let Some(v) = map.get(key)
+                    && let Some(found) = inner_message(v)
+                {
+                    return Some(found);
                 }
             }
             None
