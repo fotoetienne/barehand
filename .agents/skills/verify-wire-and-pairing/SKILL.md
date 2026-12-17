@@ -9,13 +9,15 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 
 ## Covered code and sync record
 
-- **Status:** Phase 2 transcript store and Phase 3 SSE framing active. The rest of Phases 3 to 5 (`canonicalize_json`, `pair_calls`, provider conversion, `tests/fixtures/provider_errors.json`) are not implemented yet; add them here as they land.
-- **sync_commit:** `5d3475e`
+- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phases 4 and 5 (provider conversion, `tests/fixtures/provider_errors.json`, Anthropic and Chat pairing) are not implemented yet; add them here as they land.
+- **sync_commit:** `10c61d4`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
   - `src/providers/sse.rs`: `SseReader::{next_frame, drain_lines, flush_eof, process_line}`
-  - `tests/phase3_responses.rs`: SSE unit tests and the chunking `proptest`
+  - `src/providers/mod.rs`: `canonicalize_json`, `map_effort`
+  - `src/providers/responses.rs`: `build_body`, `wire_items`, `ResponsesProvider::{send, digest, pair_calls}`, `open_calls`, `parse_non_stream`, `StreamState`
+  - `tests/phase3_responses.rs`: SSE unit tests, the chunking `proptest`, and the `responses` module (fixture replay against `tests/support/mock_server.rs`, golden wire snapshot, and the `canonicalize_json` / `pair_calls` proptests)
 
 ## Properties and harm
 
@@ -40,6 +42,12 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 - **Harm:** A split-sensitive framer corrupts or drops provider events depending on TCP chunking, or tags a frame with a stale event name.
 - **Bounds and exclusions:** Default 256 proptest cases, up to 20 lines of up to 6 text atoms. Bare `CR` is out of scope (the parser does not support it).
 - **Scratch break (verified to fail, then reverted):** In `SseReader::flush_eof`, return `None` instead of flushing `data_lines`. `data_at_eof_without_blank_line_is_flushed` fails.
+
+### Phase 3: `canonicalize_json` and `pair_calls`
+- **Property:** `canonicalize_is_idempotent_permutation_invariant_and_lossless` generates nested JSON (objects, arrays, scalars) and checks that canonicalizing twice equals once, that rotating or reversing every object's keys first gives byte-identical output, and that the result equals the input as a value (nothing dropped or changed). `canonicalize_keeps_unknown_vendor_fields` inserts a random `*_vendor` field and checks it survives intact with sorted top-level keys. `pair_calls_closes_every_call_in_order_and_is_idempotent` generates item lists mixing `function_call` (ids `c0` to `c3`), `function_call_output`, `message`, and `reasoning` items, and checks that `open_calls(&pair_calls(items))` is empty, the original items remain an in-order subsequence, and a second pass changes nothing.
+- **Harm:** A non-canonical or lossy `input` busts the prompt cache or drops vendor fields; an open call makes the API reject the request (HTTP 400, "No tool output found").
+- **Bounds and exclusions:** Default 256 cases, JSON depth 4 with at most 5 keys per object from a 10-key alphabet, up to 14 items and 4 call ids. `canonicalize_json` sorts by UTF-8 byte order of keys. Only the Responses `pair_calls` exists; Anthropic and Chat pairing land in Phase 5.
+- **Scratch break (verified to fail, then reverted):** In `build_body`, map `ctx.tools` through `canonicalize_json`. `golden_wire_sorts_input_but_not_tools` fails (`tools[].parameters.properties` reorders).
 
 ## How to run
 
