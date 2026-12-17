@@ -238,3 +238,251 @@ proptest! {
         prop_assert_eq!(frames_from_chunks(chunks), whole);
     }
 }
+
+// ---- Unified retry loop ----
+
+mod retry_loop {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use barehand::config::Config;
+    use barehand::providers::retry::{
+        inspect_error_chain, parse_retry_after, retry_after_ms_from_body, run_with_retry,
+    };
+    use barehand::providers::{ModelError, ModelErrorKind, StreamEvent, error_detail};
+    use tokio_util::sync::CancellationToken;
+
+    fn cfg(request: u32, stream: u32) -> Config {
+        Config {
+            request_max_retries: request,
+            stream_max_retries: stream,
+            ..Config::default()
+        }
+    }
+
+    fn http(status: u16, retry_after: Option<Duration>) -> ModelError {
+        ModelError::new(ModelErrorKind::HttpStatus {
+            status,
+            body: String::new(),
+            retry_after,
+        })
+    }
+
+    fn interrupted() -> ModelError {
+        ModelError::new(ModelErrorKind::StreamInterrupted {
+            message: "eof".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn request_and_stream_caps_are_independent() {
+        let calls = AtomicU32::new(0);
+        let cancel = CancellationToken::new();
+        // Pre-stream 5xx forever: only the request cap (2) applies.
+        let out = run_with_retry(&cfg(2, 5), None, &cancel, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(http(503, None)) }
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Each attempt fails mid-stream: only the stream cap (2) applies.
+        calls.store(0, Ordering::SeqCst);
+        let out = run_with_retry(&cfg(4, 2), None, &cancel, |s| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            s.mark();
+            async { Err::<(), _>(interrupted()) }
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn reset_fires_exactly_when_started_stream_retries() {
+        let events = Mutex::new(Vec::new());
+        let obs = |e: StreamEvent| events.lock().unwrap().push(e);
+        let cancel = CancellationToken::new();
+        let n = AtomicU32::new(0);
+        let out = run_with_retry(&cfg(2, 2), Some(&obs), &cancel, |s| {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match i {
+                    0 => Err(http(503, None)), // pre-stream: no reset
+                    1 => {
+                        s.mark();
+                        Err(interrupted()) // started: reset
+                    }
+                    _ => Ok(7),
+                }
+            }
+        })
+        .await;
+        assert_eq!(out.result.unwrap(), 7);
+        assert_eq!(*events.lock().unwrap(), vec![StreamEvent::Reset]);
+        assert!(out.retry_sleep >= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn retry_after_over_600s_fails_fast() {
+        let start = Instant::now();
+        let cancel = CancellationToken::new();
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| async {
+            Err::<(), _>(http(429, Some(Duration::from_secs(601))))
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(out.retry_sleep, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honored() {
+        let cancel = CancellationToken::new();
+        let n = AtomicU32::new(0);
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if i == 0 {
+                    Err(http(429, Some(Duration::from_millis(1500))))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(out.result.is_ok());
+        assert!(out.retry_sleep >= Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn budget_bounds_unbounded_connection_retries() {
+        let config = Config {
+            unbounded_connection_retries: true,
+            retry_budget_s: Some(2.0),
+            ..Config::default()
+        };
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let out = run_with_retry(&config, None, &cancel, |_| async {
+            Err::<(), _>(ModelError::new(ModelErrorKind::Connection {
+                message: "down".into(),
+                is_local_refused: false,
+                is_tls_cert: false,
+                is_network_down: true,
+            }))
+        })
+        .await;
+        // First sleep is 5s, which already exceeds the 2s budget.
+        assert!(out.result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn tls_cert_and_fatal_fail_immediately() {
+        let cancel = CancellationToken::new();
+        let calls = AtomicU32::new(0);
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err::<(), _>(ModelError::new(ModelErrorKind::Connection {
+                    message: "bad cert".into(),
+                    is_local_refused: false,
+                    is_tls_cert: true,
+                    is_network_down: false,
+                }))
+            }
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_backoff_returns_quickly() {
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| async {
+            Err::<(), _>(http(429, Some(Duration::from_secs(300))))
+        })
+        .await;
+        let err = out.result.unwrap_err();
+        assert!(err.is_cancelled());
+        assert!(start.elapsed() < Duration::from_millis(300));
+        assert!(out.retry_sleep < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn retry_after_formats() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            parse_retry_after("2.5", now),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(parse_retry_after("0", now), None);
+        assert_eq!(parse_retry_after("-3", now), None);
+        assert_eq!(parse_retry_after("nan", now), None);
+        // 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:14:20 GMT", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:12:20 GMT", now),
+            None
+        );
+        assert_eq!(parse_retry_after("garbage", now), None);
+        assert_eq!(
+            retry_after_ms_from_body(r#"{"error":{"retry_after_ms":1200}}"#),
+            Some(Duration::from_millis(1200))
+        );
+        assert_eq!(retry_after_ms_from_body(r#"{"retry_after_ms":0}"#), None);
+        assert_eq!(retry_after_ms_from_body("not json"), None);
+    }
+
+    #[test]
+    fn error_detail_unwraps_nested_gateway_strings() {
+        let inner = r#"{"error":{"message":"rate limited"}}"#;
+        let outer = serde_json::json!({"error": {"message": inner}}).to_string();
+        assert_eq!(error_detail(&outer), "rate limited");
+        assert_eq!(error_detail("plain text"), "plain text");
+        assert_eq!(error_detail(r#"{"message":"x"}"#), "x");
+    }
+
+    #[test]
+    fn error_chain_finds_rustls_inside_io_error() {
+        let tls = rustls::Error::InvalidCertificate(rustls::CertificateError::Expired);
+        let wrapped = std::io::Error::other(tls);
+        assert!(inspect_error_chain(&wrapped, false).is_tls_cert);
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(inspect_error_chain(&refused, true).is_local_refused);
+        assert!(!inspect_error_chain(&refused, false).is_local_refused);
+    }
+
+    #[tokio::test]
+    async fn refused_loopback_connection_is_flagged() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let err = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let m = barehand::providers::retry::connection_error(&err, true);
+        assert!(matches!(
+            m.kind,
+            ModelErrorKind::Connection {
+                is_local_refused: true,
+                ..
+            }
+        ));
+    }
+}
