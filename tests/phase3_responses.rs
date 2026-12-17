@@ -604,6 +604,13 @@ mod retry_loop {
         let inner = r#"{"error":{"message":"rate limited"}}"#;
         let outer = serde_json::json!({"error": {"message": inner}}).to_string();
         assert_eq!(error_detail(&outer), "rate limited");
+        // Responses `response.failed` events nest the message under `response.error`.
+        assert_eq!(
+            error_detail(
+                r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}"#
+            ),
+            "boom"
+        );
         assert_eq!(error_detail("plain text"), "plain text");
         assert_eq!(error_detail(r#"{"message":"x"}"#), "x");
     }
