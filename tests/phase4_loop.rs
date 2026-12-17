@@ -1,0 +1,674 @@
+//! Phase 4: the agent loop, headless exit codes, crash recovery, and signals, against the
+//! mock Responses server.
+
+#[path = "support/mock_server.rs"]
+mod mock_server;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use barehand::agent::{Agent, HeadlessOutcome};
+use barehand::config::{Config, HookSpec, PricingRate, SessionStatus};
+use barehand::session::{sha256_hex, write_bytes_atomic};
+use barehand::transcript::TranscriptStore;
+use mock_server::{MockServer, Reply};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+// ----- scripted replies -----
+
+fn sse(event: &str, response: Value) -> Reply {
+    let data = json!({"type": event, "response": response});
+    Reply::sse_bytes(format!("event: {event}\ndata: {data}\n\n").as_bytes())
+}
+
+fn usage() -> Value {
+    json!({
+        "input_tokens": 100,
+        "input_tokens_details": {"cached_tokens": 40},
+        "output_tokens": 10,
+        "output_tokens_details": {"reasoning_tokens": 0},
+    })
+}
+
+fn completed(output: Value) -> Reply {
+    sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "gpt-5.4", "output": output, "usage": usage()}),
+    )
+}
+
+fn incomplete(output: Value) -> Reply {
+    sse(
+        "response.incomplete",
+        json!({
+            "id": "r", "status": "incomplete", "model": "gpt-5.4", "output": output,
+            "usage": usage(), "incomplete_details": {"reason": "max_output_tokens"},
+        }),
+    )
+}
+
+fn message(text: &str) -> Value {
+    json!({"type": "message", "role": "assistant", "status": "completed",
+           "content": [{"type": "output_text", "text": text}]})
+}
+
+fn say(text: &str) -> Reply {
+    completed(json!([message(text)]))
+}
+
+fn bash_item(call_id: &str, command: &str, status: &str) -> Value {
+    json!({"type": "function_call", "status": status, "call_id": call_id, "name": "bash",
+           "arguments": json!({"command": command}).to_string()})
+}
+
+fn call(call_id: &str, command: &str) -> Reply {
+    completed(json!([bash_item(call_id, command, "completed")]))
+}
+
+fn empty() -> Reply {
+    completed(json!([]))
+}
+
+// ----- harness -----
+
+struct Env {
+    root: TempDir,
+    server: MockServer,
+}
+
+impl Env {
+    async fn new(replies: Vec<Reply>) -> Self {
+        Self {
+            root: TempDir::new().unwrap(),
+            server: MockServer::start(replies).await,
+        }
+    }
+
+    fn work(&self) -> PathBuf {
+        let p = self.root.path().join("work");
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
+    }
+
+    fn cfg(&self) -> Config {
+        let mut c = Config::defaults(false);
+        c.api_base = Some(self.server.api_base());
+        c.auth = "none".into();
+        c.workdir = self.work();
+        c.request_max_retries = 0;
+        c.stream_max_retries = 0;
+        c.unbounded_connection_retries = false;
+        c
+    }
+
+    fn agent(&self, cfg: Config) -> Agent {
+        Agent::create(self.root.path().join("sessions"), cfg)
+            .barehand_home(self.home())
+            .task("do the task")
+            .build()
+            .unwrap()
+    }
+
+    /// Reopens an existing session directory.
+    fn reopen(&self, dir: &Path, cfg: Config) -> Agent {
+        Agent::open(dir)
+            .barehand_home(self.home())
+            .config(cfg)
+            .build()
+            .unwrap()
+    }
+}
+
+async fn run(env: &Env, cfg: Config) -> (HeadlessOutcome, Agent) {
+    let mut agent = env.agent(cfg);
+    let outcome = agent.run_headless().await.unwrap();
+    (outcome, agent)
+}
+
+fn item_types(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| i["type"].as_str().unwrap_or("?").to_string())
+        .collect()
+}
+
+fn outputs(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| i["output"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn journal(agent: &Agent) -> Vec<Value> {
+    std::fs::read_to_string(agent.session().dir.join("log/journal.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn disk_meta(dir: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap()
+}
+
+fn disk_items(path: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    v["items"].as_array().unwrap().clone()
+}
+
+fn user_text(text: &str) -> Value {
+    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+}
+
+fn flat(items: &[Value]) -> String {
+    serde_json::to_string(items).unwrap()
+}
+
+// ----- the loop -----
+
+#[tokio::test]
+async fn multi_turn_loop_runs_bash_and_exits_zero() {
+    let env = Env::new(vec![call("c1", "echo hi-from-bash"), say("all done")]).await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.summary, "all done");
+    assert_eq!(env.server.request_count(), 2);
+    assert_eq!(agent.meta().turn, 2);
+    assert_eq!(agent.meta().model_calls, 2);
+    assert_eq!(agent.meta().bash_calls, 1);
+
+    let results = outputs(agent.items());
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("hi-from-bash"), "{results:?}");
+    assert!(flat(agent.items()).contains("[harness] turn 2"));
+
+    // Saved state matches memory, last_good is promoted, inflight is gone.
+    let dir = agent.session().dir.clone();
+    assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+    assert!(!dir.join(".state/inflight.json").exists());
+    let meta = disk_meta(&dir);
+    assert_eq!(meta["status"], "done");
+    assert_eq!(meta["finish_summary"], "all done");
+    let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+    assert_eq!(result, "# done\n\nall done\n");
+
+    let events = journal(&agent);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in [
+        "user",
+        "model_call",
+        "tool_call",
+        "tool_result",
+        "assistant",
+        "finish",
+    ] {
+        assert!(kinds.contains(&k), "missing {k}: {kinds:?}");
+    }
+    let call = events.iter().find(|e| e["kind"] == "model_call").unwrap();
+    assert_eq!(call["input_tokens"], 100);
+    assert_eq!(call["cached_tokens"], 40);
+}
+
+#[tokio::test]
+async fn max_turns_stops_with_exit_two() {
+    let env = Env::new(vec![call("c1", "true")]).await;
+    let mut cfg = env.cfg();
+    cfg.max_turns = Some(2);
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::StoppedMaxTurns);
+    assert_eq!(out.exit_code, 2);
+    assert_eq!(env.server.request_count(), 2);
+    assert_eq!(agent.meta().turn, 2);
+    let result = std::fs::read_to_string(agent.session().dir.join("log/result.md")).unwrap();
+    assert!(result.starts_with("# stopped_max_turns"));
+}
+
+#[tokio::test]
+async fn max_cost_stops_with_exit_two() {
+    let env = Env::new(vec![call("c1", "true")]).await;
+    let mut cfg = env.cfg();
+    cfg.pricing_per_token.insert(
+        "*".into(),
+        PricingRate {
+            input: 0.01,
+            cached_input: 0.0,
+            cache_write: None,
+            cache_write_1h: None,
+            output: 0.01,
+            long: None,
+            long_above: None,
+        },
+    );
+    cfg.max_cost_usd = Some(0.5);
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::StoppedMaxCost);
+    assert_eq!(out.exit_code, 2);
+    assert_eq!(env.server.request_count(), 1);
+    assert!(agent.meta().cost_known);
+    // 60 uncached input tokens + 10 output tokens at 0.01 each, unrounded.
+    assert!((agent.meta().cost_usd - 0.7).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn refusal_stops_without_appending_or_running_tools() {
+    let env = Env::new(vec![completed(json!([
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "refusal", "refusal": "I can't help with that."}]},
+        bash_item("c1", "touch refused-marker", "completed"),
+    ]))])
+    .await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::StoppedRefusal);
+    assert_eq!(out.exit_code, 2);
+    assert_eq!(env.server.request_count(), 1);
+    assert!(!env.work().join("refused-marker").exists());
+    assert_eq!(item_types(agent.items()), vec!["message"]);
+}
+
+#[tokio::test]
+async fn context_overflow_stops_with_context_full() {
+    let env = Env::new(vec![Reply::status(
+        400,
+        r#"{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}"#,
+    )])
+    .await;
+    let (out, _agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::ContextFull);
+    assert_eq!(out.exit_code, 2);
+}
+
+#[tokio::test]
+async fn other_model_errors_end_the_turn_with_exit_one_after_saving() {
+    let env = Env::new(vec![Reply::status(400, "bad request")]).await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(out.exit_code, 1);
+    let dir = agent.session().dir.clone();
+    assert_eq!(disk_meta(&dir)["status"], "error");
+    assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+}
+
+#[tokio::test]
+async fn incomplete_responses_block_cut_off_calls_and_continue() {
+    let env = Env::new(vec![
+        incomplete(json!([bash_item("c1", "touch cut-marker", "incomplete")])),
+        say("recovered"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert!(!env.work().join("cut-marker").exists(), "cut-off call ran");
+    let results = outputs(agent.items());
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("cut off"), "{results:?}");
+    assert!(flat(agent.items()).contains("[harness] the model response was cut off"));
+    assert_eq!(agent.meta().bash_calls, 0);
+}
+
+#[tokio::test]
+async fn five_cutoffs_without_a_tool_call_stop_incomplete() {
+    let env = Env::new(vec![incomplete(json!([message("partial"),]))]).await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::StoppedIncomplete);
+    assert_eq!(out.exit_code, 2);
+    // Four continuations, then the fifth cutoff stops.
+    assert_eq!(env.server.request_count(), 5);
+    let second = env.server.requests()[1].json();
+    assert!(flat(second["input"].as_array().unwrap()).contains("the model response was cut off"));
+    assert_eq!(agent.meta().turn, 5);
+}
+
+#[tokio::test]
+async fn an_ordinary_reply_resets_the_incomplete_counter() {
+    let mut replies = vec![incomplete(json!([message("partial")])); 4];
+    replies.push(say("finished"));
+    let env = Env::new(replies).await;
+    let (out, _agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(env.server.request_count(), 5);
+}
+
+#[tokio::test]
+async fn empty_replies_retry_without_incrementing_the_turn_or_burning_max_turns() {
+    let env = Env::new(vec![empty(), empty(), say("finally")]).await;
+    let mut cfg = env.cfg();
+    cfg.max_turns = Some(1);
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.summary, "finally");
+    assert_eq!(env.server.request_count(), 3);
+    assert_eq!(agent.meta().turn, 1);
+    assert_eq!(agent.meta().model_calls, 3);
+    // No empty assistant items: user message, reply, status line.
+    assert_eq!(item_types(agent.items()), vec!["message"; 3]);
+}
+
+#[tokio::test]
+async fn the_third_empty_reply_fails_with_exit_one() {
+    let env = Env::new(vec![empty()]).await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(env.server.request_count(), 3);
+    assert_eq!(agent.meta().turn, 1);
+}
+
+#[tokio::test]
+async fn a_failing_post_turn_hook_does_not_fail_the_turn() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.hooks.post_turn = vec![
+        HookSpec {
+            command: "echo boom >&2; exit 3".into(),
+            timeout_s: None,
+        },
+        HookSpec {
+            command: "touch post-turn-ran".into(),
+            timeout_s: None,
+        },
+    ];
+    let (out, _agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.exit_code, 0);
+    assert!(env.work().join("post-turn-ran").exists());
+}
+
+#[tokio::test]
+async fn invalid_bash_arguments_become_tool_errors() {
+    let env = Env::new(vec![
+        completed(json!([{
+            "type": "function_call", "status": "completed", "call_id": "c1",
+            "name": "bash", "arguments": "{not json"
+        }])),
+        say("done"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert!(outputs(agent.items())[0].contains("invalid arguments"));
+    assert_eq!(agent.meta().bash_calls, 0);
+}
+
+// ----- startup recovery -----
+
+/// A session on disk whose saved transcript is `items`.
+fn saved_session(env: &Env, items: &[Value]) -> PathBuf {
+    let agent = env.agent(env.cfg());
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let bytes = TranscriptStore::serialize_items(items).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+    write_bytes_atomic(&dir.join(".state/transcript.last_good.json"), &bytes).unwrap();
+    let mut meta = disk_meta(&dir);
+    meta["transcript_sha"] = json!(sha256_hex(&bytes));
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    dir
+}
+
+fn write_inflight(dir: &Path, items: &[Value]) {
+    std::fs::write(
+        dir.join(".state/inflight.json"),
+        serde_json::to_vec(items).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn crash_mid_bash_recovers_started_calls_from_inflight() {
+    for edited in [false, true] {
+        let env = Env::new(vec![say("ok")]).await;
+        let first = user_text("task");
+        let dir = saved_session(&env, std::slice::from_ref(&first));
+        let batch = vec![
+            json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+            bash_item("c1", "make deploy", "completed"),
+        ];
+        write_inflight(&dir, &batch);
+        if edited {
+            // bash edited transcript.json before the process died.
+            let bytes =
+                TranscriptStore::serialize_items(&[first.clone(), user_text("edited by bash")])
+                    .unwrap();
+            write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        }
+
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.start().unwrap();
+
+        let items = agent.items().to_vec();
+        let text = flat(&items);
+        assert!(text.contains("\"call_id\":\"c1\""), "edited={edited}");
+        let results = outputs(&items);
+        assert_eq!(results.len(), 1, "edited={edited}: {results:?}");
+        assert!(results[0].contains("[harness]"));
+        assert!(text.contains("make deploy"), "the note names the command");
+        assert_eq!(agent.meta().crashes, 1);
+        assert_eq!(agent.meta().transcript_edit_pending, edited);
+        assert!(!dir.join(".state/inflight.json").exists());
+        assert_eq!(disk_items(&dir.join("transcript.json")), items);
+
+        // The recovered transcript is accepted by the next call.
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done);
+        let sent = env.server.requests()[0].json();
+        assert!(flat(sent["input"].as_array().unwrap()).contains("make deploy"));
+    }
+}
+
+#[tokio::test]
+async fn an_inflight_batch_already_in_the_transcript_is_not_merged_twice() {
+    let env = Env::new(vec![say("ok")]).await;
+    let batch = vec![bash_item("c1", "ls", "completed")];
+    let items = vec![
+        user_text("task"),
+        batch[0].clone(),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "done"}),
+    ];
+    let dir = saved_session(&env, &items);
+    write_inflight(&dir, &batch);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert_eq!(agent.items(), items.as_slice());
+    assert!(!dir.join(".state/inflight.json").exists());
+}
+
+#[tokio::test]
+async fn startup_falls_back_to_last_good_clears_the_edit_and_saves_after_repair() {
+    let env = Env::new(vec![say("ok")]).await;
+    let items = vec![user_text("task"), bash_item("c1", "ls", "completed")];
+    let dir = saved_session(&env, &items);
+    // A broken edit: transcript.json is unusable, and meta says an edit is pending.
+    std::fs::write(dir.join("transcript.json"), "not json").unwrap();
+    let mut meta = disk_meta(&dir);
+    meta["transcript_edit_pending"] = json!(true);
+    meta["rollback_tried_with_tail"] = json!(true);
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(!agent.meta().transcript_edit_pending);
+    assert!(!agent.meta().rollback_tried_with_tail);
+    assert_eq!(outputs(agent.items()).len(), 1, "open call was repaired");
+    // The saved file already holds the repair.
+    assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+    let meta = disk_meta(&dir);
+    assert_eq!(meta["transcript_edit_pending"], false);
+    assert_eq!(
+        meta["transcript_sha"],
+        sha256_hex(&std::fs::read(dir.join("transcript.json")).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn a_second_agent_on_the_same_session_is_refused() {
+    let env = Env::new(vec![say("ok")]).await;
+    let agent = env.agent(env.cfg());
+    let dir = agent.session().dir.clone();
+    let err = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .build()
+        .err()
+        .expect("the lock is held");
+    assert!(err.to_string().contains("locked"), "{err}");
+}
+
+// ----- cancellation and signals -----
+
+#[tokio::test]
+async fn cancelling_mid_bash_closes_open_calls_and_marks_interrupted() {
+    let env = Env::new(vec![completed(json!([
+        bash_item("c1", "sleep 30", "completed"),
+        bash_item("c2", "echo never", "completed"),
+    ]))])
+    .await;
+    let mut agent = env.agent(env.cfg());
+    let token = agent.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        token.cancel();
+    });
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Interrupted);
+    let results = outputs(agent.items());
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results.iter().all(|r| r.contains("interrupted")));
+    assert!(flat(agent.items()).contains("the user interrupted your previous turn"));
+    let dir = agent.session().dir.clone();
+    assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+}
+
+#[cfg(feature = "cli")]
+mod binary {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// A container-mode session directory for the real binary.
+    fn container(env: &Env, task: &str) -> PathBuf {
+        let dir = env.root.path().join("container");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.md"), task).unwrap();
+        let cfg = json!({
+            "api_base": env.server.api_base(),
+            "auth": "none",
+            "workdir": env.work(),
+            "request_max_retries": 0,
+            "stream_max_retries": 0,
+            "unbounded_connection_retries": false,
+        });
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        dir
+    }
+
+    fn spawn(env: &Env, dir: &Path) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .arg("--session")
+            .arg(dir)
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    async fn wait(mut child: std::process::Child) -> std::process::Output {
+        tokio::task::spawn_blocking(move || {
+            let _ = &mut child;
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn container_mode_prints_the_reply_and_exits_zero() {
+        let env = Env::new(vec![say("the final reply")]).await;
+        let dir = container(&env, "say something");
+        let out = wait(spawn(&env, &dir)).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "the final reply\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("log/result.md")).unwrap(),
+            "# done\n\nthe final reply\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bounded_stops_exit_two_through_the_binary() {
+        let env = Env::new(vec![call("c1", "true")]).await;
+        let dir = container(&env, "loop forever");
+        let child = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(["--session"])
+            .arg(&dir)
+            .args(["--max-turns", "2"])
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = wait(child).await;
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_session_dir_exits_one() {
+        let out = wait(
+            Command::new(env!("CARGO_BIN_EXE_barehand"))
+                .args(["--session", "/nonexistent/barehand-session"])
+                .env_remove("BAREHAND_SESSION")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(1));
+    }
+
+    async fn interrupted_run(signal: i32, expected_exit: i32) {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let child = spawn(&env, &dir);
+        let pid = child.id() as i32;
+        // Signal only once the request is in flight.
+        for _ in 0..200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after the signal");
+        assert_eq!(out.status.code(), Some(expected_exit), "{out:?}");
+        let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+        assert!(result.starts_with("# interrupted"), "{result}");
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+        assert!(dir.join("transcript.json").exists());
+        let note = flat(&disk_items(&dir.join("transcript.json")));
+        assert!(note.contains("the user interrupted your previous turn"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sigterm_interrupts_and_exits_143() {
+        interrupted_run(libc::SIGTERM, 143).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sigint_interrupts_and_exits_130() {
+        interrupted_run(libc::SIGINT, 130).await;
+    }
+}

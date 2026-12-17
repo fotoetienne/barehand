@@ -1,0 +1,1105 @@
+//! The agent loop: `Agent::start`, `Agent::run_turn`, and the headless runner.
+//!
+//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6, minus the 8-step recovery
+//! cascade (a `ModelError` that survives the retry loop goes through
+//! [`Agent::recover_model_error`], the one place the cascade will plug in) and the
+//! `unexpected_cache_miss` wire diff (step 5 only snapshots the `prev_*` counters it needs).
+//!
+//! Functions here anchored to `verification/tla/RecoveryCascade.tla`:
+//! `run_turn` (the turn loop and its budget), the inner empty-reply retry (`EmptyReplyBound`),
+//! the incomplete-continuation counter (`IncompleteContinuationsBound`), the refusal stop
+//! (`RefusalIsTerminalAndPure`), and `recover_model_error` (the cascade's call site). And to
+//! `TranscriptLifecycle.tla`: `start` (`StartResume`) and the inflight write in step 9
+//! (`WriteInflightAndStartBash`).
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::{AuthError, resolve_api_key};
+use crate::bash::{BashError, BashExecutor, bash_tool_schema};
+use crate::calltrace::{CallTrace, default_trace_dir};
+use crate::config::{
+    BASE_PROMPT_TEMPLATE, Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus,
+    render_prompt,
+};
+use crate::hooks::HookRunner;
+use crate::journal::{Journal, now_ts, status_name, write_result};
+use crate::meter;
+use crate::providers::client::build_client;
+use crate::providers::{
+    AnyProvider, ModelError, NormalizedResponse, ResponseStatus, ResponsesProvider, SendContext,
+    StreamEvent,
+};
+use crate::session::{
+    Session, SessionError, SessionLock, build_context_block, generate_cache_key,
+    generate_session_id, sha256_hex, write_bytes_atomic, write_json_atomic,
+};
+use crate::transcript::{EditOutcome, TranscriptStore};
+use barehand_core::types::{CacheKey, SessionId};
+
+/// Recovery iterations allowed per turn, so contradictory server errors cannot spin forever.
+const MAX_INNER_ITERATIONS: u32 = 6;
+/// The 3rd consecutive empty reply fails the turn.
+const MAX_EMPTY_REPLIES: u32 = 3;
+/// The 5th consecutive cutoff without a tool call stops the loop.
+const MAX_INCOMPLETE_CONTINUATIONS: u32 = 5;
+const EMPTY_RETRY_DELAY: Duration = Duration::from_millis(200);
+const DEFAULT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+const INTERRUPTED_OUTPUT: &str = "[interrupted by the user before this finished]";
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error("cannot build the HTTP client: {0}")]
+    Client(#[from] reqwest::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// How one `run_turn` ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnOutcome {
+    pub status: SessionStatus,
+    /// The reply for `done` / `replied`, otherwise the reason for stopping.
+    pub text: String,
+}
+
+/// How a headless run ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadlessOutcome {
+    pub status: SessionStatus,
+    pub summary: String,
+    pub exit_code: i32,
+}
+
+/// What [`Agent::recover_model_error`] decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Recovery {
+    /// End the turn with this status.
+    Stop(SessionStatus, String),
+    /// History was repaired; call the model again inside the same turn. Reserved for the
+    /// recovery cascade; nothing returns it yet.
+    Retry,
+}
+
+enum Source {
+    Create { root: PathBuf, cfg: Box<Config> },
+    Open { dir: PathBuf },
+}
+
+/// Builds an [`Agent`]. Get one from [`Agent::create`] or [`Agent::open`].
+pub struct AgentBuilder {
+    source: Source,
+    home: Option<PathBuf>,
+    interactive: bool,
+    task: Option<String>,
+    config: Option<Config>,
+    observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
+    provider: Option<AnyProvider>,
+}
+
+impl AgentBuilder {
+    fn new(source: Source) -> Self {
+        Self {
+            source,
+            home: None,
+            interactive: false,
+            task: None,
+            config: None,
+            observer: None,
+            provider: None,
+        }
+    }
+
+    /// `$BAREHAND_HOME` (defaults to the environment variable, then `~/.barehand`).
+    pub fn barehand_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = Some(home.into());
+        self
+    }
+
+    pub fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    /// The first user message of a headless run (otherwise `task.md` is read).
+    pub fn task(mut self, task: impl Into<String>) -> Self {
+        self.task = Some(task.into());
+        self
+    }
+
+    /// Use this configuration instead of loading `config.json` (for [`Agent::open`]).
+    pub fn config(mut self, cfg: Config) -> Self {
+        self.config = Some(cfg);
+        self
+    }
+
+    /// Receive streamed text and reasoning while a response arrives.
+    pub fn on_stream(mut self, f: impl Fn(StreamEvent) + Send + Sync + 'static) -> Self {
+        self.observer = Some(Arc::new(f));
+        self
+    }
+
+    /// Use this provider instead of building one from the configuration.
+    pub fn provider(mut self, provider: AnyProvider) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Creates or opens the session directory and takes `SessionLock`.
+    pub fn build(self) -> Result<Agent, AgentError> {
+        let home = self.home.unwrap_or_else(default_home);
+        let (session, cfg, lock) = match self.source {
+            Source::Create { root, cfg } => {
+                let cfg = *cfg;
+                let session = Session::create(&root, &cfg, self.interactive)?;
+                let lock = SessionLock::acquire(&session.dir)?;
+                (session, cfg, lock)
+            }
+            Source::Open { dir } => {
+                if !dir.is_dir() {
+                    return Err(AgentError::Other(format!(
+                        "session directory {} does not exist",
+                        dir.display()
+                    )));
+                }
+                let lock = SessionLock::acquire(&dir)?;
+                let cfg = match self.config {
+                    Some(cfg) => cfg,
+                    None => Config::load(&home, Some(&dir), self.interactive)?.config,
+                };
+                let session = open_session(&dir, &cfg, self.interactive)?;
+                (session, cfg, lock)
+            }
+        };
+        let provider = match self.provider {
+            Some(p) => p,
+            None => build_provider(&cfg, &home)?,
+        };
+        let system_prompt = std::fs::read_to_string(session.dir.join("prompt.md"))?;
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+        let tools = vec![bash_tool_schema(&user, self.interactive)];
+        let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
+        let journal = Journal::open(&session.dir);
+        let store = TranscriptStore::new(&session.dir);
+        Ok(Agent {
+            session,
+            cfg,
+            home,
+            provider,
+            store,
+            system_prompt,
+            tools,
+            trace,
+            journal,
+            cancel: CancellationToken::new(),
+            notes: Vec::new(),
+            queued: VecDeque::new(),
+            observer: self.observer,
+            interactive: self.interactive,
+            task: self.task,
+            started: false,
+            _lock: lock,
+        })
+    }
+}
+
+fn default_home() -> PathBuf {
+    if let Some(h) = std::env::var_os("BAREHAND_HOME") {
+        return PathBuf::from(h);
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".barehand"))
+        .unwrap_or_else(|| PathBuf::from(".barehand"))
+}
+
+fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> {
+    match cfg.provider {
+        ProviderKind::OpenaiResponses => {
+            let key = resolve_api_key(cfg, home)?;
+            let client = build_client(cfg.effective_api_base())?;
+            Ok(AnyProvider::Responses(ResponsesProvider::new(client, key)))
+        }
+        other => Err(AgentError::Other(format!(
+            "provider {other:?} is not implemented yet"
+        ))),
+    }
+}
+
+/// Loads `.state/meta.json`, or initializes the state of a directory that holds only
+/// `task.md`, `config.json`, and `prompt.md` (container mode).
+fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, AgentError> {
+    std::fs::create_dir_all(dir.join("log").join("outputs"))?;
+    std::fs::create_dir_all(dir.join(".state").join("images"))?;
+    let meta_path = dir.join(".state").join("meta.json");
+    let transcript = dir.join("transcript.json");
+    let last_good = dir.join(".state").join("transcript.last_good.json");
+    if !dir.join("prompt.md").exists() {
+        let rendered = render_prompt(
+            BASE_PROMPT_TEMPLATE,
+            &transcript.to_string_lossy(),
+            cfg.provider,
+            interactive,
+            cfg.prompt_cache_hint,
+        );
+        write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
+    }
+    let meta = if meta_path.exists() {
+        serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
+            .map_err(SessionError::from)?
+    } else {
+        let id = match dir.file_name().and_then(|n| n.to_str()) {
+            Some(name) if !name.is_empty() && !name.contains(['/', '\\']) => {
+                SessionId(name.to_string())
+            }
+            _ => generate_session_id(),
+        };
+        let mut meta = Meta::new(
+            id.as_str().to_string(),
+            generate_cache_key().as_str().to_string(),
+            now_ts(),
+            Some(cfg.auth.clone()),
+        );
+        let initial = b"{\n \"items\": []\n}\n";
+        if !transcript.exists() && !last_good.exists() {
+            write_bytes_atomic(&transcript, initial)?;
+            write_bytes_atomic(&last_good, initial)?;
+        }
+        meta.transcript_sha = match std::fs::read(&transcript) {
+            Ok(raw) => sha256_hex(&raw),
+            Err(_) => String::new(),
+        };
+        write_json_atomic(&meta_path, &meta)?;
+        meta
+    };
+    Ok(Session {
+        dir: dir.to_path_buf(),
+        session_id: SessionId(meta.session_id.clone()),
+        cache_key: CacheKey(meta.cache_key.clone()),
+        meta,
+    })
+}
+
+/// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
+pub struct Agent {
+    session: Session,
+    cfg: Config,
+    #[allow(dead_code)]
+    home: PathBuf,
+    provider: AnyProvider,
+    store: TranscriptStore,
+    system_prompt: String,
+    tools: Vec<Value>,
+    trace: Option<CallTrace>,
+    journal: Journal,
+    cancel: CancellationToken,
+    /// Harness notes waiting to join the transcript as a user message.
+    notes: Vec<String>,
+    /// User messages submitted while a turn runs.
+    queued: VecDeque<String>,
+    observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
+    interactive: bool,
+    task: Option<String>,
+    started: bool,
+    _lock: SessionLock,
+}
+
+impl Agent {
+    /// A builder for a new session under `sessions_root`.
+    pub fn create(sessions_root: impl Into<PathBuf>, cfg: Config) -> AgentBuilder {
+        AgentBuilder::new(Source::Create {
+            root: sessions_root.into(),
+            cfg: Box::new(cfg),
+        })
+    }
+
+    /// A builder for the session in `dir`. A directory without `.state/` is initialized.
+    pub fn open(dir: impl Into<PathBuf>) -> AgentBuilder {
+        AgentBuilder::new(Source::Open { dir: dir.into() })
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn meta(&self) -> &Meta {
+        &self.session.meta
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// The transcript items as the next request would send them.
+    pub fn items(&self) -> &[Value] {
+        &self.store.items
+    }
+
+    /// Cancelling this token interrupts the current turn (model call, `bash`, hooks).
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Queues a user message; the next iteration of the loop appends it.
+    pub fn queue_user_message(&mut self, text: impl Into<String>) {
+        self.queued.push_back(text.into());
+    }
+
+    // ----- start -----
+
+    /// Crash recovery (`StartResume`). Idempotent.
+    ///
+    /// `TranscriptStore::recover_on_start` classifies and saves the files (falling back to
+    /// `last_good` and clearing a pending rollback state). The items of `inflight.json`, the
+    /// tool calls of a batch the previous process started, are merged into the transcript
+    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them,
+    /// then one `commit(false)` saves the repairs and the harness note and removes
+    /// `inflight.json`.
+    pub fn start(&mut self) -> Result<(), AgentError> {
+        if self.started {
+            return Ok(());
+        }
+        let meta_path = self.session.meta_path();
+        let max_image_bytes = self.max_image_bytes();
+        let recovered = self.store.recover_on_start(
+            &mut self.session.meta,
+            &meta_path,
+            &self.cfg.workdir,
+            max_image_bytes,
+        )?;
+        let turn = self.session.meta.turn;
+        self.journal.emit(
+            turn,
+            "recovery",
+            json!({"branch": format!("{:?}", recovered.branch)}),
+        );
+
+        let mut changed = false;
+        let mut note = None;
+        if !recovered.interrupted.is_empty() {
+            self.session.meta.crashes += 1;
+            let known: HashSet<String> = self
+                .store
+                .items
+                .iter()
+                .filter_map(call_id_of)
+                .map(str::to_string)
+                .collect();
+            // A crash between the save and the removal of `inflight.json` leaves a batch
+            // that is already in the transcript.
+            let already_saved = recovered
+                .interrupted
+                .iter()
+                .filter_map(call_id_of)
+                .any(|id| known.contains(id));
+            if !already_saved {
+                let commands: Vec<String> = recovered
+                    .interrupted
+                    .iter()
+                    .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                    .map(describe_call)
+                    .collect();
+                for item in &recovered.interrupted {
+                    self.push_item(item.clone());
+                }
+                note = Some(format!(
+                    "[harness] the agent process stopped while these tool calls were running; they may have run, and their results are lost: {}",
+                    commands.join("; ")
+                ));
+                changed = true;
+            }
+        }
+        if self.repair_tool_pairs() {
+            changed = true;
+        }
+        if let Some(note) = note {
+            let item = self.provider.user_message(&[&note]);
+            self.push_item(item);
+            changed = true;
+        }
+        if changed || !recovered.interrupted.is_empty() {
+            self.commit(false)?;
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// Inserts a synthetic result for every tool call left open. Returns whether it changed
+    /// the transcript.
+    fn repair_tool_pairs(&mut self) -> bool {
+        let paired = self.provider.pair_calls(&self.store.items);
+        if paired.len() == self.store.items.len() {
+            return false;
+        }
+        let added = paired.len() - self.store.items.len();
+        self.store.items = paired;
+        let turn = self.session.meta.turn;
+        self.journal
+            .emit(turn, "tool_result_repair", json!({"inserted": added}));
+        true
+    }
+
+    // ----- headless -----
+
+    /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
+    /// task, write `log/result.md`, and map the status to an exit code. `SIGINT` and `SIGTERM`
+    /// cancel the turn, close open tool calls, and end the run as `interrupted`.
+    pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
+        let signal = Arc::new(AtomicI32::new(0));
+        let watcher = watch_signals(self.cancel.clone(), signal.clone())?;
+        let result = self.run_headless_inner().await;
+        watcher.abort();
+        let outcome = match result {
+            Ok(o) => o,
+            Err(e) => self.record_crash(&e),
+        };
+        let sig = match signal.load(Ordering::SeqCst) {
+            libc::SIGTERM => Some(InterruptSignal::Term),
+            libc::SIGINT => Some(InterruptSignal::Int),
+            _ => None,
+        };
+        let exit_code = outcome.status.headless_exit_code(sig);
+        Ok(HeadlessOutcome {
+            status: outcome.status,
+            summary: outcome.text,
+            exit_code,
+        })
+    }
+
+    async fn run_headless_inner(&mut self) -> Result<TurnOutcome, AgentError> {
+        self.start()?;
+        if self.store.items.is_empty() {
+            let first = self.first_message()?;
+            let turn = self.session.meta.turn;
+            self.journal.emit(
+                turn,
+                "user",
+                json!({"text": first.1, "images": 0, "queued": false, "context_only": false}),
+            );
+            let item = self.provider.user_message(&[&first.0, &first.1]);
+            self.push_item(item);
+            self.commit(false)?;
+        }
+        let outcome = self.run_turn(false).await?;
+        self.finish(&outcome)?;
+        Ok(outcome)
+    }
+
+    /// `(context block, task)` for the first user message.
+    fn first_message(&self) -> Result<(String, String), AgentError> {
+        let (task, context) = match &self.task {
+            Some(task) => (
+                task.clone(),
+                build_context_block(&self.cfg.workdir, &self.home, false, &self.cfg),
+            ),
+            None => {
+                let path = self.session.dir.join("task.md");
+                let task = std::fs::read_to_string(&path).map_err(|e| {
+                    AgentError::Other(format!("cannot read {}: {e}", path.display()))
+                })?;
+                let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+                let context = format!(
+                    "<environment>\ncwd: {}\nuser: {user}\nos: {} ({})\n</environment>",
+                    self.cfg.workdir.display(),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
+                (task, context)
+            }
+        };
+        if task.trim().is_empty() {
+            return Err(AgentError::Other("the task is empty".to_string()));
+        }
+        Ok((context, task))
+    }
+
+    /// Records the final status in `meta.json`, the journal, and `log/result.md`.
+    fn finish(&mut self, outcome: &TurnOutcome) -> Result<(), AgentError> {
+        let meta_path = self.session.meta_path();
+        let meta = &mut self.session.meta;
+        meta.status = outcome.status;
+        meta.finish_summary = Some(outcome.text.clone());
+        meta.elapsed_s = (now_ts() - meta.t0).max(0.0);
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
+        let turn = self.session.meta.turn;
+        self.journal.emit(
+            turn,
+            "finish",
+            json!({"status": status_name(outcome.status), "summary": outcome.text}),
+        );
+        write_result(&self.session.dir, outcome.status, &outcome.text)?;
+        Ok(())
+    }
+
+    /// The top-level failure path: diagnostics to `.state/last_error.txt`, `crashes += 1`,
+    /// then the transcript (never `last_good`) and `meta.json` are saved. Never fails.
+    fn record_crash(&mut self, err: &AgentError) -> TurnOutcome {
+        let text = err.to_string();
+        let state = self.session.state_dir();
+        let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
+        self.session.meta.crashes += 1;
+        let _ = self.commit(false);
+        let outcome = TurnOutcome {
+            status: SessionStatus::Error,
+            text,
+        };
+        let _ = self.finish(&outcome);
+        outcome
+    }
+
+    // ----- the loop -----
+
+    /// Runs the loop until the model replies without a tool call or a stop condition hits.
+    pub async fn run_turn(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
+        self.start()?;
+        self.interactive = interactive;
+        let start_turn = self.session.meta.turn;
+        let mut incomplete_continuations = 0u32;
+        self.session.meta.status = SessionStatus::Running;
+
+        loop {
+            // Step 1: budget and cancellation.
+            if let Some(max) = self.cfg.max_turns
+                && self.session.meta.turn - start_turn >= max
+            {
+                return self.stop(
+                    SessionStatus::StoppedMaxTurns,
+                    format!("reached max_turns ({max})"),
+                );
+            }
+            if let Some(cap) = self.cfg.max_cost_usd
+                && self.session.meta.cost_usd >= cap
+            {
+                return self.stop(
+                    SessionStatus::StoppedMaxCost,
+                    format!(
+                        "reached max_cost_usd ({cap}): spent {}",
+                        self.session.meta.cost_usd
+                    ),
+                );
+            }
+            if self.cancel.is_cancelled() {
+                return self.interrupted();
+            }
+
+            // Step 2: pre-call transcript sync, queued input, notes.
+            self.sync_transcript("before the call")?;
+            self.drain_queue();
+            self.flush_notes();
+            self.repair_tool_pairs();
+
+            // Step 3: one increment per outer turn, never on a retry.
+            self.session.meta.turn += 1;
+
+            // Steps 4 to 8: the bounded inner loop around the model call.
+            let mut empty_replies = 0u32;
+            let mut iterations = 0u32;
+            let (resp, new_items, tool_calls, reply_text) = loop {
+                iterations += 1;
+                if iterations > MAX_INNER_ITERATIONS {
+                    return self.fail_turn(format!(
+                        "gave up after {MAX_INNER_ITERATIONS} recovery iterations in one turn"
+                    ));
+                }
+                debug_assert!(
+                    self.provider.open_calls(&self.store.items).is_empty(),
+                    "every tool call must have a result before an API call"
+                );
+                let sent_item_count = self.store.items.len();
+                let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
+                let started = Instant::now();
+                let retried = self.call_model().await;
+                let latency_s = started.elapsed().as_secs_f64();
+                let resp = match retried.result {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if err.is_cancelled() || self.cancel.is_cancelled() {
+                            return self.interrupted();
+                        }
+                        match self.recover_model_error(&err)? {
+                            Recovery::Stop(status, text) => return self.stop(status, text),
+                            Recovery::Retry => continue,
+                        }
+                    }
+                };
+
+                // Step 5: accept and account.
+                // `prev_*` feed the deferred `unexpected_cache_miss` diagnostic; they must be
+                // read before `account` overwrites them.
+                let _prev = (
+                    self.session.meta.last_call_ts,
+                    self.session.meta.last_context_tokens,
+                    self.session.meta.last_cached_tokens,
+                    self.session.meta.last_cache_write_tokens,
+                );
+                let meta_path = self.session.meta_path();
+                self.store
+                    .confirm_accepted(&mut self.session.meta, &meta_path)?;
+                if self.cfg.provider == ProviderKind::Anthropic {
+                    self.session.meta.cache_anchors.push(sent_item_count);
+                }
+                let model = resp
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| self.cfg.effective_model().to_string());
+                let account = meter::account(
+                    &mut self.session.meta,
+                    &self.cfg,
+                    &model,
+                    &resp.usage,
+                    latency_s,
+                    retried.retry_sleep.as_secs_f64(),
+                    now_ts(),
+                );
+                let request = self
+                    .trace
+                    .as_ref()
+                    .filter(|t| t.len() > trace_before)
+                    .map(|t| t.len() - 1);
+                self.journal_model_call(&resp, &model, request, &account);
+
+                // Step 6: a refusal discards the response and ends the turn.
+                if resp.refusal.is_some() || resp.stop_reason.as_deref() == Some("refusal") {
+                    let turn = self.session.meta.turn;
+                    self.journal
+                        .emit(turn, "refusal", json!({"refusal": resp.refusal}));
+                    self.sync_transcript("mid-turn")?;
+                    self.commit(false)?;
+                    return self.stop(
+                        SessionStatus::StoppedRefusal,
+                        "the model refused the request".to_string(),
+                    );
+                }
+
+                // Step 7: digest.
+                let digest = self.provider.digest(&resp, self.cfg.keep_reasoning_items);
+
+                // Step 8: empty replies retry without touching history or `meta.turn`.
+                if digest.tool_calls.is_empty()
+                    && digest.reply_text.trim().is_empty()
+                    && resp.status != ResponseStatus::Incomplete
+                {
+                    empty_replies += 1;
+                    self.sync_transcript("mid-turn")?;
+                    self.commit(false)?;
+                    if empty_replies >= MAX_EMPTY_REPLIES {
+                        return self.fail_turn(format!(
+                            "the model returned an empty reply {MAX_EMPTY_REPLIES} times in a row"
+                        ));
+                    }
+                    tokio::select! {
+                        biased;
+                        () = self.cancel.cancelled() => return self.interrupted(),
+                        () = tokio::time::sleep(EMPTY_RETRY_DELAY) => {}
+                    }
+                    continue;
+                }
+                break (resp, digest.items, digest.tool_calls, digest.reply_text);
+            };
+
+            // Step 9: append the output, checkpoint, run the tool calls.
+            let turn = self.session.meta.turn;
+            if !reply_text.trim().is_empty() {
+                self.journal
+                    .emit(turn, "assistant", json!({"text": reply_text}));
+            }
+            self.store.items.extend(new_items.iter().cloned());
+            if resp.status == ResponseStatus::Incomplete {
+                let details = resp
+                    .incomplete_details
+                    .as_ref()
+                    .map_or_else(|| "no details".to_string(), Value::to_string);
+                self.notes.push(format!(
+                    "[harness] the model response was cut off: {details}"
+                ));
+            }
+            let mut inflight_written = false;
+            for (idx, tc) in tool_calls.iter().enumerate() {
+                self.session.meta.tool_calls += 1;
+                self.journal.emit(
+                    turn,
+                    "tool_call",
+                    json!({"tool": tc.name, "args": tc.arguments_json}),
+                );
+                let output = if let Some(reason) = &tc.invalid_reason {
+                    self.tool_error(turn, &tc.name, reason)
+                } else if tc.name != "bash" {
+                    self.tool_error(turn, &tc.name, &format!("unknown tool `{}`", tc.name))
+                } else {
+                    match serde_json::from_str::<Value>(&tc.arguments_json) {
+                        Err(e) => self.tool_error(
+                            turn,
+                            &tc.name,
+                            &format!("bash: invalid arguments: {e}"),
+                        ),
+                        Ok(args) => {
+                            if !inflight_written {
+                                self.store.write_inflight(&new_items)?;
+                                inflight_written = true;
+                            }
+                            self.session.meta.bash_calls += 1;
+                            let dir = self.session.dir.clone();
+                            let run = BashExecutor::new(&dir, &self.cfg)
+                                .run(&args, turn, idx + 1, &self.cancel)
+                                .await;
+                            match run {
+                                Ok(out) => {
+                                    self.journal.emit(
+                                        turn,
+                                        "tool_result",
+                                        json!({
+                                            "tool": tc.name,
+                                            "exit_code": out.exit_code,
+                                            "killed": out.killed,
+                                            "duration_s": out.duration_s,
+                                            "chars": out.text.chars().count(),
+                                            "output": out.output_path,
+                                        }),
+                                    );
+                                    out.text
+                                }
+                                Err(BashError::Cancelled) => return self.interrupted(),
+                                Err(e) => self.tool_error(turn, &tc.name, &e.to_string()),
+                            }
+                        }
+                    }
+                };
+                let result = self.provider.tool_result(&tc.call_id, &output);
+                self.store.items.push(result);
+            }
+
+            // Step 10: mid-turn edit check, meter, save.
+            self.sync_transcript("mid-turn")?;
+            self.flush_notes();
+            self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
+            if self.cfg.status_line {
+                let line = meter::status_line(&self.session.meta, &self.cfg);
+                let item = self.provider.user_message(&[&line]);
+                self.push_item(item);
+            }
+            self.commit(true)?;
+
+            // Step 11: termination.
+            if tool_calls.is_empty() {
+                if resp.status != ResponseStatus::Incomplete {
+                    self.run_post_turn(&reply_text).await;
+                    let status = if interactive {
+                        SessionStatus::Replied
+                    } else {
+                        SessionStatus::Done
+                    };
+                    return self.stop(status, reply_text);
+                }
+                incomplete_continuations += 1;
+                if incomplete_continuations >= MAX_INCOMPLETE_CONTINUATIONS {
+                    return self.stop(
+                        SessionStatus::StoppedIncomplete,
+                        format!(
+                            "the model response was cut off {MAX_INCOMPLETE_CONTINUATIONS} times in a row"
+                        ),
+                    );
+                }
+            } else {
+                incomplete_continuations = 0;
+            }
+        }
+    }
+
+    /// The single call site for the 8-step recovery cascade. Today every error that
+    /// survived the retry loop ends the turn: context overflow as `context_full`, anything
+    /// else as `error`.
+    pub fn recover_model_error(&mut self, err: &ModelError) -> Result<Recovery, AgentError> {
+        let turn = self.session.meta.turn;
+        self.journal
+            .emit(turn, "model_error", json!({"error": err.to_string()}));
+        self.sync_transcript("mid-turn")?;
+        self.commit(false)?;
+        if err.is_context_overflow() {
+            return Ok(Recovery::Stop(SessionStatus::ContextFull, err.to_string()));
+        }
+        Ok(Recovery::Stop(SessionStatus::Error, err.to_string()))
+    }
+
+    /// Saves state and ends the turn with `status = "error"`.
+    fn fail_turn(&mut self, text: String) -> Result<TurnOutcome, AgentError> {
+        self.sync_transcript("mid-turn")?;
+        self.commit(false)?;
+        self.stop(SessionStatus::Error, text)
+    }
+
+    /// Persists `meta.json` with the status and returns the outcome. The transcript was
+    /// saved by the step that led here.
+    fn stop(&mut self, status: SessionStatus, text: String) -> Result<TurnOutcome, AgentError> {
+        let meta_path = self.session.meta_path();
+        self.session.meta.status = status;
+        self.session.meta.finish_summary = Some(text.clone());
+        self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
+        Ok(TurnOutcome { status, text })
+    }
+
+    /// Closes unanswered tool calls, queues the interrupt note, and saves
+    /// `transcript.json` and `meta.json` with `status = "interrupted"`.
+    pub fn interrupted(&mut self) -> Result<TurnOutcome, AgentError> {
+        for id in self.provider.open_calls(&self.store.items) {
+            let result = self.provider.tool_result(&id, INTERRUPTED_OUTPUT);
+            self.store.items.push(result);
+        }
+        self.repair_tool_pairs();
+        self.notes
+            .push("[harness] the user interrupted your previous turn.".to_string());
+        self.flush_notes();
+        let turn = self.session.meta.turn;
+        self.journal.emit(turn, "interrupt", json!({}));
+        self.commit(false)?;
+        self.stop(
+            SessionStatus::Interrupted,
+            "interrupted before the task finished".to_string(),
+        )
+    }
+
+    // ----- helpers -----
+
+    async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
+        let mut ctx = SendContext {
+            cfg: &self.cfg,
+            meta: &self.session.meta,
+            system_prompt: &self.system_prompt,
+            tools: &self.tools,
+            items: &self.store.items,
+            workdir: &self.cfg.workdir,
+            images_dir: &self.store.images_dir,
+            trace: self.trace.as_mut(),
+            observer: self.observer.as_deref(),
+            cancel: self.cancel.clone(),
+        };
+        self.provider.send(&mut ctx).await
+    }
+
+    fn max_image_bytes(&self) -> usize {
+        self.cfg.image_max_bytes.unwrap_or(DEFAULT_IMAGE_MAX_BYTES)
+    }
+
+    /// Saves `self.items` and `meta` through `TranscriptStore::commit`, which owns the write
+    /// order (`meta.json` before `transcript.json` while an edit is pending).
+    fn commit(&mut self, good: bool) -> Result<(), AgentError> {
+        let meta_path = self.session.meta_path();
+        self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
+        self.store
+            .commit(good, &mut self.session.meta, &meta_path)?;
+        Ok(())
+    }
+
+    /// Appends `item`, also to the pending tail while an edit is pending.
+    fn push_item(&mut self, item: Value) {
+        if self.session.meta.transcript_edit_pending {
+            self.store.append_pending_tail(&item);
+        } else {
+            self.store.items.push(item);
+        }
+    }
+
+    fn flush_notes(&mut self) {
+        if self.notes.is_empty() {
+            return;
+        }
+        let notes = std::mem::take(&mut self.notes);
+        for note in notes {
+            let item = self.provider.user_message(&[&note]);
+            self.push_item(item);
+        }
+    }
+
+    fn drain_queue(&mut self) {
+        while let Some(text) = self.queued.pop_front() {
+            let turn = self.session.meta.turn;
+            self.journal.emit(
+                turn,
+                "user",
+                json!({"text": text, "images": 0, "queued": true, "context_only": false}),
+            );
+            let item = self.provider.user_message(&[&text]);
+            self.push_item(item);
+        }
+    }
+
+    fn tool_error(&mut self, turn: u64, tool: &str, error: &str) -> String {
+        self.journal
+            .emit(turn, "tool_error", json!({"tool": tool, "error": error}));
+        error.to_string()
+    }
+
+    /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
+    /// file is unusable.
+    fn sync_transcript(&mut self, when: &str) -> Result<(), AgentError> {
+        let max = self.max_image_bytes();
+        let outcome =
+            self.store
+                .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
+        let turn = self.session.meta.turn;
+        match outcome {
+            EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
+            EditOutcome::Invalid { error } => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
+                ));
+            }
+            EditOutcome::Adopted {
+                old_items,
+                new_items,
+                tail_kept,
+                tokens_before,
+                tokens_after_est,
+                images_before,
+                images_after,
+                viewed,
+                ..
+            } => {
+                let size = |items: &[Value]| {
+                    TranscriptStore::serialize_items(items).map_or(0, |b| b.len())
+                };
+                let viewed = viewed.map(|v| {
+                    v.into_iter()
+                        .map(|i| {
+                            json!({
+                                "path": i.path,
+                                "mime": i.mime,
+                                "width": i.width,
+                                "height": i.height,
+                                "bytes": i.bytes,
+                                "error": i.error,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                self.journal.emit(
+                    turn,
+                    "transcript_edit",
+                    json!({
+                        "when": when,
+                        "items_before": old_items.len(),
+                        "items_after": new_items.len(),
+                        "tail": tail_kept,
+                        "bytes_before": size(&old_items),
+                        "bytes_after": size(&new_items),
+                        "tokens_before": tokens_before,
+                        "tokens_after_est": tokens_after_est,
+                        "images_before": images_before,
+                        "images_after": images_after,
+                        "viewed": viewed,
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn journal_model_call(
+        &mut self,
+        resp: &NormalizedResponse,
+        model: &str,
+        request: Option<usize>,
+        account: &meter::CallAccount,
+    ) {
+        let turn = self.session.meta.turn;
+        let u = &resp.usage;
+        self.journal.emit(
+            turn,
+            "model_call",
+            json!({
+                "request": request,
+                "model": model,
+                "request_model": self.cfg.effective_model(),
+                "status": match resp.status {
+                    ResponseStatus::Completed => "completed",
+                    ResponseStatus::Incomplete => "incomplete",
+                },
+                "input_tokens": u.input_tokens,
+                "cached_tokens": u.cached_tokens,
+                "cache_write_tokens": u.cache_write_tokens,
+                "cache_write_5m_tokens": u.cache_write_5m_tokens,
+                "cache_write_1h_tokens": u.cache_write_1h_tokens,
+                "output_tokens": u.output_tokens,
+                "reasoning_tokens": u.reasoning_tokens,
+                "cost_usd": account.cost_usd,
+                "latency_s": account.latency_s,
+                "incomplete": resp.status == ResponseStatus::Incomplete,
+            }),
+        );
+    }
+
+    /// Step 11's observational `post_turn` hook: its failure never fails the turn.
+    async fn run_post_turn(&mut self, reply: &str) {
+        if self.cfg.hooks.post_turn.is_empty() {
+            return;
+        }
+        let event = json!({
+            "event": "post_turn",
+            "session": self.session.dir.to_string_lossy(),
+            "cwd": self.cfg.workdir.to_string_lossy(),
+            "turn": self.session.meta.turn,
+            "reply": reply,
+        });
+        HookRunner::run_observational(
+            &self.cfg.hooks.post_turn,
+            &event,
+            &self.cfg.workdir,
+            &self.cancel,
+        )
+        .await;
+    }
+}
+
+fn call_id_of(item: &Value) -> Option<&str> {
+    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+        item.get("call_id").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+/// `bash: <command>` for a `function_call` item, for the recovery note.
+fn describe_call(item: &Value) -> String {
+    let name = item.get("name").and_then(Value::as_str).unwrap_or("?");
+    let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+    let command = serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
+    match command {
+        Some(c) => format!("{name}: {c}"),
+        None => format!("{name}: {args}"),
+    }
+}
+
+/// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
+/// are installed before this returns, so a signal sent right after cannot kill the process.
+fn watch_signals(
+    cancel: CancellationToken,
+    signal: Arc<AtomicI32>,
+) -> Result<tokio::task::JoinHandle<()>, AgentError> {
+    use tokio::signal::unix::{SignalKind, signal as unix_signal};
+    let mut sigint = unix_signal(SignalKind::interrupt())?;
+    let mut sigterm = unix_signal(SignalKind::terminate())?;
+    Ok(tokio::spawn(async move {
+        let got = tokio::select! {
+            _ = sigint.recv() => libc::SIGINT,
+            _ = sigterm.recv() => libc::SIGTERM,
+        };
+        signal.store(got, Ordering::SeqCst);
+        cancel.cancel();
+    }))
+}

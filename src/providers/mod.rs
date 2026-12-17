@@ -108,6 +108,38 @@ impl AnyProvider {
             Self::Responses(_) => ResponsesProvider::pair_calls(items),
         }
     }
+
+    /// `call_id`s of tool calls that have no result yet.
+    pub fn open_calls(&self, items: &[Value]) -> Vec<String> {
+        match self {
+            Self::Responses(_) => responses::open_calls(items),
+        }
+    }
+
+    /// The transcript item that answers tool call `call_id`.
+    pub fn tool_result(&self, call_id: &str, output: &str) -> Value {
+        match self {
+            Self::Responses(_) => serde_json::json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            }),
+        }
+    }
+
+    /// A user message holding `parts` as text parts.
+    pub fn user_message(&self, parts: &[&str]) -> Value {
+        match self {
+            Self::Responses(_) => serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": parts
+                    .iter()
+                    .map(|t| serde_json::json!({"type": "input_text", "text": t}))
+                    .collect::<Vec<_>>(),
+            }),
+        }
+    }
 }
 
 /// Map the configured reasoning effort to what `provider` accepts.
@@ -195,6 +227,28 @@ impl ModelError {
 
     pub fn is_cancelled(&self) -> bool {
         matches!(self.kind, ModelErrorKind::Cancelled)
+    }
+
+    /// Whether the request was refused because it did not fit the model's context window.
+    pub fn is_context_overflow(&self) -> bool {
+        const MARKERS: &[&str] = &[
+            "context_length_exceeded",
+            "maximum context length",
+            "context window",
+            "prompt is too long",
+            "exceeds the context",
+        ];
+        let (text, status_ok) = match &self.kind {
+            ModelErrorKind::HttpStatus { status, body, .. } => {
+                (body.to_ascii_lowercase(), matches!(status, 400 | 413 | 422))
+            }
+            ModelErrorKind::StreamFailure { code, body, .. } => (
+                format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase(),
+                true,
+            ),
+            _ => return false,
+        };
+        status_ok && MARKERS.iter().any(|m| text.contains(m))
     }
 }
 

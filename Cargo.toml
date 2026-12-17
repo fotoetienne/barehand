@@ -24,13 +24,21 @@ categories = ["command-line-utilities", "development-tools"]
 workspace = true
 
 [features]
+default = ["cli"]
+# The `barehand` binary and its argument parser. The library builds without it.
+cli = ["dep:clap"]
 # Test-only crash injection between atomic renames in `transcript.rs`.
 crash-injection = []
+
+[[bin]]
+name = "barehand"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 barehand-core = { path = "crates/barehand-core", version = "0.1.0" }
 base64 = "0.22"
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive", "env"], optional = true }
 futures-util = "0.3"
 glob-match = "0.2"
 hex = "0.4"

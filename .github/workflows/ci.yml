@@ -26,6 +26,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy strict
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check the library builds without the CLI feature
+        run: cargo check --lib --no-default-features
       - name: Verify single rustls crate version
         run: |
           COUNT=$(cargo tree -p rustls --depth 0 | grep -c '^rustls ')
