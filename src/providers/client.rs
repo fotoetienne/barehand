@@ -1,0 +1,62 @@
+//! TLS-configured `reqwest` client builder.
+
+use std::sync::Arc;
+
+use reqwest::Url;
+use rustls::RootCertStore;
+use rustls::pki_types::CertificateDer;
+
+/// Where the trust roots came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootSource {
+    Native,
+    WebpkiFallback,
+}
+
+/// Build a root store from native certs, falling back to `webpki-roots` when
+/// none of them parse.
+pub fn select_roots(native: Vec<CertificateDer<'static>>) -> (RootCertStore, RootSource) {
+    let mut store = RootCertStore::empty();
+    if store.add_parsable_certificates(native).0 == 0 {
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        (store, RootSource::WebpkiFallback)
+    } else {
+        (store, RootSource::Native)
+    }
+}
+
+/// True only for `127.0.0.1`, `::1`, and `localhost`.
+pub fn is_loopback_api_base(api_base: &str) -> bool {
+    let Ok(url) = Url::parse(api_base) else {
+        return false;
+    };
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    )
+}
+
+pub fn user_agent() -> String {
+    format!("barehand/{}", env!("CARGO_PKG_VERSION"))
+}
+
+#[allow(deprecated)] // the plan pins the ring provider via `builder_with_provider`
+pub fn build_client(api_base: &str) -> Result<reqwest::Client, reqwest::Error> {
+    let native = rustls_native_certs::load_native_certs();
+    let (roots, _) = select_roots(native.certs);
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring provider supports the default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+
+    let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .user_agent(user_agent());
+    if is_loopback_api_base(api_base) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}

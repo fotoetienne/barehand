@@ -1,0 +1,188 @@
+//! Byte-line SSE framer over an arbitrary stream of byte chunks.
+//!
+//! Lines are split on raw `b'\n'` (a trailing `b'\r'` is stripped) *before*
+//! UTF-8 decoding, so multi-byte sequences split across chunks never corrupt
+//! framing. Bare `CR` line endings are not supported.
+
+use std::time::Duration;
+
+use futures_util::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
+
+/// One dispatched SSE event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseFrame {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Why reading a frame failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SseError<E: std::error::Error + 'static> {
+    #[error("no data received for {0:?}")]
+    IdleTimeout(Duration),
+    #[error("cancelled")]
+    Cancelled,
+    #[error("stream error: {0}")]
+    Stream(#[source] E),
+}
+
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+/// Compact the buffer only once this many consumed bytes pile up.
+const COMPACT_THRESHOLD: usize = 8 * 1024;
+
+pub struct SseReader<S> {
+    stream: S,
+    idle_timeout: Duration,
+    cancel: CancellationToken,
+    buf: Vec<u8>,
+    cursor: usize,
+    bom_checked: bool,
+    eof: bool,
+    current_event: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl<S, B, E> SseReader<S>
+where
+    S: Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::error::Error + 'static,
+{
+    pub fn new(stream: S, idle_timeout: Duration, cancel: CancellationToken) -> Self {
+        Self {
+            stream,
+            idle_timeout,
+            cancel,
+            buf: Vec::new(),
+            cursor: 0,
+            bom_checked: false,
+            eof: false,
+            current_event: None,
+            data_lines: Vec::new(),
+        }
+    }
+
+    /// Next frame, or `Ok(None)` once the stream has ended and been flushed.
+    pub async fn next_frame(&mut self) -> Result<Option<SseFrame>, SseError<E>> {
+        loop {
+            if let Some(frame) = self.drain_lines() {
+                return Ok(Some(frame));
+            }
+            if self.eof {
+                return Ok(self.flush_eof());
+            }
+            self.read_chunk().await?;
+        }
+    }
+
+    async fn read_chunk(&mut self) -> Result<(), SseError<E>> {
+        let next = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(SseError::Cancelled),
+            r = tokio::time::timeout(self.idle_timeout, self.stream.next()) => r,
+        };
+        match next {
+            Err(_) => Err(SseError::IdleTimeout(self.idle_timeout)),
+            Ok(None) => {
+                self.eof = true;
+                Ok(())
+            }
+            Ok(Some(Err(e))) => Err(SseError::Stream(e)),
+            Ok(Some(Ok(chunk))) => {
+                if self.cursor >= COMPACT_THRESHOLD {
+                    self.buf.drain(..self.cursor);
+                    self.cursor = 0;
+                }
+                self.buf.extend_from_slice(chunk.as_ref());
+                Ok(())
+            }
+        }
+    }
+
+    /// Consume complete buffered lines until a frame is dispatched.
+    fn drain_lines(&mut self) -> Option<SseFrame> {
+        if !self.bom_checked {
+            let pending = &self.buf[self.cursor..];
+            if pending.len() < BOM.len() && !self.eof && BOM.starts_with(pending) {
+                return None; // might still be a split BOM
+            }
+            if pending.starts_with(BOM) {
+                self.cursor += BOM.len();
+            }
+            self.bom_checked = true;
+        }
+        while let Some(rel) = self.buf[self.cursor..].iter().position(|&b| b == b'\n') {
+            let end = self.cursor + rel;
+            let line = self.buf[self.cursor..end].to_vec();
+            self.cursor = end + 1;
+            if let Some(frame) = self.process_line(&line) {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    /// At EOF: treat an unterminated last line as a line, then flush data.
+    fn flush_eof(&mut self) -> Option<SseFrame> {
+        if self.cursor < self.buf.len() {
+            let line = self.buf[self.cursor..].to_vec();
+            self.cursor = self.buf.len();
+            if let Some(frame) = self.process_line(&line) {
+                return Some(frame);
+            }
+        }
+        self.current_event.take();
+        self.take_frame(None)
+    }
+
+    fn take_frame(&mut self, event: Option<String>) -> Option<SseFrame> {
+        if self.data_lines.is_empty() {
+            return None;
+        }
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
+        Some(SseFrame { event, data })
+    }
+
+    fn process_line(&mut self, raw: &[u8]) -> Option<SseFrame> {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if raw.is_empty() {
+            let event = self.current_event.take();
+            return self.take_frame(event);
+        }
+        if raw[0] == b':' {
+            return None;
+        }
+        let line = String::from_utf8_lossy(raw);
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (&*line, ""),
+        };
+        match field {
+            "event" => self.current_event = Some(value.to_string()),
+            "data" => self.data_lines.push(value.to_string()),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Collect every frame until EOF (convenience for tests and small replies).
+pub async fn collect_frames<S, B, E>(
+    stream: S,
+    idle_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Vec<SseFrame>, SseError<E>>
+where
+    S: Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::error::Error + 'static,
+{
+    let mut reader = SseReader::new(stream, idle_timeout, cancel);
+    let mut out = Vec::new();
+    while let Some(f) = reader.next_frame().await? {
+        out.push(f);
+    }
+    Ok(out)
+}
