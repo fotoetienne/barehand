@@ -140,7 +140,7 @@ Every Kani target lives in the zero-dependency `crates/barehand-core` crate, gua
   - `verify_retry_localhost_and_fail_fast`: Localhost `ConnectionRefused` stops at 3 attempts; TLS certificate errors, `Retry-After > 600s`, and non-retryable codes fail on attempt 1 with zero sleep.
   - `verify_retry_reset_event_exact`: `RetryDecision::Retry { emit_reset, .. }` has `emit_reset == response_started` on every retry path; `RetryDecision::Fail` never emits a reset.
   - `verify_retry_backoff_and_budget`: `min(5_000 * 2^min(n, 4), 60_000)` never overflows for any `u32` counter, and `retry_budget_s = Some(b)` guarantees termination even when `unbounded_connection_retries` is true.
-- **Bounds and exclusions:** Bounded to small retry caps (`0..=5`) for symbolic loop unrolling; excludes HTTP `Retry-After` header parsing and `tokio::select!` cancellation timing in `src/providers/retry.rs` (covered by `tests/phase3_responses.rs`).
+- **Bounds and exclusions:** Bounded to small retry caps (`0..=5`) for symbolic loop unrolling, with `Retry-After` and jitter drawn from representative values (fully symbolic `u64` arithmetic exceeded 60 s per harness), the budget proof limited to `budget <= 300_000` ms, and request backoff capped at 60 s; excludes HTTP `Retry-After` header parsing and `tokio::select!` cancellation timing in `src/providers/retry.rs` (covered by `tests/phase3_responses.rs`).
 - **Scratch-break validation:** Omit `emit_reset = response_started` on the `connection_retries` branch and confirm `verify_retry_reset_event_exact` fails.
 
 ### Phase 5: Anthropic 4-slot cache breakpoint selector (`crates/barehand-core/src/cache_points.rs`)

@@ -9,14 +9,16 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Covered code and sync record
 
-- **Status:** Phase 2 images active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `16c3d52` (all 11 harnesses pass with Kani 0.68.0)
+- **Status:** Phase 3 retry active. CI runs `cargo kani -p barehand-core` on every push and pull request.
+- **sync_commit:** `6d7a203` (all 15 harnesses pass with Kani 0.68.0)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
   - `crates/barehand-core/src/images.rs`: `sniff_image_mime`, `parse_image_dimensions`, `jpeg_step`, `jpeg_segment_end` (`verify_image_sniff_mime_total`, `verify_image_parse_png_gif_webp_total`, `verify_image_parse_jpeg_sof_terminates`, `verify_image_parse_jpeg_walk_small`)
   - `crates/barehand-core/src/truncate.rs`: `split_middle_utf8_bounds`, `split_middle_utf8`, `split_halves_utf8`, `middle_truncate_utf8` (`verify_bash_middle_truncate_utf8_bounds`, `verify_bash_middle_truncate_utf8`, `verify_split_halves_utf8`)
 
-Expand this coverage record as Phases 3 and 5 add `retry.rs` and `cache_points.rs`.
+  - `crates/barehand-core/src/retry.rs`: `RetryState::on_error` and the backoff functions (`verify_retry_independent_bounds`, `verify_retry_localhost_and_fail_fast`, `verify_retry_reset_event_exact`, `verify_retry_backoff_and_budget`)
+
+Expand this coverage record as Phase 5 adds `cache_points.rs`.
 
 ## Properties and harm
 
@@ -35,6 +37,12 @@ Expand this coverage record as Phases 3 and 5 add `retry.rs` and `cache_points.r
 - **Harm:** A corrupt or crafted image referenced in `transcript.json` crashes or hangs the harness during adoption or edit classification.
 - **Bounds and exclusions:** Slices up to 16 (`verify_image_sniff_mime_total`) and 48 bytes (`verify_image_parse_png_gif_webp_total`). `verify_image_parse_jpeg_sof_terminates` proves a single `jpeg_step` over any buffer up to 64 bytes (each step moves strictly forward within bounds; the proof is bounded to `len <= 64`, and termination for any length is the general forward-progress argument, not something the harness checks above 64 bytes); `verify_image_parse_jpeg_walk_small` runs the full loop over up to 24 bytes with `#[kani::unwind(26)]`. A fully symbolic 64-byte walk took about 220 s, so do not go back to it. Signature matching uses a byte-wise loop instead of slice `==`, because the `memcmp` lowering did not finish in 10 minutes. The PNG/GIF/WEBP harness forces the signature prefix onto the symbolic buffer so each parser is reached. Excludes filesystem checks, snapshotting, and base64 in `src/images.rs` (covered by `tests/phase2_images.rs`).
 - **Scratch break:** Removing the `seg_len < 2` check in `jpeg_segment_end` makes `verify_image_parse_jpeg_sof_terminates` fail.
+
+### Phase 3: Retry decisions (`crates/barehand-core/src/retry.rs`)
+- **Property:** `RetryState::on_error` keeps the request, stream, and JSON counters independently bounded (finite-class retries never exceed `request_max + stream_max + 1`), fails TLS certificate errors, non-retryable errors, and `Retry-After > 600s` without consuming any counter, stops localhost `ConnectionRefused` at 3 attempts, sets `emit_reset == response_started` on every retry, and ends unbounded connection retries once `retry_budget_s` is spent. The backoff functions are total over `u32`.
+- **Harm:** Nested retry loops cause `4 x 5 = 25` request storms, duplicate streamed text in interactive UIs, or hangs past `retry_budget_s`.
+- **Bounds and exclusions:** Caps are `0..=5`; error sequences are at most 14 steps. `Retry-After` and jitter are drawn from representative values (none, 0, 10 s, 600 s, 600 s + 1 ms; 900/1000/1100 per mille) because fully symbolic `u64` multiplication in the jitter arithmetic pushed two harnesses past 60 s. The budget proof assumes `budget <= 300_000` ms. Excludes header parsing, error-chain walking, and `tokio::select!` cancellation in `src/providers/retry.rs` (covered by `tests/phase3_responses.rs`). Request backoff is capped at 60 s, which the plan leaves unbounded.
+- **Scratch break:** Replacing `emit_reset: response_started` with `false` on the `NetworkDown` unbounded branch makes `verify_retry_reset_event_exact` fail.
 
 ## How to run
 

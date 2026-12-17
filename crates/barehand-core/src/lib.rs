@@ -7,5 +7,6 @@
 
 pub mod images;
 pub mod pricing;
+pub mod retry;
 pub mod truncate;
 pub mod types;

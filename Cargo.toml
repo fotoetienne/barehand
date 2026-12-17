@@ -53,6 +53,7 @@ uuid = { version = "1.16", features = ["v4"] }
 webpki-roots = "1"
 
 [dev-dependencies]
+tokio = { version = "1.44", features = ["test-util"] }
 barehand = { path = ".", features = ["crash-injection"] }
 axum = "0.8"
 proptest = "1.6"
