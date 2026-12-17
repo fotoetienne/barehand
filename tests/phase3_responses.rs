@@ -67,7 +67,7 @@ fn multibyte_utf8_split_across_chunks() {
 
 #[test]
 fn data_at_eof_without_blank_line_is_flushed() {
-    assert_eq!(frames(b"event: e\ndata: tail"), vec![f(None, "tail")]);
+    assert_eq!(frames(b"event: e\ndata: tail"), vec![f(Some("e"), "tail")]);
     assert_eq!(frames(b"data: tail\n"), vec![f(None, "tail")]);
 }
 

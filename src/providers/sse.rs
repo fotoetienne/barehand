@@ -132,8 +132,8 @@ where
                 return Some(frame);
             }
         }
-        self.current_event.take();
-        self.take_frame(None)
+        let event = self.current_event.take();
+        self.take_frame(event)
     }
 
     fn take_frame(&mut self, event: Option<String>) -> Option<SseFrame> {
