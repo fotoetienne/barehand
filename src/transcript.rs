@@ -44,8 +44,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use barehand_core::cache_points::prune_cache_anchors;
 use barehand_core::images::{parse_image_dimensions, sniff_image_mime};
-use barehand_core::types::EditState;
+use barehand_core::types::{EditState, TranscriptIdx};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -459,7 +460,7 @@ impl TranscriptStore {
         self.context_est = tokens_after_est;
         self.baseline_tokens = accepted_tokens;
 
-        meta.cache_anchors.retain(|&a| a <= first_changed_idx);
+        prune_cache_anchors(&mut meta.cache_anchors, TranscriptIdx(first_changed_idx));
         meta.transcript_edits += 1;
         meta.set_edit_state(EditState::Pending {
             grew_context,
