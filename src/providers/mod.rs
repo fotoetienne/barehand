@@ -1,13 +1,140 @@
 //! Provider transport pieces: the SSE framer, the TLS client builder, the
-//! unified retry loop, and the types every provider shares.
+//! unified retry loop, the types every provider shares, and static dispatch
+//! over the concrete providers.
 
+use std::path::Path;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::calltrace::CallTrace;
+use crate::config::{Config, Meta, ProviderKind};
 
 pub mod client;
+pub mod responses;
 pub mod retry;
 pub mod sse;
+
+pub use responses::ResponsesProvider;
+
+/// Everything one provider call needs. `trace` is mutable so `send` can record
+/// the final wire body.
+pub struct SendContext<'a> {
+    pub cfg: &'a Config,
+    pub meta: &'a Meta,
+    pub system_prompt: &'a str,
+    pub tools: &'a [Value],
+    pub items: &'a [Value],
+    pub workdir: &'a Path,
+    pub images_dir: &'a Path,
+    pub trace: Option<&'a mut CallTrace>,
+    pub observer: retry::Observer<'a>,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Usage {
+    /// Always inclusive of cached + cache-write tokens.
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub reported_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseStatus {
+    Completed,
+    Incomplete,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalizedResponse {
+    /// Array for Responses or Anthropic, assistant object for Chat.
+    pub output: Value,
+    pub usage: Usage,
+    pub model: Option<String>,
+    pub status: ResponseStatus,
+    pub incomplete_details: Option<Value>,
+    pub refusal: Option<Value>,
+    pub stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments_json: String,
+    /// Set when the call must not run (for example, a cut-off response).
+    pub invalid_reason: Option<String>,
+}
+
+/// What the loop takes from a response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Digest {
+    pub items: Vec<Value>,
+    pub tool_calls: Vec<ToolCall>,
+    pub reply_text: String,
+}
+
+/// Static dispatch over the providers (`async fn` in traits is not
+/// dyn-compatible, so there is no `Box<dyn Provider>`).
+pub enum AnyProvider {
+    Responses(ResponsesProvider),
+}
+
+impl AnyProvider {
+    /// Send one request through the retry loop.
+    pub async fn send(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
+        match self {
+            Self::Responses(p) => p.send(ctx).await,
+        }
+    }
+
+    pub fn digest(&self, resp: &NormalizedResponse, keep_reasoning_items: bool) -> Digest {
+        match self {
+            Self::Responses(_) => ResponsesProvider::digest(resp, keep_reasoning_items),
+        }
+    }
+
+    pub fn pair_calls(&self, items: &[Value]) -> Vec<Value> {
+        match self {
+            Self::Responses(_) => ResponsesProvider::pair_calls(items),
+        }
+    }
+}
+
+/// Map the configured reasoning effort to what `provider` accepts.
+pub fn map_effort(provider: ProviderKind, effort: &str) -> String {
+    match (provider, effort) {
+        // OpenAI does not accept "max".
+        (ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat, "max") => "xhigh".to_string(),
+        _ => effort.to_string(),
+    }
+}
+
+/// Recursively sort object keys. Arrays keep their order and every value,
+/// including unknown vendor fields, is preserved. Apply to transcript items
+/// only: `tools` and `instructions` must keep their authored order.
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::with_capacity(map.len());
+            for k in keys {
+                out.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
 
 /// Incremental output delivered to a UI while a response streams.
 #[derive(Debug, Clone, PartialEq, Eq)]

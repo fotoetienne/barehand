@@ -1,0 +1,641 @@
+//! OpenAI Responses provider: request building, wire sanitization, the SSE
+//! state machine, non-stream validation, digesting, and call pairing.
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::SystemTime;
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use serde_json::{Map, Value, json};
+
+use super::client::is_loopback_api_base;
+use super::retry::{
+    Observer, ResponseStarted, Retried, connection_error, parse_retry_after,
+    retry_after_ms_from_body, run_with_retry,
+};
+use super::sse::{SseError, SseFrame, SseReader};
+use super::{
+    Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus, SendContext,
+    StreamEvent, ToolCall, Usage, canonicalize_json, map_effort,
+};
+use crate::config::{Config, ProviderKind};
+use crate::images::{materialize_path_image, wrap_bare_image_item};
+
+/// OpenAI's default cap for `path` images when `image_max_bytes` is unset.
+const DEFAULT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+/// Why a cut-off tool call must not run.
+pub const CUT_OFF_REASON: &str = "response cut off before tool arguments completed";
+
+const UNANSWERED_CALL_OUTPUT: &str =
+    "[harness] tool call was interrupted before it produced a result";
+
+pub struct ResponsesProvider {
+    client: reqwest::Client,
+    api_key: Option<String>,
+}
+
+impl ResponsesProvider {
+    pub fn new(client: reqwest::Client, api_key: Option<String>) -> Self {
+        Self { client, api_key }
+    }
+
+    /// Send one request through the unified retry loop.
+    pub async fn send(&self, ctx: &mut SendContext<'_>) -> Retried<NormalizedResponse> {
+        let body = build_body(ctx);
+        let bytes = match serde_json::to_vec(&body) {
+            Ok(b) => b,
+            Err(e) => {
+                return Retried {
+                    result: Err(ModelError::new(ModelErrorKind::JsonDecode {
+                        message: format!("cannot serialize request: {e}"),
+                    })),
+                    retry_sleep: std::time::Duration::ZERO,
+                };
+            }
+        };
+        if let Some(trace) = ctx.trace.as_deref_mut() {
+            // A trace failure must never fail the model call.
+            let _ = trace.record_value(&body, &bytes);
+        }
+
+        let cfg = ctx.cfg;
+        let api_base = cfg.effective_api_base().trim_end_matches('/').to_string();
+        let url = format!("{api_base}/responses");
+        let loopback = is_loopback_api_base(&api_base);
+        let session_id = cfg
+            .prompt_cache_key
+            .then(|| hyphenate_uuid(&ctx.meta.cache_key));
+        let cancel = ctx.cancel.clone();
+        let observer = ctx.observer;
+        let stream = cfg.stream;
+
+        run_with_retry(cfg, observer, &cancel, async |started| {
+            let mut req = self
+                .client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .header(
+                    ACCEPT,
+                    if stream {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                )
+                .body(bytes.clone());
+            if let Some(key) = &self.api_key {
+                req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+            }
+            if let Some(id) = &session_id {
+                req = req.header("session_id", id);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| connection_error(&e, loopback))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let retry_after = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| parse_retry_after(v, SystemTime::now()));
+                let body = resp
+                    .text()
+                    .await
+                    .map_err(|e| connection_error(&e, loopback))?;
+                let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
+                return Err(ModelError::new(ModelErrorKind::HttpStatus {
+                    status: status.as_u16(),
+                    body,
+                    retry_after,
+                }));
+            }
+            if stream {
+                read_stream(resp, cfg, &cancel, observer, &started).await
+            } else {
+                let bytes = resp.bytes().await.map_err(|e| {
+                    ModelError::new(ModelErrorKind::StreamInterrupted {
+                        message: format!("reading response body: {}", e.without_url()),
+                    })
+                })?;
+                parse_non_stream(&bytes)
+            }
+        })
+        .await
+    }
+
+    /// Items the loop appends to the transcript, the runnable tool calls, and
+    /// the visible reply text.
+    ///
+    /// On `Incomplete`, only unfinished or truncated `function_call` items
+    /// (status other than `completed`, or arguments that are not valid JSON)
+    /// get an `invalid_reason`; earlier completed calls stay runnable.
+    pub fn digest(resp: &NormalizedResponse, keep_reasoning_items: bool) -> Digest {
+        let empty = Vec::new();
+        let output = resp.output.as_array().unwrap_or(&empty);
+        let incomplete = resp.status == ResponseStatus::Incomplete;
+        let mut items = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut reply_text = String::new();
+        for item in output {
+            match item_type(item) {
+                Some("reasoning") if !keep_reasoning_items => continue,
+                Some("function_call") => {
+                    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                    let truncated = incomplete
+                        && (item.get("status").and_then(Value::as_str) != Some("completed")
+                            || serde_json::from_str::<Value>(arguments).is_err());
+                    tool_calls.push(ToolCall {
+                        call_id: str_field(item, "call_id"),
+                        name: str_field(item, "name"),
+                        arguments_json: arguments.to_string(),
+                        invalid_reason: truncated.then(|| CUT_OFF_REASON.to_string()),
+                    });
+                }
+                Some("message") => {
+                    for part in item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if item_type(part) == Some("output_text")
+                            && let Some(text) = part.get("text").and_then(Value::as_str)
+                        {
+                            reply_text.push_str(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            items.push(item.clone());
+        }
+        Digest {
+            items,
+            tool_calls,
+            reply_text,
+        }
+    }
+
+    /// Add a placeholder `function_call_output` right after each contiguous
+    /// run of `function_call` / `function_call_output` items for every call in
+    /// the run that has no output in it. Order is preserved and the result is a
+    /// fixed point.
+    pub fn pair_calls(items: &[Value]) -> Vec<Value> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut i = 0;
+        while i < items.len() {
+            if !is_call_item(&items[i]) {
+                out.push(items[i].clone());
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < items.len() && is_call_item(&items[i]) {
+                i += 1;
+            }
+            let run = &items[start..i];
+            out.extend(run.iter().cloned());
+            for call_id in unanswered_calls(run) {
+                out.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": UNANSWERED_CALL_OUTPUT,
+                }));
+            }
+        }
+        out
+    }
+}
+
+/// `call_id`s of `function_call` items with no `function_call_output` in their
+/// contiguous run. Empty after [`ResponsesProvider::pair_calls`].
+pub fn open_calls(items: &[Value]) -> Vec<String> {
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        if !is_call_item(&items[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < items.len() && is_call_item(&items[i]) {
+            i += 1;
+        }
+        open.extend(unanswered_calls(&items[start..i]));
+    }
+    open
+}
+
+fn is_call_item(item: &Value) -> bool {
+    matches!(
+        item_type(item),
+        Some("function_call" | "function_call_output")
+    )
+}
+
+fn unanswered_calls(run: &[Value]) -> Vec<String> {
+    let mut seen: HashSet<&str> = run
+        .iter()
+        .filter(|i| item_type(i) == Some("function_call_output"))
+        .filter_map(|i| i.get("call_id").and_then(Value::as_str))
+        .collect();
+    let mut open = Vec::new();
+    for call in run.iter().filter(|i| item_type(i) == Some("function_call")) {
+        if let Some(id) = call.get("call_id").and_then(Value::as_str)
+            && seen.insert(id)
+        {
+            open.push(id.to_string());
+        }
+    }
+    open
+}
+
+fn item_type(item: &Value) -> Option<&str> {
+    item.get("type").and_then(Value::as_str)
+}
+
+fn str_field(item: &Value, key: &str) -> String {
+    item.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `session_id` header value: the 32-hex cache key as a hyphenated UUID.
+fn hyphenate_uuid(cache_key: &str) -> String {
+    uuid::Uuid::parse_str(cache_key)
+        .map(|u| u.hyphenated().to_string())
+        .unwrap_or_else(|_| cache_key.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Request building
+// ---------------------------------------------------------------------------
+
+/// The final wire body. `tools` and `instructions` pass through untouched;
+/// only `input` items are sanitized and canonicalized.
+pub fn build_body(ctx: &SendContext<'_>) -> Value {
+    let cfg = ctx.cfg;
+    let mut body = Map::new();
+    body.insert("model".into(), json!(cfg.effective_model()));
+    body.insert("instructions".into(), json!(ctx.system_prompt));
+    body.insert("input".into(), Value::Array(wire_items(ctx)));
+    body.insert("tools".into(), Value::Array(ctx.tools.to_vec()));
+    body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
+    let mut reasoning = Map::new();
+    reasoning.insert(
+        "effort".into(),
+        json!(map_effort(
+            ProviderKind::OpenaiResponses,
+            &cfg.reasoning_effort
+        )),
+    );
+    if let Some(summary) = &cfg.reasoning_summary {
+        reasoning.insert("summary".into(), json!(summary));
+    }
+    body.insert("reasoning".into(), Value::Object(reasoning));
+    body.insert("store".into(), json!(false));
+    body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+    body.insert("stream".into(), json!(cfg.stream));
+    if let Some(n) = cfg.max_output_tokens {
+        body.insert("max_output_tokens".into(), json!(n));
+    }
+    if let Some(tier) = &cfg.service_tier {
+        body.insert("service_tier".into(), json!(tier));
+    }
+    if let Some(retention) = &cfg.prompt_cache_retention {
+        body.insert("prompt_cache_retention".into(), json!(retention));
+    }
+    if cfg.prompt_cache_key {
+        body.insert("prompt_cache_key".into(), json!(ctx.meta.cache_key));
+    }
+    for (k, v) in &cfg.request_extra {
+        body.insert(k.clone(), v.clone());
+    }
+    Value::Object(body)
+}
+
+/// Sanitize a clone of the transcript items for the wire.
+fn wire_items(ctx: &SendContext<'_>) -> Vec<Value> {
+    let max_bytes = ctx.cfg.image_max_bytes.unwrap_or(DEFAULT_IMAGE_MAX_BYTES);
+    ctx.items
+        .iter()
+        .filter_map(|item| {
+            let mut item = wrap_bare_image_item(item);
+            match item_type(&item) {
+                Some("reasoning") => {
+                    let has_payload = item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_payload {
+                        return None;
+                    }
+                    strip_id(&mut item);
+                }
+                Some("message" | "function_call") => strip_id(&mut item),
+                _ => {}
+            }
+            materialize_images(&mut item, ctx, max_bytes);
+            Some(canonicalize_json(&item))
+        })
+        .collect()
+}
+
+fn strip_id(item: &mut Value) {
+    if let Some(obj) = item.as_object_mut() {
+        obj.remove("id");
+    }
+}
+
+/// Replace `path` image blocks inside `content` / `output` arrays with
+/// `input_image` blocks.
+fn materialize_images(item: &mut Value, ctx: &SendContext<'_>, max_bytes: usize) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    for key in ["content", "output"] {
+        let Some(Value::Array(blocks)) = obj.get_mut(key) else {
+            continue;
+        };
+        for block in blocks {
+            let is_path_image = item_type(block) == Some("image")
+                && (block.get("path").is_some() || block.get("snapshot").is_some());
+            if is_path_image {
+                *block = materialize_path_image(
+                    block,
+                    ctx.images_dir,
+                    ctx.workdir,
+                    ProviderKind::OpenaiResponses,
+                    max_bytes,
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+async fn read_stream(
+    resp: reqwest::Response,
+    cfg: &Config,
+    cancel: &tokio_util::sync::CancellationToken,
+    observer: Observer<'_>,
+    started: &ResponseStarted,
+) -> Result<NormalizedResponse, ModelError> {
+    let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
+    let mut reader = SseReader::new(Box::pin(resp.bytes_stream()), idle, cancel.clone());
+    let mut state = StreamState::default();
+    loop {
+        let frame = match reader.next_frame().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                return Err(ModelError::new(ModelErrorKind::StreamInterrupted {
+                    message: "stream ended before a terminal event".into(),
+                }));
+            }
+            Err(SseError::Cancelled) => return Err(ModelError::cancelled()),
+            Err(SseError::Stream(e)) => {
+                return Err(ModelError::new(ModelErrorKind::StreamInterrupted {
+                    message: format!("stream error: {}", e.without_url()),
+                }));
+            }
+            Err(e) => {
+                return Err(ModelError::new(ModelErrorKind::StreamInterrupted {
+                    message: e.to_string(),
+                }));
+            }
+        };
+        started.mark();
+        if let Some(done) = state.on_frame(&frame, observer)? {
+            if let Some(obs) = observer {
+                obs(StreamEvent::Completed);
+            }
+            return Ok(done);
+        }
+    }
+}
+
+/// Accumulates `output_item.done` items until a terminal event arrives.
+#[derive(Default)]
+struct StreamState {
+    done: BTreeMap<usize, Value>,
+    added: BTreeMap<usize, Value>,
+    arguments: BTreeMap<usize, String>,
+}
+
+impl StreamState {
+    /// Handle one frame; `Some` once a terminal event produced the response.
+    fn on_frame(
+        &mut self,
+        frame: &SseFrame,
+        observer: Observer<'_>,
+    ) -> Result<Option<NormalizedResponse>, ModelError> {
+        if frame.data.trim() == "[DONE]" {
+            return Ok(None);
+        }
+        let data: Value = serde_json::from_str(&frame.data).map_err(|e| {
+            ModelError::new(ModelErrorKind::JsonDecode {
+                message: format!("invalid SSE event: {e}"),
+            })
+        })?;
+        let kind = data
+            .get("type")
+            .and_then(Value::as_str)
+            .or(frame.event.as_deref())
+            .unwrap_or_default();
+        let emit = |ev: StreamEvent| {
+            if let Some(obs) = observer {
+                obs(ev);
+            }
+        };
+        let index = data
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .map(|i| i as usize);
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(d) = data.get("delta").and_then(Value::as_str) {
+                    emit(StreamEvent::TextDelta(d.to_string()));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(d) = data.get("delta").and_then(Value::as_str) {
+                    emit(StreamEvent::ReasoningDelta(d.to_string()));
+                }
+            }
+            "response.reasoning_summary_part.done" => emit(StreamEvent::ReasoningPartDone),
+            "response.output_item.added" => {
+                if let (Some(i), Some(item)) = (index, data.get("item")) {
+                    self.added.insert(i, item.clone());
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let (Some(i), Some(d)) = (index, data.get("delta").and_then(Value::as_str)) {
+                    self.arguments.entry(i).or_default().push_str(d);
+                }
+            }
+            "response.output_item.done" => {
+                if let (Some(i), Some(item)) = (index, data.get("item")) {
+                    self.done.insert(i, item.clone());
+                }
+            }
+            "response.completed" => {
+                return Ok(Some(self.finish(&data, ResponseStatus::Completed)));
+            }
+            "response.incomplete" => {
+                return Ok(Some(self.finish(&data, ResponseStatus::Incomplete)));
+            }
+            "response.failed" => {
+                let err = data.pointer("/response/error");
+                return Err(stream_failure(err, &frame.data));
+            }
+            "error" => {
+                let err = data.get("error").filter(|e| e.is_object()).or(Some(&data));
+                return Err(stream_failure(err, &frame.data));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn finish(&mut self, data: &Value, status: ResponseStatus) -> NormalizedResponse {
+        let response = data.get("response").unwrap_or(&Value::Null);
+        let mut items = std::mem::take(&mut self.done);
+        // The terminal event carries the full output; fill any gaps from it.
+        if let Some(output) = response.get("output").and_then(Value::as_array) {
+            for (i, item) in output.iter().enumerate() {
+                items.entry(i).or_insert_with(|| item.clone());
+            }
+        }
+        // A call that started but never finished is kept (cut off) so the loop
+        // can answer it with an error rather than silently losing it.
+        if status == ResponseStatus::Incomplete {
+            for (i, item) in &self.added {
+                if item_type(item) != Some("function_call") || items.contains_key(i) {
+                    continue;
+                }
+                let mut item = item.clone();
+                if let (Some(obj), Some(args)) = (item.as_object_mut(), self.arguments.get(i)) {
+                    obj.insert("arguments".into(), json!(args));
+                }
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("status".into(), json!("incomplete"));
+                }
+                items.insert(*i, item);
+            }
+        }
+        build_response(
+            response,
+            Value::Array(items.into_values().collect()),
+            status,
+        )
+    }
+}
+
+fn stream_failure(err: Option<&Value>, body: &str) -> ModelError {
+    let code = err
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    ModelError::new(ModelErrorKind::StreamFailure {
+        code,
+        body: body.to_string(),
+        retry_after: retry_after_ms_from_body(body),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Non-stream validation and normalization
+// ---------------------------------------------------------------------------
+
+/// Validate a non-streamed reply. Non-object JSON, or a `status` that is
+/// neither `completed` nor `incomplete`, or a non-array `output`, is
+/// `StreamInterrupted`; a non-null `error` is `StreamFailure`.
+pub fn parse_non_stream(bytes: &[u8]) -> Result<NormalizedResponse, ModelError> {
+    let text = String::from_utf8_lossy(bytes);
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| {
+        ModelError::new(ModelErrorKind::JsonDecode {
+            message: e.to_string(),
+        })
+    })?;
+    let interrupted = |message: &str| {
+        ModelError::new(ModelErrorKind::StreamInterrupted {
+            message: message.to_string(),
+        })
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(interrupted("response is not a JSON object"));
+    };
+    if let Some(err) = obj.get("error").filter(|e| !e.is_null()) {
+        return Err(stream_failure(Some(err), &text));
+    }
+    let status = match obj.get("status").and_then(Value::as_str) {
+        Some("completed") => ResponseStatus::Completed,
+        Some("incomplete") => ResponseStatus::Incomplete,
+        other => {
+            return Err(interrupted(&format!(
+                "response status is {}",
+                other.unwrap_or("missing")
+            )));
+        }
+    };
+    let Some(output) = obj.get("output").filter(|o| o.is_array()) else {
+        return Err(interrupted("response output is not an array"));
+    };
+    Ok(build_response(&value, output.clone(), status))
+}
+
+fn build_response(response: &Value, output: Value, status: ResponseStatus) -> NormalizedResponse {
+    let incomplete_details = response
+        .get("incomplete_details")
+        .filter(|v| !v.is_null())
+        .cloned();
+    let stop_reason = incomplete_details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    NormalizedResponse {
+        usage: parse_usage(response.get("usage")),
+        model: response
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        status,
+        incomplete_details,
+        refusal: find_refusal(&output),
+        stop_reason,
+        output,
+    }
+}
+
+fn parse_usage(usage: Option<&Value>) -> Usage {
+    let n = |ptr: &str| {
+        usage
+            .and_then(|u| u.pointer(ptr))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    Usage {
+        input_tokens: n("/input_tokens"),
+        cached_tokens: n("/input_tokens_details/cached_tokens"),
+        output_tokens: n("/output_tokens"),
+        reasoning_tokens: n("/output_tokens_details/reasoning_tokens"),
+        ..Usage::default()
+    }
+}
+
+fn find_refusal(output: &Value) -> Option<Value> {
+    output
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        .find(|part| item_type(part) == Some("refusal"))
+        .cloned()
+}

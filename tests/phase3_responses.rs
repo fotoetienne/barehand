@@ -656,3 +656,823 @@ mod retry_loop {
         ));
     }
 }
+
+#[path = "support/mock_server.rs"]
+mod mock_server;
+
+mod responses {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use barehand::calltrace::{CallTrace, TraceReader};
+    use barehand::config::{Config, Meta};
+    use barehand::providers::client::build_client;
+    use barehand::providers::responses::{
+        CUT_OFF_REASON, ResponsesProvider, build_body, open_calls, parse_non_stream,
+    };
+    use barehand::providers::retry::Retried;
+    use barehand::providers::{
+        AnyProvider, ModelErrorKind, NormalizedResponse, ResponseStatus, SendContext, StreamEvent,
+        canonicalize_json,
+    };
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::mock_server::{MockServer, Reply};
+
+    const CACHE_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn meta() -> Meta {
+        Meta::new("sid".into(), CACHE_KEY.into(), 0.0, None)
+    }
+
+    fn cfg_for(server: &MockServer) -> Config {
+        Config {
+            model: Some("gpt-5.4".into()),
+            api_base: Some(server.api_base()),
+            reasoning_effort: "max".into(),
+            request_max_retries: 2,
+            stream_max_retries: 2,
+            ..Config::default()
+        }
+    }
+
+    struct Harness {
+        dir: TempDir,
+        events: Arc<Mutex<Vec<StreamEvent>>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                dir: TempDir::new().unwrap(),
+                events: Arc::default(),
+            }
+        }
+
+        fn events(&self) -> Vec<StreamEvent> {
+            self.events.lock().unwrap().clone()
+        }
+
+        async fn send(
+            &self,
+            cfg: &Config,
+            items: &[Value],
+            tools: &[Value],
+            cancel: CancellationToken,
+            trace: Option<&mut CallTrace>,
+        ) -> Retried<NormalizedResponse> {
+            let provider = AnyProvider::Responses(ResponsesProvider::new(
+                build_client(cfg.effective_api_base()).unwrap(),
+                Some("sk-test".into()),
+            ));
+            let events = self.events.clone();
+            let observer = move |e: StreamEvent| events.lock().unwrap().push(e);
+            let meta = meta();
+            let images = self.dir.path().join("images");
+            let mut ctx = SendContext {
+                cfg,
+                meta: &meta,
+                system_prompt: "be brief",
+                tools,
+                items,
+                workdir: self.dir.path(),
+                images_dir: &images,
+                trace,
+                observer: Some(&observer),
+                cancel,
+            };
+            provider.send(&mut ctx).await
+        }
+
+        async fn ok(&self, cfg: &Config, items: &[Value]) -> NormalizedResponse {
+            self.send(cfg, items, &[], CancellationToken::new(), None)
+                .await
+                .result
+                .expect("send succeeds")
+        }
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+    }
+
+    fn png() -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.extend_from_slice(&[0, 0, 0, 13]);
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    // -- replay ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn text_fixture_replays_with_deltas_and_usage() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        let resp = h.ok(&cfg_for(&server), &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        assert_eq!(resp.model.as_deref(), Some("gpt-5.4-2026-03-05"));
+        assert_eq!(resp.usage.input_tokens, 120);
+        assert_eq!(resp.usage.cached_tokens, 64);
+        assert_eq!(resp.usage.output_tokens, 30);
+        assert_eq!(resp.usage.reasoning_tokens, 12);
+        assert_eq!(
+            h.events(),
+            vec![
+                StreamEvent::TextDelta("Hello, ".into()),
+                StreamEvent::TextDelta("world!".into()),
+                StreamEvent::Completed,
+            ]
+        );
+        let digest = AnyProvider::Responses(ResponsesProvider::new(reqwest::Client::new(), None))
+            .digest(&resp, true);
+        assert_eq!(digest.reply_text, "Hello, world!");
+        assert!(digest.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reasoning_fixture_keeps_encrypted_content_and_wire_strips_ids() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_reasoning.sse"),
+            Reply::sse("responses_text.sse"),
+        ])
+        .await;
+        let h = Harness::new();
+        let cfg = cfg_for(&server);
+        let resp = h.ok(&cfg, &[user("hi")]).await;
+        let output = resp.output.as_array().unwrap().clone();
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(
+            output[0]["encrypted_content"],
+            "gAAAAAB_synthetic_encrypted_blob=="
+        );
+        assert_eq!(
+            h.events()[..4],
+            [
+                StreamEvent::ReasoningDelta("Thinking about ".into()),
+                StreamEvent::ReasoningDelta("greeting.".into()),
+                StreamEvent::ReasoningPartDone,
+                StreamEvent::TextDelta("Hi there.".into()),
+            ]
+        );
+
+        // Replay the transcript: ids are stripped on the wire only.
+        let mut items = vec![user("hi")];
+        items.extend(output);
+        items.push(json!({"id": "fc_9", "type": "function_call", "call_id": "c", "name": "bash", "arguments": "{}"}));
+        items.push(json!({"type": "function_call_output", "call_id": "c", "output": "ok"}));
+        // A reasoning item with no encrypted payload cannot be replayed.
+        items.push(json!({"id": "rs_x", "type": "reasoning", "summary": []}));
+        items.push(
+            json!({"id": "rs_y", "type": "reasoning", "summary": [], "encrypted_content": ""}),
+        );
+        let before = items.clone();
+        h.ok(&cfg, &items).await;
+        assert_eq!(items, before, "transcript items are never mutated");
+
+        let reqs = server.requests();
+        let body = reqs[1].json();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input.len(),
+            5,
+            "two empty reasoning items dropped: {input:?}"
+        );
+        for item in input {
+            if ["message", "reasoning", "function_call"]
+                .contains(&item["type"].as_str().unwrap_or(""))
+            {
+                assert!(item.get("id").is_none(), "id left on {item}");
+            }
+        }
+        assert_eq!(
+            input[1]["encrypted_content"],
+            "gAAAAAB_synthetic_encrypted_blob=="
+        );
+
+        assert_eq!(body["prompt_cache_key"], CACHE_KEY);
+        assert_eq!(
+            reqs[1].header("session_id"),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert_eq!(reqs[1].header("authorization"), Some("Bearer sk-test"));
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["instructions"], "be brief");
+    }
+
+    #[tokio::test]
+    async fn cache_key_is_omitted_when_disabled_and_request_extra_wins() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        let mut cfg = cfg_for(&server);
+        cfg.prompt_cache_key = false;
+        cfg.request_extra.insert("store".into(), json!(true));
+        cfg.request_extra
+            .insert("metadata".into(), json!({"k": "v"}));
+        h.ok(&cfg, &[user("hi")]).await;
+        let req = &server.requests()[0];
+        assert!(req.header("session_id").is_none());
+        let body = req.json();
+        assert!(body.get("prompt_cache_key").is_none());
+        assert_eq!(body["store"], true, "request_extra is merged last");
+        assert_eq!(body["metadata"], json!({"k": "v"}));
+    }
+
+    #[tokio::test]
+    async fn path_images_become_input_image_on_the_wire_only() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        std::fs::write(h.dir.path().join("shot.png"), png()).unwrap();
+        let items = vec![
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "look"},
+                {"type": "image", "path": "shot.png"}
+            ]}),
+            json!({"type": "image", "path": "shot.png"}),
+            json!({"type": "function_call_output", "call_id": "c", "output": [
+                {"type": "image", "path": "shot.png"}
+            ]}),
+        ];
+        let before = items.clone();
+        h.ok(&cfg_for(&server), &items).await;
+        assert_eq!(items, before, "transcript items are unchanged");
+
+        let body = server.requests()[0].json();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["content"][1]["type"], "input_image");
+        assert!(
+            input[0]["content"][1]["image_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        // A bare top-level image is wrapped into a user message.
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["type"], "input_image");
+        assert_eq!(input[2]["output"][0]["type"], "input_image");
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(!wire.contains("\"path\""), "path leaked to the wire");
+        assert!(!wire.contains("snapshot"));
+    }
+
+    // -- incomplete --------------------------------------------------------
+
+    #[tokio::test]
+    async fn incomplete_tags_only_unfinished_or_truncated_calls() {
+        let server = MockServer::start(vec![Reply::sse("responses_incomplete.sse")]).await;
+        let h = Harness::new();
+        let resp = h.ok(&cfg_for(&server), &[user("go")]).await;
+        assert_eq!(resp.status, ResponseStatus::Incomplete);
+        assert_eq!(resp.stop_reason.as_deref(), Some("max_output_tokens"));
+        let digest = ResponsesProvider::digest(&resp, true);
+        let calls: Vec<_> = digest
+            .tool_calls
+            .iter()
+            .map(|c| (c.call_id.as_str(), c.invalid_reason.as_deref()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("call_1", None),
+                ("call_3", Some(CUT_OFF_REASON)),
+                ("call_4", Some(CUT_OFF_REASON)),
+            ]
+        );
+    }
+
+    #[test]
+    fn completed_responses_never_tag_calls_and_digest_drops_reasoning_on_request() {
+        let resp = NormalizedResponse {
+            output: json!([
+                {"type": "reasoning", "encrypted_content": "e", "summary": []},
+                {"type": "function_call", "status": "completed", "call_id": "a", "name": "n", "arguments": "{"}
+            ]),
+            usage: Default::default(),
+            model: None,
+            status: ResponseStatus::Completed,
+            incomplete_details: None,
+            refusal: None,
+            stop_reason: None,
+        };
+        let d = ResponsesProvider::digest(&resp, false);
+        assert_eq!(d.items.len(), 1);
+        assert_eq!(d.tool_calls[0].invalid_reason, None);
+    }
+
+    // -- canonical wire ----------------------------------------------------
+
+    fn golden_ctx<'a>(
+        cfg: &'a Config,
+        meta: &'a Meta,
+        tools: &'a [Value],
+        items: &'a [Value],
+        dir: &'a std::path::Path,
+    ) -> SendContext<'a> {
+        SendContext {
+            cfg,
+            meta,
+            system_prompt: "sys",
+            tools,
+            items,
+            workdir: dir,
+            images_dir: dir,
+            trace: None,
+            observer: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn golden_wire_sorts_input_but_not_tools() {
+        let cfg = Config {
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: "max".into(),
+            ..Config::default()
+        };
+        let meta = meta();
+        let tools = vec![json!({
+            "type": "function", "name": "bash", "description": "run",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "zeta": {"type": "string", "description": "z"},
+                    "alpha": {"type": "integer"}
+                },
+                "required": ["zeta"]
+            },
+            "strict": false
+        })];
+        let items = vec![
+            json!({"role": "user", "type": "message", "content": [{"text": "hi", "type": "input_text"}], "x_vendor": {"b": 1, "a": 2}}),
+        ];
+        let dir = TempDir::new().unwrap();
+        let ctx = golden_ctx(&cfg, &meta, &tools, &items, dir.path());
+        let wire = serde_json::to_string(&build_body(&ctx)).unwrap();
+        let expected = concat!(
+            r#"{"model":"gpt-5.4","instructions":"sys","#,
+            r#""input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user","type":"message","x_vendor":{"a":2,"b":1}}],"#,
+            r#""tools":[{"type":"function","name":"bash","description":"run","parameters":{"type":"object","properties":{"zeta":{"type":"string","description":"z"},"alpha":{"type":"integer"}},"required":["zeta"]},"strict":false}],"#,
+            r#""parallel_tool_calls":true,"reasoning":{"effort":"xhigh"},"store":false,"include":["reasoning.encrypted_content"],"stream":true,"#,
+            r#""prompt_cache_key":"0123456789abcdef0123456789abcdef"}"#
+        );
+        assert_eq!(wire, expected);
+    }
+
+    // -- non-stream validation ---------------------------------------------
+
+    #[test]
+    fn non_stream_validation() {
+        let kind = |v: Value| parse_non_stream(v.to_string().as_bytes()).unwrap_err().kind;
+        assert!(matches!(
+            kind(json!([1])),
+            ModelErrorKind::StreamInterrupted { .. }
+        ));
+        assert!(matches!(
+            kind(json!({"error": {"code": "server_error"}, "status": "failed"})),
+            ModelErrorKind::StreamFailure { code: Some(c), .. } if c == "server_error"
+        ));
+        assert!(matches!(
+            kind(json!({"status": "in_progress", "output": []})),
+            ModelErrorKind::StreamInterrupted { .. }
+        ));
+        assert!(matches!(
+            kind(json!({"status": "completed", "output": {}})),
+            ModelErrorKind::StreamInterrupted { .. }
+        ));
+        assert!(matches!(
+            parse_non_stream(b"not json").unwrap_err().kind,
+            ModelErrorKind::JsonDecode { .. }
+        ));
+        // A null `error` field is how successful replies look.
+        let ok = parse_non_stream(
+            json!({"status": "incomplete", "error": null, "output": [],
+                   "incomplete_details": {"reason": "max_output_tokens"}})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ok.status, ResponseStatus::Incomplete);
+    }
+
+    // -- retries against the mock server -------------------------------------
+
+    fn non_stream(cfg: &mut Config) {
+        cfg.stream = false;
+    }
+
+    fn completed_json() -> Value {
+        json!({"status": "completed", "model": "m", "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
+        ], "usage": {"input_tokens": 1, "output_tokens": 1}})
+    }
+
+    #[tokio::test]
+    async fn non_streamed_unfinished_and_error_200_replies_retry() {
+        let server = MockServer::start(vec![
+            Reply::json(&json!({"status": "in_progress", "output": []})),
+            Reply::json(&json!({"error": {"code": "server_error", "message": "boom"}})),
+            Reply::json(&completed_json()),
+        ])
+        .await;
+        let mut cfg = cfg_for(&server);
+        non_stream(&mut cfg);
+        let h = Harness::new();
+        let resp = h.ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        assert_eq!(server.request_count(), 3);
+        assert_eq!(server.requests()[0].json()["stream"], false);
+        assert!(
+            !h.events().contains(&StreamEvent::Reset),
+            "nothing streamed"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_eof_before_completed_retries_and_emits_reset() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_text.sse").eof_after_frames(5),
+            Reply::sse("responses_text.sse"),
+        ])
+        .await;
+        let h = Harness::new();
+        let resp = h.ok(&cfg_for(&server), &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        assert_eq!(server.request_count(), 2);
+        let events = h.events();
+        let reset = events
+            .iter()
+            .position(|e| *e == StreamEvent::Reset)
+            .unwrap();
+        assert_eq!(events[reset - 1], StreamEvent::TextDelta("world!".into()));
+        assert_eq!(events[reset + 1], StreamEvent::TextDelta("Hello, ".into()));
+        assert_eq!(events.last(), Some(&StreamEvent::Completed));
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_mid_stream_retries() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_text.sse").abort_after_frames(5),
+            Reply::sse("responses_text.sse"),
+        ])
+        .await;
+        let h = Harness::new();
+        h.ok(&cfg_for(&server), &[user("hi")]).await;
+        assert_eq!(server.request_count(), 2);
+        assert!(h.events().contains(&StreamEvent::Reset));
+    }
+
+    #[tokio::test]
+    async fn response_failed_retries_as_a_stream_failure() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_failed.sse"),
+            Reply::sse("responses_text.sse"),
+        ])
+        .await;
+        let h = Harness::new();
+        h.ok(&cfg_for(&server), &[user("hi")]).await;
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn fatal_stream_failure_does_not_retry() {
+        let events = "event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_prompt\",\"message\":\"bad\"}\n\n";
+        let server = MockServer::start(vec![Reply::sse_bytes(events.as_bytes())]).await;
+        let h = Harness::new();
+        let err = h
+            .send(
+                &cfg_for(&server),
+                &[user("hi")],
+                &[],
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .result
+            .unwrap_err();
+        assert!(matches!(err.kind, ModelErrorKind::StreamFailure { .. }));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_and_stream_caps_are_independent_end_to_end() {
+        // Pre-stream 503s: only the request cap (1) applies.
+        let server = MockServer::start(vec![Reply::status(503, "down")]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.request_max_retries = 1;
+        cfg.stream_max_retries = 3;
+        let h = Harness::new();
+        let out = h
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::HttpStatus { status: 503, .. }
+        ));
+        assert_eq!(server.request_count(), 2);
+
+        // Mid-stream EOFs: only the stream cap (1) applies, never 2 x 4.
+        let server =
+            MockServer::start(vec![Reply::sse("responses_text.sse").eof_after_frames(3)]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.request_max_retries = 4;
+        cfg.stream_max_retries = 1;
+        let out = h
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::StreamInterrupted { .. }
+        ));
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_over_600s_fails_fast() {
+        let server =
+            MockServer::start(vec![Reply::status(429, "slow down").retry_after("601")]).await;
+        let h = Harness::new();
+        let start = Instant::now();
+        let out = h
+            .send(
+                &cfg_for(&server),
+                &[user("hi")],
+                &[],
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::HttpStatus { status: 429, retry_after: Some(d), .. } if d == Duration::from_secs(601)
+        ));
+        assert_eq!(server.request_count(), 1);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(out.retry_sleep, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn retry_budget_bounds_total_retry_sleep() {
+        let server = MockServer::start(vec![Reply::status(503, "down")]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.request_max_retries = 100;
+        cfg.retry_budget_s = Some(0.7);
+        let h = Harness::new();
+        let start = Instant::now();
+        let out = h
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await;
+        assert!(out.result.is_err());
+        assert!(
+            out.retry_sleep <= Duration::from_millis(900),
+            "slept {:?}",
+            out.retry_sleep
+        );
+        assert!(server.request_count() < 100);
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    /// Cancel once the server has seen the request (plus `settle`), and return
+    /// how long the call took to come back after the cancel.
+    async fn cancel_latency(server: &MockServer, settle: Duration) -> (Duration, bool) {
+        let cancel = CancellationToken::new();
+        let h = Harness::new();
+        let cfg = cfg_for(server);
+        let items = [user("hi")];
+        let call = h.send(&cfg, &items, &[], cancel.clone(), None);
+        let driver = async {
+            // Client setup (loading native roots) is not part of the latency.
+            while server.request_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(settle).await;
+            let at = Instant::now();
+            cancel.cancel();
+            at
+        };
+        let (out, cancelled_at) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call, driver)
+        })
+        .await
+        .expect("call never returned");
+        (
+            cancelled_at.elapsed(),
+            out.result.unwrap_err().is_cancelled(),
+        )
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stalled_stream_returns_in_under_200ms() {
+        // Headers and the first frames arrive, then the server stalls.
+        let server =
+            MockServer::start(vec![Reply::sse("responses_text.sse").hang_after_frames(3)]).await;
+        let (latency, cancelled) = cancel_latency(&server, Duration::from_millis(300)).await;
+        assert!(cancelled);
+        assert!(latency < Duration::from_millis(200), "took {latency:?}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_response_headers_returns_in_under_200ms() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_text.sse").delay(Duration::from_secs(30)),
+        ])
+        .await;
+        let (latency, cancelled) = cancel_latency(&server, Duration::from_millis(100)).await;
+        assert!(cancelled);
+        assert!(latency < Duration::from_millis(200), "took {latency:?}");
+    }
+
+    #[tokio::test]
+    async fn http_error_body_and_retry_after_header_are_surfaced() {
+        let server = MockServer::start(vec![Reply::status(
+            400,
+            r#"{"error":{"message":"bad input"}}"#,
+        )])
+        .await;
+        let h = Harness::new();
+        let err = h
+            .send(
+                &cfg_for(&server),
+                &[user("hi")],
+                &[],
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .result
+            .unwrap_err();
+        assert!(err.to_string().contains("bad input"), "{err}");
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn final_wire_body_is_recorded_in_the_trace() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        let trace_dir = h.dir.path().join("trace");
+        let mut trace = CallTrace::open(&trace_dir).unwrap();
+        h.send(
+            &cfg_for(&server),
+            &[user("hi")],
+            &[],
+            CancellationToken::new(),
+            Some(&mut trace),
+        )
+        .await
+        .result
+        .unwrap();
+        let reader = TraceReader::open(&trace_dir).unwrap();
+        assert_eq!(reader.len(), 1);
+        assert_eq!(reader.body(0).unwrap(), server.requests()[0].body);
+    }
+
+    // -- proptests -----------------------------------------------------------
+
+    fn key_strategy() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            "a", "b", "c", "type", "role", "x_vendor", "id", "content", "Zed", "_u",
+        ])
+        .prop_map(str::to_string)
+    }
+
+    fn json_strategy() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i32>().prop_map(|n| json!(n)),
+            "[a-z ]{0,6}".prop_map(Value::String),
+        ];
+        leaf.prop_recursive(4, 32, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::vec((key_strategy(), inner), 0..5)
+                    .prop_map(|kv| Value::Object(kv.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// Rebuild every object with its keys rotated and reversed.
+    fn permute(v: &Value, seed: usize) -> Value {
+        match v {
+            Value::Object(m) => {
+                let mut entries: Vec<_> = m.iter().collect();
+                if !entries.is_empty() {
+                    let n = entries.len();
+                    entries.rotate_left(seed % n);
+                }
+                if seed % 2 == 1 {
+                    entries.reverse();
+                }
+                Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), permute(v, seed + 1)))
+                        .collect(),
+                )
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|v| permute(v, seed + 1)).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn call_item_strategy() -> impl Strategy<Value = Value> {
+        let id = 0u8..4;
+        prop_oneof![
+            id.clone().prop_map(|i| json!({"type": "function_call", "call_id": format!("c{i}"), "name": "n", "arguments": "{}"})),
+            id.prop_map(|i| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": "o"})),
+            Just(json!({"type": "message", "role": "user", "content": []})),
+            Just(json!({"type": "reasoning", "summary": [], "encrypted_content": "e"})),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn canonicalize_is_idempotent_permutation_invariant_and_lossless(
+            v in json_strategy(), seed in 0usize..8,
+        ) {
+            let once = canonicalize_json(&v);
+            prop_assert_eq!(serde_json::to_string(&canonicalize_json(&once)).unwrap(),
+                            serde_json::to_string(&once).unwrap());
+            let permuted = canonicalize_json(&permute(&v, seed));
+            prop_assert_eq!(serde_json::to_string(&permuted).unwrap(),
+                            serde_json::to_string(&once).unwrap());
+            // Nothing dropped or changed (object equality ignores key order).
+            prop_assert_eq!(&once, &v);
+        }
+
+        #[test]
+        fn canonicalize_keeps_unknown_vendor_fields(
+            mut v in json_strategy(), name in "[a-z]{3,8}_vendor", n in any::<i32>(),
+        ) {
+            if let Value::Object(m) = &mut v {
+                m.insert(name.clone(), json!({"z": n, "a": [n]}));
+                let out = canonicalize_json(&v);
+                prop_assert_eq!(&out[name.as_str()], &json!({"z": n, "a": [n]}));
+                let keys: Vec<_> = out.as_object().unwrap().keys().cloned().collect();
+                let mut sorted = keys.clone();
+                sorted.sort();
+                prop_assert_eq!(keys, sorted);
+            }
+        }
+
+        #[test]
+        fn pair_calls_closes_every_call_in_order_and_is_idempotent(
+            items in prop::collection::vec(call_item_strategy(), 0..14),
+        ) {
+            let paired = ResponsesProvider::pair_calls(&items);
+            prop_assert!(open_calls(&paired).is_empty());
+            // The original items survive as an in-order subsequence.
+            let mut rest = paired.iter();
+            for item in &items {
+                prop_assert!(rest.any(|p| p == item), "lost or reordered {item}");
+            }
+            prop_assert_eq!(ResponsesProvider::pair_calls(&paired), paired);
+        }
+    }
+
+    #[test]
+    fn pair_calls_places_outputs_after_the_run() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
+        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
+        let items = vec![
+            user("a"),
+            call("1"),
+            call("2"),
+            out("1"),
+            user("b"),
+            call("3"),
+        ];
+        let paired = ResponsesProvider::pair_calls(&items);
+        let ids: Vec<_> = paired
+            .iter()
+            .map(|i| {
+                format!(
+                    "{}:{}",
+                    i["type"].as_str().unwrap(),
+                    i["call_id"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "message:",
+                "function_call:1",
+                "function_call:2",
+                "function_call_output:1",
+                "function_call_output:2",
+                "message:",
+                "function_call:3",
+                "function_call_output:3"
+            ]
+        );
+    }
+}
