@@ -29,7 +29,12 @@ fn tls_check(url: &str) -> i32 {
             RootSource::WebpkiFallback => "webpki-roots",
         };
         println!("roots={roots} native_errors={}", diag.native_errors);
-        match client.get(url).send().await {
+        match client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+        {
             Ok(resp) => {
                 println!("status={}", resp.status().as_u16());
                 0

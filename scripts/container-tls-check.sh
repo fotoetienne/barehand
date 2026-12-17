@@ -9,7 +9,7 @@ URL="${TLS_CHECK_URL:-https://example.com/}"
 IMAGE="${TLS_CHECK_IMAGE:-scratch}"
 
 if [ ! -x "$BIN" ]; then
-  echo "binary not found or not executable: $BIN" >&2
+  echo "binary not found or not executable (chmod +x?): $BIN" >&2
   exit 1
 fi
 
@@ -28,7 +28,7 @@ docker build -q -t "$TAG" "$DIR" >/dev/null
 trap 'docker rmi -f "$TAG" >/dev/null 2>&1 || true; rm -rf "$DIR"' EXIT
 
 set +e
-OUT=$(docker run --rm "$TAG" __tls-check "$URL" 2>&1)
+OUT=$(timeout 120 docker run --rm "$TAG" __tls-check "$URL" 2>&1)
 RC=$?
 set -e
 echo "$OUT"
