@@ -10,7 +10,7 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 ## Covered code and sync record
 
 - **Status:** Phase 3 retry and Phase 5 cache breakpoints active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `a2f2920` (all 18 harnesses pass with Kani 0.68.0)
+- **sync_commit:** `3050c0c` (all 18 harnesses pass with Kani 0.68.0)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
   - `crates/barehand-core/src/images.rs`: `sniff_image_mime`, `parse_image_dimensions`, `jpeg_step`, `jpeg_segment_end` (`verify_image_sniff_mime_total`, `verify_image_parse_png_gif_webp_total`, `verify_image_parse_jpeg_sof_terminates`, `verify_image_parse_jpeg_walk_small`)
