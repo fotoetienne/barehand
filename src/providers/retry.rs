@@ -50,10 +50,14 @@ pub fn limits_from_config(cfg: &Config) -> RetryLimits {
         request_max: cfg.request_max_retries,
         stream_max: cfg.stream_max_retries,
         unbounded_connection: cfg.unbounded_connection_retries,
-        budget_ms: cfg
-            .retry_budget_s
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(|s| (s * 1000.0).min(u64::MAX as f64) as u64),
+        // Negative or NaN budgets mean "no retrying", never "unlimited".
+        budget_ms: cfg.retry_budget_s.map(|s| {
+            if s.is_nan() || s <= 0.0 {
+                0
+            } else {
+                (s * 1000.0).min(u64::MAX as f64) as u64
+            }
+        }),
     }
 }
 
@@ -141,7 +145,9 @@ where
     F: FnMut(ResponseStarted) -> Fut,
     Fut: Future<Output = Result<T, ModelError>>,
 {
-    let start = Instant::now();
+    // The budget clock starts at the first failure, so a long successful
+    // stream does not eat it.
+    let mut first_failure: Option<Instant> = None;
     let mut state = RetryState::new(limits_from_config(cfg));
     let mut retry_sleep = Duration::ZERO;
     loop {
@@ -169,7 +175,13 @@ where
         state.set_jitter_permille(
             rand::rng().random_range(JITTER_MIN_PERMILLE..=JITTER_MAX_PERMILLE),
         );
-        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_ms = u64::try_from(
+            first_failure
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         match state.on_error(classify(&err.kind), started.get(), elapsed_ms) {
             RetryDecision::Fail(_) => {
                 return Retried {
@@ -208,7 +220,8 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     if let Ok(secs) = value.parse::<f64>() {
         // Clamp so absurd values stay representable; they still exceed 600s.
-        return (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs.min(1e9)));
+        // Infinity and overflow still mean "far too long", so they fail fast.
+        return (secs > 0.0).then(|| Duration::from_secs_f64(secs.min(1e9)));
     }
     let when = httpdate::parse_http_date(value).ok()?;
     when.duration_since(now).ok().filter(|d| !d.is_zero())

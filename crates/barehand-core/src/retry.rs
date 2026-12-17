@@ -74,7 +74,8 @@ pub struct RetryLimits {
     pub request_max: u32,
     pub stream_max: u32,
     pub unbounded_connection: bool,
-    /// Total retrying allowed, measured on the caller's `elapsed_ms` clock.
+    /// Total retrying allowed, measured on the caller's `elapsed_ms` clock
+    /// (the loop starts that clock at the first failure).
     pub budget_ms: Option<u64>,
 }
 
@@ -156,15 +157,17 @@ impl RetryState {
         response_started: bool,
         elapsed_ms: u64,
     ) -> RetryDecision {
-        let decision = self.decide(err, response_started);
-        match (decision, self.limits.budget_ms) {
-            (RetryDecision::Retry { sleep_ms, .. }, Some(budget))
-                if elapsed_ms.saturating_add(sleep_ms) > budget =>
-            {
-                RetryDecision::Fail(FailReason::BudgetExceeded)
-            }
-            _ => decision,
+        // Decide on a copy so a budget failure leaves the counters untouched.
+        let mut next = self.clone();
+        let decision = next.decide(err, response_started);
+        if let (RetryDecision::Retry { sleep_ms, .. }, Some(budget)) =
+            (decision, self.limits.budget_ms)
+            && elapsed_ms.saturating_add(sleep_ms) > budget
+        {
+            return RetryDecision::Fail(FailReason::BudgetExceeded);
         }
+        *self = next;
+        decision
     }
 
     fn decide(&mut self, err: RetryErrorClass, response_started: bool) -> RetryDecision {

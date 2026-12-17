@@ -376,7 +376,11 @@ mod retry_loop {
         })
         .await;
         // First sleep is 5s, which already exceeds the 2s budget.
-        assert!(out.result.is_err());
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::Connection { .. }
+        ));
+        assert_eq!(out.retry_sleep, Duration::ZERO);
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
@@ -398,6 +402,50 @@ mod retry_loop {
         .await;
         assert!(out.result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fatal_status_and_json_and_local_refused() {
+        let cancel = CancellationToken::new();
+        let calls = AtomicU32::new(0);
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(http(400, None)) }
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Malformed JSON retries exactly once.
+        calls.store(0, Ordering::SeqCst);
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err::<(), _>(ModelError::new(ModelErrorKind::JsonDecode {
+                    message: "bad".into(),
+                }))
+            }
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Loopback refusal stops at 3 attempts even with larger caps.
+        calls.store(0, Ordering::SeqCst);
+        let out = run_with_retry(&cfg(4, 5), None, &cancel, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err::<(), _>(ModelError::new(ModelErrorKind::Connection {
+                    message: "refused".into(),
+                    is_local_refused: true,
+                    is_tls_cert: false,
+                    is_network_down: false,
+                }))
+            }
+        })
+        .await;
+        assert!(out.result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -429,6 +477,9 @@ mod retry_loop {
         assert_eq!(parse_retry_after("0", now), None);
         assert_eq!(parse_retry_after("-3", now), None);
         assert_eq!(parse_retry_after("nan", now), None);
+        assert_eq!(parse_retry_after(" 5 ", now), Some(Duration::from_secs(5)));
+        assert!(parse_retry_after("inf", now).unwrap() > Duration::from_secs(600));
+        assert!(parse_retry_after("1e400", now).unwrap() > Duration::from_secs(600));
         // 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT
         assert_eq!(
             parse_retry_after("Tue, 14 Nov 2023 22:14:20 GMT", now),
