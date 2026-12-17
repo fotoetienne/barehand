@@ -1588,8 +1588,6 @@ mod responses {
 
     #[test]
     fn pair_calls_places_outputs_after_the_run() {
-        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
-        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
         let items = vec![
             user("a"),
             call("1"),
@@ -1624,6 +1622,18 @@ mod responses {
         );
     }
 
+    fn call(id: &str) -> Value {
+        json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"})
+    }
+
+    fn out(id: &str) -> Value {
+        json!({"type": "function_call_output", "call_id": id, "output": "o"})
+    }
+
+    fn reasoning() -> Value {
+        json!({"type": "reasoning", "summary": [], "encrypted_content": "e"})
+    }
+
     fn kinds(items: &[Value]) -> Vec<String> {
         items
             .iter()
@@ -1639,18 +1649,13 @@ mod responses {
 
     #[test]
     fn interleaved_calls_match_outputs_across_runs() {
-        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
-        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
-        let reasoning = json!({"type": "reasoning", "summary": [], "encrypted_content": "e"});
-        let items = vec![call("A"), reasoning, call("B"), out("A"), out("B")];
+        let items = vec![call("A"), reasoning(), call("B"), out("A"), out("B")];
         assert!(open_calls(&items).is_empty());
         assert_eq!(ResponsesProvider::pair_calls(&items), items);
     }
 
     #[test]
     fn orphaned_earlier_output_does_not_mask_later_call() {
-        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
-        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
         let items = vec![out("A"), call("A")];
         assert_eq!(open_calls(&items), ["A"]);
         let paired = ResponsesProvider::pair_calls(&items);
@@ -1667,10 +1672,7 @@ mod responses {
 
     #[test]
     fn missing_output_in_interleaved_transcript_lands_after_its_run() {
-        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
-        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
-        let reasoning = json!({"type": "reasoning", "summary": [], "encrypted_content": "e"});
-        let items = vec![call("A"), reasoning, call("B"), out("B")];
+        let items = vec![call("A"), reasoning(), call("B"), out("B")];
         let paired = ResponsesProvider::pair_calls(&items);
         assert_eq!(
             kinds(&paired),
@@ -1686,7 +1688,6 @@ mod responses {
 
     #[test]
     fn repeated_call_ids_get_one_placeholder_per_run() {
-        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
         let same_run = vec![call("A"), call("A")];
         assert_eq!(kinds(&ResponsesProvider::pair_calls(&same_run)).len(), 3);
         let across_runs = vec![call("A"), user("x"), call("A")];
@@ -1709,25 +1710,33 @@ mod responses {
         fn open_calls_are_exactly_calls_without_a_later_output(
             items in prop::collection::vec(call_item_strategy(), 0..14),
         ) {
+            // One entry per unanswered call, except a repeat of an id that is
+            // already unanswered earlier in the same contiguous run.
+            let is_call_item = |v: &Value| {
+                v["type"] == "function_call" || v["type"] == "function_call_output"
+            };
+            let unanswered = |i: usize| {
+                items[i]["type"] == "function_call"
+                    && !items[i + 1..].iter().any(|o| {
+                        o["type"] == "function_call_output" && o["call_id"] == items[i]["call_id"]
+                    })
+            };
             let mut expected: Vec<String> = Vec::new();
-            for (i, it) in items.iter().enumerate() {
-                if it["type"] == "function_call" {
-                    let id = it["call_id"].as_str().unwrap();
-                    let answered = items[i + 1..].iter().any(|o| {
-                        o["type"] == "function_call_output" && o["call_id"] == id
-                    });
-                    if !answered && !expected.iter().any(|e| e == id) {
-                        // a later duplicate call counts once while pending
-                        expected.push(id.to_string());
-                    }
+            for i in 0..items.len() {
+                if !unanswered(i) {
+                    continue;
+                }
+                let run_start = items[..i]
+                    .iter()
+                    .rposition(|v| !is_call_item(v))
+                    .map_or(0, |p| p + 1);
+                let repeat = (run_start..i)
+                    .any(|j| unanswered(j) && items[j]["call_id"] == items[i]["call_id"]);
+                if !repeat {
+                    expected.push(items[i]["call_id"].as_str().unwrap().to_string());
                 }
             }
-            let mut got = open_calls(&items);
-            got.sort();
-            expected.sort();
-            expected.dedup();
-            got.dedup();
-            prop_assert_eq!(got, expected);
+            prop_assert_eq!(open_calls(&items), expected);
         }
     }
 }
