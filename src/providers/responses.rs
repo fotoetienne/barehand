@@ -295,7 +295,8 @@ fn is_call_item(item: &Value) -> bool {
 }
 
 /// `(index, call_id)` of each call not answered by a later output, in
-/// transcript order. An output only answers calls that precede it.
+/// transcript order. An output only answers calls that precede it, and one
+/// output answers every earlier pending call with the same id.
 fn open_call_positions(items: &[Value]) -> Vec<(usize, String)> {
     let mut pending: Vec<(usize, String)> = Vec::new();
     let mut run_start = 0;

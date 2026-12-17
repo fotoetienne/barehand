@@ -1684,6 +1684,26 @@ mod responses {
         );
     }
 
+    #[test]
+    fn repeated_call_ids_get_one_placeholder_per_run() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
+        let same_run = vec![call("A"), call("A")];
+        assert_eq!(kinds(&ResponsesProvider::pair_calls(&same_run)).len(), 3);
+        let across_runs = vec![call("A"), user("x"), call("A")];
+        let paired = ResponsesProvider::pair_calls(&across_runs);
+        assert_eq!(
+            kinds(&paired),
+            [
+                "function_call:A",
+                "function_call_output:A",
+                "message:",
+                "function_call:A",
+                "function_call_output:A"
+            ]
+        );
+        assert_eq!(ResponsesProvider::pair_calls(&paired), paired);
+    }
+
     proptest! {
         #[test]
         fn open_calls_are_exactly_calls_without_a_later_output(
