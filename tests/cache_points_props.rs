@@ -53,3 +53,33 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// With every message cacheable and no sticky or anchor candidate, only the stride milestone remains.
+    #[test]
+    fn milestone_matches_reference(wire_len in 0usize..=200, stride in 0usize..=70) {
+        let got = select_cache_breakpoints(wire_len, &vec![true; wire_len], 0, false, stride, &[], &[]);
+        let s = stride.max(1);
+        if wire_len > s + 1 {
+            let m = (wire_len - 2) - (wire_len - 2) % s;
+            prop_assert_eq!(got.iter().map(|w| w.0).collect::<Vec<_>>(), vec![m]);
+        } else {
+            prop_assert!(got.is_empty());
+        }
+    }
+}
+
+#[test]
+fn config_cache_ttl_serde_round_trip() {
+    use barehand::config::{CacheTtl, Config};
+    let mut cfg = Config::defaults(false);
+    assert_eq!(serde_json::to_value(&cfg).unwrap()["cache_ttl"], "5m");
+    cfg.cache_ttl = CacheTtl::OneHour;
+    let v = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(v["cache_ttl"], "1h");
+    let back: Config = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(back.cache_ttl, CacheTtl::OneHour);
+    let mut bad = v;
+    bad["cache_ttl"] = "10m".into();
+    assert!(serde_json::from_value::<Config>(bad).is_err());
+}
