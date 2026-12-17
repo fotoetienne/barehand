@@ -102,6 +102,36 @@ jobs:
             echo "::error::Expected 'statically linked' in file output: ${INFO}" >&2
             exit 1
           fi
+      - name: Upload x86_64 binary
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        # Keep the required musl check independent of artifact storage.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 1
+          name: barehand-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/barehand
+          if-no-files-found: error
+
+  # Not a required check: it needs network access to an external host.
+  container-tls:
+    name: Container TLS check (no CA certificates)
+    needs: musl
+    # Run even if the unrelated aarch64 leg failed; the download step fails
+    # loudly if the x86_64 artifact is missing.
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: barehand-x86_64-unknown-linux-musl
+          path: dist
+      - name: Run the binary in a container without CA certificates
+        run: |
+          chmod +x dist/barehand
+          scripts/container-tls-check.sh dist/barehand
 
   # The "Main" ruleset requires a check named "Static Linux musl build". This job
   # reports that name for both matrix targets. It runs even when a target fails,
