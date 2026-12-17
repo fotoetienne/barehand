@@ -249,6 +249,7 @@ mod retry_loop {
     use barehand::config::Config;
     use barehand::providers::retry::{
         inspect_error_chain, parse_retry_after, retry_after_ms_from_body, run_with_retry,
+        run_with_retry_jittered,
     };
     use barehand::providers::{ModelError, ModelErrorKind, StreamEvent, error_detail};
     use tokio_util::sync::CancellationToken;
@@ -503,25 +504,33 @@ mod retry_loop {
         assert_eq!(trace, vec![0, 1]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn budget_counts_sleep_not_attempt_time() {
-        // Budget 0.7s; each attempt takes 400ms, sleeps are about 0.2s then
-        // 0.4s then 0.8s. Counting attempt time would stop after 2 attempts;
-        // counting only sleep allows a third, then stops at the 0.8s sleep.
+        // Virtual clock and pinned jitter: sleeps are exactly 200, 400, then
+        // 800ms against a 700ms budget, while each attempt takes 400ms.
+        // Counting attempt time would stop after 2 attempts; counting only
+        // sleep allows a third, then stops at the 800ms sleep.
         let config = Config {
             retry_budget_s: Some(0.7),
             ..cfg(4, 5)
         };
         let calls = AtomicU32::new(0);
         let cancel = CancellationToken::new();
-        let out = run_with_retry(&config, None, &cancel, async |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            Err::<(), _>(http(503, None))
-        })
+        let out = run_with_retry_jittered(
+            &config,
+            None,
+            &cancel,
+            async |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Err::<(), _>(http(503, None))
+            },
+            || 1000,
+        )
         .await;
         assert!(out.result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(out.retry_sleep, Duration::from_millis(600));
     }
 
     #[test]

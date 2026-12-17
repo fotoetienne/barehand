@@ -8,7 +8,7 @@ use std::error::Error as StdError;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use barehand_core::retry::{
     JITTER_MAX_PERMILLE, JITTER_MIN_PERMILLE, RetryDecision, RetryErrorClass, RetryLimits,
@@ -150,7 +150,22 @@ pub async fn run_with_retry<T>(
     cfg: &Config,
     observer: Observer<'_>,
     cancel: &CancellationToken,
+    attempt: impl AsyncFnMut(ResponseStarted) -> Result<T, ModelError>,
+) -> Retried<T> {
+    run_with_retry_jittered(cfg, observer, cancel, attempt, || {
+        rand::rng().random_range(JITTER_MIN_PERMILLE..=JITTER_MAX_PERMILLE)
+    })
+    .await
+}
+
+/// [`run_with_retry`] with the jitter source (per mille) injected, so tests
+/// can pin it. Sleeps use `tokio::time`, so tests may pause the clock.
+pub async fn run_with_retry_jittered<T>(
+    cfg: &Config,
+    observer: Observer<'_>,
+    cancel: &CancellationToken,
     mut attempt: impl AsyncFnMut(ResponseStarted) -> Result<T, ModelError>,
+    mut jitter_permille: impl FnMut() -> u32,
 ) -> Retried<T> {
     let mut state = RetryState::new(limits_from_config(cfg));
     let mut retry_sleep = Duration::ZERO;
@@ -176,9 +191,7 @@ pub async fn run_with_retry<T>(
                 retry_sleep,
             };
         }
-        state.set_jitter_permille(
-            rand::rng().random_range(JITTER_MIN_PERMILLE..=JITTER_MAX_PERMILLE),
-        );
+        state.set_jitter_permille(jitter_permille());
         // The budget counts retry sleep only, never time spent in attempts.
         let elapsed_ms = u64::try_from(retry_sleep.as_millis()).unwrap_or(u64::MAX);
         match state.on_error(classify(&err.kind), started.get(), elapsed_ms) {
@@ -195,7 +208,7 @@ pub async fn run_with_retry<T>(
                 if emit_reset && let Some(obs) = observer {
                     obs(StreamEvent::Reset);
                 }
-                let slept = Instant::now();
+                let slept = tokio::time::Instant::now();
                 let cancelled = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => true,
