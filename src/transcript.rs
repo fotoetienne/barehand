@@ -153,7 +153,8 @@ pub struct TranscriptStore {
     pub context_est: Option<u64>,
     /// The pending edit's tail: what Stage 1 appends to `last_good`. Memory only.
     tail: Vec<Value>,
-    /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`.
+    /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`, or in
+    /// `last_good` when an acceptance left an edit made during the request on disk.
     tail_recorded: usize,
     /// An adoption pinned snapshots that `transcript.json` does not hold yet, so its disk copy
     /// lacks `snapshot` fields that memory has.
@@ -278,23 +279,32 @@ impl TranscriptStore {
             meta.transcript_sha = self.transcript_sha.clone();
             self.persist_meta(meta, meta_path)?;
         } else {
-            self.commit_clean(good, false, meta, meta_path)?;
+            self.commit_clean(good, false, true, meta, meta_path)?;
         }
         Ok(())
     }
 
     /// Clean save. With `clean_first` (the files still say pending), a clean `meta.json`
     /// with a blank SHA goes between `transcript.json` and `last_good`, so `last_good`
-    /// never changes while `meta.json` on disk is pending.
+    /// never changes while `meta.json` on disk is pending. Without `write_live`,
+    /// `transcript.json` is left as it is and `meta.json` records the SHA of `self.items`,
+    /// which then no longer describes the file.
     fn commit_clean(
         &mut self,
         good: bool,
         clean_first: bool,
+        write_live: bool,
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
         let bytes = Self::serialize_items(&self.items)?;
-        self.write_transcript(&bytes)?;
+        if write_live {
+            self.write_transcript(&bytes)?;
+        } else {
+            // Items accepted but not yet on disk are in `last_good` now, so a later
+            // adoption keeps them in the live transcript but not in the tail.
+            self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
+        }
         if good {
             if clean_first {
                 meta.transcript_sha.clear();
@@ -303,7 +313,7 @@ impl TranscriptStore {
             write_bytes_atomic(&self.last_good_path, &bytes)?;
             self.checkpoint(CrashPoint::LastGood)?;
         }
-        meta.transcript_sha = self.transcript_sha.clone();
+        meta.transcript_sha = sha256_hex(&bytes);
         self.persist_meta(meta, meta_path)?;
         self.tail.clear();
         Ok(())
@@ -402,13 +412,10 @@ impl TranscriptStore {
 
         let was_pending = meta.transcript_edit_pending;
         let unsaved = self.items[saved_len..].to_vec();
-        let tail = if was_pending {
-            let mut tail = self.tail.clone();
-            tail.extend_from_slice(&unsaved[self.tail_recorded.min(unsaved.len())..]);
-            tail
-        } else {
-            unsaved.clone()
-        };
+        // Unsaved items already in the tail (while pending) or already accepted into
+        // `last_good` (an edit made during a request) do not join it again.
+        let mut tail = self.tail.clone();
+        tail.extend_from_slice(&unsaved[self.tail_recorded.min(unsaved.len())..]);
         let prev_cache_anchors = if was_pending {
             meta.prev_cache_anchors.clone()
         } else {
@@ -523,6 +530,11 @@ impl TranscriptStore {
     /// `last_good` → `meta.json` (SHA): a crash before the clean `meta.json` leaves the
     /// edit pending against the old `last_good`, and a crash after it is read as a pending
     /// edit (anchors snapshotted afresh) or, once `last_good` is written, as committed.
+    ///
+    /// If `transcript.json` changed while the request was in flight (a detached job edited
+    /// it), the file is not rewritten: only `last_good` and `meta.json` are, and the next
+    /// [`Self::load_if_edited`] adopts the edit as pending against the new `last_good`, with
+    /// the accepted items the file lacks kept after it. A restart reads it the same way.
     pub fn confirm_accepted(
         &mut self,
         meta: &mut Meta,
@@ -532,7 +544,18 @@ impl TranscriptStore {
         // writes the clean `meta.json` before `last_good` again.
         let mut accepted = meta.clone();
         accepted.set_edit_state(EditState::Clean);
-        self.commit_clean(true, meta.transcript_edit_pending, &mut accepted, meta_path)?;
+        let edited_in_flight = match std::fs::read(&self.path) {
+            Ok(raw) => sha256_hex(&raw) != self.transcript_sha,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        self.commit_clean(
+            true,
+            meta.transcript_edit_pending,
+            !edited_in_flight,
+            &mut accepted,
+            meta_path,
+        )?;
         *meta = accepted;
         self.baseline_tokens = None;
         self.clear_inflight()

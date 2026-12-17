@@ -675,6 +675,86 @@ fn confirm_accepted_clears_state_and_tail() {
     assert!(env.tail().is_empty());
 }
 
+/// A committed session whose request (holding turn output not yet on disk) is in flight
+/// while a detached job edits `transcript.json`. Returns the request and the edit.
+fn edited_during_request() -> (Env, Vec<Value>, Vec<Value>) {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("call"));
+    env.store.items.push(user("result"));
+    let sent = env.store.items.clone();
+    let edit = vec![user("a"), user("EDIT"), user("c")];
+    env.external_write(&edit);
+    (env, sent, edit)
+}
+
+#[test]
+fn acceptance_keeps_an_edit_made_while_the_request_was_in_flight() {
+    let (mut env, sent, edit) = edited_during_request();
+    env.accept().unwrap();
+    assert_eq!(
+        read_items(&env.store.path),
+        edit,
+        "the edit is not overwritten"
+    );
+    assert_eq!(env.last_good(), sent);
+    assert!(!env.disk_meta().transcript_edit_pending);
+
+    // The mid-turn check adopts it against the new last_good: the accepted items the file
+    // lacks follow the edit, but only the turn output after the request is tail.
+    env.meta.cache_anchors.push(sent.len());
+    env.store.items.push(assistant("reply"));
+    adopted(env.load("mid-turn"));
+    assert_eq!(
+        env.store.items,
+        [
+            edit.clone(),
+            vec![assistant("call"), user("result"), assistant("reply")]
+        ]
+        .concat()
+    );
+    assert_eq!(env.tail(), vec![assistant("reply")]);
+    assert!(env.meta.transcript_edit_pending);
+    assert_eq!(env.meta.prev_cache_anchors, vec![1, 2, 3, 5]);
+    env.commit(true).unwrap();
+    assert_eq!(env.last_good(), sent, "the edit is not promoted");
+
+    // Stage 1 restores the accepted request plus the reply, without repeating either.
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    assert_eq!(
+        env.store.items,
+        [sent.clone(), vec![assistant("reply")]].concat()
+    );
+}
+
+#[test]
+fn a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted() {
+    let (mut dry, _, _) = edited_during_request();
+    let log = install_hook(&mut dry, None);
+    dry.accept().unwrap();
+    let points = log.lock().unwrap().len();
+    for k in 0..=points {
+        let (mut env, sent, edit) = edited_during_request();
+        let before = env.last_good();
+        install_hook(&mut env, (k < points).then_some(k));
+        assert_eq!(env.accept().is_err(), k < points, "crash #{k}");
+        let (mut store, mut meta) = restart(&env);
+        assert_eq!(
+            recover(&mut store, &mut meta, env.dir()),
+            StartRecovery::PendingEdit,
+            "crash #{k}"
+        );
+        assert_eq!(store.items, edit, "crash #{k}");
+        let last_good = read_items(&store.last_good_path);
+        assert!(last_good == before || last_good == sent, "crash #{k}");
+        assert!(
+            meta.prev_cache_anchors
+                .iter()
+                .all(|&a| a <= last_good.len()),
+            "crash #{k}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // start() recovery rule
 // ---------------------------------------------------------------------------------------

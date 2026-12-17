@@ -388,9 +388,10 @@ StartResume ==
                                      procB_sha, procB_false_edit, accepted>>
                  ELSE \* Unconfirmed transcript distinct from last_good: mark pending.
                       \* Growth is recomputed from the recovered transcript against
-                      \* last_good, as the code compares their sizes.
+                      \* last_good, as the code compares their sizes: v1 (turn output
+                      \* appended) and s1 (last_good plus the tail) are longer than it.
                       /\ d_meta_pending' = TRUE
-                      /\ d_meta_grew' = (d_tr = "e_grow")
+                      /\ d_meta_grew' = (d_tr \in {"e_grow", "v1", "s1"})
                       /\ mem_tr' = d_tr
                       /\ d_meta_sha' = d_tr
                       /\ d_meta_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
