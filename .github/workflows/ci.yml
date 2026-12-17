@@ -119,7 +119,7 @@ jobs:
     needs: musl
     # Run even if the unrelated aarch64 leg failed; the download step fails
     # loudly if the x86_64 artifact is missing.
-    if: always()
+    if: ${{ !cancelled() }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
