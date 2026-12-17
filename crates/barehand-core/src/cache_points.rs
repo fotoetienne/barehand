@@ -389,6 +389,9 @@ mod proofs {
         if i.existing <= 4 {
             assert!(usize::from(i.existing < 4) + i.existing + len <= 4);
         }
+        if i.existing <= 3 {
+            assert!(len <= 3 - i.existing);
+        }
         if i.existing >= 3 {
             assert!(len == 0);
         }
