@@ -115,6 +115,8 @@ pub fn map_effort(provider: ProviderKind, effort: &str) -> String {
     match (provider, effort) {
         // OpenAI does not accept "max".
         (ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat, "max") => "xhigh".to_string(),
+        // Responses rejects "off"; its spelling is "none".
+        (ProviderKind::OpenaiResponses, "off") => "none".to_string(),
         _ => effort.to_string(),
     }
 }
