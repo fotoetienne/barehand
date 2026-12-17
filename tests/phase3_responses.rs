@@ -499,6 +499,16 @@ mod retry_loop {
     }
 
     #[test]
+    fn dns_failure_text_is_recognized() {
+        use barehand::providers::retry::is_dns_failure_text;
+        assert!(is_dns_failure_text(
+            "ConnectError(\"dns error\", Custom { .. })"
+        ));
+        assert!(is_dns_failure_text("failed to lookup address information"));
+        assert!(!is_dns_failure_text("connection refused"));
+    }
+
+    #[test]
     fn error_detail_unwraps_nested_gateway_strings() {
         let inner = r#"{"error":{"message":"rate limited"}}"#;
         let outer = serde_json::json!({"error": {"message": inner}}).to_string();

@@ -189,6 +189,7 @@ impl RetryState {
                 match take(&mut self.stream_retries, self.limits.stream_max) {
                     Some(n) => {
                         let backoff = apply_jitter(stream_backoff_ms(n), jitter);
+                        // The server's `Retry-After` is deliberately not jittered.
                         RetryDecision::Retry {
                             sleep_ms: backoff.max(retry_after_ms.unwrap_or(0)),
                             emit_reset: response_started,

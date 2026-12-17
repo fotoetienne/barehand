@@ -117,6 +117,7 @@ pub fn classify(kind: &ModelErrorKind) -> RetryErrorClass {
 }
 
 /// Stream-failure codes where repeating the request cannot help.
+// TODO(phase4): replace this allowlist with the Phase 4 error classifiers.
 fn is_fatal_stream_code(code: &str) -> bool {
     matches!(
         code,
@@ -299,11 +300,7 @@ fn visit(
 pub fn connection_error(err: &reqwest::Error, loopback: bool) -> ModelError {
     let mut flags = inspect_error_chain(err, loopback);
     // DNS failures surface as a connect error whose chain has no io kind.
-    let text = format!("{err:?}").to_ascii_lowercase();
-    if err.is_connect()
-        && !flags.is_local_refused
-        && (text.contains("dns error") || text.contains("failed to lookup"))
-    {
+    if err.is_connect() && !flags.is_local_refused && is_dns_failure_text(&format!("{err:?}")) {
         flags.is_network_down = true;
     }
     ModelError::new(ModelErrorKind::Connection {
@@ -312,4 +309,11 @@ pub fn connection_error(err: &reqwest::Error, loopback: bool) -> ModelError {
         is_tls_cert: flags.is_tls_cert,
         is_network_down: flags.is_network_down,
     })
+}
+
+/// Heuristic for DNS failures, which carry no `io::ErrorKind` we can match.
+/// A miss falls back to `Transient`, which still retries.
+pub fn is_dns_failure_text(debug: &str) -> bool {
+    let text = debug.to_ascii_lowercase();
+    text.contains("dns error") || text.contains("failed to lookup")
 }
