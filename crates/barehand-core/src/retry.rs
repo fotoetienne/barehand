@@ -74,8 +74,8 @@ pub struct RetryLimits {
     pub request_max: u32,
     pub stream_max: u32,
     pub unbounded_connection: bool,
-    /// Total retrying allowed, measured on the caller's `elapsed_ms` clock
-    /// (the loop starts that clock at the first failure).
+    /// Total retry backoff allowed, measured on the caller's `elapsed_ms`
+    /// clock (accumulated sleep, not request time).
     pub budget_ms: Option<u64>,
 }
 
@@ -307,6 +307,25 @@ mod tests {
             0,
         );
         assert_eq!(d, RetryDecision::Fail(FailReason::RetryAfterTooLong));
+    }
+
+    #[test]
+    fn retry_after_exactly_at_cap_retries_with_full_delay() {
+        let mut st = RetryState::new(limits(4, 5));
+        let d = st.on_error(
+            RetryErrorClass::StreamRetryable {
+                retry_after_ms: Some(MAX_RETRY_AFTER_MS),
+            },
+            false,
+            0,
+        );
+        assert_eq!(
+            d,
+            RetryDecision::Retry {
+                sleep_ms: MAX_RETRY_AFTER_MS,
+                emit_reset: false
+            }
+        );
     }
 
     #[test]

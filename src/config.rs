@@ -393,9 +393,8 @@ pub struct Config {
     /// Retry network-down and DNS failures until recovered. With
     /// `retry_budget_s = None` this only ends on success or cancellation.
     pub unbounded_connection_retries: bool,
-    /// Seconds of retrying allowed across all retry classes. The clock starts
-    /// at the first failure, so this bounds time spent retrying, not time
-    /// since the request started. `None` means no limit.
+    /// Seconds of retry backoff sleep allowed across all retry classes,
+    /// excluding time spent in the attempts themselves. `None` means no limit.
     pub retry_budget_s: Option<f64>,
     pub stream_idle_timeout_ms: u64,
     pub request_extra: BTreeMap<String, Value>,

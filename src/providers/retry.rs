@@ -5,7 +5,6 @@
 //! reports total sleep so callers can exclude it from model latency.
 
 use std::error::Error as StdError;
-use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,7 +63,9 @@ pub fn limits_from_config(cfg: &Config) -> RetryLimits {
 /// Map a provider error onto the pure state machine's classes.
 pub fn classify(kind: &ModelErrorKind) -> RetryErrorClass {
     fn ms(d: &Option<Duration>) -> Option<u64> {
-        d.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        // Round up so a sub-millisecond excess over 600 s still fails fast and
+        // the server's minimum delay is never shortened.
+        d.map(|d| u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
     }
     match kind {
         ModelErrorKind::HttpStatus {
@@ -129,26 +130,28 @@ fn is_fatal_stream_code(code: &str) -> bool {
             | "permission_error"
             | "insufficient_quota"
             | "model_not_found"
+            | "billing_hard_limit_reached"
+            | "content_policy_violation"
+            | "content_filter"
+            | "validation_error"
+            | "invalid_request"
+            | "unauthorized"
+            | "permission_denied"
+            | "not_found_error"
     )
 }
 
 /// Run `attempt` until it succeeds or the retry state machine gives up.
 ///
-/// `attempt` receives a fresh [`ResponseStarted`] each time and must call
+/// `attempt` is an async closure, so it may borrow mutable state (such as a
+/// call trace) across the future it returns. It receives a fresh [`ResponseStarted`] each time and must call
 /// [`ResponseStarted::mark`] once response bytes have arrived.
-pub async fn run_with_retry<T, F, Fut>(
+pub async fn run_with_retry<T>(
     cfg: &Config,
     observer: Observer<'_>,
     cancel: &CancellationToken,
-    mut attempt: F,
-) -> Retried<T>
-where
-    F: FnMut(ResponseStarted) -> Fut,
-    Fut: Future<Output = Result<T, ModelError>>,
-{
-    // The budget clock starts at the first failure, so a long successful
-    // stream does not eat it.
-    let mut first_failure: Option<Instant> = None;
+    mut attempt: impl AsyncFnMut(ResponseStarted) -> Result<T, ModelError>,
+) -> Retried<T> {
     let mut state = RetryState::new(limits_from_config(cfg));
     let mut retry_sleep = Duration::ZERO;
     loop {
@@ -176,13 +179,8 @@ where
         state.set_jitter_permille(
             rand::rng().random_range(JITTER_MIN_PERMILLE..=JITTER_MAX_PERMILLE),
         );
-        let elapsed_ms = u64::try_from(
-            first_failure
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
+        // The budget counts retry sleep only, never time spent in attempts.
+        let elapsed_ms = u64::try_from(retry_sleep.as_millis()).unwrap_or(u64::MAX);
         match state.on_error(classify(&err.kind), started.get(), elapsed_ms) {
             RetryDecision::Fail(_) => {
                 return Retried {
@@ -304,7 +302,7 @@ pub fn connection_error(err: &reqwest::Error, loopback: bool) -> ModelError {
         flags.is_network_down = true;
     }
     ModelError::new(ModelErrorKind::Connection {
-        message: err.to_string(),
+        message: redact_url(err),
         is_local_refused: flags.is_local_refused,
         is_tls_cert: flags.is_tls_cert,
         is_network_down: flags.is_network_down,
@@ -316,4 +314,14 @@ pub fn connection_error(err: &reqwest::Error, loopback: bool) -> ModelError {
 pub fn is_dns_failure_text(debug: &str) -> bool {
     let text = debug.to_ascii_lowercase();
     text.contains("dns error") || text.contains("failed to lookup")
+}
+
+/// `reqwest::Error`'s display embeds the request URL, which may carry
+/// query-string credentials. Replace it before the text can be logged.
+fn redact_url(err: &reqwest::Error) -> String {
+    let text = err.to_string();
+    match err.url() {
+        Some(url) => text.replace(url.as_str(), "<url redacted>"),
+        None => text,
+    }
 }
