@@ -534,7 +534,9 @@ impl TranscriptStore {
     /// If `transcript.json` changed while the request was in flight (a detached job edited
     /// it), the file is not rewritten: only `last_good` and `meta.json` are, and the next
     /// [`Self::load_if_edited`] adopts the edit as pending against the new `last_good`, with
-    /// the accepted items the file lacks kept after it. A restart reads it the same way.
+    /// the accepted items the file lacks kept after it. A restart reads it as pending too,
+    /// but loads only the file: like the tail, the accepted items it lacks are then gone
+    /// from the live transcript, and the next acceptance drops them from `last_good`.
     pub fn confirm_accepted(
         &mut self,
         meta: &mut Meta,
@@ -544,8 +546,13 @@ impl TranscriptStore {
         // writes the clean `meta.json` before `last_good` again.
         let mut accepted = meta.clone();
         accepted.set_edit_state(EditState::Clean);
+        // A file holding exactly `self.items` is this store's own write (an earlier attempt
+        // failed after its rename), not an edit; rewriting it refreshes the bookkeeping.
         let edited_in_flight = match std::fs::read(&self.path) {
-            Ok(raw) => sha256_hex(&raw) != self.transcript_sha,
+            Ok(raw) => {
+                sha256_hex(&raw) != self.transcript_sha
+                    && raw != Self::serialize_items(&self.items)?
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };

@@ -727,6 +727,23 @@ fn acceptance_keeps_an_edit_made_while_the_request_was_in_flight() {
 }
 
 #[test]
+fn acceptance_retry_after_its_own_rename_is_not_an_edit() {
+    let mut env = Env::standard();
+    env.store.items.push(assistant("call"));
+    env.store.items.push(user("result"));
+    let sent = env.store.items.clone();
+    // The first attempt fails right after renaming transcript.json.
+    env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+    env.accept().unwrap_err();
+    env.store.clear_crash_hook();
+    env.accept().unwrap();
+    assert_eq!(env.last_good(), sent);
+    env.store.items.push(assistant("reply"));
+    assert_eq!(env.load("mid-turn"), EditOutcome::Unchanged);
+    assert_eq!(env.store.items, [sent, vec![assistant("reply")]].concat());
+}
+
+#[test]
 fn a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted() {
     let (mut dry, _, _) = edited_during_request();
     let log = install_hook(&mut dry, None);
