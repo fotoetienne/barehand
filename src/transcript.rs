@@ -539,18 +539,27 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
-        self.items = convert(&self.items, src, dst);
+        let converted = convert(&self.items, src, dst);
+        let old_items = std::mem::replace(&mut self.items, converted);
+        let old_meta = meta.clone();
+        let old_tail = std::mem::take(&mut self.tail);
         meta.set_edit_state(EditState::Clean);
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
-        self.tail.clear();
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;
+        if let Err(e) = self.commit_clean(true, true, true, meta, meta_path) {
+            // Nothing was promoted that a retry could not redo from the old schema.
+            self.items = old_items;
+            self.tail = old_tail;
+            *meta = old_meta;
+            return Err(e);
+        }
         if let Some(dir) = self.last_good_path.parent() {
             remove_if_exists(&dir.join("pending_tail.json"))?;
         }
-        self.commit_clean(true, true, true, meta, meta_path)
+        Ok(())
     }
 
     /// Records that the API accepted `self.items` (call it before appending the response, and

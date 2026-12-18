@@ -510,6 +510,27 @@ impl Agent {
             self.store
                 .switch_api(src, dst, &mut self.session.meta, &meta_path)?;
             self.cfg.provider = dst;
+            // `{image_part}` in `prompt.md` names the provider's image syntax.
+            let path_str = self
+                .session
+                .meta
+                .prompt_transcript_path
+                .clone()
+                .unwrap_or_else(|| {
+                    self.session
+                        .transcript_path()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            let rendered = render_prompt(
+                BASE_PROMPT_TEMPLATE,
+                &path_str,
+                dst,
+                self.interactive,
+                self.cfg.prompt_cache_hint,
+            );
+            write_bytes_atomic(&self.session.dir.join("prompt.md"), rendered.as_bytes())?;
+            self.system_prompt = rendered;
             self.notes.push(
                 "[harness] the API changed, so the transcript was converted to the new format \
                  (reasoning was dropped and tool call ids may have been renamed)."
