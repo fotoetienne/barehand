@@ -35,6 +35,9 @@ pub struct SendContext<'a> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Usage {
+    /// Whether the response carried valid `input_tokens` and `output_tokens`. Without them
+    /// (and without a reported cost) the call's cost is unknown, not zero.
+    pub reported: bool,
     /// Always inclusive of cached + cache-write tokens.
     pub input_tokens: u64,
     pub cached_tokens: u64,
@@ -106,6 +109,38 @@ impl AnyProvider {
     pub fn pair_calls(&self, items: &[Value]) -> Vec<Value> {
         match self {
             Self::Responses(_) => ResponsesProvider::pair_calls(items),
+        }
+    }
+
+    /// `call_id`s of tool calls that have no result yet.
+    pub fn open_calls(&self, items: &[Value]) -> Vec<String> {
+        match self {
+            Self::Responses(_) => responses::open_calls(items),
+        }
+    }
+
+    /// The transcript item that answers tool call `call_id`.
+    pub fn tool_result(&self, call_id: &str, output: &str) -> Value {
+        match self {
+            Self::Responses(_) => serde_json::json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            }),
+        }
+    }
+
+    /// A user message holding `parts` as text parts.
+    pub fn user_message(&self, parts: &[&str]) -> Value {
+        match self {
+            Self::Responses(_) => serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": parts
+                    .iter()
+                    .map(|t| serde_json::json!({"type": "input_text", "text": t}))
+                    .collect::<Vec<_>>(),
+            }),
         }
     }
 }
@@ -198,6 +233,30 @@ impl ModelError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self.kind, ModelErrorKind::Cancelled)
     }
+
+    /// Whether the request was refused because it did not fit the model's context window.
+    pub fn is_context_overflow(&self) -> bool {
+        const MARKERS: &[&str] = &[
+            "context_length_exceeded",
+            "maximum context length",
+            "context window",
+            "prompt is too long",
+            "exceeds the context",
+        ];
+        let (text, status_ok) = match &self.kind {
+            // 413 is a size rejection whatever the body says.
+            ModelErrorKind::HttpStatus { status: 413, .. } => return true,
+            ModelErrorKind::HttpStatus { status, body, .. } => {
+                (body.to_ascii_lowercase(), matches!(status, 400 | 422))
+            }
+            ModelErrorKind::StreamFailure { code, body, .. } => (
+                format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase(),
+                true,
+            ),
+            _ => return false,
+        };
+        status_ok && MARKERS.iter().any(|m| text.contains(m))
+    }
 }
 
 impl std::fmt::Display for ModelError {
@@ -255,5 +314,80 @@ fn inner_message(value: &Value) -> Option<String> {
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    fn http(status: u16, body: &str) -> ModelError {
+        ModelError::new(ModelErrorKind::HttpStatus {
+            status,
+            body: body.into(),
+            retry_after: None,
+        })
+    }
+
+    fn stream(code: Option<&str>, body: &str) -> ModelError {
+        ModelError::new(ModelErrorKind::StreamFailure {
+            code: code.map(str::to_string),
+            body: body.into(),
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn classifies_context_overflow() {
+        let cases: Vec<(&str, ModelError, bool)> = vec![
+            (
+                "400 code",
+                http(400, r#"{"error":{"code":"context_length_exceeded"}}"#),
+                true,
+            ),
+            (
+                "400 max length",
+                http(400, "This model's Maximum Context Length is 8192"),
+                true,
+            ),
+            ("400 window", http(400, "exceeds the context window"), true),
+            (
+                "400 prompt too long",
+                http(400, "prompt is too long: 300000 tokens"),
+                true,
+            ),
+            (
+                "400 exceeds the context",
+                http(400, "input exceeds the context of the model"),
+                true,
+            ),
+            ("422 marker", http(422, "context window exceeded"), true),
+            ("413 bare", http(413, "Request Entity Too Large"), true),
+            ("400 unrelated", http(400, "bad request"), false),
+            ("500 marker", http(500, "context_length_exceeded"), false),
+            ("429 marker", http(429, "context window"), false),
+            (
+                "stream code",
+                stream(Some("context_length_exceeded"), ""),
+                true,
+            ),
+            ("stream body", stream(None, "prompt is too long"), true),
+            (
+                "stream unrelated",
+                stream(Some("server_error"), "boom"),
+                false,
+            ),
+            (
+                "interrupted",
+                ModelError::new(ModelErrorKind::StreamInterrupted {
+                    message: "context window".into(),
+                }),
+                false,
+            ),
+            ("cancelled", ModelError::cancelled(), false),
+        ];
+        for (name, err, want) in cases {
+            assert_eq!(err.is_context_overflow(), want, "{name}");
+        }
     }
 }

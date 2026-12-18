@@ -1,4 +1,11 @@
+use std::path::{Path, PathBuf};
+
+use barehand::agent::default_home as barehand_home;
+use barehand::config::Config;
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
+use barehand::{Agent, AgentBuilder};
+use clap::{Parser, Subcommand};
+use serde_json::Value;
 
 /// Hidden diagnostic (not in `--help`): `barehand __tls-check [URL]` makes one
 /// HTTPS GET and prints which root store was used. Exits 0 on any HTTP response.
@@ -61,11 +68,306 @@ fn tls_check(url: &str) -> i32 {
     })
 }
 
+#[derive(Parser)]
+#[command(
+    name = "barehand",
+    version,
+    about = "A minimal, Rust-based coding agent harness"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    /// Run headless: do this task, print the final reply on stdout.
+    #[arg(short = 'p', long = "prompt")]
+    prompt: Option<String>,
+    /// Container mode: read task.md, config.json, and prompt.md from this directory.
+    #[arg(long)]
+    session: Option<PathBuf>,
+    /// Continue the most recent session in the current directory.
+    #[arg(short = 'c', long = "continue")]
+    continue_session: bool,
+    /// Resume the session whose id starts with this prefix.
+    #[arg(long)]
+    resume: Option<String>,
+    /// With --resume, branch into a new session.
+    #[arg(long, requires = "resume")]
+    fork: bool,
+    /// openai-responses, anthropic, or openai-chat.
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort.
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long)]
+    api_base: Option<String>,
+    /// Environment variable holding the API key.
+    #[arg(long)]
+    api_key_env: Option<String>,
+    #[arg(long)]
+    max_turns: Option<u64>,
+    /// Stop once the session cost reaches this many USD.
+    #[arg(long)]
+    max_cost: Option<f64>,
+    /// Anthropic prompt-cache TTL: 5m or 1h.
+    #[arg(long)]
+    cache_ttl: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Store an API key in $BAREHAND_HOME/auth.json.
+    Login { service: String },
+}
+
+fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T, String> {
+    serde_json::from_value(Value::String(raw.to_string()))
+        .map_err(|_| format!("invalid value for --{flag}: {raw}"))
+}
+
+/// Applies the runtime-override flags on top of the loaded configuration.
+fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
+    if let Some(p) = &cli.provider {
+        cfg.provider = parse_enum("provider", p)?;
+    }
+    if let Some(m) = &cli.model {
+        cfg.model = Some(m.clone());
+    }
+    if let Some(e) = &cli.effort {
+        cfg.reasoning_effort = e.clone();
+    }
+    if let Some(b) = &cli.api_base {
+        cfg.api_base = Some(b.clone());
+    }
+    if let Some(k) = &cli.api_key_env {
+        cfg.api_key_env = Some(k.clone());
+    }
+    if let Some(n) = cli.max_turns {
+        cfg.max_turns = Some(n);
+    }
+    if let Some(c) = cli.max_cost {
+        cfg.max_cost_usd = Some(c);
+    }
+    if let Some(t) = &cli.cache_ttl {
+        cfg.cache_ttl = match t.as_str() {
+            "5m" => barehand::config::CacheTtl::FiveMin,
+            "1h" => barehand::config::CacheTtl::OneHour,
+            _ => return Err(format!("invalid value for --cache-ttl: {t}")),
+        };
+    }
+    cfg.validate().map_err(|e| e.to_string())
+}
+
+fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
+    if let Some(dir) = &cli.session {
+        let loaded = Config::load(home, Some(dir), false).map_err(|e| e.to_string())?;
+        for w in &loaded.warnings {
+            eprintln!("barehand: warning: {w}");
+        }
+        let mut cfg = loaded.config;
+        apply_overrides(&mut cfg, cli)?;
+        let mut b = Agent::open(dir).barehand_home(home).config(cfg);
+        if let Some(p) = &cli.prompt {
+            b = b.task(p.clone());
+        }
+        return Ok(b);
+    }
+    let Some(prompt) = &cli.prompt else {
+        return Err(
+            "interactive sessions are not implemented yet; use -p \"<task>\" or --session <dir>"
+                .into(),
+        );
+    };
+    let loaded = Config::load(home, None, false).map_err(|e| e.to_string())?;
+    for w in &loaded.warnings {
+        eprintln!("barehand: warning: {w}");
+    }
+    let mut cfg = loaded.config;
+    apply_overrides(&mut cfg, cli)?;
+    Ok(Agent::create(home.join("sessions"), cfg)
+        .barehand_home(home)
+        .task(prompt.clone()))
+}
+
+/// Runs a headless session and returns the process exit code.
+fn run_headless(cli: &Cli) -> i32 {
+    let home = barehand_home();
+    let agent = builder(cli, &home).and_then(|b| b.build().map_err(|e| e.to_string()));
+    let mut agent = match agent {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            return 1;
+        }
+    };
+    eprintln!("barehand: session {}", agent.session().dir.display());
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("barehand: runtime error: {e}");
+            return 1;
+        }
+    };
+    let result = rt.block_on(async {
+        agent.handle_signals()?;
+        agent.run_headless().await
+    });
+    match result {
+        Ok(outcome) => {
+            let name = barehand::journal::status_name(outcome.status);
+            eprintln!("barehand: {name}");
+            if let Some(e) = &outcome.result_error {
+                eprintln!("barehand: warning: could not write log/result.md: {e}");
+            }
+            if outcome.status == barehand::SessionStatus::Done {
+                println!("{}", outcome.summary);
+            } else {
+                eprintln!("barehand: {}", outcome.summary);
+            }
+            outcome.exit_code
+        }
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(unix)]
+static SAVED_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+/// Restores the terminal and re-raises the signal with its default action.
+extern "C" fn restore_and_die(sig: libc::c_int) {
+    if let Some(t) = SAVED_TERMIOS.get() {
+        // SAFETY: tcsetattr, signal, and raise are async-signal-safe.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+#[cfg(unix)]
+/// Reads one line from stdin. On a terminal echo is turned off, and restored afterwards or
+/// when `SIGINT` or `SIGTERM` ends the read. Fails when echo cannot be turned off.
+fn read_secret_line() -> std::io::Result<String> {
+    // SAFETY: termios calls on fd 0 with a zeroed, then kernel-filled, struct.
+    let is_tty = unsafe { libc::isatty(0) == 1 };
+    let mut old: Option<libc::termios> = None;
+    if is_tty {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `t` is a valid termios.
+        if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = SAVED_TERMIOS.set(t);
+        let mut quiet = t;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: handlers are installed before echo goes off.
+        unsafe {
+            libc::signal(
+                libc::SIGINT,
+                restore_and_die as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGTERM,
+                restore_and_die as *const () as libc::sighandler_t,
+            );
+        }
+        // SAFETY: `quiet` is a valid termios.
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: back to the defaults.
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            }
+            return Err(err);
+        }
+        old = Some(t);
+    }
+    let mut line = String::new();
+    let res = std::io::stdin().read_line(&mut line);
+    if let Some(t) = old {
+        // SAFETY: restores the settings read above and the default signal actions.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
+        eprintln!();
+    }
+    res.map(|_| line)
+}
+
+/// Non-Unix fallback: echo cannot be turned off here, so refuse a terminal and read piped
+/// input only.
+#[cfg(not(unix))]
+fn read_secret_line() -> std::io::Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Err(std::io::Error::other(
+            "cannot turn off echo on this platform; pipe the key on stdin",
+        ));
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map(|_| line)
+}
+
+fn login(service: &str) -> i32 {
+    eprintln!("API key for {service}:");
+    let key = match read_secret_line() {
+        Ok(k) if !k.trim().is_empty() => k,
+        Err(e) => {
+            eprintln!("barehand: cannot read the key: {e}");
+            return 1;
+        }
+        Ok(_) => {
+            eprintln!("barehand: no key read from stdin");
+            return 1;
+        }
+    };
+    match barehand::auth::save_api_key(&barehand_home(), service, key.trim()) {
+        Ok(path) => {
+            eprintln!("barehand: saved to {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some(TLS_CHECK_ARG) {
         let url = args.next().unwrap_or_else(|| TLS_CHECK_DEFAULT_URL.into());
         std::process::exit(tls_check(&url));
     }
-    println!("barehand {}", env!("CARGO_PKG_VERSION"));
+    // Usage errors exit 1; exit code 2 is reserved for bounded stops.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            std::process::exit(if e.use_stderr() { 1 } else { 0 });
+        }
+    };
+    if let Some(Cmd::Login { service }) = &cli.command {
+        std::process::exit(login(service));
+    }
+    if cli.continue_session || cli.resume.is_some() {
+        eprintln!(
+            "barehand: --continue and --resume need interactive mode, which is not implemented yet"
+        );
+        std::process::exit(1);
+    }
+    std::process::exit(run_headless(&cli));
 }

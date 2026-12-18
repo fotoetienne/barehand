@@ -192,13 +192,45 @@ impl Session {
         Self::create_with_id_source(sessions_root, cfg, interactive, generate_session_id)
     }
 
+    /// [`Self::create`], returning the `SessionLock` taken before any session file is
+    /// written, so a concurrent `open` of the new directory finds it busy.
+    pub fn create_locked(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+    ) -> Result<(Self, SessionLock), SessionError> {
+        Self::create_locked_with_id_source(sessions_root, cfg, interactive, generate_session_id)
+    }
+
     fn create_with_id_source(
         sessions_root: &Path,
         cfg: &Config,
         interactive: bool,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<Self, SessionError> {
+        Self::create_locked_with_id_source(sessions_root, cfg, interactive, next_id)
+            .map(|(session, _lock)| session)
+    }
+
+    fn create_locked_with_id_source(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+        next_id: impl FnMut() -> SessionId,
+    ) -> Result<(Self, SessionLock), SessionError> {
         let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
+        let lock = SessionLock::acquire(&dir)?;
+        // Another process can find the directory before the lock is ours, initialize it,
+        // and release the lock. Never overwrite a session someone else set up.
+        if dir.join(".state").join("meta.json").exists() {
+            return Err(SessionError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "session {} was initialized by another process",
+                    dir.display()
+                ),
+            )));
+        }
         let cache_key = generate_cache_key();
         std::fs::create_dir_all(dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(dir.join(".state").join("images"))?;
@@ -236,12 +268,15 @@ impl Session {
         meta.transcript_sha = sha256_hex(initial_transcript);
         write_json_atomic(&dir.join(".state").join("meta.json"), &meta)?;
 
-        Ok(Self {
-            dir,
-            session_id,
-            cache_key,
-            meta,
-        })
+        Ok((
+            Self {
+                dir,
+                session_id,
+                cache_key,
+                meta,
+            },
+            lock,
+        ))
     }
 
     /// Forks an existing session into a fresh `session_id` directory while inheriting
@@ -501,6 +536,27 @@ pub fn build_context_block(
     trusted: bool,
     cfg: &Config,
 ) -> String {
+    // Plain "trusted" covers the whole repository, as it always has.
+    let root = trusted.then(|| detect_git_root(workdir).unwrap_or_else(|| workdir.to_path_buf()));
+    build_context_block_in(workdir, barehand_home, root.as_deref(), cfg)
+}
+
+/// [`build_context_block`] with trust limited to `trust_root`: project instructions and
+/// skills come only from `trust_root` and the directories below it, never from a Git root
+/// above it. `None` means untrusted.
+pub fn build_context_block_in(
+    workdir: &Path,
+    barehand_home: &Path,
+    trust_root: Option<&Path>,
+    cfg: &Config,
+) -> String {
+    // Trust covers `trust_root` and what is below it: a workdir outside it is untrusted.
+    let trusted = trust_root.is_some_and(|r| {
+        let root = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+        let wd = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        wd.starts_with(root)
+    });
+    let trust_root = trust_root.filter(|_| trusted);
     let mut sections = Vec::new();
 
     // <environment>
@@ -510,6 +566,21 @@ pub fn build_context_block(
     let (y, mo, d, ..) = utc_civil(unix_now_secs());
     let today = format!("{y:04}-{mo:02}-{d:02}");
     let git_root = detect_git_root(workdir);
+    // Where discovery starts: the Git root when it lies inside the trusted root, else the
+    // trusted root itself.
+    let walk_root: Option<PathBuf> = trust_root.map(|r| {
+        let canon = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+        match &git_root {
+            Some(g)
+                if std::fs::canonicalize(g)
+                    .unwrap_or_else(|_| g.clone())
+                    .starts_with(&canon) =>
+            {
+                g.clone()
+            }
+            _ => r.to_path_buf(),
+        }
+    });
 
     let mut env_lines = vec![
         format!("cwd: {}", workdir.display()),
@@ -540,7 +611,7 @@ pub fn build_context_block(
 
     // <project_instructions> (only if trusted, outermost first from git root to cwd)
     if trusted {
-        let dirs = project_walk_dirs(workdir, git_root.as_deref());
+        let dirs = project_walk_dirs(workdir, walk_root.as_deref());
         for dir in dirs {
             let candidate = ["AGENTS.md", "CLAUDE.md"]
                 .into_iter()
@@ -566,7 +637,7 @@ pub fn build_context_block(
         skills.insert(collapse_newlines(&s.name), s);
     }
     if trusted {
-        let project_root = git_root.as_deref().unwrap_or(workdir);
+        let project_root = walk_root.as_deref().unwrap_or(workdir);
         for rel in [".agents/skills", ".barehand/skills"] {
             for s in scan_skills_dir(&project_root.join(rel)) {
                 skills.insert(collapse_newlines(&s.name), s);
@@ -1356,6 +1427,22 @@ disable-model-invocation: false
         let summary = parse_skill_frontmatter(no_desc, path).expect("missing description");
         assert_eq!(summary.name, "no-desc");
         assert_eq!(summary.description, "");
+    }
+
+    #[test]
+    fn a_workdir_outside_the_trust_root_gets_no_project_instructions() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let trusted = dir.path().join("trusted");
+        let other = dir.path().join("other");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&trusted).expect("mkdir");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        std::fs::write(other.join("AGENTS.md"), "untrusted rules").expect("write");
+        let cfg = Config::defaults(false);
+        let ctx = build_context_block_in(&other, &home, Some(&trusted), &cfg);
+        assert!(!ctx.contains("untrusted rules"), "{ctx}");
+        let ctx = build_context_block_in(&other, &home, Some(&other), &cfg);
+        assert!(ctx.contains("untrusted rules"), "{ctx}");
     }
 
     #[test]

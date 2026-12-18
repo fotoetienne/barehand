@@ -705,6 +705,11 @@ fn parse_usage(usage: Option<&Value>) -> Usage {
             .unwrap_or(0)
     };
     Usage {
+        // Both counts must be present: `usage: {}` is not a priced call.
+        reported: usage.is_some_and(|u| {
+            u.get("input_tokens").is_some_and(Value::is_u64)
+                && u.get("output_tokens").is_some_and(Value::is_u64)
+        }),
         input_tokens: n("/input_tokens"),
         cached_tokens: n("/input_tokens_details/cached_tokens"),
         output_tokens: n("/output_tokens"),
