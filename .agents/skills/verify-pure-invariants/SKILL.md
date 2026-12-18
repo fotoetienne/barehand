@@ -9,16 +9,15 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Covered code and sync record
 
-- **Status:** Phase 3 retry active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `6d7a203` (all 15 harnesses pass with Kani 0.68.0)
+- **Status:** Phase 3 retry and Phase 5 cache breakpoints active. CI runs `cargo kani -p barehand-core` on every push and pull request.
+- **sync_commit:** `3050c0c` (all 18 harnesses pass with Kani 0.68.0)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
   - `crates/barehand-core/src/images.rs`: `sniff_image_mime`, `parse_image_dimensions`, `jpeg_step`, `jpeg_segment_end` (`verify_image_sniff_mime_total`, `verify_image_parse_png_gif_webp_total`, `verify_image_parse_jpeg_sof_terminates`, `verify_image_parse_jpeg_walk_small`)
   - `crates/barehand-core/src/truncate.rs`: `split_middle_utf8_bounds`, `split_middle_utf8`, `split_halves_utf8`, `middle_truncate_utf8` (`verify_bash_middle_truncate_utf8_bounds`, `verify_bash_middle_truncate_utf8`, `verify_split_halves_utf8`)
 
   - `crates/barehand-core/src/retry.rs`: `RetryState::on_error` and the backoff functions (`verify_retry_independent_bounds`, `verify_retry_localhost_and_fail_fast`, `verify_retry_reset_event_exact`, `verify_retry_backoff_and_budget`)
-
-Expand this coverage record as Phase 5 adds `cache_points.rs`.
+  - `crates/barehand-core/src/cache_points.rs`: `select_cache_breakpoints` (proved through its allocation-free core `select_into`), `prune_cache_anchors`, `validate_ttl_order` (`verify_anthropic_breakpoint_budget_cap`, `verify_anthropic_breakpoint_indices_valid`, `verify_anthropic_anchor_pruning_and_ttl_order`)
 
 ## Properties and harm
 
@@ -43,6 +42,12 @@ Expand this coverage record as Phase 5 adds `cache_points.rs`.
 - **Harm:** Nested retry loops cause `4 x 5 = 25` request storms, duplicate streamed text in interactive UIs, or hangs past `retry_budget_s`.
 - **Bounds and exclusions:** Caps are `0..=5`; error sequences are at most 14 steps. `Retry-After` and jitter are drawn from representative values (none, 0, 10 s, 600 s, 600 s + 1 ms; 900/1000/1100 per mille) because fully symbolic `u64` multiplication in the jitter arithmetic pushed two harnesses past 60 s. The budget proof assumes `budget <= 300_000` ms. Excludes header parsing, error-chain walking, and `tokio::select!` cancellation in `src/providers/retry.rs` (covered by `tests/phase3_responses.rs`). Request backoff is capped at 60 s, which the plan leaves unbounded.
 - **Scratch break:** Replacing `emit_reset: response_started` with `false` on the `NetworkDown` unbounded branch makes `verify_retry_reset_event_exact` fail.
+
+### Phase 5: Anthropic cache breakpoints (`crates/barehand-core/src/cache_points.rs`)
+- **Property:** Total `cache_control` markers never exceed 4 when `existing_count <= 4` (no explicit breakpoints once `existing_count >= 3`; for `existing_count` in `5..=8` the pre-existing markers already exceed 4 and the proof only shows none are added), every selected index is strictly below `wire_len - 1`, cacheable, and strictly ascending, nothing is selected when `wire_len < 2`, anchor pruning leaves sorted unique anchors `<= first_changed_idx`, and `validate_ttl_order` is true iff every 1h index is below every 5m index.
+- **Harm:** More than 4 markers, markers on the wrong wire message after drops, or inverted TTL order cause HTTP 400 errors or silent cache busts.
+- **Bounds and exclusions:** `verify_anthropic_breakpoint_budget_cap` and `verify_anthropic_breakpoint_indices_valid` use `wire_len <= 3` (`N` in the proof module), `existing_count <= 8`, strides 1 and 3 only, 2 anchors in `0..=255`, and monotonic maps with `None` holes (~35-45 s each). `verify_anthropic_anchor_pruning_and_ttl_order` uses up to 3 anchors in `0..8` and 3 slots with indices in `0..4` (~43 s). Milestone arithmetic with strides above 1 is unreachable at this bound, so it is covered only by unit tests and proptests. Larger sizes are not proved: `wire_len <= 4` took over 100 s, `<= 8` over 10 minutes. Symbolic stride (64-bit `%`), `Vec` output, and `sort` were the cost drivers, so the proofs call the array-based `select_into` and `insertion_sort`; do not go back to `Vec`/`sort_unstable` in that path. `tests/cache_points_props.rs` covers `wire_len <= 200`. Excludes JSON stripping of pre-existing `cache_control` keys.
+- **Scratch breaks:** Removing the `wire_len < 2` guard, or replacing the `nearest_surviving_wire` call with `transcript_to_wire[a - 1]`, makes `verify_anthropic_breakpoint_indices_valid` fail.
 
 ## How to run
 

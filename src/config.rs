@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use barehand_core::pricing::{CostRates, UsageTokens, compute_call_cost as core_compute_call_cost};
-use barehand_core::types::{CacheTtl as CoreCacheTtl, EditState};
+pub use barehand_core::types::CacheTtl;
+use barehand_core::types::EditState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -87,21 +88,23 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheTtl {
-    #[default]
-    #[serde(rename = "5m")]
-    FiveMin,
-    #[serde(rename = "1h")]
-    OneHour,
-}
+/// Serde representation of [`CacheTtl`] (`"5m"` / `"1h"`); the core type carries no serde impls.
+mod cache_ttl_serde {
+    use super::CacheTtl;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
-impl From<CacheTtl> for CoreCacheTtl {
-    fn from(value: CacheTtl) -> Self {
-        match value {
-            CacheTtl::FiveMin => Self::FiveMin,
-            CacheTtl::OneHour => Self::OneHour,
+    pub fn serialize<S: Serializer>(ttl: &CacheTtl, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match ttl {
+            CacheTtl::FiveMin => "5m",
+            CacheTtl::OneHour => "1h",
+        })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CacheTtl, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "5m" => Ok(CacheTtl::FiveMin),
+            "1h" => Ok(CacheTtl::OneHour),
+            other => Err(D::Error::unknown_variant(other, &["5m", "1h"])),
         }
     }
 }
@@ -364,6 +367,7 @@ pub struct Config {
     pub auth: String,
     pub stream: bool,
     pub prompt_cache_key: bool,
+    #[serde(with = "cache_ttl_serde")]
     pub cache_ttl: CacheTtl,
     pub cache_stride: usize,
     pub min_cache_tokens: Option<u64>,
@@ -1159,7 +1163,7 @@ pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Opt
     Some(core_compute_call_cost(
         usage,
         &rate.to_core(),
-        cfg.cache_ttl.into(),
+        cfg.cache_ttl,
     ))
 }
 
