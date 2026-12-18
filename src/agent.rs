@@ -424,6 +424,21 @@ impl Agent {
         }
         let meta_path = self.session.meta_path();
         let max_image_bytes = self.max_image_bytes();
+        // `recover_on_start` saves a transcript whose hash matches `meta.json`, so a crash
+        // before the warning is committed would make the next start look `Consistent` and
+        // drop the warning. A marker written first keeps the obligation: it exists while
+        // `inflight.json` waits on a transcript that is not exactly the last save.
+        let state = self.session.state_dir();
+        let marker = state.join("inflight.report_all");
+        if state.join("inflight.json").exists() {
+            let live = std::fs::read(self.session.dir.join("transcript.json"))
+                .map(|raw| sha256_hex(&raw))
+                .unwrap_or_else(|_| sha256_hex(b""));
+            if live != self.session.meta.transcript_sha {
+                write_bytes_atomic(&marker, b"1")?;
+            }
+        }
+        let report_all = marker.exists();
         let recovered = self.store.recover_on_start(
             &mut self.session.meta,
             &meta_path,
@@ -474,7 +489,7 @@ impl Agent {
             // Unless `transcript.json` is exactly what the last save wrote, a result in it
             // may come from an edit made while the command ran, which proves nothing about
             // whether it finished: report every call of the batch.
-            if recovered.branch != StartRecovery::Consistent {
+            if recovered.branch != StartRecovery::Consistent || report_all {
                 let reported: HashSet<String> = commands.iter().cloned().collect();
                 let rest = batch_calls(&|id| known_calls.contains(id) && !unanswered.contains(id));
                 commands.extend(rest.into_iter().filter(|c| !reported.contains(c)));
@@ -514,6 +529,7 @@ impl Agent {
         if changed || !recovered.interrupted.is_empty() {
             self.commit(false)?;
         }
+        let _ = std::fs::remove_file(&marker);
         self.started = true;
         Ok(())
     }
@@ -917,6 +933,18 @@ impl Agent {
             if tool_calls.iter().any(|tc| tc.call_id.trim().is_empty()) {
                 return self
                     .fail_turn("the model returned a tool call without a call_id".to_string());
+            }
+
+            // A command left `transcript.json` unusable, so the history cannot be saved and
+            // `inflight.json` is the only checkpoint: another batch would overwrite it.
+            if tool_calls.iter().any(|tc| tc.invalid_reason.is_none())
+                && self.holding_unreadable_edit()
+            {
+                self.commit(false)?;
+                return self.stop(
+                    SessionStatus::Error,
+                    "transcript.json is unreadable, so the history cannot be saved; repair it before running more tool calls".to_string(),
+                );
             }
 
             // Step 9: append the output, checkpoint, run the tool calls.

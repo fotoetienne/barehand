@@ -739,6 +739,47 @@ async fn a_cost_cap_with_an_unpriced_model_fails_instead_of_running_unbounded() 
 }
 
 #[tokio::test]
+async fn an_unreadable_transcript_stops_the_next_tool_batch() {
+    // The command reads the transcript path from a file written below.
+    let env = Env::new(vec![
+        call("c1", "printf '{bad' > \"$(cat bad_path)\""),
+        call("c2", "touch second-marker"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let path = dir.join("transcript.json");
+    std::fs::write(
+        env.work().join("bad_path"),
+        path.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    let mut cfg = env.cfg();
+    cfg.max_turns = Some(5);
+    let mut agent = env.reopen(&dir, cfg);
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Error);
+    assert!(out.summary.contains("unreadable"), "{}", out.summary);
+    assert!(!env.work().join("second-marker").exists());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+}
+
+#[tokio::test]
+async fn a_pending_report_marker_keeps_answered_calls_in_the_warning() {
+    let env = Env::new(vec![say("ok")]).await;
+    let batch = vec![bash_item("c1", "make deploy", "completed")];
+    let result = json!({"type": "function_call_output", "call_id": "c1", "output": "done"});
+    let dir = saved_session(&env, &[user_text("task"), batch[0].clone(), result]);
+    write_inflight(&dir, &batch);
+    // A start that died after saving the recovered transcript left this marker.
+    std::fs::write(dir.join(".state/inflight.report_all"), "1").unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(flat(agent.items()).contains("lost: bash: make deploy"));
+    assert!(!dir.join(".state/inflight.json").exists());
+    assert!(!dir.join(".state/inflight.report_all").exists());
+}
+
+#[tokio::test]
 async fn a_malformed_transcript_edit_survives_a_successful_run() {
     let env = Env::new(vec![say("ok")]).await;
     let dir = saved_session(&env, &[user_text("task")]);
