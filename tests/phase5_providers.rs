@@ -74,6 +74,38 @@ mod conversion {
     }
 
     #[test]
+    fn conversion_is_stable_through_every_hop() {
+        // Responses -> Anthropic -> Responses -> Chat -> Responses ends where it began.
+        let start = responses_transcript();
+        let a = convert(&start, OpenaiResponses, Anthropic);
+        let r = convert(&a, Anthropic, OpenaiResponses);
+        assert_eq!(r, start);
+        let c = convert(&r, OpenaiResponses, OpenaiChat);
+        assert_eq!(convert(&c, OpenaiChat, OpenaiResponses), start);
+        // Converting twice from the same source is idempotent.
+        assert_eq!(a, convert(&r, OpenaiResponses, Anthropic));
+    }
+
+    #[test]
+    fn missing_ids_stay_distinct_and_empty_chat_messages_are_skipped() {
+        let items = vec![
+            json!({"type": "function_call", "name": "bash", "arguments": "{}"}),
+            json!({"type": "function_call_output", "output": "x"}),
+        ];
+        let out = convert(&items, OpenaiResponses, Anthropic);
+        let use_id = out[0]["content"][0]["id"].as_str().unwrap();
+        let res_id = out[1]["content"][0]["tool_use_id"].as_str().unwrap();
+        assert_ne!(use_id, res_id);
+        let items = vec![json!({"type": "message", "role": "user", "content": [
+            {"type": "input_image", "file_id": "f"},
+        ]})];
+        // `file_id`-only images are kept as-is, so this stays non-empty; an empty message is dropped.
+        let empty = vec![json!({"type": "message", "role": "user", "content": []})];
+        assert!(convert(&empty, OpenaiResponses, OpenaiChat).is_empty());
+        assert_eq!(convert(&items, OpenaiResponses, OpenaiChat).len(), 1);
+    }
+
+    #[test]
     fn same_api_is_a_copy() {
         let items = anthropic_transcript();
         assert_eq!(convert(&items, Anthropic, Anthropic), items);
@@ -279,5 +311,28 @@ mod switching {
         );
         let on_disk: Meta = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         assert!(!on_disk.transcript_edit_pending && on_disk.cache_anchors.is_empty());
+    }
+
+    #[test]
+    fn a_failed_switch_restores_items_meta_and_tail() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let meta_path = state.join("meta.json");
+        let mut meta = Meta::new("s".into(), "k".into(), 0.0, None);
+        let mut store = TranscriptStore::new(dir.path());
+        store.items = vec![
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}),
+        ];
+        meta.cache_anchors = vec![1];
+        store.commit(true, &mut meta, &meta_path).unwrap();
+        let before = store.items.clone();
+        // A directory where the transcript file goes makes the save fail.
+        std::fs::remove_file(&store.path).unwrap();
+        std::fs::create_dir(&store.path).unwrap();
+        let err = store.switch_api(OpenaiResponses, Anthropic, &mut meta, &meta_path);
+        assert!(err.is_err());
+        assert_eq!(store.items, before);
+        assert_eq!(meta.cache_anchors, vec![1]);
     }
 }

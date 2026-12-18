@@ -29,10 +29,28 @@ pub fn convert(items: &[Value], src: ProviderKind, dst: ProviderKind) -> Vec<Val
         return items.to_vec();
     }
     let mut hub = to_hub(items, src);
+    name_missing_ids(&mut hub);
     if dst == ProviderKind::Anthropic {
         remap_ids(&mut hub);
     }
     from_hub(&hub, dst)
+}
+
+/// Gives each call or output without a `call_id` its own synthetic one, so unrelated items
+/// with no id never pair up under a shared empty id.
+fn name_missing_ids(hub: &mut [Value]) {
+    let mut n = 0usize;
+    for item in hub.iter_mut() {
+        if matches!(ty(item), Some("function_call" | "function_call_output"))
+            && item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            n += 1;
+            item["call_id"] = json!(format!("missing_id_{n}"));
+        }
+    }
 }
 
 /// A deterministic bijection from every tool call id to an id matching `[A-Za-z0-9_-]{1,64}`.
@@ -472,10 +490,11 @@ fn hub_to_chat(hub: &[Value]) -> Vec<Value> {
                 i += 1;
             }
             Some("message") if role(item) == Some("user") => {
-                out.push(json!({
-                    "role": "user",
-                    "content": chat_content(item.get("content")),
-                }));
+                let content = chat_content(item.get("content"));
+                // Chat rejects empty content, so a message with nothing left is skipped.
+                if content.as_array().is_none_or(|a| !a.is_empty()) {
+                    out.push(json!({"role": "user", "content": content}));
+                }
                 i += 1;
             }
             _ => {
@@ -557,6 +576,8 @@ fn chat_content(content: Option<&Value>) -> Value {
     )
 }
 
+/// Adjacent same-role messages merge. User-first and strict alternation are not enforced: a
+/// transcript that starts with an assistant turn is left to request-time repair.
 fn hub_to_anthropic(hub: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut push = |r: &str, blocks: Vec<Value>| {

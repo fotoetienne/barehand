@@ -539,6 +539,10 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        // Removed first: it is idempotent, and a failure here leaves everything untouched.
+        if let Some(dir) = self.last_good_path.parent() {
+            remove_if_exists(&dir.join("pending_tail.json"))?;
+        }
         let converted = convert(&self.items, src, dst);
         let old_items = std::mem::replace(&mut self.items, converted);
         let old_meta = meta.clone();
@@ -555,9 +559,6 @@ impl TranscriptStore {
             self.tail = old_tail;
             *meta = old_meta;
             return Err(e);
-        }
-        if let Some(dir) = self.last_good_path.parent() {
-            remove_if_exists(&dir.join("pending_tail.json"))?;
         }
         Ok(())
     }

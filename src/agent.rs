@@ -506,11 +506,8 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let src = self.cfg.provider;
         if src != dst {
-            let meta_path = self.session.meta_path();
-            self.store
-                .switch_api(src, dst, &mut self.session.meta, &meta_path)?;
-            self.cfg.provider = dst;
-            // `{image_part}` in `prompt.md` names the provider's image syntax.
+            // Everything fallible runs before any in-memory state moves. `prompt.md` goes
+            // first (restored if the store then fails), the store rolls itself back.
             let path_str = self
                 .session
                 .meta
@@ -529,7 +526,17 @@ impl Agent {
                 self.interactive,
                 self.cfg.prompt_cache_hint,
             );
-            write_bytes_atomic(&self.session.dir.join("prompt.md"), rendered.as_bytes())?;
+            let prompt_path = self.session.dir.join("prompt.md");
+            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
+            let meta_path = self.session.meta_path();
+            if let Err(e) = self
+                .store
+                .switch_api(src, dst, &mut self.session.meta, &meta_path)
+            {
+                let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
+                return Err(e.into());
+            }
+            self.cfg.provider = dst;
             self.system_prompt = rendered;
             self.notes.push(
                 "[harness] the API changed, so the transcript was converted to the new format \
