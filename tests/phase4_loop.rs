@@ -1114,3 +1114,37 @@ fn trust_stops_at_the_trusted_root_not_the_git_root_above_it() {
     assert!(block.contains("SAFE-INSTRUCTIONS"), "{block}");
     assert!(!block.contains("PARENT-INSTRUCTIONS"), "{block}");
 }
+
+#[tokio::test]
+async fn an_edit_between_start_and_run_headless_survives_the_task_save() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("old")]);
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .task("new task")
+        .build()
+        .unwrap();
+    agent.start().unwrap();
+    let edited = TranscriptStore::serialize_items(&[user_text("edited by hand")]).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+    agent.run_headless().await.unwrap();
+    let sent = flat(env.server.requests()[0].json()["input"].as_array().unwrap());
+    assert!(sent.contains("edited by hand"), "{sent}");
+    assert!(
+        !sent.contains("\"old\""),
+        "the edit replaced the history: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_before_start_recovers_instead_of_overwriting() {
+    let env = Env::new(vec![say("ok")]).await;
+    let items = vec![user_text("precious")];
+    let dir = saved_session(&env, &items);
+    std::fs::write(dir.join("transcript.json"), "not json").unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.interrupted().unwrap();
+    assert!(flat(agent.items()).contains("precious"));
+    assert_eq!(agent.meta().status, SessionStatus::Interrupted);
+}

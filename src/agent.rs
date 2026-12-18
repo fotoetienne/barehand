@@ -567,6 +567,9 @@ impl Agent {
 
     async fn run_headless_inner(&mut self) -> Result<TurnOutcome, AgentError> {
         self.start()?;
+        // `start` is a no-op on an agent that already started; an edit made since must be
+        // adopted before anything is appended or saved on top of stale history.
+        self.sync_transcript("before the call")?;
         if self.store.items.is_empty() {
             let first = self.first_message()?;
             let turn = self.session.meta.turn;
@@ -799,11 +802,6 @@ impl Agent {
                     self.session.meta.last_cache_write_tokens,
                 );
                 let meta_path = self.session.meta_path();
-                self.store
-                    .confirm_accepted(&mut self.session.meta, &meta_path)?;
-                if self.cfg.provider == ProviderKind::Anthropic {
-                    self.session.meta.cache_anchors.push(sent_item_count);
-                }
                 let model = resp
                     .model
                     .clone()
@@ -824,10 +822,16 @@ impl Agent {
                     .map(|t| t.len() - 1);
                 self.journal_model_call(&resp, &model, request, &account);
                 self.store.context_est = Some(resp.usage.input_tokens);
-                // Persist the paid call's counters before any tool side effect, so a crash
-                // mid-command cannot lose them.
+                // The call is paid for once the response arrived: persist its counters
+                // before the fallible acceptance writes and before any tool side effect, so
+                // neither a failed save nor a crash can lose them.
+                self.store.persist_meta(&self.session.meta, &meta_path)?;
                 self.store
-                    .persist_meta(&self.session.meta, &self.session.meta_path())?;
+                    .confirm_accepted(&mut self.session.meta, &meta_path)?;
+                if self.cfg.provider == ProviderKind::Anthropic {
+                    self.session.meta.cache_anchors.push(sent_item_count);
+                    self.store.persist_meta(&self.session.meta, &meta_path)?;
+                }
 
                 // Step 6: a refusal discards the response and ends the turn.
                 if resp.refusal.is_some()
@@ -1008,6 +1012,7 @@ impl Agent {
     /// survived the retry loop ends the turn: context overflow as `context_full`, anything
     /// else as `error`.
     pub fn recover_model_error(&mut self, err: &ModelError) -> Result<Recovery, AgentError> {
+        self.start()?;
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "model_error", json!({"error": err.to_string()}));
@@ -1040,6 +1045,9 @@ impl Agent {
     /// Closes unanswered tool calls, queues the interrupt note, and saves
     /// `transcript.json` and `meta.json` with `status = "interrupted"`.
     pub fn interrupted(&mut self) -> Result<TurnOutcome, AgentError> {
+        // Recover first: saving before `start` could overwrite a corrupt live transcript
+        // that `last_good` should replace, and would drop `inflight.json` unreported.
+        self.start()?;
         // A detached job may have edited transcript.json since the last check; adopt it
         // before saving so the save cannot overwrite the edit.
         self.sync_transcript("mid-turn")?;
