@@ -241,6 +241,7 @@ impl AgentBuilder {
             task: self.task,
             started: false,
             failure_recorded: false,
+            transcript_unreadable: false,
             result_error: None,
             signal: Arc::new(AtomicI32::new(0)),
             _lock: lock,
@@ -344,6 +345,8 @@ pub struct Agent {
     task: Option<String>,
     started: bool,
     failure_recorded: bool,
+    /// The last `sync_transcript` found `transcript.json` edited but unusable.
+    transcript_unreadable: bool,
     result_error: Option<String>,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
@@ -676,7 +679,8 @@ impl Agent {
                     // Adopt an external edit first. If that fails, `transcript.json` may hold
                     // an edit we cannot read, so it is left alone; `finish` still writes the
                     // error status to `meta.json`.
-                    if self.sync_transcript("mid-turn").is_ok() {
+                    self.transcript_unreadable = false;
+                    if self.sync_transcript("mid-turn").is_ok() && !self.transcript_unreadable {
                         let _ = self.commit(false);
                     }
                 }
@@ -1194,6 +1198,7 @@ impl Agent {
         match outcome {
             EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
             EditOutcome::Invalid { error } => {
+                self.transcript_unreadable = true;
                 self.notes.push(format!(
                     "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
                 ));

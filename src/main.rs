@@ -237,8 +237,10 @@ fn run_headless(cli: &Cli) -> i32 {
     }
 }
 
+#[cfg(unix)]
 static SAVED_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
 
+#[cfg(unix)]
 /// Restores the terminal and re-raises the signal with its default action.
 extern "C" fn restore_and_die(sig: libc::c_int) {
     if let Some(t) = SAVED_TERMIOS.get() {
@@ -252,6 +254,7 @@ extern "C" fn restore_and_die(sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 /// Reads one line from stdin. On a terminal echo is turned off, and restored afterwards or
 /// when `SIGINT` or `SIGTERM` ends the read. Fails when echo cannot be turned off.
 fn read_secret_line() -> std::io::Result<String> {
@@ -302,6 +305,20 @@ fn read_secret_line() -> std::io::Result<String> {
         eprintln!();
     }
     res.map(|_| line)
+}
+
+/// Non-Unix fallback: echo cannot be turned off here, so refuse a terminal and read piped
+/// input only.
+#[cfg(not(unix))]
+fn read_secret_line() -> std::io::Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Err(std::io::Error::other(
+            "cannot turn off echo on this platform; pipe the key on stdin",
+        ));
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map(|_| line)
 }
 
 fn login(service: &str) -> i32 {
