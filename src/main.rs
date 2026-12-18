@@ -174,10 +174,7 @@ fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
         return Ok(b);
     }
     let Some(prompt) = &cli.prompt else {
-        return Err(
-            "interactive sessions are not implemented yet; use -p \"<task>\" or --session <dir>"
-                .into(),
-        );
+        return Err("interactive mode does not build a headless session".into());
     };
     let loaded = Config::load(home, None, false).map_err(|e| e.to_string())?;
     for w in &loaded.warnings {
@@ -346,6 +343,33 @@ fn login(service: &str) -> i32 {
     }
 }
 
+/// Runs the interactive loop (`barehand`, `-c`, `--resume <prefix> [--fork]`).
+fn run_interactive(cli: Cli) -> i32 {
+    let home = barehand_home();
+    let start = match (&cli.resume, cli.continue_session) {
+        (Some(prefix), _) => barehand::cli::Start::Resume {
+            prefix: prefix.clone(),
+            fork: cli.fork,
+        },
+        (None, true) => barehand::cli::Start::Continue,
+        (None, false) => barehand::cli::Start::New,
+    };
+    let load_home = home.clone();
+    barehand::cli::run(barehand::cli::Options {
+        home,
+        start,
+        load_config: Box::new(move |dir| {
+            let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
+            for w in &loaded.warnings {
+                eprintln!("barehand: warning: {w}");
+            }
+            let mut cfg = loaded.config;
+            apply_overrides(&mut cfg, &cli)?;
+            Ok(cfg)
+        }),
+    })
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some(TLS_CHECK_ARG) {
@@ -363,10 +387,11 @@ fn main() {
     if let Some(Cmd::Login { service }) = &cli.command {
         std::process::exit(login(service));
     }
+    if cli.prompt.is_none() && cli.session.is_none() {
+        std::process::exit(run_interactive(cli));
+    }
     if cli.continue_session || cli.resume.is_some() {
-        eprintln!(
-            "barehand: --continue and --resume need interactive mode, which is not implemented yet"
-        );
+        eprintln!("barehand: --continue and --resume are interactive; drop -p and --session");
         std::process::exit(1);
     }
     std::process::exit(run_headless(&cli));

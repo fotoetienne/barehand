@@ -4,6 +4,8 @@ pub mod agent;
 pub mod auth;
 pub mod bash;
 pub mod calltrace;
+#[cfg(feature = "cli")]
+pub mod cli;
 pub mod config;
 pub mod hooks;
 pub mod images;

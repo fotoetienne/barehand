@@ -1,0 +1,642 @@
+//! Phase 6: the interactive CLI (`src/cli.rs`) driven through the real binary against the
+//! mock Responses server: signals, slash commands, the folder trust prompt, cross-process
+//! sync, and credential non-leakage.
+#![cfg(unix)]
+
+#[path = "support/mock_server.rs"]
+mod mock_server;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use barehand::agent::Agent;
+use barehand::config::Config;
+use barehand::session::{sha256_hex, write_bytes_atomic};
+use barehand::transcript::TranscriptStore;
+use mock_server::{MockServer, Reply};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const API_KEY: &str = "sk-test-SECRET-0123456789abcdef";
+
+// ----- scripted replies -----
+
+fn completed(output: Value) -> Reply {
+    let data = json!({"type": "response.completed", "response": {
+        "id": "r", "status": "completed", "model": "gpt-5.4", "output": output,
+        "usage": {
+            "input_tokens": 100,
+            "input_tokens_details": {"cached_tokens": 40},
+            "output_tokens": 10,
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }});
+    Reply::sse_bytes(format!("event: response.completed\ndata: {data}\n\n").as_bytes())
+}
+
+fn say(text: &str) -> Reply {
+    completed(
+        json!([{"type": "message", "role": "assistant", "status": "completed",
+                      "content": [{"type": "output_text", "text": text}]}]),
+    )
+}
+
+fn call(call_id: &str, command: &str) -> Reply {
+    completed(
+        json!([{"type": "function_call", "status": "completed", "call_id": call_id,
+                      "name": "bash", "arguments": json!({"command": command}).to_string()}]),
+    )
+}
+
+// ----- harness -----
+
+struct Env {
+    root: TempDir,
+    server: MockServer,
+}
+
+impl Env {
+    async fn new(replies: Vec<Reply>) -> Self {
+        let env = Self {
+            root: TempDir::new().unwrap(),
+            server: MockServer::start(replies).await,
+        };
+        std::fs::create_dir_all(env.work()).unwrap();
+        env
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.path().join("work")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.home().join("sessions")
+    }
+
+    /// `$BAREHAND_HOME/config.json` without retries, optionally trusting the work folder.
+    fn write_home_config(&self, trusted: bool) {
+        std::fs::create_dir_all(self.home()).unwrap();
+        let mut cfg = json!({
+            "request_max_retries": 0,
+            "stream_max_retries": 0,
+            "unbounded_connection_retries": false,
+        });
+        if trusted {
+            let work = std::fs::canonicalize(self.work()).unwrap();
+            cfg["projects"] = json!({ work.to_string_lossy(): true });
+        }
+        std::fs::write(self.home().join("config.json"), cfg.to_string()).unwrap();
+    }
+
+    fn spawn(&self, extra: &[&str]) -> Interactive {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(["--api-base", &self.server.api_base()])
+            .args(["--api-key-env", "BH_TEST_API_KEY"])
+            .args(extra)
+            .current_dir(self.work())
+            .env("BAREHAND_HOME", self.home())
+            .env("BH_TEST_API_KEY", API_KEY)
+            .env_remove("BAREHAND_SESSION")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = Arc::new(Mutex::new(String::new()));
+        let err = Arc::new(Mutex::new(String::new()));
+        pump(child.stdout.take().unwrap(), out.clone());
+        pump(child.stderr.take().unwrap(), err.clone());
+        let stdin = child.stdin.take();
+        Interactive {
+            child,
+            stdin,
+            out,
+            err,
+        }
+    }
+
+    /// Session directories, oldest id first.
+    fn session_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.sessions())
+            .map(|r| r.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        dirs.sort();
+        dirs
+    }
+
+    async fn wait_for_request(&self, count: usize) {
+        for _ in 0..400 {
+            if self.server.request_count() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the server never saw request {count}");
+    }
+}
+
+fn pump(mut stream: impl Read + Send + 'static, into: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+}
+
+struct Interactive {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    out: Arc<Mutex<String>>,
+    err: Arc<Mutex<String>>,
+}
+
+impl Interactive {
+    fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    fn stdout(&self) -> String {
+        self.out.lock().unwrap().clone()
+    }
+
+    fn stderr(&self) -> String {
+        self.err.lock().unwrap().clone()
+    }
+
+    fn signal(&self, sig: i32) {
+        // SAFETY: the pid is our own live child.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, sig) }, 0);
+    }
+
+    /// Waits until `needle` has appeared `count` times in stdout plus stderr.
+    async fn wait_for(&self, needle: &str, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let both = format!("{}{}", self.stdout(), self.stderr());
+            if both.matches(needle).count() >= count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?} x{count}\nstdout: {}\nstderr: {}",
+                self.stdout(),
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn exit_code(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(Instant::now() < deadline, "the process did not exit");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Interactive {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn meta(dir: &Path) -> Value {
+    read_json(&dir.join(".state/meta.json"))
+}
+
+fn transcript_text(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("transcript.json")).unwrap()
+}
+
+// ----- signals -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_closes_open_calls_returns_to_the_prompt_and_stays_resumable() {
+    let env = Env::new(vec![call("c1", "sleep 60"), say("second reply")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("start a long command");
+    env.wait_for_request(1).await;
+    let dir = env.session_dirs().remove(0);
+    for _ in 0..400 {
+        if dir.join(".state/inflight.json").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        dir.join(".state/inflight.json").exists(),
+        "bash never started"
+    );
+
+    p.signal(libc::SIGINT);
+    p.wait_for("the session can be resumed", 1).await;
+    assert!(p.is_running(), "Ctrl-C must not end the process");
+
+    // Saved as idle, the open call closed, the note queued.
+    assert_eq!(meta(&dir)["status"], "idle");
+    let saved = transcript_text(&dir);
+    assert!(
+        saved.contains("[interrupted by the user before this finished]"),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("the user interrupted your previous turn"),
+        "{saved}"
+    );
+
+    // The prompt works again and the next turn reaches the model.
+    p.send("/cost");
+    p.wait_for("cost $", 1).await;
+    p.send("carry on");
+    p.wait_for("second reply", 1).await;
+    assert_eq!(env.server.request_count(), 2);
+    let second = env.server.requests()[1].json().to_string();
+    assert!(
+        second.contains("the user interrupted your previous turn"),
+        "{second}"
+    );
+    assert!(second.contains("carry on"));
+
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    // Reopening the directory works: the session is resumable.
+    let mut cfg = Config::defaults(true);
+    cfg.auth = "none".into();
+    cfg.workdir = env.work();
+    let mut again = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .interactive(true)
+        .build()
+        .expect("reopen after Ctrl-C");
+    again.start().unwrap();
+    assert!(again.items().len() >= 4, "{:?}", again.items());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_interrupts_persists_and_exits_143() {
+    let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("wait for the signal");
+    env.wait_for_request(1).await;
+    let dir = env.session_dirs().remove(0);
+
+    p.signal(libc::SIGTERM);
+    assert_eq!(p.exit_code().await, Some(143), "stderr: {}", p.stderr());
+    assert_eq!(meta(&dir)["status"], "interrupted");
+    let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+    assert!(result.starts_with("# interrupted"), "{result}");
+    assert!(transcript_text(&dir).contains("the user interrupted your previous turn"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_at_an_idle_prompt_also_saves_and_exits_143() {
+    let env = Env::new(vec![say("hello back")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("hi");
+    p.wait_for("hello back", 1).await;
+    p.wait_for("> ", 2).await;
+    let dir = env.session_dirs().remove(0);
+
+    p.signal(libc::SIGTERM);
+    assert_eq!(p.exit_code().await, Some(143));
+    assert_eq!(meta(&dir)["status"], "interrupted");
+    assert!(dir.join("log/result.md").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_at_an_idle_prompt_keeps_the_process_alive() {
+    let env = Env::new(vec![say("fine")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.signal(libc::SIGINT);
+    p.wait_for("> ", 2).await;
+    assert!(p.is_running());
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+// ----- slash commands -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_commands_work_end_to_end() {
+    let env = Env::new(vec![
+        say("first reply"),
+        say("second reply"),
+        say("third reply"),
+    ])
+    .await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("session ", 1).await;
+
+    p.send("hi");
+    p.wait_for("first reply", 1).await;
+    p.send("/context");
+    p.wait_for("context 100 tokens", 1).await;
+    p.send("/cost");
+    p.wait_for("calls 1", 1).await;
+
+    // /model changes the model of the next request.
+    p.send("/model gpt-5.5");
+    p.wait_for("model is now gpt-5.5", 1).await;
+    p.send("again");
+    p.wait_for("second reply", 1).await;
+    assert_eq!(env.server.requests()[1].json()["model"], "gpt-5.5");
+    // A provider whose conversion is missing is refused and nothing changes.
+    p.send("/model anthropic claude-sonnet-4-6");
+    p.wait_for("cannot switch to provider", 1).await;
+    p.send("/model bogus nothing");
+    p.wait_for("unknown provider bogus", 1).await;
+
+    // /new starts a second session.
+    p.send("/new");
+    p.wait_for("barehand: session ", 2).await;
+    let dirs = env.session_dirs();
+    assert_eq!(dirs.len(), 2, "{dirs:?}");
+    let first = dirs[0].clone();
+    let first_id = first.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(meta(&first)["status"], "idle");
+
+    // /resume lists, then returns to the first session with its history.
+    p.send("/resume");
+    p.wait_for(&first_id, 3).await;
+    p.send(&format!("/resume {first_id}"));
+    p.wait_for("barehand: session ", 3).await;
+
+    // /fork copies the current session into a third directory.
+    p.send("/fork");
+    p.wait_for("barehand: session ", 4).await;
+    let dirs = env.session_dirs();
+    assert_eq!(dirs.len(), 3, "{dirs:?}");
+    let forked = dirs
+        .iter()
+        .find(|d| **d != first && transcript_text(d).contains("first reply"))
+        .expect("a fork that carries the parent's history");
+    assert_eq!(
+        meta(forked)["cache_key"],
+        meta(&first)["cache_key"],
+        "a fork shares the cache key"
+    );
+
+    // The fork keeps working on its own history.
+    p.send("in the fork");
+    p.wait_for("third reply", 1).await;
+    assert!(transcript_text(forked).contains("in the fork"));
+    assert!(!transcript_text(&first).contains("in the fork"));
+
+    p.send("/bogus");
+    p.wait_for("unknown command /bogus", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continue_and_resume_flags_reopen_sessions() {
+    let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("first");
+    p.wait_for("one", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let dir = env.session_dirs().remove(0);
+    let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+
+    let mut c = env.spawn(&["-c"]);
+    c.wait_for(&id, 1).await;
+    c.send("second");
+    c.wait_for("two", 1).await;
+    c.close_stdin();
+    assert_eq!(c.exit_code().await, Some(0));
+    assert_eq!(env.session_dirs().len(), 1);
+    assert!(transcript_text(&dir).contains("second"));
+
+    let mut r = env.spawn(&["--resume", &id[..12], "--fork"]);
+    r.wait_for("barehand: session ", 1).await;
+    r.send("third");
+    r.wait_for("three", 1).await;
+    r.close_stdin();
+    assert_eq!(r.exit_code().await, Some(0));
+    assert_eq!(env.session_dirs().len(), 2);
+    assert!(!transcript_text(&dir).contains("third"));
+}
+
+// ----- folder trust -----
+
+fn first_request_text(env: &Env) -> String {
+    env.server.requests()[0].json().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trusting_a_folder_loads_its_instructions_and_is_remembered() {
+    let env = Env::new(vec![say("ok"), say("ok")]).await;
+    env.write_home_config(false);
+    std::fs::write(env.work().join("AGENTS.md"), "PROJECT-MARKER-1234").unwrap();
+    let mut p = env.spawn(&[]);
+    p.wait_for("trust ", 1).await;
+    p.send("y");
+    p.wait_for("barehand: session ", 1).await;
+    p.send("hi");
+    p.wait_for("> ", 2).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    assert!(first_request_text(&env).contains("PROJECT-MARKER-1234"));
+    let cfg = read_json(&env.home().join("config.json"));
+    let work = std::fs::canonicalize(env.work()).unwrap();
+    assert_eq!(cfg["projects"][work.to_string_lossy().as_ref()], true);
+    // Other keys survive the update.
+    assert_eq!(cfg["request_max_retries"], 0);
+
+    // The next start does not ask again.
+    let mut q = env.spawn(&[]);
+    q.wait_for("barehand: session ", 1).await;
+    q.close_stdin();
+    assert_eq!(q.exit_code().await, Some(0));
+    assert!(!q.stderr().contains("trust "), "{}", q.stderr());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declining_trust_keeps_instructions_out_and_is_remembered() {
+    let env = Env::new(vec![say("ok")]).await;
+    env.write_home_config(false);
+    std::fs::write(env.work().join("AGENTS.md"), "PROJECT-MARKER-1234").unwrap();
+    let mut p = env.spawn(&[]);
+    p.wait_for("trust ", 1).await;
+    p.send("n");
+    p.wait_for("barehand: session ", 1).await;
+    p.send("hi");
+    p.wait_for("> ", 2).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    assert!(!first_request_text(&env).contains("PROJECT-MARKER-1234"));
+    let cfg = read_json(&env.home().join("config.json"));
+    let work = std::fs::canonicalize(env.work()).unwrap();
+    assert_eq!(cfg["projects"][work.to_string_lossy().as_ref()], false);
+
+    let mut q = env.spawn(&[]);
+    q.wait_for("barehand: session ", 1).await;
+    q.close_stdin();
+    assert_eq!(q.exit_code().await, Some(0));
+    assert!(!q.stderr().contains("trust "), "{}", q.stderr());
+}
+
+// ----- cross-process sync -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_reloads_another_process_commit_without_a_false_edit() {
+    let env = Env::new(vec![say("seen it")]).await;
+    env.write_home_config(false);
+    let mut cfg = Config::defaults(true);
+    cfg.api_base = Some(env.server.api_base());
+    cfg.auth = "none".into();
+    cfg.workdir = env.work();
+    cfg.request_max_retries = 0;
+    cfg.stream_max_retries = 0;
+    cfg.unbounded_connection_retries = false;
+    let mut agent = Agent::create(env.sessions(), cfg)
+        .barehand_home(env.home())
+        .interactive(true)
+        .build()
+        .unwrap();
+    agent.start().unwrap();
+    let dir = agent.session().dir.clone();
+    assert!(!agent.sync_with_disk().unwrap(), "nothing to reload yet");
+
+    // Another process committed a turn: transcript first, then the meta that describes it.
+    let item = json!({"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": "typed in another process"}]});
+    let bytes = TranscriptStore::serialize_items(&[item]).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+    write_bytes_atomic(&dir.join(".state/transcript.last_good.json"), &bytes).unwrap();
+    let mut disk = meta(&dir);
+    disk["turn"] = json!(1);
+    disk["transcript_sha"] = json!(sha256_hex(&bytes));
+    std::fs::write(dir.join(".state/meta.json"), disk.to_string()).unwrap();
+
+    assert!(agent.sync_with_disk().unwrap());
+    assert_eq!(agent.items().len(), 1);
+    assert_eq!(agent.meta().turn, 1);
+    assert_eq!(agent.meta().transcript_edits, 0);
+    assert!(!agent.meta().transcript_edit_pending);
+
+    let outcome = agent.run_turn(true).await.unwrap();
+    assert_eq!(outcome.text, "seen it");
+    assert!(
+        env.server.requests()[0]
+            .json()
+            .to_string()
+            .contains("typed in another process")
+    );
+    assert_eq!(agent.meta().transcript_edits, 0);
+    let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+    assert!(!journal.contains("transcript_edit"), "{journal}");
+    assert!(!transcript_text(&dir).contains("transcript.json was edited"));
+}
+
+// ----- credentials -----
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_keys_never_reach_session_files_logs_or_traces() {
+    let env = Env::new(vec![call("c1", "echo working"), say("done")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("run a command, then answer");
+    p.wait_for("done", 1).await;
+    p.wait_for("> ", 2).await;
+    p.send("/new");
+    p.wait_for("barehand: session ", 2).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    // The provider really sent the key, so the absence below means something.
+    let auth = env.server.requests()[0]
+        .header("authorization")
+        .unwrap()
+        .to_string();
+    assert!(auth.contains(API_KEY), "the request carries the key");
+
+    let mut files = Vec::new();
+    walk(&env.home(), &mut files);
+    walk(&env.work(), &mut files);
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    for expected in ["config.json", "transcript.json", "journal.jsonl"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "{expected} in {names:?}"
+        );
+    }
+    assert!(
+        files
+            .iter()
+            .any(|f| f.components().any(|c| c.as_os_str() == "trace")),
+        "an external trace directory exists: {files:?}"
+    );
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(API_KEY),
+            "{} contains the API key",
+            file.display()
+        );
+    }
+    assert!(!p.stdout().contains(API_KEY) && !p.stderr().contains(API_KEY));
+}

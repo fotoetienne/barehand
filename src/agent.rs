@@ -502,6 +502,101 @@ impl Agent {
         self.queued.push_back(text.into());
     }
 
+    /// Replaces the cancelled token so the next turn can run after an interrupt. Interactive
+    /// frontends call this once `SIGINT` has returned them to the prompt; fetch
+    /// [`Agent::cancel_token`] again afterwards.
+    pub fn rearm(&mut self) {
+        self.cancel = CancellationToken::new();
+        self.signal.store(0, Ordering::SeqCst);
+    }
+
+    /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
+    /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
+    pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
+        if text.trim().is_empty() {
+            return Err(AgentError::Usage("the message is empty".to_string()));
+        }
+        self.start()?;
+        self.sync_transcript("between turns")?;
+        if self.store.items.is_empty() {
+            let context = build_context_block_in(
+                &self.cfg.workdir,
+                &self.home,
+                trusted_root(&self.cfg).as_deref(),
+                &self.cfg,
+            );
+            let turn = self.session.meta.turn;
+            self.journal.emit(
+                turn,
+                "user",
+                json!({"text": text, "images": 0, "queued": false, "context_only": false}),
+            );
+            let item = self.provider.user_message(&[&context, text]);
+            self.push_item(item);
+            self.commit(false)?;
+        } else {
+            self.queue_user_message(text);
+        }
+        Ok(())
+    }
+
+    /// Adopts a turn another process committed to this session directory. Holds
+    /// `SessionLock` (this agent owns it) while `Session::sync` reads `meta.json` and
+    /// `transcript.json`, then reloads the transcript, so the other process's turn is
+    /// never logged as a manual edit. Returns whether anything was reloaded.
+    pub fn sync_with_disk(&mut self) -> Result<bool, AgentError> {
+        self.start()?;
+        if !self.session.sync(&self._lock)? {
+            return Ok(false);
+        }
+        self.store.adopt_disk_transcript()?;
+        Ok(true)
+    }
+
+    /// Records `outcome` as the final state (`meta.json`, journal, `log/result.md`).
+    pub fn write_final(&mut self, outcome: &TurnOutcome) -> Result<(), AgentError> {
+        self.finish(outcome)
+    }
+
+    /// Saves `meta.json` with `status = "idle"`: the session waits at the prompt and can be
+    /// resumed.
+    pub fn set_idle(&mut self) -> Result<(), AgentError> {
+        let meta_path = self.session.meta_path();
+        self.session.meta.status = SessionStatus::Idle;
+        self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
+        Ok(())
+    }
+
+    /// Switches model, and provider when the conversion layer supports it, for the next
+    /// turn. The history stays as it is; nothing changes when the new provider cannot be
+    /// built.
+    pub fn switch_model(
+        &mut self,
+        provider: Option<ProviderKind>,
+        model: Option<String>,
+    ) -> Result<(), AgentError> {
+        let mut cfg = self.cfg.clone();
+        let switching_provider = provider.is_some_and(|p| p != cfg.provider);
+        if let Some(p) = provider {
+            cfg.provider = p;
+        }
+        if let Some(m) = model {
+            cfg.model = Some(m);
+        }
+        cfg.validate()?;
+        if switching_provider {
+            return Err(AgentError::Other(format!(
+                "cannot switch to provider {:?} yet: cross-provider conversion is not available",
+                cfg.provider
+            )));
+        }
+        self.provider = build_provider(&cfg, &self.home)?;
+        self.cfg = cfg;
+        self.turn_had_recovery = true;
+        Ok(())
+    }
+
     // ----- start -----
 
     /// Crash recovery (`StartResume`). Idempotent.

@@ -320,6 +320,24 @@ impl TranscriptStore {
         Ok(())
     }
 
+    /// Replaces the in-memory history with `transcript.json` after another process saved a
+    /// turn there. The caller has verified that `meta.json` describes these bytes.
+    pub fn adopt_disk_transcript(&mut self) -> Result<(), SessionError> {
+        let raw = std::fs::read(&self.path)?;
+        let items = parse_items(&raw)
+            .map_err(|e| SessionError::Io(std::io::Error::new(ErrorKind::InvalidData, e)))?;
+        self.transcript_sha = sha256_hex(&raw);
+        self.saved_len = items.len();
+        self.saved_bytes = raw.len();
+        self.items = items;
+        self.tail.clear();
+        self.tail_recorded = 0;
+        self.pins_unsaved = false;
+        self.baseline_tokens = None;
+        self.context_est = None;
+        Ok(())
+    }
+
     /// Atomically writes `.state/inflight.json` before spawning `bash`.
     pub fn write_inflight(&self, items: &[Value]) -> Result<(), SessionError> {
         let mut bytes = serde_json::to_vec_pretty(items)?;
