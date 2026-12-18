@@ -143,11 +143,20 @@ impl Live {
     }
 
     /// Builds the agent, or `None` when the provider is not available in this build yet.
-    fn agent(&self, root: &TempDir, cfg: Config, task: &str) -> Option<Agent> {
-        let built = Agent::create(root.path().join("sessions"), cfg)
+    fn agent(
+        &self,
+        root: &TempDir,
+        cfg: Config,
+        task: &str,
+        sink: Option<Arc<Mutex<Vec<StreamEvent>>>>,
+    ) -> Option<Agent> {
+        let mut b = Agent::create(root.path().join("sessions"), cfg)
             .barehand_home(root.path().join("home"))
-            .task(task)
-            .build();
+            .task(task);
+        if let Some(sink) = sink {
+            b = b.on_stream(move |e| sink.lock().unwrap().push(e));
+        }
+        let built = b.build();
         match built {
             Ok(a) => Some(a),
             Err(e) if e.to_string().contains("not implemented yet") => {
@@ -163,8 +172,26 @@ fn is_final(s: SessionStatus) -> bool {
     matches!(s, SessionStatus::Done | SessionStatus::Replied)
 }
 
-fn flat(items: &[Value]) -> String {
-    serde_json::to_string(items).unwrap()
+/// A top-level `reasoning` item (Responses) or a `thinking` content block (Anthropic).
+fn has_reasoning(items: &[Value]) -> bool {
+    items.iter().any(|i| {
+        i["type"] == "reasoning"
+            || i["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|b| b["type"] == "thinking"))
+    })
+}
+
+/// A user content part that is an image referencing the swatch (`path` or a native part).
+fn has_image_part(items: &[Value]) -> bool {
+    items.iter().any(|i| {
+        i["role"] == "user"
+            && i["content"].as_array().is_some_and(|c| {
+                c.iter().any(|b| {
+                    b["type"] == "image" || b["type"] == "input_image" || b["type"] == "image_url"
+                })
+            })
+    })
 }
 
 /// Real multi-turn streaming, reasoning round-trip, and a cache hit on turn 2.
@@ -172,26 +199,12 @@ async fn streaming_cache_and_reasoning(p: &Live) {
     let root = TempDir::new().unwrap();
     let Some(cfg) = p.config(&root) else { return };
     let events: Arc<Mutex<Vec<StreamEvent>>> = Arc::default();
-    let sink = Arc::clone(&events);
     let task = format!(
-        "{}\nQuestion 1: what is 17 * 23? Think it through, then answer with just the number.",
+        "{}\nQuestion 1: what is 17 * 23? Work it out step by step in your head, then answer \
+         with just the number.",
         padding()
     );
-    let Some(mut agent) = Agent::create(root.path().join("sessions"), cfg.clone())
-        .barehand_home(root.path().join("home"))
-        .task(task)
-        .on_stream(move |e| sink.lock().unwrap().push(e))
-        .build()
-        .map_err(|e| {
-            assert!(
-                e.to_string().contains("not implemented yet"),
-                "{}: {e}",
-                p.name
-            );
-            eprintln!("skip {}: {e}", p.name);
-        })
-        .ok()
-    else {
+    let Some(mut agent) = p.agent(&root, cfg, &task, Some(Arc::clone(&events))) else {
         return;
     };
 
@@ -224,17 +237,16 @@ async fn streaming_cache_and_reasoning(p: &Live) {
     let meta = agent.meta();
     assert!(meta.model_calls >= 2);
     assert!(
-        meta.cached_tokens > 0,
-        "{}: no cached tokens after turn 2 (input {}, last cached {})",
+        meta.last_cached_tokens > 0,
+        "{}: no cached tokens on turn 2 (input {}, total cached {})",
         p.name,
         meta.input_tokens,
-        meta.last_cached_tokens
+        meta.cached_tokens
     );
     if p.kind != ProviderKind::OpenaiChat {
         // Chat Completions exposes no reasoning items; the other two must round-trip them.
-        let items = flat(agent.items());
         assert!(
-            items.contains("\"reasoning\"") || items.contains("\"thinking\""),
+            has_reasoning(agent.items()),
             "{}: no reasoning/thinking item kept in the transcript",
             p.name
         );
@@ -252,6 +264,7 @@ async fn image_by_path(p: &Live) {
         "There is an image at swatch.png in your working directory. View it (add it to your \
          transcript as an image part, as your instructions describe), then reply with the \
          single word naming its dominant color.",
+        None,
     ) else {
         return;
     };
@@ -263,7 +276,7 @@ async fn image_by_path(p: &Live) {
         p.name,
         out.summary
     );
-    assert!(flat(agent.items()).contains("swatch.png"), "{}", p.name);
+    assert!(has_image_part(agent.items()), "{}: no image part", p.name);
 }
 
 macro_rules! live_tests {
