@@ -38,10 +38,10 @@ use crate::providers::{
     StreamEvent,
 };
 use crate::session::{
-    Session, SessionError, SessionLock, build_context_block, generate_cache_key,
+    Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, sha256_hex, write_bytes_atomic, write_json_atomic,
 };
-use crate::transcript::{EditOutcome, TranscriptStore};
+use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
 
 /// Recovery retries allowed per turn, so contradictory server errors cannot spin forever.
@@ -141,7 +141,10 @@ impl AgentBuilder {
         self
     }
 
-    /// The first user message of a headless run (otherwise `task.md` is read).
+    /// The first user message of a headless run. Without it `task.md` is read, but only when
+    /// the transcript is empty: a container session that already has history just resumes
+    /// (crash recovery) and takes no new input. With a task and an existing transcript, the
+    /// task is appended as a new user message.
     pub fn task(mut self, task: impl Into<String>) -> Self {
         self.task = Some(task.into());
         self
@@ -169,13 +172,10 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
-        let (session, cfg, lock) = match self.source {
-            Source::Create { root, cfg } => {
-                let root = std::path::absolute(&root)?;
-                let cfg = *cfg;
-                let (session, lock) = Session::create_locked(&root, &cfg, self.interactive)?;
-                (session, cfg, lock)
-            }
+        // Validate the configuration and resolve the provider (API key included) before
+        // touching the disk, so a bad setup leaves no empty session behind.
+        let (cfg, open_dir) = match self.source {
+            Source::Create { root, cfg } => (*cfg, Err(std::path::absolute(&root)?)),
             Source::Open { dir } => {
                 let dir = std::path::absolute(&dir)?;
                 if !dir.is_dir() {
@@ -184,7 +184,6 @@ impl AgentBuilder {
                         dir.display()
                     )));
                 }
-                let lock = SessionLock::acquire(&dir)?;
                 let cfg = match self.config {
                     Some(cfg) => cfg,
                     None => {
@@ -193,12 +192,22 @@ impl AgentBuilder {
                         loaded.config
                     }
                 };
-                let session = open_session(&dir, &cfg, self.interactive)?;
-                (session, cfg, lock)
+                (cfg, Ok(dir))
             }
         };
         // Callers may hand over a `Config` that never went through the JSON loader.
         cfg.validate()?;
+        let provider = match self.provider {
+            Some(p) => p,
+            None => build_provider(&cfg, &home)?,
+        };
+        let (session, lock) = match open_dir {
+            Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
+            Ok(dir) => {
+                let lock = SessionLock::acquire(&dir)?;
+                (open_session(&dir, &cfg, self.interactive)?, lock)
+            }
+        };
         // `meta.json` is data on disk: its id becomes a path under `$BAREHAND_HOME/trace`.
         let id = session.session_id.as_str();
         let mut parts = Path::new(id).components();
@@ -208,10 +217,6 @@ impl AgentBuilder {
                 "invalid session_id {id:?} in meta.json: it must be a single path component"
             )));
         }
-        let provider = match self.provider {
-            Some(p) => p,
-            None => build_provider(&cfg, &home)?,
-        };
         let system_prompt = std::fs::read_to_string(session.dir.join("prompt.md"))?;
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
         let tools = vec![bash_tool_schema(&user, self.interactive)];
@@ -451,6 +456,14 @@ impl Agent {
             let mut commands = batch_calls(&|id| !known_calls.contains(id));
             let missing_calls = !commands.is_empty();
             commands.extend(batch_calls(&|id| unanswered.contains(id)));
+            // Unless `transcript.json` is exactly what the last save wrote, a result in it
+            // may come from an edit made while the command ran, which proves nothing about
+            // whether it finished: report every call of the batch.
+            if recovered.branch != StartRecovery::Consistent {
+                let reported: HashSet<String> = commands.iter().cloned().collect();
+                let rest = batch_calls(&|id| known_calls.contains(id) && !unanswered.contains(id));
+                commands.extend(rest.into_iter().filter(|c| !reported.contains(c)));
+            }
             if !commands.is_empty() {
                 self.session.meta.crashes += 1;
                 if missing_calls {
@@ -596,10 +609,10 @@ impl Agent {
         let (task, context) = match &self.task {
             Some(task) => (
                 task.clone(),
-                build_context_block(
+                build_context_block_in(
                     &self.cfg.workdir,
                     &self.home,
-                    is_trusted(&self.cfg),
+                    trusted_root(&self.cfg).as_deref(),
                     &self.cfg,
                 ),
             ),
@@ -711,6 +724,7 @@ impl Agent {
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
         self.session.meta.status = SessionStatus::Running;
+        self.session.meta.finish_summary = None;
         let meta_path = self.session.meta_path();
         self.store.persist_meta(&self.session.meta, &meta_path)?;
 
@@ -775,8 +789,9 @@ impl Agent {
                 };
 
                 // Step 5: accept and account.
-                // `prev_*` feed the deferred `unexpected_cache_miss` diagnostic; they must be
-                // read before `account` overwrites them.
+                // TODO(unexpected_cache_miss follow-up, blocked on the cache-timing decisions
+                // in PR #20): `prev_*` feed that diagnostic and must be read before `account`
+                // overwrites them. Unused until the wire diff lands.
                 let _prev = (
                     self.session.meta.last_call_ts,
                     self.session.meta.last_context_tokens,
@@ -815,7 +830,12 @@ impl Agent {
                     .persist_meta(&self.session.meta, &self.session.meta_path())?;
 
                 // Step 6: a refusal discards the response and ends the turn.
-                if resp.refusal.is_some() || resp.stop_reason.as_deref() == Some("refusal") {
+                if resp.refusal.is_some()
+                    || matches!(
+                        resp.stop_reason.as_deref(),
+                        Some("refusal" | "content_filter")
+                    )
+                {
                     let turn = self.session.meta.turn;
                     self.journal
                         .emit(turn, "refusal", json!({"refusal": resp.refusal}));
@@ -857,6 +877,13 @@ impl Agent {
                 }
                 break (resp, digest.items, digest.tool_calls, digest.reply_text);
             };
+
+            // A call without an id cannot be answered or recovered: reject the response
+            // before anything is appended or run.
+            if tool_calls.iter().any(|tc| tc.call_id.trim().is_empty()) {
+                return self
+                    .fail_turn("the model returned a tool call without a call_id".to_string());
+            }
 
             // Step 9: append the output, checkpoint, run the tool calls.
             let turn = self.session.meta.turn;
@@ -955,6 +982,8 @@ impl Agent {
                         SessionStatus::Done
                     };
                     self.run_post_turn(status, &reply_text).await;
+                    // Deliberate: a signal that lands while the hook runs ends the run as
+                    // `interrupted` (130/143), even though the reply was complete.
                     if self.cancel.is_cancelled() {
                         return self.interrupted();
                     }
@@ -1299,6 +1328,9 @@ fn describe_call(item: &Value) -> String {
 
 /// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
 /// are installed before this returns, so a signal sent right after cannot kill the process.
+/// After the first signal the default actions are restored, so a second one ends the
+/// process even if the cancellation path hangs.
+#[cfg(unix)]
 fn watch_signals(
     cancel: CancellationToken,
     signal: Arc<AtomicI32>,
@@ -1313,19 +1345,36 @@ fn watch_signals(
         };
         signal.store(got, Ordering::SeqCst);
         cancel.cancel();
+        // SAFETY: resetting dispositions to the defaults.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
     }))
 }
 
-/// Whether `cfg.workdir` is inside a folder the user trusts. `projects` (user-level
-/// config) maps a folder path to `true` or `{"trusted": true}`.
-fn is_trusted(cfg: &Config) -> bool {
-    let Ok(work) = std::fs::canonicalize(&cfg.workdir) else {
-        return false;
-    };
-    cfg.projects.iter().any(|(path, v)| {
-        let flag = v
-            .as_bool()
-            .or_else(|| v.get("trusted").and_then(Value::as_bool));
-        flag == Some(true) && std::fs::canonicalize(path).is_ok_and(|root| work.starts_with(root))
-    })
+/// Signals are only handled on Unix; elsewhere the host cancels through `cancel_token`.
+#[cfg(not(unix))]
+fn watch_signals(
+    _cancel: CancellationToken,
+    _signal: Arc<AtomicI32>,
+) -> Result<tokio::task::JoinHandle<()>, AgentError> {
+    Ok(tokio::spawn(async {}))
+}
+
+/// The folder of the `projects` registry (user-level config) that contains `cfg.workdir`,
+/// the deepest one if several do. A folder maps to `true` or `{"trusted": true}`. Project
+/// instructions and skills are read only from this folder and below.
+fn trusted_root(cfg: &Config) -> Option<PathBuf> {
+    let work = std::fs::canonicalize(&cfg.workdir).ok()?;
+    cfg.projects
+        .iter()
+        .filter(|(_, v)| {
+            v.as_bool()
+                .or_else(|| v.get("trusted").and_then(Value::as_bool))
+                == Some(true)
+        })
+        .filter_map(|(path, _)| std::fs::canonicalize(path).ok())
+        .filter(|root| work.starts_with(root))
+        .max_by_key(|root| root.components().count())
 }

@@ -43,12 +43,18 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(&path).ok();
+        let mut file = opts.open(&path).ok();
         #[cfg(unix)]
-        if file.is_some() {
+        if let Some(f) = &file {
             use std::os::unix::fs::PermissionsExt;
-            // An existing journal may have been created with looser permissions.
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            // An existing journal may have been created with looser permissions. If it cannot
+            // be made private (another owner), journaling stays off rather than leaking
+            // prompts and tool arguments.
+            if f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                file = None;
+            }
         }
         Self { path, file }
     }

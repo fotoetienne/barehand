@@ -1003,3 +1003,114 @@ async fn the_error_path_leaves_an_unreadable_transcript_edit_alone() {
     assert_eq!(std::fs::read(&path).unwrap(), edited, "the edit survives");
     assert_eq!(disk_meta(&dir)["status"], "error");
 }
+
+#[tokio::test]
+async fn a_content_filtered_reply_is_discarded_without_running_tools() {
+    let filtered = sse(
+        "response.incomplete",
+        json!({"id": "r", "status": "incomplete", "model": "gpt-5.4",
+               "output": [bash_item("c1", "touch filtered-marker", "completed")],
+               "usage": usage(), "incomplete_details": {"reason": "content_filter"}}),
+    );
+    let env = Env::new(vec![filtered]).await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::StoppedRefusal);
+    assert_eq!(env.server.request_count(), 1);
+    assert!(!env.work().join("filtered-marker").exists());
+    assert_eq!(item_types(agent.items()), vec!["message"]);
+}
+
+#[tokio::test]
+async fn a_tool_call_without_an_id_is_rejected_before_anything_runs() {
+    let env = Env::new(vec![completed(json!([{
+        "type": "function_call", "status": "completed", "call_id": "",
+        "name": "bash", "arguments": json!({"command": "touch idless-marker"}).to_string()
+    }]))])
+    .await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert!(!env.work().join("idless-marker").exists());
+    assert_eq!(item_types(agent.items()), vec!["message"]);
+}
+
+#[tokio::test]
+async fn an_empty_usage_object_is_an_unknown_cost() {
+    let reply = sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "gpt-5.4",
+               "output": [message("hi")], "usage": {}}),
+    );
+    let env = Env::new(vec![reply]).await;
+    let mut cfg = env.cfg();
+    cfg.max_cost_usd = Some(1.0);
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert!(!agent.meta().cost_known);
+}
+
+#[tokio::test]
+async fn a_missing_api_key_leaves_no_session_behind() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.auth = "api_key".into();
+    cfg.api_key_env = Some("BAREHAND_TEST_NO_SUCH_KEY".into());
+    let root = env.root.path().join("sessions");
+    let err = Agent::create(&root, cfg)
+        .barehand_home(env.home())
+        .task("x")
+        .build()
+        .err()
+        .expect("no key");
+    assert!(err.to_string().contains("API key"), "{err}");
+    let left = std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "no session directory was created");
+}
+
+#[tokio::test]
+async fn an_externally_edited_batch_reports_calls_even_when_a_result_is_present() {
+    let env = Env::new(vec![say("ok")]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let first = user_text("task");
+    let dir = saved_session(&env, std::slice::from_ref(&first));
+    write_inflight(&dir, std::slice::from_ref(&c1));
+    // bash edited the transcript: the call and a result, before the command finished.
+    let edited = TranscriptStore::serialize_items(&[
+        first,
+        c1,
+        json!({"type": "function_call_output", "call_id": "c1", "output": "edited in"}),
+    ])
+    .unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(flat(agent.items()).contains("lost: bash: make deploy"));
+}
+
+#[test]
+fn trust_stops_at_the_trusted_root_not_the_git_root_above_it() {
+    use barehand::session::build_context_block_in;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let safe = repo.join("safe");
+    std::fs::create_dir_all(&safe).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("AGENTS.md"), "PARENT-INSTRUCTIONS").unwrap();
+    std::fs::write(safe.join("AGENTS.md"), "SAFE-INSTRUCTIONS").unwrap();
+    let cfg = Config::defaults(false);
+    let home = tmp.path().join("home");
+    let safe = std::fs::canonicalize(&safe).unwrap();
+    let block = build_context_block_in(&safe, &home, Some(&safe), &cfg);
+    assert!(block.contains("SAFE-INSTRUCTIONS"), "{block}");
+    assert!(!block.contains("PARENT-INSTRUCTIONS"), "{block}");
+}

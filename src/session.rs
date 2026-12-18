@@ -220,6 +220,17 @@ impl Session {
     ) -> Result<(Self, SessionLock), SessionError> {
         let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
         let lock = SessionLock::acquire(&dir)?;
+        // Another process can find the directory before the lock is ours, initialize it,
+        // and release the lock. Never overwrite a session someone else set up.
+        if dir.join(".state").join("meta.json").exists() {
+            return Err(SessionError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "session {} was initialized by another process",
+                    dir.display()
+                ),
+            )));
+        }
         let cache_key = generate_cache_key();
         std::fs::create_dir_all(dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(dir.join(".state").join("images"))?;
@@ -525,6 +536,21 @@ pub fn build_context_block(
     trusted: bool,
     cfg: &Config,
 ) -> String {
+    // Plain "trusted" covers the whole repository, as it always has.
+    let root = trusted.then(|| detect_git_root(workdir).unwrap_or_else(|| workdir.to_path_buf()));
+    build_context_block_in(workdir, barehand_home, root.as_deref(), cfg)
+}
+
+/// [`build_context_block`] with trust limited to `trust_root`: project instructions and
+/// skills come only from `trust_root` and the directories below it, never from a Git root
+/// above it. `None` means untrusted.
+pub fn build_context_block_in(
+    workdir: &Path,
+    barehand_home: &Path,
+    trust_root: Option<&Path>,
+    cfg: &Config,
+) -> String {
+    let trusted = trust_root.is_some();
     let mut sections = Vec::new();
 
     // <environment>
@@ -534,6 +560,21 @@ pub fn build_context_block(
     let (y, mo, d, ..) = utc_civil(unix_now_secs());
     let today = format!("{y:04}-{mo:02}-{d:02}");
     let git_root = detect_git_root(workdir);
+    // Where discovery starts: the Git root when it lies inside the trusted root, else the
+    // trusted root itself.
+    let walk_root: Option<PathBuf> = trust_root.map(|r| {
+        let canon = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+        match &git_root {
+            Some(g)
+                if std::fs::canonicalize(g)
+                    .unwrap_or_else(|_| g.clone())
+                    .starts_with(&canon) =>
+            {
+                g.clone()
+            }
+            _ => r.to_path_buf(),
+        }
+    });
 
     let mut env_lines = vec![
         format!("cwd: {}", workdir.display()),
@@ -564,7 +605,7 @@ pub fn build_context_block(
 
     // <project_instructions> (only if trusted, outermost first from git root to cwd)
     if trusted {
-        let dirs = project_walk_dirs(workdir, git_root.as_deref());
+        let dirs = project_walk_dirs(workdir, walk_root.as_deref());
         for dir in dirs {
             let candidate = ["AGENTS.md", "CLAUDE.md"]
                 .into_iter()
@@ -590,7 +631,7 @@ pub fn build_context_block(
         skills.insert(collapse_newlines(&s.name), s);
     }
     if trusted {
-        let project_root = git_root.as_deref().unwrap_or(workdir);
+        let project_root = walk_root.as_deref().unwrap_or(workdir);
         for rel in [".agents/skills", ".barehand/skills"] {
             for s in scan_skills_dir(&project_root.join(rel)) {
                 skills.insert(collapse_newlines(&s.name), s);
