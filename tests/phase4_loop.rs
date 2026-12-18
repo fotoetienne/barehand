@@ -703,3 +703,48 @@ async fn a_new_task_on_an_existing_transcript_follows_the_history() {
     let text = flat(sent["input"].as_array().unwrap());
     assert!(text.find("old task").unwrap() < text.find("new task").unwrap());
 }
+
+#[tokio::test]
+async fn a_cost_cap_with_an_unpriced_model_fails_instead_of_running_unbounded() {
+    let unpriced = sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "mystery-model-1",
+               "output": [bash_item("c1", "true", "completed")], "usage": usage()}),
+    );
+    let env = Env::new(vec![unpriced]).await;
+    let mut cfg = env.cfg();
+    cfg.max_cost_usd = Some(1.0);
+    cfg.max_turns = Some(5);
+    let (out, _agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(out.exit_code, 1);
+    assert!(out.summary.contains("no known price"), "{}", out.summary);
+    assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn run_turn_errors_are_recorded_for_library_callers() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    std::fs::write(dir.join(".state/inflight.json"), "{broken").unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    assert!(agent.run_turn(false).await.is_err());
+    assert_eq!(disk_meta(&dir)["status"], "error");
+    assert_eq!(disk_meta(&dir)["crashes"], 1);
+    assert!(dir.join(".state/last_error.txt").exists());
+}
+
+#[tokio::test]
+async fn an_empty_task_is_a_usage_error_not_a_crash() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut agent = Agent::create(env.root.path().join("sessions"), env.cfg())
+        .barehand_home(env.home())
+        .task("   ")
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(agent.meta().crashes, 0);
+    assert!(!agent.session().dir.join(".state/last_error.txt").exists());
+    assert_eq!(env.server.request_count(), 0);
+}

@@ -66,6 +66,9 @@ pub enum AgentError {
     Client(#[from] reqwest::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// A problem with what the caller supplied (an empty or unreadable task), not a crash.
+    #[error("{0}")]
+    Usage(String),
     #[error("{0}")]
     Other(String),
 }
@@ -213,12 +216,14 @@ impl AgentBuilder {
             interactive: self.interactive,
             task: self.task,
             started: false,
+            failure_recorded: false,
             _lock: lock,
         })
     }
 }
 
-fn default_home() -> PathBuf {
+/// `$BAREHAND_HOME`, else `~/.barehand`.
+pub fn default_home() -> PathBuf {
     if let Some(h) = std::env::var_os("BAREHAND_HOME") {
         return PathBuf::from(h);
     }
@@ -315,6 +320,7 @@ pub struct Agent {
     interactive: bool,
     task: Option<String>,
     started: bool,
+    failure_recorded: bool,
     _lock: SessionLock,
 }
 
@@ -527,7 +533,7 @@ impl Agent {
             None => {
                 let path = self.session.dir.join("task.md");
                 let task = std::fs::read_to_string(&path).map_err(|e| {
-                    AgentError::Other(format!("cannot read {}: {e}", path.display()))
+                    AgentError::Usage(format!("cannot read {}: {e}", path.display()))
                 })?;
                 let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
                 let context = format!(
@@ -540,7 +546,7 @@ impl Agent {
             }
         };
         if task.trim().is_empty() {
-            return Err(AgentError::Other("the task is empty".to_string()));
+            return Err(AgentError::Usage("the task is empty".to_string()));
         }
         Ok((context, task))
     }
@@ -563,30 +569,58 @@ impl Agent {
         Ok(())
     }
 
-    /// The top-level failure path: diagnostics to `.state/last_error.txt`, `crashes += 1`,
-    /// then the transcript (never `last_good`) and `meta.json` are saved. Never fails.
-    fn record_crash(&mut self, err: &AgentError) -> TurnOutcome {
+    /// Records an unexpected failure once: diagnostics to `.state/last_error.txt`,
+    /// `crashes += 1`, the transcript (never `last_good`) and `meta.json` saved with
+    /// `status = "error"`. Never fails. A usage error is a bad request, not a crash: it
+    /// only sets the status.
+    fn note_failure(&mut self, err: &AgentError) -> TurnOutcome {
         let text = err.to_string();
-        let state = self.session.state_dir();
-        let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
-        self.session.meta.crashes += 1;
-        // Before `start` loaded the transcript, `items` is empty: saving it would overwrite
-        // the real history. Only `meta.json` is written then (by `finish`).
-        if self.started {
-            let _ = self.commit(false);
+        if !self.failure_recorded {
+            self.failure_recorded = true;
+            if !matches!(err, AgentError::Usage(_)) {
+                let state = self.session.state_dir();
+                let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
+                self.session.meta.crashes += 1;
+                // Before `start` loaded the transcript, `items` is empty: saving it would
+                // overwrite the real history.
+                if self.started {
+                    let _ = self.commit(false);
+                }
+            }
+            let outcome = TurnOutcome {
+                status: SessionStatus::Error,
+                text,
+            };
+            let _ = self.finish(&outcome);
+            return outcome;
         }
-        let outcome = TurnOutcome {
+        TurnOutcome {
             status: SessionStatus::Error,
             text,
-        };
-        let _ = self.finish(&outcome);
-        outcome
+        }
+    }
+
+    fn record_crash(&mut self, err: &AgentError) -> TurnOutcome {
+        self.note_failure(err)
     }
 
     // ----- the loop -----
 
     /// Runs the loop until the model replies without a tool call or a stop condition hits.
+    ///
+    /// An `Err` (a failed save, an I/O error) is recorded before it is returned: `meta.json`
+    /// says `error`, `crashes` is incremented, and `.state/last_error.txt` holds the cause.
     pub async fn run_turn(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
+        match self.run_turn_inner(interactive).await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.note_failure(&err);
+                Err(err)
+            }
+        }
+    }
+
+    async fn run_turn_inner(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
         self.start()?;
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
@@ -603,6 +637,12 @@ impl Agent {
                 return self.stop(
                     SessionStatus::StoppedMaxTurns,
                     format!("reached max_turns ({max})"),
+                );
+            }
+            if self.cfg.max_cost_usd.is_some() && !self.session.meta.cost_known {
+                return self.stop(
+                    SessionStatus::Error,
+                    "max_cost_usd is set but the model has no known price, so the cost cannot be enforced; add a pricing_per_token entry or drop the cap".to_string(),
                 );
             }
             if let Some(cap) = self.cfg.max_cost_usd

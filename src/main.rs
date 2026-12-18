@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use barehand::agent::default_home as barehand_home;
 use barehand::config::Config;
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::{Agent, AgentBuilder};
@@ -120,15 +121,6 @@ enum Cmd {
     Login { service: String },
 }
 
-fn barehand_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("BAREHAND_HOME") {
-        return PathBuf::from(h);
-    }
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".barehand"))
-        .unwrap_or_else(|| PathBuf::from(".barehand"))
-}
-
 fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T, String> {
     serde_json::from_value(Value::String(raw.to_string()))
         .map_err(|_| format!("invalid value for --{flag}: {raw}"))
@@ -165,9 +157,11 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
 
 fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
     if let Some(dir) = &cli.session {
-        let mut cfg = Config::load(home, Some(dir), false)
-            .map_err(|e| e.to_string())?
-            .config;
+        let loaded = Config::load(home, Some(dir), false).map_err(|e| e.to_string())?;
+        for w in &loaded.warnings {
+            eprintln!("barehand: warning: {w}");
+        }
+        let mut cfg = loaded.config;
         apply_overrides(&mut cfg, cli)?;
         let mut b = Agent::open(dir).barehand_home(home).config(cfg);
         if let Some(p) = &cli.prompt {
