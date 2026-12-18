@@ -711,6 +711,36 @@ pub fn min_cache_tokens(cfg: &Config, model: &str) -> u64 {
     }
 }
 
+/// `(major, minor)` of a Claude model ID (`claude-sonnet-4-6` is `(4, 6)`, `claude-3-7-sonnet`
+/// is `(3, 7)`, `claude-opus-4-20250514` is `(4, 0)`). `None` for a non-Claude ID or an alias
+/// with no version (`claude-opus-latest`).
+pub fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let m = base_model(model).to_ascii_lowercase();
+    let rest = m.strip_prefix("claude-")?;
+    let mut parts = rest.split('-');
+    let first = parts.next()?;
+    let number = |s: &str| s.parse::<u32>().ok().filter(|_| s.len() <= 2);
+    // `claude-3-7-sonnet` puts the version first, `claude-sonnet-4-6` after the family.
+    let major = match number(first) {
+        Some(n) => n,
+        None => number(parts.next()?)?,
+    };
+    let minor = parts.next().and_then(number).unwrap_or(0);
+    Some((major, minor))
+}
+
+/// The explicit `max_tokens` Anthropic requires when `cfg.max_output_tokens` is unset.
+/// Non-streamed requests stay under the size the API accepts without streaming.
+pub fn default_max_output_tokens(model: &str, stream: bool) -> u64 {
+    let m = base_model(model).to_ascii_lowercase();
+    let cap = match claude_version(model) {
+        Some(v) if m.contains("opus") && v < (4, 5) => 32_000,
+        Some(_) => 64_000,
+        None => 32_000,
+    };
+    if stream { cap } else { cap.min(16_000) }
+}
+
 #[derive(Clone, Copy)]
 struct TierUsdPerMtok {
     input: f64,

@@ -296,7 +296,7 @@ pub fn strip_reasoning(items: &mut Vec<Value>) -> usize {
 }
 
 /// Await `fut`, failing as an interrupted stream if nothing arrives within `idle`.
-async fn within<T>(
+pub(super) async fn within<T>(
     idle: std::time::Duration,
     what: &str,
     fut: impl Future<Output = T>,
@@ -309,13 +309,13 @@ async fn within<T>(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentKind {
+pub(super) enum ContentKind {
     Sse,
     Json,
 }
 
 /// Decoder implied by a response `Content-Type`; `None` if absent or unrecognized.
-fn content_kind(value: Option<&reqwest::header::HeaderValue>) -> Option<ContentKind> {
+pub(super) fn content_kind(value: Option<&reqwest::header::HeaderValue>) -> Option<ContentKind> {
     let text = value?.to_str().ok()?;
     let essence = text.split(';').next()?.trim().to_ascii_lowercase();
     if essence == "text/event-stream" {

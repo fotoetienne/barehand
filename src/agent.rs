@@ -36,8 +36,8 @@ use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
-    AnyProvider, ModelError, NormalizedResponse, ResponseStatus, ResponsesProvider, SendContext,
-    StreamEvent,
+    AnthropicProvider, AnyProvider, ModelError, NormalizedResponse, ResponseStatus,
+    ResponsesProvider, SendContext, StreamEvent,
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
@@ -349,6 +349,11 @@ fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> 
             let key = resolve_api_key(cfg, home)?;
             let client = build_client(cfg.effective_api_base())?;
             Ok(AnyProvider::Responses(ResponsesProvider::new(client, key)))
+        }
+        ProviderKind::Anthropic => {
+            let key = resolve_api_key(cfg, home)?;
+            let client = build_client(cfg.effective_api_base())?;
+            Ok(AnyProvider::Anthropic(AnthropicProvider::new(client, key)))
         }
         other => Err(AgentError::Other(format!(
             "provider {other:?} is not implemented yet"
@@ -815,12 +820,11 @@ impl Agent {
     /// Inserts a synthetic result for every tool call left open. Returns whether it changed
     /// the transcript.
     fn repair_tool_pairs(&mut self) -> bool {
-        let paired = self.provider.pair_calls(&self.store.items);
-        if paired.len() == self.store.items.len() {
+        let added = self.provider.open_calls(&self.store.items).len();
+        if added == 0 {
             return false;
         }
-        let added = paired.len() - self.store.items.len();
-        self.store.items = paired;
+        self.store.items = self.provider.pair_calls(&self.store.items);
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "tool_result_repair", json!({"inserted": added}));
@@ -1469,8 +1473,7 @@ impl Agent {
             edit_grew_context: self.session.meta.edit_grew_context,
             last_good_exists: self.store.last_good_path.exists(),
             // Step 4 only counts when the repair would insert something.
-            has_open_calls: self.provider.pair_calls(&self.store.items).len()
-                > self.store.items.len(),
+            has_open_calls: !self.provider.open_calls(&self.store.items).is_empty(),
             has_images: self.provider.strip_images(&mut images) > 0,
             has_reasoning: self.provider.strip_reasoning(&mut reasoning) > 0,
         }
@@ -1576,25 +1579,8 @@ impl Agent {
     /// result items holding that call, so it stays paired when other items separate
     /// call groups. Falls back to appending.
     fn insert_tool_result(&mut self, call_id: &str, result: Value) {
-        let is_call_item = |i: &Value| {
-            matches!(
-                i.get("type").and_then(Value::as_str),
-                Some("function_call" | "function_call_output")
-            )
-        };
-        let items = &mut self.store.items;
-        let at = items
-            .iter()
-            .rposition(|i| call_id_of(i) == Some(call_id))
-            .map(|start| {
-                let mut end = start;
-                while end < items.len() && is_call_item(&items[end]) {
-                    end += 1;
-                }
-                end
-            })
-            .unwrap_or(items.len());
-        items.insert(at, result);
+        self.provider
+            .insert_tool_result(&mut self.store.items, call_id, result);
     }
 
     fn max_image_bytes(&self) -> usize {
