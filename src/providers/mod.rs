@@ -239,8 +239,10 @@ impl ModelError {
             "exceeds the context",
         ];
         let (text, status_ok) = match &self.kind {
+            // 413 is a size rejection whatever the body says.
+            ModelErrorKind::HttpStatus { status: 413, .. } => return true,
             ModelErrorKind::HttpStatus { status, body, .. } => {
-                (body.to_ascii_lowercase(), matches!(status, 400 | 413 | 422))
+                (body.to_ascii_lowercase(), matches!(status, 400 | 422))
             }
             ModelErrorKind::StreamFailure { code, body, .. } => (
                 format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase(),
@@ -307,5 +309,80 @@ fn inner_message(value: &Value) -> Option<String> {
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    fn http(status: u16, body: &str) -> ModelError {
+        ModelError::new(ModelErrorKind::HttpStatus {
+            status,
+            body: body.into(),
+            retry_after: None,
+        })
+    }
+
+    fn stream(code: Option<&str>, body: &str) -> ModelError {
+        ModelError::new(ModelErrorKind::StreamFailure {
+            code: code.map(str::to_string),
+            body: body.into(),
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn classifies_context_overflow() {
+        let cases: Vec<(&str, ModelError, bool)> = vec![
+            (
+                "400 code",
+                http(400, r#"{"error":{"code":"context_length_exceeded"}}"#),
+                true,
+            ),
+            (
+                "400 max length",
+                http(400, "This model's Maximum Context Length is 8192"),
+                true,
+            ),
+            ("400 window", http(400, "exceeds the context window"), true),
+            (
+                "400 prompt too long",
+                http(400, "prompt is too long: 300000 tokens"),
+                true,
+            ),
+            (
+                "400 exceeds the context",
+                http(400, "input exceeds the context of the model"),
+                true,
+            ),
+            ("422 marker", http(422, "context window exceeded"), true),
+            ("413 bare", http(413, "Request Entity Too Large"), true),
+            ("400 unrelated", http(400, "bad request"), false),
+            ("500 marker", http(500, "context_length_exceeded"), false),
+            ("429 marker", http(429, "context window"), false),
+            (
+                "stream code",
+                stream(Some("context_length_exceeded"), ""),
+                true,
+            ),
+            ("stream body", stream(None, "prompt is too long"), true),
+            (
+                "stream unrelated",
+                stream(Some("server_error"), "boom"),
+                false,
+            ),
+            (
+                "interrupted",
+                ModelError::new(ModelErrorKind::StreamInterrupted {
+                    message: "context window".into(),
+                }),
+                false,
+            ),
+            ("cancelled", ModelError::cancelled(), false),
+        ];
+        for (name, err, want) in cases {
+            assert_eq!(err.is_context_overflow(), want, "{name}");
+        }
     }
 }

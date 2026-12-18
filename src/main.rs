@@ -81,7 +81,7 @@ struct Cli {
     #[arg(short = 'p', long = "prompt")]
     prompt: Option<String>,
     /// Container mode: read task.md, config.json, and prompt.md from this directory.
-    #[arg(long, env = "BAREHAND_SESSION")]
+    #[arg(long)]
     session: Option<PathBuf>,
     /// Continue the most recent session in the current directory.
     #[arg(short = 'c', long = "continue")]
@@ -208,7 +208,11 @@ fn run_headless(cli: &Cli) -> i32 {
             return 1;
         }
     };
-    match rt.block_on(agent.run_headless()) {
+    let result = rt.block_on(async {
+        agent.handle_signals()?;
+        agent.run_headless().await
+    });
+    match result {
         Ok(outcome) => {
             let name = barehand::journal::status_name(outcome.status);
             eprintln!("barehand: {name}");
@@ -226,13 +230,39 @@ fn run_headless(cli: &Cli) -> i32 {
     }
 }
 
-fn login(service: &str) -> i32 {
-    let mut key = String::new();
-    eprintln!("API key for {service}:");
-    if std::io::stdin().read_line(&mut key).is_err() || key.trim().is_empty() {
-        eprintln!("barehand: no key read from stdin");
-        return 1;
+/// Reads one line from stdin, with terminal echo off when stdin is a terminal.
+fn read_secret_line() -> std::io::Result<String> {
+    // SAFETY: termios calls on fd 0 with a zeroed, then kernel-filled, struct.
+    let saved = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::isatty(0) == 1 && libc::tcgetattr(0, &mut t) == 0 {
+            let mut quiet = t;
+            quiet.c_lflag &= !libc::ECHO;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            Some(t)
+        } else {
+            None
+        }
+    };
+    let mut line = String::new();
+    let res = std::io::stdin().read_line(&mut line);
+    if let Some(t) = saved {
+        // SAFETY: restores the settings read above.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        eprintln!();
     }
+    res.map(|_| line)
+}
+
+fn login(service: &str) -> i32 {
+    eprintln!("API key for {service}:");
+    let key = match read_secret_line() {
+        Ok(k) if !k.trim().is_empty() => k,
+        _ => {
+            eprintln!("barehand: no key read from stdin");
+            return 1;
+        }
+    };
     match barehand::auth::save_api_key(&barehand_home(), service, key.trim()) {
         Ok(path) => {
             eprintln!("barehand: saved to {}", path.display());

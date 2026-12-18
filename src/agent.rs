@@ -44,7 +44,7 @@ use crate::session::{
 use crate::transcript::{EditOutcome, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
 
-/// Recovery iterations allowed per turn, so contradictory server errors cannot spin forever.
+/// Recovery retries allowed per turn, so contradictory server errors cannot spin forever.
 const MAX_INNER_ITERATIONS: u32 = 6;
 /// The 3rd consecutive empty reply fails the turn.
 const MAX_EMPTY_REPLIES: u32 = 3;
@@ -166,14 +166,17 @@ impl AgentBuilder {
     /// Creates or opens the session directory and takes `SessionLock`.
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
+        let mut notes: Vec<String> = Vec::new();
         let (session, cfg, lock) = match self.source {
             Source::Create { root, cfg } => {
+                let root = std::path::absolute(&root)?;
                 let cfg = *cfg;
                 let session = Session::create(&root, &cfg, self.interactive)?;
                 let lock = SessionLock::acquire(&session.dir)?;
                 (session, cfg, lock)
             }
             Source::Open { dir } => {
+                let dir = std::path::absolute(&dir)?;
                 if !dir.is_dir() {
                     return Err(AgentError::Other(format!(
                         "session directory {} does not exist",
@@ -183,7 +186,11 @@ impl AgentBuilder {
                 let lock = SessionLock::acquire(&dir)?;
                 let cfg = match self.config {
                     Some(cfg) => cfg,
-                    None => Config::load(&home, Some(&dir), self.interactive)?.config,
+                    None => {
+                        let loaded = Config::load(&home, Some(&dir), self.interactive)?;
+                        notes.extend(loaded.warnings.iter().map(|w| format!("[harness] {w}")));
+                        loaded.config
+                    }
                 };
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 (session, cfg, lock)
@@ -210,13 +217,14 @@ impl AgentBuilder {
             trace,
             journal,
             cancel: CancellationToken::new(),
-            notes: Vec::new(),
+            notes,
             queued: VecDeque::new(),
             observer: self.observer,
             interactive: self.interactive,
             task: self.task,
             started: false,
             failure_recorded: false,
+            signal: Arc::new(AtomicI32::new(0)),
             _lock: lock,
         })
     }
@@ -321,6 +329,8 @@ pub struct Agent {
     task: Option<String>,
     started: bool,
     failure_recorded: bool,
+    /// The signal [`Agent::handle_signals`] caught (`0` for none).
+    signal: Arc<AtomicI32>,
     _lock: SessionLock,
 }
 
@@ -399,7 +409,6 @@ impl Agent {
         let mut changed = false;
         let mut note = None;
         if !recovered.interrupted.is_empty() {
-            self.session.meta.crashes += 1;
             let known: HashSet<String> = self
                 .store
                 .items
@@ -407,21 +416,18 @@ impl Agent {
                 .filter_map(call_id_of)
                 .map(str::to_string)
                 .collect();
-            // A crash between the save and the removal of `inflight.json` leaves a batch
-            // that is already in the transcript.
-            let already_saved = recovered
+            // A crash between the save and the removal of `inflight.json` leaves calls that
+            // are already in the transcript (an edit may also have dropped some of them).
+            // Only the calls the transcript lacks are restored and reported.
+            let missing: Vec<&Value> = recovered
                 .interrupted
                 .iter()
-                .filter_map(call_id_of)
-                .any(|id| known.contains(id));
-            if !already_saved {
-                let commands: Vec<String> = recovered
-                    .interrupted
-                    .iter()
-                    .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
-                    .map(describe_call)
-                    .collect();
-                for item in &recovered.interrupted {
+                .filter(|i| call_id_of(i).is_some_and(|id| !known.contains(id)))
+                .collect();
+            if !missing.is_empty() {
+                self.session.meta.crashes += 1;
+                let commands: Vec<String> = missing.iter().map(|i| describe_call(i)).collect();
+                for item in missing {
                     self.push_item(item.clone());
                 }
                 note = Some(format!(
@@ -463,14 +469,22 @@ impl Agent {
 
     // ----- headless -----
 
+    /// Cancels the running turn on `SIGINT` or `SIGTERM`, so `run_headless` ends as
+    /// `interrupted` with exit code 130 or 143. Opt-in: installing process-wide handlers is
+    /// the host's decision, so `run_headless` does not do it. The handlers stay installed
+    /// until the process exits. Call inside the Tokio runtime.
+    pub fn handle_signals(&self) -> Result<(), AgentError> {
+        watch_signals(self.cancel.clone(), self.signal.clone())?;
+        Ok(())
+    }
+
     /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
-    /// task, write `log/result.md`, and map the status to an exit code. `SIGINT` and `SIGTERM`
-    /// cancel the turn, close open tool calls, and end the run as `interrupted`.
+    /// task, write `log/result.md`, and map the status to an exit code. After
+    /// [`Agent::handle_signals`], `SIGINT` and `SIGTERM` cancel the turn, close open tool
+    /// calls, and end the run as `interrupted`.
     pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
-        let signal = Arc::new(AtomicI32::new(0));
-        let watcher = watch_signals(self.cancel.clone(), signal.clone())?;
+        let signal = self.signal.clone();
         let result = self.run_headless_inner().await;
-        watcher.abort();
         let outcome = match result {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
@@ -528,7 +542,12 @@ impl Agent {
         let (task, context) = match &self.task {
             Some(task) => (
                 task.clone(),
-                build_context_block(&self.cfg.workdir, &self.home, false, &self.cfg),
+                build_context_block(
+                    &self.cfg.workdir,
+                    &self.home,
+                    is_trusted(&self.cfg),
+                    &self.cfg,
+                ),
             ),
             None => {
                 let path = self.session.dir.join("task.md");
@@ -639,22 +658,8 @@ impl Agent {
                     format!("reached max_turns ({max})"),
                 );
             }
-            if self.cfg.max_cost_usd.is_some() && !self.session.meta.cost_known {
-                return self.stop(
-                    SessionStatus::Error,
-                    "max_cost_usd is set but the model has no known price, so the cost cannot be enforced; add a pricing_per_token entry or drop the cap".to_string(),
-                );
-            }
-            if let Some(cap) = self.cfg.max_cost_usd
-                && self.session.meta.cost_usd >= cap
-            {
-                return self.stop(
-                    SessionStatus::StoppedMaxCost,
-                    format!(
-                        "reached max_cost_usd ({cap}): spent {}",
-                        self.session.meta.cost_usd
-                    ),
-                );
+            if let Some((status, text)) = self.cost_stop() {
+                return self.stop(status, text);
             }
             if self.cancel.is_cancelled() {
                 return self.interrupted();
@@ -671,14 +676,8 @@ impl Agent {
 
             // Steps 4 to 8: the bounded inner loop around the model call.
             let mut empty_replies = 0u32;
-            let mut iterations = 0u32;
+            let mut recoveries = 0u32;
             let (resp, new_items, tool_calls, reply_text) = loop {
-                iterations += 1;
-                if iterations > MAX_INNER_ITERATIONS {
-                    return self.fail_turn(format!(
-                        "gave up after {MAX_INNER_ITERATIONS} recovery iterations in one turn"
-                    ));
-                }
                 debug_assert!(
                     self.provider.open_calls(&self.store.items).is_empty(),
                     "every tool call must have a result before an API call"
@@ -696,7 +695,15 @@ impl Agent {
                         }
                         match self.recover_model_error(&err)? {
                             Recovery::Stop(status, text) => return self.stop(status, text),
-                            Recovery::Retry => continue,
+                            Recovery::Retry => {
+                                recoveries += 1;
+                                if recoveries > MAX_INNER_ITERATIONS {
+                                    return self.fail_turn(format!(
+                                        "gave up after {MAX_INNER_ITERATIONS} recovery retries in one turn"
+                                    ));
+                                }
+                                continue;
+                            }
                         }
                     }
                 };
@@ -735,6 +742,11 @@ impl Agent {
                     .filter(|t| t.len() > trace_before)
                     .map(|t| t.len() - 1);
                 self.journal_model_call(&resp, &model, request, &account);
+                self.store.context_est = Some(resp.usage.input_tokens);
+                // Persist the paid call's counters before any tool side effect, so a crash
+                // mid-command cannot lose them.
+                self.store
+                    .persist_meta(&self.session.meta, &self.session.meta_path())?;
 
                 // Step 6: a refusal discards the response and ends the turn.
                 if resp.refusal.is_some() || resp.stop_reason.as_deref() == Some("refusal") {
@@ -759,7 +771,12 @@ impl Agent {
                 {
                     empty_replies += 1;
                     self.sync_transcript("mid-turn")?;
+                    self.repair_tool_pairs();
                     self.commit(false)?;
+                    // Each empty reply was billed; the cap applies to the retries too.
+                    if let Some((status, text)) = self.cost_stop() {
+                        return self.stop(status, text);
+                    }
                     if empty_replies >= MAX_EMPTY_REPLIES {
                         return self.fail_turn(format!(
                             "the model returned an empty reply {MAX_EMPTY_REPLIES} times in a row"
@@ -843,7 +860,7 @@ impl Agent {
                     }
                 };
                 let result = self.provider.tool_result(&tc.call_id, &output);
-                self.store.items.push(result);
+                self.insert_tool_result(&tc.call_id, result);
             }
 
             // Step 10: mid-turn edit check, meter, save.
@@ -860,12 +877,15 @@ impl Agent {
             // Step 11: termination.
             if tool_calls.is_empty() {
                 if resp.status != ResponseStatus::Incomplete {
-                    self.run_post_turn(&reply_text).await;
                     let status = if interactive {
                         SessionStatus::Replied
                     } else {
                         SessionStatus::Done
                     };
+                    self.run_post_turn(status, &reply_text).await;
+                    if self.cancel.is_cancelled() {
+                        return self.interrupted();
+                    }
                     return self.stop(status, reply_text);
                 }
                 incomplete_continuations += 1;
@@ -919,9 +939,12 @@ impl Agent {
     /// Closes unanswered tool calls, queues the interrupt note, and saves
     /// `transcript.json` and `meta.json` with `status = "interrupted"`.
     pub fn interrupted(&mut self) -> Result<TurnOutcome, AgentError> {
+        // A detached job may have edited transcript.json since the last check; adopt it
+        // before saving so the save cannot overwrite the edit.
+        self.sync_transcript("mid-turn")?;
         for id in self.provider.open_calls(&self.store.items) {
             let result = self.provider.tool_result(&id, INTERRUPTED_OUTPUT);
-            self.store.items.push(result);
+            self.insert_tool_result(&id, result);
         }
         self.repair_tool_pairs();
         self.notes
@@ -952,6 +975,50 @@ impl Agent {
             cancel: self.cancel.clone(),
         };
         self.provider.send(&mut ctx).await
+    }
+
+    /// The stop the cost cap demands, if any. A cap on an unpriced model cannot be enforced,
+    /// so that is an error rather than a silent no-op.
+    fn cost_stop(&self) -> Option<(SessionStatus, String)> {
+        let cap = self.cfg.max_cost_usd?;
+        let meta = &self.session.meta;
+        if !meta.cost_known {
+            return Some((
+                SessionStatus::Error,
+                "max_cost_usd is set but the model has no known price, so the cost cannot be enforced; add a pricing_per_token entry or drop the cap".to_string(),
+            ));
+        }
+        (meta.cost_usd >= cap).then(|| {
+            (
+                SessionStatus::StoppedMaxCost,
+                format!("reached max_cost_usd ({cap}): spent {}", meta.cost_usd),
+            )
+        })
+    }
+
+    /// Inserts the result of `call_id` at the end of the contiguous group of call and
+    /// result items holding that call, so it stays paired when other items separate
+    /// call groups. Falls back to appending.
+    fn insert_tool_result(&mut self, call_id: &str, result: Value) {
+        let is_call_item = |i: &Value| {
+            matches!(
+                i.get("type").and_then(Value::as_str),
+                Some("function_call" | "function_call_output")
+            )
+        };
+        let items = &mut self.store.items;
+        let at = items
+            .iter()
+            .rposition(|i| call_id_of(i) == Some(call_id))
+            .map(|start| {
+                let mut end = start;
+                while end < items.len() && is_call_item(&items[end]) {
+                    end += 1;
+                }
+                end
+            })
+            .unwrap_or(items.len());
+        items.insert(at, result);
     }
 
     fn max_image_bytes(&self) -> usize {
@@ -1107,7 +1174,7 @@ impl Agent {
     }
 
     /// Step 11's observational `post_turn` hook: its failure never fails the turn.
-    async fn run_post_turn(&mut self, reply: &str) {
+    async fn run_post_turn(&mut self, status: SessionStatus, reply: &str) {
         if self.cfg.hooks.post_turn.is_empty() {
             return;
         }
@@ -1116,7 +1183,11 @@ impl Agent {
             "session": self.session.dir.to_string_lossy(),
             "cwd": self.cfg.workdir.to_string_lossy(),
             "turn": self.session.meta.turn,
+            "status": status_name(status),
             "reply": reply,
+            "reply_chars": reply.chars().count(),
+            "tool_calls": self.session.meta.tool_calls,
+            "cost_usd": self.session.meta.cost_known.then_some(self.session.meta.cost_usd),
         });
         HookRunner::run_observational(
             &self.cfg.hooks.post_turn,
@@ -1166,4 +1237,18 @@ fn watch_signals(
         signal.store(got, Ordering::SeqCst);
         cancel.cancel();
     }))
+}
+
+/// Whether `cfg.workdir` is inside a folder the user trusts. `projects` (user-level
+/// config) maps a folder path to `true` or `{"trusted": true}`.
+fn is_trusted(cfg: &Config) -> bool {
+    let Ok(work) = std::fs::canonicalize(&cfg.workdir) else {
+        return false;
+    };
+    cfg.projects.iter().any(|(path, v)| {
+        let flag = v
+            .as_bool()
+            .or_else(|| v.get("trusted").and_then(Value::as_bool));
+        flag == Some(true) && std::fs::canonicalize(path).is_ok_and(|root| work.starts_with(root))
+    })
 }

@@ -748,3 +748,98 @@ async fn an_empty_task_is_a_usage_error_not_a_crash() {
     assert!(!agent.session().dir.join(".state/last_error.txt").exists());
     assert_eq!(env.server.request_count(), 0);
 }
+
+#[tokio::test]
+async fn only_the_calls_missing_from_the_transcript_are_restored_from_inflight() {
+    let env = Env::new(vec![say("ok")]).await;
+    let c1 = bash_item("c1", "echo one", "completed");
+    let c2 = bash_item("c2", "make deploy", "completed");
+    let items = vec![
+        user_text("task"),
+        c1.clone(),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "one"}),
+    ];
+    let dir = saved_session(&env, &items);
+    write_inflight(&dir, &[c1, c2]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let text = flat(agent.items());
+    assert_eq!(
+        text.matches("\"call_id\":\"c1\"").count(),
+        2,
+        "c1 not duplicated"
+    );
+    assert!(text.contains("\"call_id\":\"c2\""));
+    assert!(text.contains("make deploy"));
+    assert!(
+        !text.contains("lost: bash: echo one"),
+        "c1 is not reported as lost"
+    );
+    assert!(!dir.join(".state/inflight.json").exists());
+}
+
+#[tokio::test]
+async fn empty_replies_respect_the_cost_cap() {
+    let env = Env::new(vec![empty()]).await;
+    let mut cfg = env.cfg();
+    cfg.pricing_per_token.insert(
+        "*".into(),
+        PricingRate {
+            input: 0.01,
+            cached_input: 0.0,
+            cache_write: None,
+            cache_write_1h: None,
+            output: 0.01,
+            long: None,
+            long_above: None,
+        },
+    );
+    cfg.max_cost_usd = Some(0.5);
+    let (out, _agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::StoppedMaxCost);
+    assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn results_stay_paired_when_a_message_separates_call_groups() {
+    let env = Env::new(vec![
+        completed(json!([
+            bash_item("c1", "echo first", "completed"),
+            message("thinking aloud"),
+            bash_item("c2", "echo second", "completed"),
+        ])),
+        say("done"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    let items = agent.items();
+    for (id, want) in [("c1", "first"), ("c2", "second")] {
+        let call = items
+            .iter()
+            .position(|i| i["call_id"] == id && i["type"] == "function_call")
+            .unwrap();
+        let next = &items[call + 1];
+        assert_eq!(next["type"], "function_call_output", "{id}");
+        assert!(next["output"].as_str().unwrap().contains(want), "{id}");
+    }
+    assert!(!flat(items).contains("interrupted before it produced"));
+}
+
+#[tokio::test]
+async fn a_signal_during_post_turn_is_an_interruption() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.hooks.post_turn = vec![HookSpec {
+        command: "sleep 30".into(),
+        timeout_s: Some(60),
+    }];
+    let mut agent = env.agent(cfg);
+    let token = agent.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        token.cancel();
+    });
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Interrupted);
+}
