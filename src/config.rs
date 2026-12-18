@@ -734,6 +734,8 @@ pub fn claude_version(model: &str) -> Option<(u32, u32)> {
 pub fn default_max_output_tokens(model: &str, stream: bool) -> u64 {
     let m = base_model(model).to_ascii_lowercase();
     let cap = match claude_version(model) {
+        // Claude 3.5 and earlier cap output at 8192 (3 Haiku is lower; set max_output_tokens).
+        Some(v) if v < (3, 7) => 8192,
         Some(v) if m.contains("opus") && v < (4, 5) => 32_000,
         Some(_) => 64_000,
         None => 32_000,

@@ -498,6 +498,8 @@ fn accepts_xhigh(model: &str) -> bool {
 fn effort_for(model: &str, effort: &str) -> String {
     match effort {
         "xhigh" if !accepts_xhigh(model) => "high".to_string(),
+        // OpenAI spellings.
+        "minimal" => "low".to_string(),
         other => other.to_string(),
     }
 }

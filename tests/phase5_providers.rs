@@ -555,6 +555,10 @@ mod anthropic {
             body_for(&cfg("claude-opus-4-1"), &items, &[], &[])["max_tokens"],
             32_000
         );
+        assert_eq!(
+            body_for(&cfg("claude-3-5-sonnet-20241022"), &items, &[], &[])["max_tokens"],
+            8192
+        );
     }
 
     #[test]
@@ -614,6 +618,11 @@ mod anthropic {
         assert_eq!(
             body_for(&c, &items, &[], &[])["output_config"]["effort"],
             "high"
+        );
+        c.reasoning_effort = "minimal".into();
+        assert_eq!(
+            body_for(&c, &items, &[], &[])["output_config"]["effort"],
+            "low"
         );
         c.reasoning_effort = "off".into();
         let b = body_for(&c, &items, &[], &[]);

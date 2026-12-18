@@ -719,8 +719,8 @@ impl Agent {
                 .store
                 .items
                 .iter()
-                .filter_map(call_id_of)
-                .map(str::to_string)
+                .flat_map(calls_of)
+                .map(|(id, _)| id.to_string())
                 .collect();
             let known_ids: HashSet<String> = self
                 .store
@@ -737,8 +737,9 @@ impl Agent {
                 recovered
                     .interrupted
                     .iter()
-                    .filter(|i| call_id_of(i).is_some_and(keep))
-                    .map(describe_call)
+                    .flat_map(calls_of)
+                    .filter(|(id, _)| keep(id))
+                    .map(|(_, described)| described)
                     .collect()
             };
             // Calls the transcript lacks, and calls it retains without a result (an edit
@@ -768,11 +769,12 @@ impl Agent {
                     }
                     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                     for item in &recovered.interrupted {
-                        let saved_call =
-                            call_id_of(item).is_some_and(|id| known_calls.contains(id));
+                        let item_calls = calls_of(item);
+                        let saved_call = !item_calls.is_empty()
+                            && item_calls.iter().all(|(id, _)| known_calls.contains(*id));
                         let has_id = item.get("id").and_then(Value::as_str);
                         let saved_id = has_id.is_some_and(|id| known_ids.contains(id));
-                        let saved_plain = if call_id_of(item).is_none() && has_id.is_none() {
+                        let saved_plain = if item_calls.is_empty() && has_id.is_none() {
                             let key = item.to_string();
                             let nth = seen.entry(key.clone()).or_insert(0);
                             *nth += 1;
@@ -1791,25 +1793,48 @@ impl Agent {
     }
 }
 
-fn call_id_of(item: &Value) -> Option<&str> {
-    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-        item.get("call_id").and_then(Value::as_str)
-    } else {
-        None
-    }
-}
-
-/// `bash: <command>` for a `function_call` item, for the recovery note.
-fn describe_call(item: &Value) -> String {
-    let name = item.get("name").and_then(Value::as_str).unwrap_or("?");
-    let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-    let command = serde_json::from_str::<Value>(args)
-        .ok()
-        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
-    match command {
+/// The tool calls one transcript item holds, as `(call id, "bash: <command>")` for the
+/// recovery note: a Responses `function_call` item, or the `tool_use` blocks of an
+/// Anthropic `assistant` message.
+fn calls_of(item: &Value) -> Vec<(&str, String)> {
+    let describe = |name: &str, command: Option<String>, raw: &str| match command {
         Some(c) => format!("{name}: {c}"),
-        None => format!("{name}: {args}"),
+        None => format!("{name}: {raw}"),
+    };
+    let name_of = |v: &Value| {
+        v.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string()
+    };
+    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+        let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+        let command = serde_json::from_str::<Value>(args)
+            .ok()
+            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
+        return vec![(id, describe(&name_of(item), command, args))];
     }
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| {
+            let id = b.get("id").and_then(Value::as_str)?;
+            let input = b.get("input").unwrap_or(&Value::Null);
+            let command = input
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some((id, describe(&name_of(b), command, &input.to_string())))
+        })
+        .collect()
 }
 
 /// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
