@@ -44,6 +44,13 @@ impl ResponsesProvider {
 
     /// Send one request through the unified retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> Retried<NormalizedResponse> {
+        // Request prep reads, hashes and encodes images; skip it when cancelled.
+        if ctx.cancel.is_cancelled() {
+            return Retried {
+                result: Err(ModelError::cancelled()),
+                retry_sleep: std::time::Duration::ZERO,
+            };
+        }
         let body = build_body(ctx);
         let bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,
@@ -70,7 +77,11 @@ impl ResponsesProvider {
             .then(|| hyphenate_uuid(&ctx.meta.cache_key));
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
-        let stream = cfg.stream;
+        // `request_extra` may override `stream`, so read the final body.
+        let stream = body
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(cfg.stream);
         let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
         // A non-stream server sends nothing until generation finishes, so the
         // idle bound would cap total generation time. Use a long bound instead
@@ -97,8 +108,18 @@ impl ResponsesProvider {
             if let Some(id) = &session_id {
                 req = req.header("session_id", id);
             }
-            let resp = within(first_byte_wait, "response headers", req.send())
-                .await?
+            // A header timeout happens before any stream exists: it is a
+            // transient request failure, not a stream interruption.
+            let resp = tokio::time::timeout(first_byte_wait, req.send())
+                .await
+                .map_err(|_| {
+                    ModelError::new(ModelErrorKind::Connection {
+                        message: format!("no response headers received for {first_byte_wait:?}"),
+                        is_local_refused: false,
+                        is_tls_cert: false,
+                        is_network_down: false,
+                    })
+                })?
                 .map_err(|e| connection_error(&e, loopback))?;
             let status = resp.status();
             if !status.is_success() {
@@ -107,9 +128,13 @@ impl ResponsesProvider {
                     .get(RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| parse_retry_after(v, SystemTime::now()));
-                let body = within(idle, "error body", resp.text())
-                    .await?
-                    .map_err(|e| connection_error(&e, loopback))?;
+                // The status is already known; a failed body read must not
+                // replace it with a retryable transport error.
+                let body = match tokio::time::timeout(idle, resp.text()).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(e)) => format!("failed to read error body: {}", e.without_url()),
+                    Err(_) => format!("failed to read error body: stalled for {idle:?}"),
+                };
                 let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
                 return Err(ModelError::new(ModelErrorKind::HttpStatus {
                     status: status.as_u16(),
@@ -117,7 +142,11 @@ impl ResponsesProvider {
                     retry_after,
                 }));
             }
-            if stream {
+            let is_sse = match content_kind(resp.headers().get(CONTENT_TYPE)) {
+                Some(kind) => kind == ContentKind::Sse,
+                None => stream,
+            };
+            if is_sse {
                 read_stream(resp, cfg, &cancel, observer, &started).await
             } else {
                 let bytes = within(first_byte_wait, "response body", resp.bytes())
@@ -190,31 +219,27 @@ impl ResponsesProvider {
         }
     }
 
-    /// Add a placeholder `function_call_output` right after each contiguous
-    /// run of `function_call` / `function_call_output` items for every call in
-    /// the run that has no output in it. Order is preserved and the result is a
-    /// fixed point.
+    /// Add a placeholder `function_call_output` right after the contiguous run
+    /// of `function_call` / `function_call_output` items holding each call that
+    /// no later output answers. Calls are matched to later outputs across the
+    /// whole transcript; orphaned earlier outputs answer nothing. Order is
+    /// preserved and the result is a fixed point.
     pub fn pair_calls(items: &[Value]) -> Vec<Value> {
-        let mut out = Vec::with_capacity(items.len());
-        let mut i = 0;
-        while i < items.len() {
-            if !is_call_item(&items[i]) {
-                out.push(items[i].clone());
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < items.len() && is_call_item(&items[i]) {
-                i += 1;
-            }
-            let run = &items[start..i];
-            out.extend(run.iter().cloned());
-            for call_id in unanswered_calls(run) {
-                out.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": UNANSWERED_CALL_OUTPUT,
-                }));
+        let open = open_call_positions(items);
+        let mut next = 0;
+        let mut out = Vec::with_capacity(items.len() + open.len());
+        for (i, item) in items.iter().enumerate() {
+            out.push(item.clone());
+            let run_ends = is_call_item(item) && !items.get(i + 1).is_some_and(is_call_item);
+            if run_ends {
+                while next < open.len() && open[next].0 <= i {
+                    out.push(json!({
+                        "type": "function_call_output",
+                        "call_id": open[next].1,
+                        "output": UNANSWERED_CALL_OUTPUT,
+                    }));
+                    next += 1;
+                }
             }
         }
         out
@@ -234,23 +259,32 @@ async fn within<T>(
     })
 }
 
-/// `call_id`s of `function_call` items with no `function_call_output` in their
-/// contiguous run. Empty after [`ResponsesProvider::pair_calls`].
-pub fn open_calls(items: &[Value]) -> Vec<String> {
-    let mut open = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        if !is_call_item(&items[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < items.len() && is_call_item(&items[i]) {
-            i += 1;
-        }
-        open.extend(unanswered_calls(&items[start..i]));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    Sse,
+    Json,
+}
+
+/// Decoder implied by a response `Content-Type`; `None` if absent or unrecognized.
+fn content_kind(value: Option<&reqwest::header::HeaderValue>) -> Option<ContentKind> {
+    let text = value?.to_str().ok()?;
+    let essence = text.split(';').next()?.trim().to_ascii_lowercase();
+    if essence == "text/event-stream" {
+        Some(ContentKind::Sse)
+    } else if essence == "application/json" || essence.ends_with("+json") {
+        Some(ContentKind::Json)
+    } else {
+        None
     }
-    open
+}
+
+/// `call_id`s of `function_call` items with no later `function_call_output`
+/// anywhere in the transcript. Empty after [`ResponsesProvider::pair_calls`].
+pub fn open_calls(items: &[Value]) -> Vec<String> {
+    open_call_positions(items)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect()
 }
 
 fn is_call_item(item: &Value) -> bool {
@@ -260,18 +294,37 @@ fn is_call_item(item: &Value) -> bool {
     )
 }
 
-fn unanswered_calls(run: &[Value]) -> Vec<String> {
-    let mut seen: HashSet<&str> = run
-        .iter()
-        .filter(|i| item_type(i) == Some("function_call_output"))
-        .filter_map(|i| i.get("call_id").and_then(Value::as_str))
-        .collect();
+/// `(index, call_id)` of each call not answered by a later output, in
+/// transcript order. An output only answers calls that precede it, and one
+/// output answers every earlier call with the same id. Linear in `items`.
+fn open_call_positions(items: &[Value]) -> Vec<(usize, String)> {
+    // Reverse pass: which calls have a later output with their id.
+    let mut later_outputs: HashSet<&str> = HashSet::new();
+    let mut unanswered = vec![false; items.len()];
+    for (i, item) in items.iter().enumerate().rev() {
+        let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+            continue;
+        };
+        match item_type(item) {
+            Some("function_call_output") => {
+                later_outputs.insert(id);
+            }
+            Some("function_call") => unanswered[i] = !later_outputs.contains(id),
+            _ => {}
+        }
+    }
+    // Forward pass: a repeat of an unanswered id in the same run shares one
+    // placeholder.
     let mut open = Vec::new();
-    for call in run.iter().filter(|i| item_type(i) == Some("function_call")) {
-        if let Some(id) = call.get("call_id").and_then(Value::as_str)
-            && seen.insert(id)
+    let mut in_run: HashSet<&str> = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        if !is_call_item(item) {
+            in_run.clear();
+        } else if unanswered[i]
+            && let Some(id) = item.get("call_id").and_then(Value::as_str)
+            && in_run.insert(id)
         {
-            open.push(id.to_string());
+            open.push((i, id.to_string()));
         }
     }
     open

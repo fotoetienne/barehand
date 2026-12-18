@@ -1335,6 +1335,133 @@ mod responses {
     }
 
     #[tokio::test]
+    async fn effort_off_maps_to_none_on_the_wire() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.reasoning_effort = "off".into();
+        Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(server.requests()[0].json()["reasoning"]["effort"], "none");
+    }
+
+    #[tokio::test]
+    async fn failed_error_body_read_keeps_status_and_retry_after() {
+        // 429 with Retry-After: 601, then the body read resets.
+        let server = MockServer::start(vec![
+            Reply::status(429, "slow down")
+                .retry_after("601")
+                .abort_after_frames(0),
+        ])
+        .await;
+        let out = Harness::new()
+            .send(
+                &cfg_for(&server),
+                &[user("hi")],
+                &[],
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::HttpStatus { status: 429, retry_after: Some(d), .. } if d == Duration::from_secs(601)
+        ));
+        assert_eq!(server.request_count(), 1);
+
+        // A stalled 400 body stays a non-retryable 400.
+        let server = MockServer::start(vec![Reply::status(400, "bad").hang_after_frames(0)]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.stream_idle_timeout_ms = 200;
+        let err = Harness::new()
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await
+            .result
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            ModelErrorKind::HttpStatus { status: 400, .. }
+        ));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn header_timeout_uses_the_request_retry_cap() {
+        let server = MockServer::start(vec![
+            Reply::sse("responses_text.sse").delay(Duration::from_millis(600)),
+        ])
+        .await;
+        let mut cfg = cfg_for(&server);
+        cfg.stream_idle_timeout_ms = 100;
+        cfg.request_max_retries = 1;
+        cfg.stream_max_retries = 5;
+        let err = Harness::new()
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await
+            .result
+            .unwrap_err();
+        assert!(matches!(err.kind, ModelErrorKind::Connection { .. }));
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_extra_stream_override_drives_accept_and_decoder() {
+        // cfg.stream = true, but request_extra turns it off.
+        let server = MockServer::start(vec![Reply::json(&completed_json())]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.request_extra.insert("stream".into(), json!(false));
+        let resp = Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        let req = &server.requests()[0];
+        assert_eq!(req.json()["stream"], false);
+        assert_eq!(req.header("accept"), Some("application/json"));
+
+        // cfg.stream = false, but request_extra turns it on.
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let mut cfg = cfg_for(&server);
+        non_stream(&mut cfg);
+        cfg.request_extra.insert("stream".into(), json!(true));
+        let resp = Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        let req = &server.requests()[0];
+        assert_eq!(req.json()["stream"], true);
+        assert_eq!(req.header("accept"), Some("text/event-stream"));
+    }
+
+    #[tokio::test]
+    async fn response_content_type_selects_the_decoder() {
+        // Streaming requested, JSON returned.
+        let server = MockServer::start(vec![Reply::json(&completed_json())]).await;
+        let resp = Harness::new().ok(&cfg_for(&server), &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+
+        // Non-streaming requested, SSE returned.
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let mut cfg = cfg_for(&server);
+        non_stream(&mut cfg);
+        let resp = Harness::new().ok(&cfg, &[user("hi")]).await;
+        assert_eq!(resp.status, ResponseStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_send_skips_request_prep() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        std::fs::write(h.dir.path().join("shot.png"), png()).unwrap();
+        let items = vec![json!({"type": "image", "path": "shot.png"})];
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = h.send(&cfg_for(&server), &items, &[], cancel, None).await;
+        assert!(matches!(
+            out.result.unwrap_err().kind,
+            ModelErrorKind::Cancelled
+        ));
+        assert_eq!(server.request_count(), 0);
+        assert!(
+            !h.dir.path().join("images").exists(),
+            "image prep must not run"
+        );
+    }
+
+    #[tokio::test]
     async fn final_wire_body_is_recorded_in_the_trace() {
         let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
         let h = Harness::new();
@@ -1461,8 +1588,6 @@ mod responses {
 
     #[test]
     fn pair_calls_places_outputs_after_the_run() {
-        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"});
-        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "o"});
         let items = vec![
             user("a"),
             call("1"),
@@ -1495,5 +1620,123 @@ mod responses {
                 "function_call_output:3"
             ]
         );
+    }
+
+    fn call(id: &str) -> Value {
+        json!({"type": "function_call", "call_id": id, "name": "n", "arguments": "{}"})
+    }
+
+    fn out(id: &str) -> Value {
+        json!({"type": "function_call_output", "call_id": id, "output": "o"})
+    }
+
+    fn reasoning() -> Value {
+        json!({"type": "reasoning", "summary": [], "encrypted_content": "e"})
+    }
+
+    fn kinds(items: &[Value]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{}:{}",
+                    i["type"].as_str().unwrap(),
+                    i["call_id"].as_str().unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_calls_match_outputs_across_runs() {
+        let items = vec![call("A"), reasoning(), call("B"), out("A"), out("B")];
+        assert!(open_calls(&items).is_empty());
+        assert_eq!(ResponsesProvider::pair_calls(&items), items);
+    }
+
+    #[test]
+    fn orphaned_earlier_output_does_not_mask_later_call() {
+        let items = vec![out("A"), call("A")];
+        assert_eq!(open_calls(&items), ["A"]);
+        let paired = ResponsesProvider::pair_calls(&items);
+        assert_eq!(
+            kinds(&paired),
+            [
+                "function_call_output:A",
+                "function_call:A",
+                "function_call_output:A"
+            ]
+        );
+        assert!(open_calls(&paired).is_empty());
+    }
+
+    #[test]
+    fn missing_output_in_interleaved_transcript_lands_after_its_run() {
+        let items = vec![call("A"), reasoning(), call("B"), out("B")];
+        let paired = ResponsesProvider::pair_calls(&items);
+        assert_eq!(
+            kinds(&paired),
+            [
+                "function_call:A",
+                "function_call_output:A",
+                "reasoning:",
+                "function_call:B",
+                "function_call_output:B"
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_call_ids_get_one_placeholder_per_run() {
+        let same_run = vec![call("A"), call("A")];
+        assert_eq!(kinds(&ResponsesProvider::pair_calls(&same_run)).len(), 3);
+        let across_runs = vec![call("A"), user("x"), call("A")];
+        let paired = ResponsesProvider::pair_calls(&across_runs);
+        assert_eq!(
+            kinds(&paired),
+            [
+                "function_call:A",
+                "function_call_output:A",
+                "message:",
+                "function_call:A",
+                "function_call_output:A"
+            ]
+        );
+        assert_eq!(ResponsesProvider::pair_calls(&paired), paired);
+    }
+
+    proptest! {
+        #[test]
+        fn open_calls_are_exactly_calls_without_a_later_output(
+            items in prop::collection::vec(call_item_strategy(), 0..14),
+        ) {
+            // One entry per unanswered call, except a repeat of an id that is
+            // already unanswered earlier in the same contiguous run.
+            let is_call_item = |v: &Value| {
+                v["type"] == "function_call" || v["type"] == "function_call_output"
+            };
+            let unanswered = |i: usize| {
+                items[i]["type"] == "function_call"
+                    && !items[i + 1..].iter().any(|o| {
+                        o["type"] == "function_call_output" && o["call_id"] == items[i]["call_id"]
+                    })
+            };
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..items.len() {
+                if !unanswered(i) {
+                    continue;
+                }
+                let run_start = items[..i]
+                    .iter()
+                    .rposition(|v| !is_call_item(v))
+                    .map_or(0, |p| p + 1);
+                let repeat = (run_start..i)
+                    .any(|j| unanswered(j) && items[j]["call_id"] == items[i]["call_id"]);
+                if !repeat {
+                    expected.push(items[i]["call_id"].as_str().unwrap().to_string());
+                }
+            }
+            prop_assert_eq!(open_calls(&items), expected);
+        }
     }
 }
