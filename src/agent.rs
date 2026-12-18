@@ -497,6 +497,58 @@ impl Agent {
         self.cancel.clone()
     }
 
+    /// Switches to another API mid-session: converts the transcript to `dst`'s schema, saves
+    /// it over `last_good` at once, installs `provider`, and queues a note for the model.
+    pub fn switch_api(
+        &mut self,
+        dst: ProviderKind,
+        provider: AnyProvider,
+    ) -> Result<(), AgentError> {
+        let src = self.cfg.provider;
+        if src != dst {
+            // Everything fallible runs before any in-memory state moves. `prompt.md` goes
+            // first (restored if the store then fails), the store rolls itself back.
+            let path_str = self
+                .session
+                .meta
+                .prompt_transcript_path
+                .clone()
+                .unwrap_or_else(|| {
+                    self.session
+                        .transcript_path()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            let rendered = render_prompt(
+                BASE_PROMPT_TEMPLATE,
+                &path_str,
+                dst,
+                self.interactive,
+                self.cfg.prompt_cache_hint,
+            );
+            let prompt_path = self.session.dir.join("prompt.md");
+            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
+            let meta_path = self.session.meta_path();
+            if let Err(e) = self
+                .store
+                .switch_api(src, dst, &mut self.session.meta, &meta_path)
+            {
+                let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
+                return Err(e.into());
+            }
+            self.cfg.provider = dst;
+            self.system_prompt = rendered;
+            self.notes.push(
+                "[harness] the API changed, so the transcript was converted to the new format \
+                 (reasoning was dropped and tool call ids may have been renamed)."
+                    .to_string(),
+            );
+            self.turn_had_recovery = true;
+        }
+        self.provider = provider;
+        Ok(())
+    }
+
     /// Queues a user message; the next iteration of the loop appends it.
     pub fn queue_user_message(&mut self, text: impl Into<String>) {
         self.queued.push_back(text.into());

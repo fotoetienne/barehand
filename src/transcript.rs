@@ -52,8 +52,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use crate::config::Meta;
+use crate::config::{Meta, ProviderKind};
 use crate::images::{snapshot_file, snapshot_path_images};
+use crate::providers::convert::convert;
 use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_json_atomic};
 
 /// Fixed token estimate for one image block.
@@ -521,6 +522,45 @@ impl TranscriptStore {
         self.saved_len = self.items.len();
         self.tail_recorded = 0;
         Ok(stage1)
+    }
+
+    /// Switches the transcript from `src`'s schema to `dst`'s and persists it at once.
+    ///
+    /// Converts `self.items` (see [`crate::providers::convert::convert`]), clears the edit
+    /// state, both cache-anchor lists and the in-memory pending tail, removes any stale
+    /// `pending_tail.json`, and saves clean with `last_good` overwritten by the converted
+    /// transcript, so a later rollback never restores the old provider's schema. The write
+    /// order is the clean one: `transcript.json`, `meta.json` (blank SHA), `last_good`,
+    /// `meta.json` (SHA).
+    pub fn switch_api(
+        &mut self,
+        src: ProviderKind,
+        dst: ProviderKind,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
+        // Removed first: it is idempotent, and a failure here leaves everything untouched.
+        if let Some(dir) = self.last_good_path.parent() {
+            remove_if_exists(&dir.join("pending_tail.json"))?;
+        }
+        let converted = convert(&self.items, src, dst);
+        let old_items = std::mem::replace(&mut self.items, converted);
+        let old_meta = meta.clone();
+        let old_tail = std::mem::take(&mut self.tail);
+        meta.set_edit_state(EditState::Clean);
+        meta.cache_anchors.clear();
+        meta.prev_cache_anchors.clear();
+        self.tail_recorded = 0;
+        self.baseline_tokens = None;
+        self.context_est = None;
+        if let Err(e) = self.commit_clean(true, true, true, meta, meta_path) {
+            // Nothing was promoted that a retry could not redo from the old schema.
+            self.items = old_items;
+            self.tail = old_tail;
+            *meta = old_meta;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Records that the API accepted `self.items` (call it before appending the response, and
