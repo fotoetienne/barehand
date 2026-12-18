@@ -9,14 +9,16 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 
 ## Covered code and sync record
 
-- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phases 4 and 5 (provider conversion, `tests/fixtures/provider_errors.json`, Anthropic and Chat pairing) are not implemented yet; add them here as they land.
-- **sync_commit:** `10c61d4`
+- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5 (Anthropic and Chat conversion and pairing) is not implemented yet; add it here as it lands.
+- **sync_commit:** `5235806` (`cargo test --test phase4_loop` and `--test phase3_responses` pass; the scratch break below fails the image-input tests and the table)
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
   - `src/providers/sse.rs`: `SseReader::{next_frame, drain_lines, flush_eof, process_line}`
   - `src/providers/mod.rs`: `canonicalize_json`, `map_effort`
   - `src/providers/responses.rs`: `build_body`, `wire_items`, `ResponsesProvider::{send, digest, pair_calls}`, `open_calls`, `parse_non_stream`, `StreamState`
+  - `src/providers/mod.rs`: `ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit, reports_unpaired_tool_calls, rejects_image, rejects_reasoning, is_quota_exhausted}`; `src/providers/responses.rs`: `strip_images`, `strip_reasoning`; `src/agent.rs`: `cascade_step`
+  - `tests/fixtures/provider_errors.json` and `provider_error_table` in `tests/phase4_loop.rs`
   - `tests/phase3_responses.rs`: SSE unit tests, the chunking `proptest`, and the `responses` module (fixture replay against `tests/support/mock_server.rs`, golden wire snapshot, and the `canonicalize_json` / `pair_calls` proptests)
 
 ## Properties and harm
@@ -57,6 +59,12 @@ cargo test --test phase3_responses
 # Replay a shrunk failure: proptest writes tests/phase2_transcript.proptest-regressions
 cargo test --test phase2_transcript transcript_state_machine
 ```
+
+### Phase 4: provider error golden table
+- **Property:** `provider_error_table` (`tests/phase4_loop.rs`) feeds every entry of `tests/fixtures/provider_errors.json` (OpenAI Responses, Anthropic, Chat Completions, and OpenRouter error bodies, each with its `source` and the session facts around it) to `cascade_step` and requires the entry's `expected_step` (1 to 8). It also requires an entry for every step and for every provider. Near misses are entries too: `"this model does not support image input"` is not step 1, an overflow after a shrink edit is step 2 not 3, a TPM rate limit is step 8 not 2, and a spent quota is step 7 even with an edit pending. The loop tests in the same file run the steps end to end against the mock server (rollback in two stages, growth-aware overflow, in-place image strip, fail-fast config errors, the stop on contradictory errors).
+- **Harm:** Breaking this sends a parameter error to rollback (reverting a valid edit), sends an image rejection to step 1 (killing a recoverable run), or treats a history rejection as a config error.
+- **Bounds and exclusions:** The bodies are reconstructed from the documented error shapes and widely reported wording, not captured from live calls (see `tests/fixtures/README.md`). Only the Responses provider exists, so the Anthropic and Chat bodies exercise the classifiers, not provider code.
+- **Scratch break (verified to fail, then reverted):** in `ModelError::is_non_history_config_error`, also match any message containing `model`. `provider_error_table`, `image_input_unsupported_reaches_strip_images_not_step_one`, and `image_input_unsupported_rolls_back_when_an_edit_is_pending` fail.
 
 ## Judging failures and updating the suites
 

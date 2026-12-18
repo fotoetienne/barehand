@@ -1,0 +1,1211 @@
+{
+ "_comment": "Each entry: a provider error, the session facts around it, and the recovery cascade step (1 to 8, docs/design-spec.md section 6) that must handle it. 'source' names the provider documentation for the error shape or code; bodies are reconstructed from the documented shape and from wording widely reported in public issues, not captured from live calls. See tests/fixtures/README.md.",
+ "facts_defaults": {
+  "edit_pending": false,
+  "edit_grew_context": false,
+  "last_good_exists": true,
+  "has_open_calls": false,
+  "has_images": false,
+  "has_reasoning": false
+ },
+ "entries": [
+  {
+   "name": "responses max_output_tokens below minimum",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape); message as reported for max_output_tokens < 16",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got 5 instead.",
+      "type": "invalid_request_error",
+      "param": "max_output_tokens",
+      "code": "integer_below_min_value"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "responses unsupported reasoning.effort",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape); 'Unsupported value' wording as reported for gpt-5 family",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Unsupported value: 'max' is not supported with the 'gpt-5' model. Supported values are: 'minimal', 'low', 'medium', and 'high'.",
+      "type": "invalid_request_error",
+      "param": "reasoning.effort",
+      "code": "unsupported_value"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "responses invalid reasoning effort without param",
+   "provider": "openai-responses",
+   "source": "design-spec 'invalid reasoning effort' diagnostic; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid reasoning effort: 'ultra'.",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": null
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "responses invalid service_tier",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid value: 'turbo'. Supported values are: 'auto', 'default', 'flex', and 'priority'.",
+      "type": "invalid_request_error",
+      "param": "service_tier",
+      "code": "invalid_value"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "chat max_tokens unsupported",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape); wording as widely reported for o-series models",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+      "type": "invalid_request_error",
+      "param": "max_tokens",
+      "code": "unsupported_parameter"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "chat model param",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid model.",
+      "type": "invalid_request_error",
+      "param": "model",
+      "code": "invalid_value"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "anthropic max_tokens above model limit",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); message wording as reported when max_tokens exceeds the model cap",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-20250514"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "anthropic max_tokens while an edit is pending",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "max_tokens: 0 must be greater than or equal to 1"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": true
+   },
+   "expected_step": 1
+  },
+  {
+   "name": "anthropic thinking prefix",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); 'thinking:' prefix per design-spec",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "thinking: Input should be a valid dictionary or object to extract fields from"
+     }
+    }
+   },
+   "facts": {
+    "has_reasoning": true
+   },
+   "expected_step": 1
+  },
+  {
+   "name": "anthropic model prefix",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "model: String should have at most 256 characters"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "openai model not found with a 400",
+   "provider": "openai-chat",
+   "source": "design-spec 'model not found' diagnostic; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "model not found",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": null
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "openrouter max_tokens param",
+   "provider": "openrouter",
+   "source": "https://openrouter.ai/docs/api-reference/errors (error shape: error.code, error.message)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid 'max_tokens': integer below minimum value.",
+      "param": "max_tokens",
+      "code": 400
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 1
+  },
+  {
+   "name": "chat context_length_exceeded",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes (context_length_exceeded); message as documented in the OpenAI help center",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "This model's maximum context length is 128000 tokens. However, your messages resulted in 130421 tokens. Please reduce the length of the messages.",
+      "type": "invalid_request_error",
+      "param": "messages",
+      "code": "context_length_exceeded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "responses input exceeds the context window",
+   "provider": "openai-responses",
+   "source": "Message as reported for Responses API requests over the window; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Your input exceeds the context window of this model. Please adjust your input and try again.",
+      "type": "invalid_request_error",
+      "param": "input",
+      "code": "context_length_exceeded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "anthropic prompt is too long",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); message as widely reported",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "prompt is too long: 213456 tokens > 200000 maximum"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "anthropic 413 request_too_large",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (413 request_too_large)",
+   "error": {
+    "kind": "http",
+    "status": 413,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "request_too_large",
+      "message": "Request exceeds the maximum allowed number of bytes."
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "openrouter maximum context length",
+   "provider": "openrouter",
+   "source": "https://openrouter.ai/docs/api-reference/errors (error shape); OpenRouter reuses the upstream wording",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "This endpoint's maximum context length is 32768 tokens. However, you requested about 40211 tokens (38211 of text input, 2000 in the output). Please reduce the length of either one, or use the \"middle-out\" transform to compress your prompt automatically.",
+      "code": 400
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "openai stream failure context_length_exceeded",
+   "provider": "openai-responses",
+   "source": "Responses streaming 'response.failed' error object; code per https://platform.openai.com/docs/guides/error-codes",
+   "error": {
+    "kind": "stream",
+    "code": "context_length_exceeded",
+    "body": "Your input exceeds the context window of this model."
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "overflow after a shrink edit stops with context_full",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes (context_length_exceeded)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "This model's maximum context length is 8192 tokens.",
+      "type": "invalid_request_error",
+      "param": "messages",
+      "code": "context_length_exceeded"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": false
+   },
+   "expected_step": 2
+  },
+  {
+   "name": "overflow after a growth edit without last_good cannot roll back",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes (context_length_exceeded)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "This model's maximum context length is 8192 tokens.",
+      "type": "invalid_request_error",
+      "param": "messages",
+      "code": "context_length_exceeded"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": true,
+    "last_good_exists": false
+   },
+   "expected_step": 2
+  },
+  {
+   "name": "overflow after a growth edit rolls back",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes (context_length_exceeded)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "This model's maximum context length is 8192 tokens.",
+      "type": "invalid_request_error",
+      "param": "messages",
+      "code": "context_length_exceeded"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "anthropic messages.3 content with an edit pending",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); 'messages.N' position wording as reported",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.3: all messages must have non-empty content except for the optional final assistant message"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "anthropic messages.3.content, never step 1",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.3.content: Input should be a valid list"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "responses input[2] param with an edit pending",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape; history errors set param to input[N])",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid value: 'foo'. Supported values are: 'input_text', 'input_image', 'input_file'.",
+      "type": "invalid_request_error",
+      "param": "input[2].content[0].type",
+      "code": "invalid_value"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "model does not support image input with an edit pending",
+   "provider": "openai-chat",
+   "source": "design-spec example 'this model does not support image input'; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "this model does not support image input",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_images": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "anthropic bad signature with an edit pending",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.1.content.0: Invalid `signature` in `thinking` block"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_reasoning": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "unpaired call with an edit pending",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "No tool output found for function call call_abc123.",
+      "type": "invalid_request_error",
+      "param": "input",
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_open_calls": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "responses no tool output found",
+   "provider": "openai-responses",
+   "source": "Message as widely reported when a function_call has no function_call_output; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "No tool output found for function call call_abc123.",
+      "type": "invalid_request_error",
+      "param": "input",
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "has_open_calls": true
+   },
+   "expected_step": 4
+  },
+  {
+   "name": "responses no tool call found",
+   "provider": "openai-responses",
+   "source": "Message as widely reported for an orphan function_call_output; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "No tool call found for function call output with call_id call_abc123.",
+      "type": "invalid_request_error",
+      "param": "input",
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "has_open_calls": true
+   },
+   "expected_step": 4
+  },
+  {
+   "name": "chat tool_call_ids without responses",
+   "provider": "openai-chat",
+   "source": "Message as widely reported; param uses messages.[N]",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. The following tool_call_ids did not have response messages: call_abc123",
+      "type": "invalid_request_error",
+      "param": "messages.[2].role",
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "has_open_calls": true
+   },
+   "expected_step": 4
+  },
+  {
+   "name": "anthropic tool_use without tool_result",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); message as widely reported",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01A09q90qw90lq917835lq9. Each `tool_use` block must have a corresponding `tool_result` block in the next message."
+     }
+    }
+   },
+   "facts": {
+    "has_open_calls": true
+   },
+   "expected_step": 4
+  },
+  {
+   "name": "unpaired text but nothing is open falls through",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "No tool output found for function call call_abc123.",
+      "type": "invalid_request_error",
+      "param": "input",
+      "code": null
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "image input not supported",
+   "provider": "openai-chat",
+   "source": "design-spec example 'this model does not support image input'; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "this model does not support image input",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "responses invalid image data",
+   "provider": "openai-responses",
+   "source": "Message as widely reported for undecodable images; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "The image data you provided does not represent a valid image. Please check your input and try again with one of the supported image formats: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "invalid_image_format"
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "anthropic image media type mismatch",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); message as widely reported",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.0.content.1.image.source.base64.data: Image does not match the provided media type image/png"
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "openrouter no endpoints support image input",
+   "provider": "openrouter",
+   "source": "https://openrouter.ai/docs/api-reference/errors (error shape); wording as reported, status code unverified",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "No endpoints found that support image input",
+      "code": 400
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "vision unsupported with 422",
+   "provider": "openai-chat",
+   "source": "synthetic: 422 variant for OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "Model does not support vision input",
+      "type": "invalid_request_error"
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "stream failure on image decoding",
+   "provider": "openai-responses",
+   "source": "Responses streaming 'response.failed' error object",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_image",
+    "body": "Failed to decode the image."
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "image error with no image in the transcript falls through",
+   "provider": "openai-chat",
+   "source": "design-spec example",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "this model does not support image input",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": null
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "responses reasoning item without its following item",
+   "provider": "openai-responses",
+   "source": "Message as widely reported when a reasoning item loses its message; error shape per https://platform.openai.com/docs/guides/error-codes/api-errors",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Item 'rs_6820a3b5c0e0' of type 'reasoning' was provided without its required following item.",
+      "type": "invalid_request_error",
+      "param": "input",
+      "code": null
+     }
+    }
+   },
+   "facts": {
+    "has_reasoning": true
+   },
+   "expected_step": 6
+  },
+  {
+   "name": "responses invalid encrypted content",
+   "provider": "openai-responses",
+   "source": "Message as reported after switching organization or model; code invalid_encrypted_content",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "The encrypted content for item rs_6820a3b5c0e0 could not be verified.",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "invalid_encrypted_content"
+     }
+    }
+   },
+   "facts": {
+    "has_reasoning": true
+   },
+   "expected_step": 6
+  },
+  {
+   "name": "anthropic invalid thinking signature",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (error shape); message as widely reported after switching models",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.1.content.0: Invalid `signature` in `thinking` block"
+     }
+    }
+   },
+   "facts": {
+    "has_reasoning": true
+   },
+   "expected_step": 6
+  },
+  {
+   "name": "reasoning error with no reasoning items falls through",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "The encrypted content for item rs_1 could not be verified.",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "invalid_encrypted_content"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "insufficient_quota",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes (429 insufficient_quota)",
+   "error": {
+    "kind": "http",
+    "status": 429,
+    "body": {
+     "error": {
+      "message": "You exceeded your current quota, please check your plan and billing details.",
+      "type": "insufficient_quota",
+      "param": null,
+      "code": "insufficient_quota"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 7
+  },
+  {
+   "name": "anthropic credit balance too low",
+   "provider": "anthropic",
+   "source": "Message as widely reported; Anthropic returns it as a 400",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 7
+  },
+  {
+   "name": "credit balance too low with an edit pending is not an edit rejection",
+   "provider": "anthropic",
+   "source": "Message as widely reported",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 7
+  },
+  {
+   "name": "openrouter 402 insufficient credits",
+   "provider": "openrouter",
+   "source": "https://openrouter.ai/docs/api-reference/errors (402 Insufficient Credits)",
+   "error": {
+    "kind": "http",
+    "status": 402,
+    "body": {
+     "error": {
+      "message": "Insufficient credits. Add more using https://openrouter.ai/credits",
+      "code": 402
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 7
+  },
+  {
+   "name": "billing hard limit",
+   "provider": "openai-chat",
+   "source": "Code as documented for legacy accounts",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Billing hard limit has been reached",
+      "type": "billing_limit_user_error",
+      "param": null,
+      "code": "billing_hard_limit_reached"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 7
+  },
+  {
+   "name": "stream failure usage limit",
+   "provider": "openai-responses",
+   "source": "Responses streaming error code usage_limit_reached as reported for ChatGPT-plan keys",
+   "error": {
+    "kind": "stream",
+    "code": "usage_limit_reached",
+    "body": "The usage limit has been reached"
+   },
+   "facts": {},
+   "expected_step": 7
+  },
+  {
+   "name": "rate limit on tokens per minute is not an overflow",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes (rate_limit_exceeded); wording as documented for TPM limits",
+   "error": {
+    "kind": "http",
+    "status": 429,
+    "body": {
+     "error": {
+      "message": "Rate limit reached for gpt-4o in organization org-abc on tokens per min (TPM): Limit 30000, Used 28000, Requested 5000. Please try again in 6s.",
+      "type": "tokens",
+      "param": null,
+      "code": "rate_limit_exceeded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "rate limit with a too-large request on 400 is not an overflow",
+   "provider": "openai-chat",
+   "source": "TPM wording on a 400 as reported by some gateways",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Request too large for gpt-4o on tokens per min (TPM): rate_limit_exceeded. Limit 30000, Requested 45000.",
+      "type": "tokens",
+      "param": null,
+      "code": "rate_limit_exceeded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "anthropic overloaded",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (529 overloaded_error)",
+   "error": {
+    "kind": "http",
+    "status": 529,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "overloaded_error",
+      "message": "Overloaded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "server error",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (500 server_error)",
+   "error": {
+    "kind": "http",
+    "status": 500,
+    "body": {
+     "error": {
+      "message": "The server had an error while processing your request. Sorry about that!",
+      "type": "server_error",
+      "param": null,
+      "code": null
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "plain 400",
+   "provider": "openai-chat",
+   "source": "generic",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": "bad request"
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "openai model does not exist on 404",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (404 model_not_found)",
+   "error": {
+    "kind": "http",
+    "status": 404,
+    "body": {
+     "error": {
+      "message": "The model `gpt-9` does not exist or you do not have access to it.",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "model_not_found"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "anthropic model not found on 404",
+   "provider": "anthropic",
+   "source": "https://docs.anthropic.com/en/api/errors (404 not_found_error)",
+   "error": {
+    "kind": "http",
+    "status": 404,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "not_found_error",
+      "message": "model: claude-9-opus"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "invalid api key",
+   "provider": "openai-responses",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (401 invalid_api_key)",
+   "error": {
+    "kind": "http",
+    "status": 401,
+    "body": {
+     "error": {
+      "message": "Incorrect API key provided: sk-abc***.",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "invalid_api_key"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "stream failure server error",
+   "provider": "openai-responses",
+   "source": "Responses streaming error object",
+   "error": {
+    "kind": "stream",
+    "code": "server_error",
+    "body": "The server had an error"
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "openrouter provider error wrapper",
+   "provider": "openrouter",
+   "source": "https://openrouter.ai/docs/api-reference/errors (error.metadata.raw wrapper)",
+   "error": {
+    "kind": "http",
+    "status": 502,
+    "body": {
+     "error": {
+      "message": "Provider returned error",
+      "code": 502,
+      "metadata": {
+       "provider_name": "Anthropic",
+       "raw": "upstream connect error"
+      }
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "tools schema error with an edit pending is not an edit rejection",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape; param names the field)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid schema for function 'bash': 'object' type must have 'properties'.",
+      "type": "invalid_request_error",
+      "param": "tools[0].function.parameters",
+      "code": "invalid_function_parameters"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 8
+  },
+  {
+   "name": "billing message mentioning images is quota, not a strip",
+   "provider": "openai-chat",
+   "source": "synthetic: wording combines a documented billing message with the word image",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Your credit balance is too low to process image requests."
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 7
+  },
+  {
+   "name": "rate limit mentioning a usage limit is not quota",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (429 rate_limit_exceeded); wording synthetic",
+   "error": {
+    "kind": "http",
+    "status": 429,
+    "body": {
+     "error": {
+      "message": "You hit the usage limit for requests per minute. Please retry.",
+      "type": "requests",
+      "code": "rate_limit_exceeded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "image error with an edit pending but no last_good cannot strip in place",
+   "provider": "openai-chat",
+   "source": "design-spec step 5 and the pending-edit guard",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "this model does not support image input"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "last_good_exists": false,
+    "has_images": true
+   },
+   "expected_step": 8
+  }
+ ]
+}

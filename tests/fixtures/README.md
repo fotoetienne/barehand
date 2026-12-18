@@ -19,3 +19,16 @@ passing unchanged, apart from the exact ids, text, and token counts).
 ## Other files
 
 - `test_root.pem`: a throwaway root certificate for TLS client tests.
+
+## `provider_errors.json`
+
+Golden table for the recovery cascade (`tests/phase4_loop.rs`, `provider_error_table`).
+Each entry has an error (`http` status and body, or a `stream` failure code and body), the
+session `facts` around it (defaults in `facts_defaults`), and the `expected_step` (1 to 8,
+`docs/design-spec.md` section 6) of the cascade that must handle it. Entries whose name
+says "falls through" or "is not ..." pin a near miss.
+
+The bodies are **reconstructed**: each follows the error shape in the provider documentation
+named in `source` and the wording widely reported in public issues, but none was captured
+from a live call (that needs API keys for four providers). Replace them with captures when
+available; the table test should pass unchanged.

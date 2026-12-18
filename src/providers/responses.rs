@@ -246,6 +246,55 @@ impl ResponsesProvider {
     }
 }
 
+/// Replace every image part with a text placeholder, in place, and return how many were
+/// replaced. Covers image items, message `content` parts and `function_call_output.output`
+/// parts. The placeholder names the image's path when it has one.
+pub fn strip_images(items: &mut [Value]) -> usize {
+    fn is_image(v: &Value) -> bool {
+        matches!(item_type(v), Some("image" | "input_image" | "image_url"))
+    }
+    fn placeholder(v: &Value) -> Value {
+        let what = v
+            .get("path")
+            .and_then(Value::as_str)
+            .map_or("an image".to_string(), |p| format!("image {p}"));
+        json!({
+            "type": "input_text",
+            "text": format!("[harness] {what} was removed: the API rejected image data"),
+        })
+    }
+    let mut count = 0;
+    for item in items {
+        if is_image(item) {
+            // A bare image item becomes a user message so it still has a valid shape.
+            *item = json!({"type": "message", "role": "user", "content": [placeholder(item)]});
+            count += 1;
+            continue;
+        }
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        for key in ["content", "output"] {
+            if let Some(Value::Array(parts)) = obj.get_mut(key) {
+                for part in parts {
+                    if is_image(part) {
+                        *part = placeholder(part);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Remove every `reasoning` item and return how many were removed.
+pub fn strip_reasoning(items: &mut Vec<Value>) -> usize {
+    let before = items.len();
+    items.retain(|i| item_type(i) != Some("reasoning"));
+    before - items.len()
+}
+
 /// Await `fut`, failing as an interrupted stream if nothing arrives within `idle`.
 async fn within<T>(
     idle: std::time::Duration,
