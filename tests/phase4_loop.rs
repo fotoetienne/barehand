@@ -326,6 +326,21 @@ async fn five_cutoffs_without_a_tool_call_stop_incomplete() {
 }
 
 #[tokio::test]
+async fn repeated_cut_off_tool_calls_still_stop_incomplete() {
+    let env = Env::new(vec![incomplete(json!([bash_item(
+        "c1",
+        "touch cut-marker",
+        "incomplete"
+    )]))])
+    .await;
+    let (out, agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::StoppedIncomplete);
+    assert_eq!(env.server.request_count(), 5);
+    assert!(!env.work().join("cut-marker").exists());
+    assert_eq!(agent.meta().bash_calls, 0);
+}
+
+#[tokio::test]
 async fn an_ordinary_reply_resets_the_incomplete_counter() {
     let mut replies = vec![incomplete(json!([message("partial")])); 4];
     replies.push(say("finished"));

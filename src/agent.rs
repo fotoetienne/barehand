@@ -975,8 +975,10 @@ impl Agent {
             }
             self.commit(true)?;
 
-            // Step 11: termination.
-            if tool_calls.is_empty() {
+            // Step 11: termination. Only runnable calls keep the turn going: a cut-off call
+            // was answered with an error above but must still count as an incomplete cutoff.
+            let any_runnable = tool_calls.iter().any(|tc| tc.invalid_reason.is_none());
+            if !any_runnable {
                 if resp.status != ResponseStatus::Incomplete {
                     if self.cfg.max_cost_usd.is_some()
                         && !self.session.meta.cost_known
