@@ -112,6 +112,20 @@ impl AnyProvider {
         }
     }
 
+    /// Replace image parts with text placeholders. Returns how many were replaced.
+    pub fn strip_images(&self, items: &mut [Value]) -> usize {
+        match self {
+            Self::Responses(_) => responses::strip_images(items),
+        }
+    }
+
+    /// Remove reasoning items. Returns how many were removed.
+    pub fn strip_reasoning(&self, items: &mut Vec<Value>) -> usize {
+        match self {
+            Self::Responses(_) => responses::strip_reasoning(items),
+        }
+    }
+
     /// `call_id`s of tool calls that have no result yet.
     pub fn open_calls(&self, items: &[Value]) -> Vec<String> {
         match self {
@@ -235,6 +249,7 @@ impl ModelError {
     }
 
     /// Whether the request was refused because it did not fit the model's context window.
+    /// Rate limits (a token-per-minute rejection also says "too large") never count.
     pub fn is_context_overflow(&self) -> bool {
         const MARKERS: &[&str] = &[
             "context_length_exceeded",
@@ -242,21 +257,190 @@ impl ModelError {
             "context window",
             "prompt is too long",
             "exceeds the context",
+            "reduce the length of the messages",
+            "request_too_large",
         ];
-        let (text, status_ok) = match &self.kind {
-            // 413 is a size rejection whatever the body says.
-            ModelErrorKind::HttpStatus { status: 413, .. } => return true,
-            ModelErrorKind::HttpStatus { status, body, .. } => {
-                (body.to_ascii_lowercase(), matches!(status, 400 | 422))
-            }
-            ModelErrorKind::StreamFailure { code, body, .. } => (
-                format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase(),
-                true,
-            ),
+        let status_ok = match &self.kind {
+            ModelErrorKind::HttpStatus { status, .. } => matches!(status, 400 | 413 | 422),
+            ModelErrorKind::StreamFailure { .. } => true,
             _ => return false,
         };
-        status_ok && MARKERS.iter().any(|m| text.contains(m))
+        let Some(text) = self.text() else {
+            return false;
+        };
+        if !status_ok || is_rate_limit_text(&text) {
+            return false;
+        }
+        // 413 is a size rejection whatever the body says.
+        matches!(&self.kind, ModelErrorKind::HttpStatus { status: 413, .. })
+            || MARKERS.iter().any(|m| text.contains(m))
     }
+
+    /// Lowercased error text: the body, plus the code for a stream failure.
+    fn text(&self) -> Option<String> {
+        match &self.kind {
+            ModelErrorKind::HttpStatus { body, .. } => Some(body.to_ascii_lowercase()),
+            ModelErrorKind::StreamFailure { code, body, .. } => {
+                Some(format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase())
+            }
+            _ => None,
+        }
+    }
+
+    fn http_status(&self) -> Option<u16> {
+        match &self.kind {
+            ModelErrorKind::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Step 1 of the recovery cascade: an HTTP 400 about a request parameter, not about the
+    /// history. It never matches an error naming `messages[N]`, `messages.N`, `input[N]` or
+    /// `input.N`, and never a bare `model` in free text (so "this model does not support
+    /// image input" is not one).
+    ///
+    /// With a structured `error.param`, only a top-level parameter name counts. Without
+    /// one (Anthropic), the message must begin with `max_tokens:`, `model:`, `output_config:`
+    /// or `thinking:`, or be an explicit diagnostic.
+    pub fn is_non_history_config_error(&self) -> bool {
+        const PARAMS: &[&str] = &[
+            "max_tokens",
+            "max_output_tokens",
+            "max_completion_tokens",
+            "model",
+            "reasoning.effort",
+            "reasoning_effort",
+            "output_config",
+            "service_tier",
+        ];
+        const PREFIXES: &[&str] = &["max_tokens:", "model:", "output_config:", "thinking:"];
+        let ModelErrorKind::HttpStatus {
+            status: 400, body, ..
+        } = &self.kind
+        else {
+            return false;
+        };
+        if references_history_item(body) {
+            return false;
+        }
+        let parsed = serde_json::from_str::<Value>(body).ok();
+        let param = parsed.as_ref().and_then(|v| {
+            v.pointer("/error/param")
+                .or_else(|| v.get("param"))
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+        });
+        if let Some(param) = param {
+            return PARAMS.contains(&param);
+        }
+        let message = error_detail(body).to_ascii_lowercase();
+        let message = message.trim();
+        PREFIXES.iter().any(|p| message.starts_with(p))
+            || message.contains("invalid reasoning effort")
+            || message.contains("model not found")
+            || message
+                .find("model:")
+                .is_some_and(|at| message[at..].contains("does not exist"))
+    }
+
+    /// Step 3 of the recovery cascade: whether the server refused the history a transcript
+    /// edit produced. Not a parameter error, and either a context overflow after an edit
+    /// that grew the context, or any other HTTP 400 (an overflow after a shrinking edit is
+    /// not the edit's fault).
+    pub fn rejects_transcript_edit(&self, edit_grew_context: bool) -> bool {
+        // A spent quota says nothing about the history, whatever the status.
+        if self.is_non_history_config_error() || self.is_quota_exhausted() {
+            return false;
+        }
+        if self.is_context_overflow() {
+            return edit_grew_context;
+        }
+        self.http_status() == Some(400)
+    }
+
+    /// Step 4: the server reports a tool call without a result (or a result without a call).
+    pub fn reports_unpaired_tool_calls(&self) -> bool {
+        const MARKERS: &[&str] = &[
+            "no tool output found",
+            "no tool call found",
+            "ids were found without",
+            "did not have response messages",
+            "must be followed by tool messages",
+        ];
+        self.http_status() == Some(400)
+            && self
+                .text()
+                .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
+    }
+
+    /// Step 5: an HTTP 400 or 422, or a failure inside a stream, that names image data.
+    pub fn rejects_image(&self) -> bool {
+        let status_ok = match &self.kind {
+            ModelErrorKind::HttpStatus { status, .. } => matches!(status, 400 | 422),
+            ModelErrorKind::StreamFailure { .. } => true,
+            _ => false,
+        };
+        status_ok
+            && self.text().is_some_and(|t| {
+                ["image", "vision", "multimodal"]
+                    .iter()
+                    .any(|m| t.contains(m))
+            })
+    }
+
+    /// Step 6: an HTTP 400 that names reasoning items.
+    pub fn rejects_reasoning(&self) -> bool {
+        self.http_status() == Some(400)
+            && self.text().is_some_and(|t| {
+                ["reasoning", "encrypted", "thinking", "signature", "thought"]
+                    .iter()
+                    .any(|m| t.contains(m))
+            })
+    }
+
+    /// Step 7: the account is out of quota or credit (not a rate limit, which clears).
+    pub fn is_quota_exhausted(&self) -> bool {
+        const MARKERS: &[&str] = &[
+            "insufficient_quota",
+            "exceeded your current quota",
+            "usage_limit_reached",
+            "usage limit",
+            "billing_hard_limit_reached",
+            "credit balance is too low",
+            "insufficient credits",
+            "requires more credits",
+        ];
+        if self.http_status() == Some(402) {
+            return true;
+        }
+        matches!(
+            self.kind,
+            ModelErrorKind::HttpStatus { .. } | ModelErrorKind::StreamFailure { .. }
+        ) && self
+            .text()
+            .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
+    }
+}
+
+fn is_rate_limit_text(text: &str) -> bool {
+    text.contains("rate limit") || text.contains("rate_limit")
+}
+
+/// Whether `text` names a transcript item by position: `messages[N]`, `messages.N`,
+/// `input[N]` or `input.N`.
+fn references_history_item(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["messages", "input"].iter().any(|key| {
+        lower.match_indices(key).any(|(at, _)| {
+            let rest = &lower[at + key.len()..];
+            let digits = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_digit());
+            // `messages.[2].role` (Chat Completions) is a position too.
+            let rest = rest
+                .strip_prefix('.')
+                .map_or(rest, |r| r.strip_prefix('[').unwrap_or(r));
+            digits(rest.strip_prefix('[').unwrap_or(rest))
+        })
+    })
 }
 
 impl std::fmt::Display for ModelError {
@@ -389,5 +573,91 @@ mod overflow_tests {
         for (name, err, want) in cases {
             assert_eq!(err.is_context_overflow(), want, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod classifier_tests {
+    use super::*;
+
+    fn http(status: u16, body: &str) -> ModelError {
+        ModelError::new(ModelErrorKind::HttpStatus {
+            status,
+            body: body.into(),
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn history_positions_are_recognised() {
+        for t in [
+            "messages[3].content",
+            "messages.3.content",
+            "input[2].type",
+            "input.2",
+            "messages.[2].role",
+        ] {
+            assert!(references_history_item(t), "{t}");
+        }
+        for t in [
+            "messages: invalid",
+            "input",
+            "max_tokens: 5",
+            "messages.content",
+        ] {
+            assert!(!references_history_item(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn config_errors_need_a_parameter_not_a_bare_model() {
+        let yes = [
+            http(400, r#"{"error":{"message":"x","param":"max_tokens"}}"#),
+            http(
+                400,
+                r#"{"error":{"message":"x","param":"reasoning.effort"}}"#,
+            ),
+            http(400, r#"{"error":{"message":"max_tokens: 9 > 5"}}"#),
+            http(400, "model: foo does not exist"),
+            http(400, "Invalid reasoning effort"),
+        ];
+        for e in yes {
+            assert!(e.is_non_history_config_error(), "{e}");
+        }
+        let no = [
+            http(400, "this model does not support image input"),
+            http(
+                400,
+                r#"{"error":{"message":"max_tokens: 1","param":"input[1]"}}"#,
+            ),
+            http(400, r#"{"error":{"message":"bad","param":"tools"}}"#),
+            http(400, "messages.3: max_tokens: nope"),
+            http(404, "model: foo does not exist"),
+            http(500, "max_tokens: 1"),
+        ];
+        for e in no {
+            assert!(!e.is_non_history_config_error(), "{e}");
+        }
+    }
+
+    #[test]
+    fn transcript_edit_rejection_depends_on_growth_for_overflow() {
+        let overflow = http(400, "context_length_exceeded");
+        assert!(overflow.rejects_transcript_edit(true));
+        assert!(!overflow.rejects_transcript_edit(false));
+        assert!(http(400, "bad request").rejects_transcript_edit(false));
+        assert!(!http(500, "boom").rejects_transcript_edit(true));
+        assert!(
+            !http(400, r#"{"error":{"param":"model","message":"x"}}"#)
+                .rejects_transcript_edit(true)
+        );
+        let broke = http(400, "Your credit balance is too low");
+        assert!(!broke.rejects_transcript_edit(true));
+    }
+
+    #[test]
+    fn rate_limits_are_not_overflows() {
+        assert!(!http(429, "rate_limit_exceeded: request too large").is_context_overflow());
+        assert!(!http(413, "rate limit exceeded").is_context_overflow());
     }
 }

@@ -1283,3 +1283,368 @@ async fn a_second_crash_after_recovery_saved_keeps_the_note_and_does_not_duplica
     assert_eq!(agent.items(), after_first.as_slice());
     assert!(!dir.join(".state/inflight.json").exists());
 }
+
+// ----- recovery cascade -----
+
+use barehand::agent::{CascadeFacts, cascade_step};
+use barehand::providers::{ModelError, ModelErrorKind};
+
+fn input_image() -> Value {
+    json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"})
+}
+
+fn image_message() -> Value {
+    json!({"type": "message", "role": "user",
+           "content": [{"type": "input_text", "text": "look"}, input_image()]})
+}
+
+fn body_json(env: &Env, i: usize) -> String {
+    env.server.requests()[i].json().to_string()
+}
+
+/// The reply whose command replaces the live transcript with the document that
+/// [`prepare_edit`] wrote (an edit made mid-turn).
+fn edit_call(call_id: &str) -> Reply {
+    call(
+        call_id,
+        "cat edited.json > \"$(cat tpath)\"; echo EARLIER-OUTPUT",
+    )
+}
+
+fn prepare_edit(env: &Env, dir: &Path, items: &[Value]) {
+    std::fs::write(
+        env.work().join("tpath"),
+        dir.join("transcript.json").to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.work().join("edited.json"),
+        json!({"items": items}).to_string(),
+    )
+    .unwrap();
+}
+
+fn http_error(status: u16, body: &str) -> Reply {
+    Reply::status(status, body)
+}
+
+const BAD_HISTORY: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1: all messages must have non-empty content"}}"#;
+const OVERFLOW: &str = r#"{"error":{"message":"maximum context length exceeded","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#;
+
+fn bad_item() -> Value {
+    user_text("BADEDIT")
+}
+
+#[test]
+fn provider_error_table() {
+    let raw = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider_errors.json"),
+    )
+    .unwrap();
+    let doc: Value = serde_json::from_slice(&raw).unwrap();
+    let defaults = doc["facts_defaults"].clone();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut failures = Vec::new();
+    let entries = doc["entries"].as_array().unwrap();
+    for entry in entries {
+        let name = entry["name"].as_str().unwrap();
+        assert!(
+            !entry["source"].as_str().unwrap_or("").is_empty(),
+            "{name}: no source"
+        );
+        let err = &entry["error"];
+        let body = match &err["body"] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let kind = match err["kind"].as_str().unwrap() {
+            "http" => ModelErrorKind::HttpStatus {
+                status: err["status"].as_u64().unwrap() as u16,
+                body,
+                retry_after: None,
+            },
+            "stream" => ModelErrorKind::StreamFailure {
+                code: err["code"].as_str().map(str::to_string),
+                body,
+                retry_after: None,
+            },
+            other => panic!("{name}: unknown kind {other}"),
+        };
+        let fact = |key: &str| {
+            entry["facts"]
+                .get(key)
+                .or_else(|| defaults.get(key))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| panic!("{name}: no fact {key}"))
+        };
+        let facts = CascadeFacts {
+            edit_pending: fact("edit_pending"),
+            edit_grew_context: fact("edit_grew_context"),
+            last_good_exists: fact("last_good_exists"),
+            has_open_calls: fact("has_open_calls"),
+            has_images: fact("has_images"),
+            has_reasoning: fact("has_reasoning"),
+        };
+        let want = entry["expected_step"].as_u64().unwrap();
+        seen.insert(want);
+        let got = cascade_step(&ModelError::new(kind), &facts) as u64;
+        if got != want {
+            failures.push(format!("{name}: expected step {want}, got {got}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(seen, (1..=8).collect(), "every step has an entry");
+    for provider in ["openai-responses", "anthropic", "openai-chat", "openrouter"] {
+        assert!(
+            entries.iter().any(|e| e["provider"] == provider),
+            "no {provider} entry"
+        );
+    }
+}
+
+/// Runs a session holding `base` whose first model reply edits the transcript to `edited`,
+/// then plays `after`.
+async fn edited_run(
+    base: &[Value],
+    edited: &[Value],
+    after: Vec<Reply>,
+    cfg: impl FnOnce(&mut Config),
+) -> (Env, HeadlessOutcome, Agent) {
+    let mut replies = vec![edit_call("c1")];
+    replies.extend(after);
+    let env = Env::new(replies).await;
+    let dir = saved_session(&env, base);
+    prepare_edit(&env, &dir, edited);
+    let mut c = env.cfg();
+    cfg(&mut c);
+    let mut agent = env.reopen(&dir, c);
+    let out = agent.run_headless().await.unwrap();
+    (env, out, agent)
+}
+
+#[tokio::test]
+async fn anthropic_messages_n_error_rolls_back_not_step_one() {
+    let (env, out, agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), bad_item()],
+        vec![http_error(400, BAD_HISTORY), say("recovered")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 3);
+    assert!(body_json(&env, 1).contains("BADEDIT"));
+    assert!(!body_json(&env, 2).contains("BADEDIT"));
+    assert!(!flat(agent.items()).contains("BADEDIT"));
+    assert!(flat(agent.items()).contains("rejected your transcript edit"));
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn a_bad_mid_turn_edit_keeps_earlier_bash_output_then_falls_back_to_last_good() {
+    let (env, out, agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), bad_item()],
+        vec![
+            http_error(400, BAD_HISTORY),
+            http_error(400, BAD_HISTORY),
+            say("recovered"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 4);
+    // Stage 1: last_good + the tail, so the command's output stays visible.
+    let stage1 = body_json(&env, 2);
+    assert!(stage1.contains("EARLIER-OUTPUT"), "{stage1}");
+    assert!(!stage1.contains("BADEDIT"));
+    // Stage 2: bare last_good, after the tail failed too.
+    let stage2 = body_json(&env, 3);
+    assert!(!stage2.contains("EARLIER-OUTPUT"), "{stage2}");
+    assert!(!stage2.contains("BADEDIT"));
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn a_good_tail_after_stage_one_is_kept_in_the_saved_transcript() {
+    let (_env, out, agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), bad_item()],
+        vec![http_error(400, BAD_HISTORY), say("recovered")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert!(outputs(agent.items())[0].contains("EARLIER-OUTPUT"));
+}
+
+#[tokio::test]
+async fn context_overflow_after_a_growth_edit_rolls_back() {
+    let big = user_text(&"grow ".repeat(2000));
+    let (env, out, _agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), big],
+        vec![http_error(400, OVERFLOW), say("recovered")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 3);
+    assert!(!body_json(&env, 2).contains("grow grow"));
+}
+
+#[tokio::test]
+async fn context_overflow_after_a_shrink_edit_is_context_full() {
+    let big = user_text(&"grow ".repeat(2000));
+    let (env, out, _agent) = edited_run(
+        &[big],
+        &[user_text("small")],
+        vec![http_error(400, OVERFLOW)],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::ContextFull);
+    assert_eq!(out.exit_code, 2);
+    assert_eq!(env.server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn config_errors_fail_fast_and_never_roll_back_or_strip() {
+    let cases = [
+        r#"{"error":{"message":"Invalid 'max_output_tokens': integer below minimum value.","type":"invalid_request_error","param":"max_tokens","code":"integer_below_min_value"}}"#,
+        r#"{"error":{"message":"Invalid reasoning effort: 'ultra'.","type":"invalid_request_error","param":null}}"#,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 100000 > 64000, which is the maximum"}}"#,
+    ];
+    for body in cases {
+        let (env, out, agent) = edited_run(
+            &[
+                image_message(),
+                json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+            ],
+            &[user_text("task"), bad_item()],
+            vec![http_error(400, body)],
+            |_| {},
+        )
+        .await;
+        assert_eq!(out.status, SessionStatus::Error, "{body}");
+        assert_eq!(out.exit_code, 1);
+        assert_eq!(env.server.request_count(), 2, "{body}: no retry");
+        // The edit is still pending: no rollback ran.
+        assert!(agent.meta().transcript_edit_pending, "{body}");
+        assert!(flat(agent.items()).contains("BADEDIT"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn image_input_unsupported_reaches_strip_images_not_step_one() {
+    let env = Env::new(vec![
+        http_error(
+            400,
+            r#"{"error":{"message":"this model does not support image input","type":"invalid_request_error","param":null}}"#,
+        ),
+        say("saw text only"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[image_message()]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 2);
+    assert!(body_json(&env, 0).contains("base64,AAAA"));
+    assert!(!body_json(&env, 1).contains("base64,AAAA"));
+    let text = flat(agent.items());
+    assert!(text.contains("an image was removed"), "{text}");
+    assert!(text.contains("the API rejected image data"));
+    // Stripped in place: no rollback, no pending edit.
+    assert!(!agent.meta().transcript_edit_pending);
+    assert!(
+        journal(&agent)
+            .iter()
+            .any(|e| e["kind"] == "recovery" && e["step"] == 5)
+    );
+}
+
+#[tokio::test]
+async fn image_input_unsupported_rolls_back_when_an_edit_is_pending() {
+    let (env, out, agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), image_message()],
+        vec![
+            http_error(
+                400,
+                r#"{"error":{"message":"this model does not support image input"}}"#,
+            ),
+            say("recovered"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert!(body_json(&env, 1).contains("base64,AAAA"));
+    assert!(!body_json(&env, 2).contains("base64,AAAA"));
+    assert!(!flat(agent.items()).contains("an image was removed"));
+}
+
+#[tokio::test]
+async fn rejected_reasoning_items_are_stripped_and_unpaired_calls_repaired() {
+    let env = Env::new(vec![
+        http_error(
+            400,
+            r#"{"error":{"message":"The encrypted content for item rs_1 could not be verified.","code":"invalid_encrypted_content"}}"#,
+        ),
+        say("ok"),
+    ])
+    .await;
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    let dir = saved_session(&env, &[user_text("task"), reasoning]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert!(!flat(agent.items()).contains("\"type\":\"reasoning\""));
+    assert!(flat(agent.items()).contains("rejected reasoning items"));
+}
+
+#[tokio::test]
+async fn quota_errors_stop_with_usage_limit() {
+    let env = Env::new(vec![http_error(
+        429,
+        r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+    )])
+    .await;
+    let (out, _agent) = run(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::StoppedUsageLimit);
+    assert_eq!(out.exit_code, 1);
+}
+
+#[tokio::test]
+async fn contradictory_server_errors_stop_instead_of_spinning() {
+    let image_err = http_error(
+        400,
+        r#"{"error":{"message":"this model does not support image input"}}"#,
+    );
+    let reasoning_err = http_error(
+        400,
+        r#"{"error":{"message":"Invalid signature in thinking block"}}"#,
+    );
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    let (env, out, _agent) = edited_run(
+        &[image_message(), reasoning],
+        &[user_text("task"), bad_item()],
+        vec![
+            http_error(400, BAD_HISTORY),
+            http_error(400, BAD_HISTORY),
+            image_err,
+            reasoning_err,
+            // Then it never succeeds: every later call fails the same way.
+            http_error(400, "bad request"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Error);
+    // 1 edit call + stage 1 + stage 2 + strip images + strip reasoning + the final error.
+    assert_eq!(env.server.request_count(), 6);
+}

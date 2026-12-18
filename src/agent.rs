@@ -1,14 +1,16 @@
 //! The agent loop: `Agent::start`, `Agent::run_turn`, and the headless runner.
 //!
-//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6, minus the 8-step recovery
-//! cascade (a `ModelError` that survives the retry loop goes through
-//! [`Agent::recover_model_error`], the one place the cascade will plug in) and the
+//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6, minus the
 //! `unexpected_cache_miss` wire diff (step 5 only snapshots the `prev_*` counters it needs).
+//! A `ModelError` that survives the retry loop goes through the 8-step recovery cascade:
+//! [`cascade_step`] picks the step and [`Agent::recover_model_error`] runs it. Step 2 does not
+//! compact yet (there is no compaction), so an overflow other than a growth-edit rollback
+//! ends the turn as `context_full`.
 //!
 //! Functions here anchored to `verification/tla/RecoveryCascade.tla`:
 //! `run_turn` (the turn loop and its budget), the inner empty-reply retry (`EmptyReplyBound`),
 //! the incomplete-continuation counter (`IncompleteContinuationsBound`), the refusal stop
-//! (`RefusalIsTerminalAndPure`), and `recover_model_error` (the cascade's call site). And to
+//! (`RefusalIsTerminalAndPure`), and `cascade_step` and `recover_model_error` (the cascade). And to
 //! `TranscriptLifecycle.tla`: `start` (`StartResume`) and the inflight write in step 9
 //! (`WriteInflightAndStartBash`).
 
@@ -96,9 +98,82 @@ pub struct HeadlessOutcome {
 pub enum Recovery {
     /// End the turn with this status.
     Stop(SessionStatus, String),
-    /// History was repaired; call the model again inside the same turn. Reserved for the
-    /// recovery cascade; nothing returns it yet.
+    /// History was repaired; call the model again inside the same turn.
     Retry,
+}
+
+/// The step of the 8-step recovery cascade (`docs/design-spec.md` §6) that handles an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CascadeStep {
+    /// Step 1: a non-history configuration error; fail without touching history.
+    ConfigError = 1,
+    /// Step 2: context overflow; compact, or stop with `context_full`.
+    ContextOverflow = 2,
+    /// Step 3: roll back the rejected transcript edit.
+    RollbackEdit = 3,
+    /// Step 4: close unpaired tool calls.
+    RepairToolPairs = 4,
+    /// Step 5: strip rejected image data.
+    StripImages = 5,
+    /// Step 6: strip rejected reasoning items.
+    StripReasoning = 6,
+    /// Step 7: quota or usage limit.
+    Quota = 7,
+    /// Step 8: any other error.
+    Other = 8,
+}
+
+/// What the cascade needs to know about the session besides the error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CascadeFacts {
+    /// `meta.transcript_edit_pending`.
+    pub edit_pending: bool,
+    /// `meta.edit_grew_context`.
+    pub edit_grew_context: bool,
+    /// `transcript.last_good.json` exists.
+    pub last_good_exists: bool,
+    /// A tool call has no result.
+    pub has_open_calls: bool,
+    /// The transcript holds an image part.
+    pub has_images: bool,
+    /// The transcript holds a reasoning item.
+    pub has_reasoning: bool,
+}
+
+/// Which cascade step handles `err`: the pure decision behind
+/// [`Agent::recover_model_error`] (`RecoveryPrecedence` in `RecoveryCascade.tla`). Whether a
+/// retry then makes progress (a strip that removes something) is in `facts`, so a step whose
+/// repair has nothing to do is skipped, as in the design.
+pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
+    if err.is_non_history_config_error() {
+        return CascadeStep::ConfigError;
+    }
+    let overflow = err.is_context_overflow();
+    // An edit that grew the context is reverted rather than compacted around.
+    let growth_rollback =
+        overflow && facts.edit_pending && facts.edit_grew_context && facts.last_good_exists;
+    if overflow && !growth_rollback {
+        return CascadeStep::ContextOverflow;
+    }
+    if facts.edit_pending
+        && facts.last_good_exists
+        && err.rejects_transcript_edit(facts.edit_grew_context)
+    {
+        return CascadeStep::RollbackEdit;
+    }
+    if facts.has_open_calls && err.reports_unpaired_tool_calls() {
+        return CascadeStep::RepairToolPairs;
+    }
+    if facts.has_images && err.rejects_image() {
+        return CascadeStep::StripImages;
+    }
+    if facts.has_reasoning && err.rejects_reasoning() {
+        return CascadeStep::StripReasoning;
+    }
+    if err.is_quota_exhausted() {
+        return CascadeStep::Quota;
+    }
+    CascadeStep::Other
 }
 
 enum Source {
@@ -243,6 +318,7 @@ impl AgentBuilder {
             failure_recorded: false,
             unreadable_sha: None,
             result_error: None,
+            turn_had_recovery: false,
             signal: Arc::new(AtomicI32::new(0)),
             signal_task: std::sync::Mutex::new(None),
             _lock: lock,
@@ -361,6 +437,8 @@ pub struct Agent {
     /// bytes, saves leave it alone and write only `meta.json`.
     unreadable_sha: Option<String>,
     result_error: Option<String>,
+    /// A recovery step changed the history during this turn (`turn_had_recovery`).
+    turn_had_recovery: bool,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the run or the agent.
@@ -833,6 +911,7 @@ impl Agent {
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
+            self.turn_had_recovery = false;
 
             // Steps 4 to 8: the bounded inner loop around the model call.
             let mut empty_replies = 0u32;
@@ -872,6 +951,10 @@ impl Agent {
                 // TODO(unexpected_cache_miss follow-up, blocked on the cache-timing decisions
                 // in PR #20): `prev_*` feed that diagnostic and must be read before `account`
                 // overwrites them. Unused until the wire diff lands.
+                // `was_mutated_turn` gates that diagnostic too: an edit, rollback or strip
+                // changes the prefix on purpose.
+                let _was_mutated_turn =
+                    self.session.meta.transcript_edit_pending || self.turn_had_recovery;
                 let _prev = (
                     self.session.meta.last_call_ts,
                     self.session.meta.last_context_tokens,
@@ -1114,20 +1197,113 @@ impl Agent {
         }
     }
 
-    /// The single call site for the 8-step recovery cascade. Today every error that
-    /// survived the retry loop ends the turn: context overflow as `context_full`, anything
-    /// else as `error`.
+    /// The single call site for the 8-step recovery cascade (`RecoveryCascade.tla`,
+    /// `ErrStep1Config400` to `ErrStep8OtherOrRecoveryCap`). [`cascade_step`] picks the step;
+    /// this runs it. A retry mutates history and saves before returning
+    /// [`Recovery::Retry`], and the inner loop in `run_turn_inner` caps the retries.
+    ///
+    /// Step 2 has no compaction to run yet, so an overflow that is not a growth-edit
+    /// rollback ends the turn as `context_full`.
     pub fn recover_model_error(&mut self, err: &ModelError) -> Result<Recovery, AgentError> {
         self.start()?;
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "model_error", json!({"error": err.to_string()}));
         self.sync_transcript("mid-turn")?;
-        self.commit(false)?;
-        if err.is_context_overflow() {
-            return Ok(Recovery::Stop(SessionStatus::ContextFull, err.to_string()));
+
+        let facts = self.cascade_facts();
+        let step = cascade_step(err, &facts);
+        let text = err.to_string();
+        match step {
+            CascadeStep::ConfigError | CascadeStep::Other => {
+                self.commit(false)?;
+                Ok(Recovery::Stop(SessionStatus::Error, text))
+            }
+            CascadeStep::ContextOverflow => {
+                self.commit(false)?;
+                Ok(Recovery::Stop(SessionStatus::ContextFull, text))
+            }
+            CascadeStep::Quota => {
+                self.commit(false)?;
+                Ok(Recovery::Stop(SessionStatus::StoppedUsageLimit, text))
+            }
+            CascadeStep::RollbackEdit => {
+                let kept_tail = match self.store.rollback_pending(&mut self.session.meta) {
+                    Ok(kept) => kept,
+                    Err(_) => {
+                        // `last_good` is unreadable: nothing to roll back to.
+                        self.commit(false)?;
+                        return Ok(Recovery::Stop(SessionStatus::Error, text));
+                    }
+                };
+                let note = if kept_tail {
+                    format!(
+                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results from this turn were kept."
+                    )
+                } else {
+                    format!(
+                        "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state."
+                    )
+                };
+                self.finish_recovery(step, &note)
+            }
+            CascadeStep::RepairToolPairs => {
+                self.repair_tool_pairs();
+                self.finish_recovery(
+                    step,
+                    &format!(
+                        "[harness] the API reported unpaired tool calls ({text}); results were filled in for them."
+                    ),
+                )
+            }
+            CascadeStep::StripImages => {
+                self.provider.strip_images(&mut self.store.items);
+                self.finish_recovery(
+                    step,
+                    &format!(
+                        "[harness] the API rejected image data ({text}); images were replaced with text placeholders."
+                    ),
+                )
+            }
+            CascadeStep::StripReasoning => {
+                self.provider.strip_reasoning(&mut self.store.items);
+                self.finish_recovery(
+                    step,
+                    &format!(
+                        "[harness] the API rejected reasoning items ({text}); they were removed (common after switching models)."
+                    ),
+                )
+            }
         }
-        Ok(Recovery::Stop(SessionStatus::Error, err.to_string()))
+    }
+
+    /// The session facts [`cascade_step`] decides on.
+    fn cascade_facts(&self) -> CascadeFacts {
+        let mut images = self.store.items.clone();
+        let mut reasoning = self.store.items.clone();
+        CascadeFacts {
+            edit_pending: self.session.meta.transcript_edit_pending,
+            edit_grew_context: self.session.meta.edit_grew_context,
+            last_good_exists: self.store.last_good_path.exists(),
+            has_open_calls: !self.provider.open_calls(&self.store.items).is_empty(),
+            has_images: self.provider.strip_images(&mut images) > 0,
+            has_reasoning: self.provider.strip_reasoning(&mut reasoning) > 0,
+        }
+    }
+
+    /// Ends a retrying cascade step: saves the repaired history, then adds the `role: "user"`
+    /// note and saves again (a repair rewrites the saved prefix, which the store's pending
+    /// tail accounting only tolerates right after a save).
+    fn finish_recovery(&mut self, step: CascadeStep, note: &str) -> Result<Recovery, AgentError> {
+        self.turn_had_recovery = true;
+        let turn = self.session.meta.turn;
+        self.journal
+            .emit(turn, "recovery", json!({"step": step as u8}));
+        self.commit(false)?;
+        let item = self.provider.user_message(&[note]);
+        self.push_item(item);
+        self.commit(false)?;
+        Ok(Recovery::Retry)
     }
 
     /// Saves state and ends the turn with `status = "error"`.
