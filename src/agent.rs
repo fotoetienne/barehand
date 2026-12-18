@@ -280,19 +280,29 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     let meta_path = dir.join(".state").join("meta.json");
     let transcript = dir.join("transcript.json");
     let last_good = dir.join(".state").join("transcript.last_good.json");
+    // The exact spelling baked into a prompt rendered here, recorded in the metadata so a
+    // fork can retarget it.
+    let mut rendered_path: Option<String> = None;
     if !dir.join("prompt.md").exists() {
+        let path_str = transcript.to_string_lossy().into_owned();
         let rendered = render_prompt(
             BASE_PROMPT_TEMPLATE,
-            &transcript.to_string_lossy(),
+            &path_str,
             cfg.provider,
             interactive,
             cfg.prompt_cache_hint,
         );
         write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
+        rendered_path = Some(path_str);
     }
     let meta = if meta_path.exists() {
-        serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
-            .map_err(SessionError::from)?
+        let mut meta = serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
+            .map_err(SessionError::from)?;
+        if rendered_path.is_some() && meta.prompt_transcript_path != rendered_path {
+            meta.prompt_transcript_path = rendered_path;
+            write_json_atomic(&meta_path, &meta)?;
+        }
+        meta
     } else {
         // Never the directory name: `/jobs/a/session` and `/jobs/b/session` would share an
         // id, and with it a call-trace directory.
@@ -308,6 +318,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
             write_bytes_atomic(&transcript, initial)?;
             write_bytes_atomic(&last_good, initial)?;
         }
+        meta.prompt_transcript_path = rendered_path;
         meta.transcript_sha = match std::fs::read(&transcript) {
             Ok(raw) => sha256_hex(&raw),
             Err(_) => String::new(),

@@ -873,6 +873,36 @@ async fn container_dirs_with_the_same_name_get_distinct_session_ids() {
 }
 
 #[tokio::test]
+async fn container_init_records_the_rendered_transcript_path_and_regenerates_it() {
+    let env = Env::new(vec![say("ok")]).await;
+    let real = env.root.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = env.root.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let agent = env.reopen(&link, env.cfg());
+    let want = link.join("transcript.json").to_string_lossy().into_owned();
+    assert_eq!(
+        agent.meta().prompt_transcript_path.as_deref(),
+        Some(want.as_str())
+    );
+    assert!(
+        std::fs::read_to_string(link.join("prompt.md"))
+            .unwrap()
+            .contains(&want)
+    );
+    drop(agent);
+    // A missing prompt is rendered again for the spelling used now, and meta follows it.
+    std::fs::remove_file(real.join("prompt.md")).unwrap();
+    let agent = env.reopen(&real, env.cfg());
+    let want = real.join("transcript.json").to_string_lossy().into_owned();
+    assert_eq!(
+        agent.meta().prompt_transcript_path.as_deref(),
+        Some(want.as_str())
+    );
+    assert_eq!(disk_meta(&real)["prompt_transcript_path"], want.as_str());
+}
+
+#[tokio::test]
 async fn a_reply_without_usage_on_a_capped_run_is_not_a_success() {
     let no_usage = sse(
         "response.completed",
