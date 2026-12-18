@@ -1148,3 +1148,28 @@ async fn interrupted_before_start_recovers_instead_of_overwriting() {
     assert!(flat(agent.items()).contains("precious"));
     assert_eq!(agent.meta().status, SessionStatus::Interrupted);
 }
+
+#[tokio::test]
+async fn a_second_crash_after_recovery_saved_keeps_the_note_and_does_not_duplicate_calls() {
+    let env = Env::new(vec![say("ok")]).await;
+    let batch = vec![bash_item("c1", "make deploy", "completed")];
+    let dir = saved_session(&env, &[user_text("task")]);
+    write_inflight(&dir, &batch);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let after_first = agent.items().to_vec();
+    drop(agent);
+    // The process died after the recovery save but before `inflight.json` was removed.
+    write_inflight(&dir, &batch);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let text = flat(agent.items());
+    assert_eq!(text.matches("\"type\":\"function_call\"").count(), 1);
+    assert_eq!(
+        text.matches("lost: bash: make deploy").count(),
+        1,
+        "note kept once"
+    );
+    assert_eq!(agent.items(), after_first.as_slice());
+    assert!(!dir.join(".state/inflight.json").exists());
+}
