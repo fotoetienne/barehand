@@ -161,17 +161,24 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     {
         return CascadeStep::RollbackEdit;
     }
-    if facts.has_open_calls && err.reports_unpaired_tool_calls() {
-        return CascadeStep::RepairToolPairs;
-    }
-    if facts.has_images && err.rejects_image() {
-        return CascadeStep::StripImages;
-    }
-    if facts.has_reasoning && err.rejects_reasoning() {
-        return CascadeStep::StripReasoning;
-    }
+    // A spent quota says nothing about the history, so it goes before the repairs below
+    // (whose markers, such as "image", a billing message may happen to contain).
     if err.is_quota_exhausted() {
         return CascadeStep::Quota;
+    }
+    // Steps 4 to 6 rewrite the saved prefix, which the store's pending-tail accounting only
+    // tolerates right after a save, so they never run while an edit is pending (step 3 takes
+    // such errors when it can). Tracked in #47.
+    if !facts.edit_pending {
+        if facts.has_open_calls && err.reports_unpaired_tool_calls() {
+            return CascadeStep::RepairToolPairs;
+        }
+        if facts.has_images && err.rejects_image() {
+            return CascadeStep::StripImages;
+        }
+        if facts.has_reasoning && err.rejects_reasoning() {
+            return CascadeStep::StripReasoning;
+        }
     }
     CascadeStep::Other
 }
@@ -1202,6 +1209,9 @@ impl Agent {
     /// this runs it. A retry mutates history and saves before returning
     /// [`Recovery::Retry`], and the inner loop in `run_turn_inner` caps the retries.
     ///
+    /// Not yet covered (tracked in #47): the 422 and stream-failure forms of step 3, and
+    /// steps 4 to 6 while an edit is pending.
+    ///
     /// Step 2 has no compaction to run yet, so an overflow that is not a growth-edit
     /// rollback ends the turn as `context_full`.
     pub fn recover_model_error(&mut self, err: &ModelError) -> Result<Recovery, AgentError> {
@@ -1248,7 +1258,9 @@ impl Agent {
                 self.finish_recovery(step, &note)
             }
             CascadeStep::RepairToolPairs => {
-                self.repair_tool_pairs();
+                if !self.repair_tool_pairs() {
+                    return self.give_up(text);
+                }
                 self.finish_recovery(
                     step,
                     &format!(
@@ -1257,7 +1269,9 @@ impl Agent {
                 )
             }
             CascadeStep::StripImages => {
-                self.provider.strip_images(&mut self.store.items);
+                if self.provider.strip_images(&mut self.store.items) == 0 {
+                    return self.give_up(text);
+                }
                 self.finish_recovery(
                     step,
                     &format!(
@@ -1266,7 +1280,9 @@ impl Agent {
                 )
             }
             CascadeStep::StripReasoning => {
-                self.provider.strip_reasoning(&mut self.store.items);
+                if self.provider.strip_reasoning(&mut self.store.items) == 0 {
+                    return self.give_up(text);
+                }
                 self.finish_recovery(
                     step,
                     &format!(
@@ -1275,6 +1291,12 @@ impl Agent {
                 )
             }
         }
+    }
+
+    /// A repair that [`cascade_step`] predicted changed nothing: end the turn as step 8 would.
+    fn give_up(&mut self, text: String) -> Result<Recovery, AgentError> {
+        self.commit(false)?;
+        Ok(Recovery::Stop(SessionStatus::Error, text))
     }
 
     /// The session facts [`cascade_step`] decides on.

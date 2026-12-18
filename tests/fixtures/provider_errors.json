@@ -1129,6 +1129,83 @@
    },
    "facts": {},
    "expected_step": 8
+  },
+  {
+   "name": "tools schema error with an edit pending is not an edit rejection",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (error shape; param names the field)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Invalid schema for function 'bash': 'object' type must have 'properties'.",
+      "type": "invalid_request_error",
+      "param": "tools[0].function.parameters",
+      "code": "invalid_function_parameters"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 8
+  },
+  {
+   "name": "billing message mentioning images is quota, not a strip",
+   "provider": "openai-chat",
+   "source": "synthetic: wording combines a documented billing message with the word image",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "Your credit balance is too low to process image requests."
+     }
+    }
+   },
+   "facts": {
+    "has_images": true
+   },
+   "expected_step": 7
+  },
+  {
+   "name": "rate limit mentioning a usage limit is not quota",
+   "provider": "openai-chat",
+   "source": "https://platform.openai.com/docs/guides/error-codes/api-errors (429 rate_limit_exceeded); wording synthetic",
+   "error": {
+    "kind": "http",
+    "status": 429,
+    "body": {
+     "error": {
+      "message": "You hit the usage limit for requests per minute. Please retry.",
+      "type": "requests",
+      "code": "rate_limit_exceeded"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "image error with an edit pending but no last_good cannot strip in place",
+   "provider": "openai-chat",
+   "source": "design-spec step 5 and the pending-edit guard",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "this model does not support image input"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "last_good_exists": false,
+    "has_images": true
+   },
+   "expected_step": 8
   }
  ]
 }

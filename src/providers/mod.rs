@@ -287,6 +287,19 @@ impl ModelError {
         }
     }
 
+    /// The structured `error.param` of an HTTP error body, when it has one.
+    fn error_param(&self) -> Option<String> {
+        let ModelErrorKind::HttpStatus { body, .. } = &self.kind else {
+            return None;
+        };
+        let v = serde_json::from_str::<Value>(body).ok()?;
+        v.pointer("/error/param")
+            .or_else(|| v.get("param"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    }
+
     fn http_status(&self) -> Option<u16> {
         match &self.kind {
             ModelErrorKind::HttpStatus { status, .. } => Some(*status),
@@ -352,6 +365,14 @@ impl ModelError {
         if self.is_non_history_config_error() || self.is_quota_exhausted() {
             return false;
         }
+        // A structured `error.param` naming a field other than the history (`tools`,
+        // `temperature`, ...) is not the edit's fault. `input` and `messages` are the history.
+        if let Some(param) = self.error_param()
+            && !param.starts_with("input")
+            && !param.starts_with("messages")
+        {
+            return false;
+        }
         if self.is_context_overflow() {
             return edit_grew_context;
         }
@@ -409,7 +430,7 @@ impl ModelError {
             "insufficient_quota",
             "exceeded your current quota",
             "usage_limit_reached",
-            "usage limit",
+            "usage limit has been reached",
             "billing_hard_limit_reached",
             "credit balance is too low",
             "insufficient credits",
@@ -652,6 +673,18 @@ mod classifier_tests {
         assert!(!overflow.rejects_transcript_edit(false));
         assert!(http(400, "bad request").rejects_transcript_edit(false));
         assert!(!http(500, "boom").rejects_transcript_edit(true));
+        // A top-level parameter other than the history is not an edit rejection.
+        assert!(
+            !http(400, r#"{"error":{"message":"bad tools","param":"tools"}}"#)
+                .rejects_transcript_edit(false)
+        );
+        assert!(
+            http(400, r#"{"error":{"message":"bad","param":"input"}}"#)
+                .rejects_transcript_edit(false)
+        );
+        assert!(
+            !http(429, "You've hit the usage limit for requests per minute").is_quota_exhausted()
+        );
         assert!(
             !http(400, r#"{"error":{"param":"model","message":"x"}}"#)
                 .rejects_transcript_edit(true)
