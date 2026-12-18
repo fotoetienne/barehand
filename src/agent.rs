@@ -554,6 +554,115 @@ impl Agent {
         self.queued.push_back(text.into());
     }
 
+    /// Replaces the cancelled token so the next turn can run after an interrupt. Interactive
+    /// frontends call this once `SIGINT` has returned them to the prompt; fetch
+    /// [`Agent::cancel_token`] again afterwards.
+    pub fn rearm(&mut self) {
+        self.cancel = CancellationToken::new();
+        self.signal.store(0, Ordering::SeqCst);
+    }
+
+    /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
+    /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
+    pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
+        if text.trim().is_empty() {
+            return Err(AgentError::Usage("the message is empty".to_string()));
+        }
+        self.start()?;
+        self.sync_transcript("between turns")?;
+        if self.store.items.is_empty() {
+            let context = build_context_block_in(
+                &self.cfg.workdir,
+                &self.home,
+                trusted_root(&self.cfg).as_deref(),
+                &self.cfg,
+            );
+            let turn = self.session.meta.turn;
+            self.journal.emit(
+                turn,
+                "user",
+                json!({"text": text, "images": 0, "queued": false, "context_only": false}),
+            );
+            let item = self.provider.user_message(&[&context, text]);
+            self.push_item(item);
+            self.commit(false)?;
+        } else {
+            self.queue_user_message(text);
+        }
+        Ok(())
+    }
+
+    /// Adopts a turn another process committed to this session directory. Holds
+    /// `SessionLock` (this agent owns it) while `Session::sync` reads `meta.json` and
+    /// `transcript.json`, then reloads the transcript, so the other process's turn is
+    /// never logged as a manual edit. Returns whether anything was reloaded.
+    pub fn sync_with_disk(&mut self) -> Result<bool, AgentError> {
+        self.start()?;
+        if !self.session.sync(&self._lock)? {
+            return Ok(false);
+        }
+        self.store.adopt_disk_transcript()?;
+        Ok(true)
+    }
+
+    /// Records `outcome` as the final state (`meta.json`, journal, `log/result.md`).
+    pub fn write_final(&mut self, outcome: &TurnOutcome) -> Result<(), AgentError> {
+        self.finish(outcome)
+    }
+
+    /// Saves `meta.json` with `status = "idle"`: the session waits at the prompt and can be
+    /// resumed.
+    /// Only a session that ran and was left `running`, `interrupted`, `replied`, or `done` is
+    /// changed: an agent that never started has not recovered its state, and an `error` or
+    /// `stopped_*` status is the truth about the last turn.
+    pub fn set_idle(&mut self) -> Result<(), AgentError> {
+        let changes = matches!(
+            self.session.meta.status,
+            SessionStatus::Running
+                | SessionStatus::Interrupted
+                | SessionStatus::Replied
+                | SessionStatus::Done
+        );
+        if !self.started || !changes {
+            return Ok(());
+        }
+        let meta_path = self.session.meta_path();
+        self.session.meta.status = SessionStatus::Idle;
+        self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
+        Ok(())
+    }
+
+    /// Switches model, and provider when the conversion layer supports it, for the next
+    /// turn. The history stays as it is; nothing changes when the new provider cannot be
+    /// built.
+    pub fn switch_model(
+        &mut self,
+        provider: Option<ProviderKind>,
+        model: Option<String>,
+    ) -> Result<(), AgentError> {
+        let mut cfg = self.cfg.clone();
+        let switching_provider = provider.is_some_and(|p| p != cfg.provider);
+        if let Some(p) = provider {
+            cfg.provider = p;
+        }
+        if let Some(m) = model {
+            cfg.model = Some(m);
+        }
+        cfg.validate()?;
+        if switching_provider {
+            return Err(AgentError::Other(format!(
+                "cannot switch to provider {:?} yet: cross-provider conversion is not available",
+                cfg.provider
+            )));
+        }
+        self.provider = build_provider(&cfg, &self.home)?;
+        self.cfg = cfg;
+        // A switch changes the request prefix on purpose, like a recovery step does.
+        self.turn_had_recovery = true;
+        Ok(())
+    }
+
     // ----- start -----
 
     /// Crash recovery (`StartResume`). Idempotent.
@@ -1754,19 +1863,30 @@ fn watch_signals(
     Ok(tokio::spawn(async {}))
 }
 
-/// The folder of the `projects` registry (user-level config) that contains `cfg.workdir`,
-/// the deepest one if several do. A folder maps to `true` or `{"trusted": true}`. Project
-/// instructions and skills are read only from this folder and below.
-fn trusted_root(cfg: &Config) -> Option<PathBuf> {
-    let work = std::fs::canonicalize(&cfg.workdir).ok()?;
-    cfg.projects
+/// What the `projects` registry says about `workdir`: `Some(true)` trusted, `Some(false)`
+/// declined, `None` no decision. The deepest registered folder containing `workdir` decides.
+/// A folder maps to `true` or `{"trusted": true}` (`false` for a declined one).
+pub fn trust_decision(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<bool> {
+    trust_root(projects, workdir).map(|(_, decision)| decision)
+}
+
+fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(PathBuf, bool)> {
+    let work = std::fs::canonicalize(workdir).ok()?;
+    projects
         .iter()
-        .filter(|(_, v)| {
-            v.as_bool()
-                .or_else(|| v.get("trusted").and_then(Value::as_bool))
-                == Some(true)
+        .filter_map(|(path, v)| {
+            let decision = v
+                .as_bool()
+                .or_else(|| v.get("trusted").and_then(Value::as_bool))?;
+            let root = std::fs::canonicalize(path).ok()?;
+            work.starts_with(&root).then_some((root, decision))
         })
-        .filter_map(|(path, _)| std::fs::canonicalize(path).ok())
-        .filter(|root| work.starts_with(root))
-        .max_by_key(|root| root.components().count())
+        .max_by_key(|(root, _)| root.components().count())
+}
+
+/// The trusted folder that contains `cfg.workdir`: the deepest registered one, unless that
+/// one is a declined folder. Project instructions and skills are read only from this folder
+/// and below.
+fn trusted_root(cfg: &Config) -> Option<PathBuf> {
+    trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
 }
