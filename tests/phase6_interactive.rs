@@ -521,6 +521,41 @@ async fn declining_trust_keeps_instructions_out_and_is_remembered() {
     assert!(!q.stderr().contains("trust "), "{}", q.stderr());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piped_message_is_not_taken_as_a_trust_answer() {
+    let env = Env::new(vec![say("answered")]).await;
+    env.write_home_config(false);
+    std::fs::write(env.work().join("AGENTS.md"), "PROJECT-MARKER-1234").unwrap();
+    let mut p = env.spawn(&[]);
+    p.wait_for("trust ", 1).await;
+    p.send("fix the bug");
+    p.wait_for("answered", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let first = first_request_text(&env);
+    assert!(
+        first.contains("fix the bug"),
+        "the message reached the model"
+    );
+    assert!(!first.contains("PROJECT-MARKER-1234"));
+    let cfg = read_json(&env.home().join("config.json"));
+    assert!(
+        cfg.get("projects").is_none(),
+        "no decision was recorded: {cfg}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_at_the_trust_prompt_exits_143() {
+    let env = Env::new(vec![say("unused")]).await;
+    env.write_home_config(false);
+    let mut p = env.spawn(&[]);
+    p.wait_for("trust ", 1).await;
+    p.signal(libc::SIGTERM);
+    assert_eq!(p.exit_code().await, Some(143));
+    assert!(env.session_dirs().is_empty());
+}
+
 // ----- cross-process sync -----
 
 #[tokio::test(flavor = "multi_thread")]

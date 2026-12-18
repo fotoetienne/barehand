@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::StreamEvent;
-use crate::agent::{Agent, AgentError, TurnOutcome};
+use crate::agent::{Agent, AgentError, TurnOutcome, trust_decision};
 use crate::config::{Config, ProviderKind, SessionStatus};
 use crate::journal::status_name;
 use crate::session::{Session, write_json_atomic};
@@ -170,28 +170,6 @@ fn spawn_stdin_reader() -> UnboundedReceiver<String> {
 
 // ----- folder trust -----
 
-/// Whether the registry says anything about `workdir`: `Some(true)` trusted, `Some(false)`
-/// declined earlier, `None` never asked. The deepest registered folder containing `workdir`
-/// decides.
-pub fn trust_decision(
-    projects: &std::collections::BTreeMap<String, Value>,
-    workdir: &Path,
-) -> Option<bool> {
-    let work = std::fs::canonicalize(workdir).ok()?;
-    projects
-        .iter()
-        .filter_map(|(path, v)| {
-            let root = std::fs::canonicalize(path).ok()?;
-            let decision = v
-                .as_bool()
-                .or_else(|| v.get("trusted").and_then(Value::as_bool))?;
-            work.starts_with(&root)
-                .then_some((root.components().count(), decision))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, decision)| decision)
-}
-
 /// Records a trust decision for `workdir` in `$BAREHAND_HOME/config.json`, keeping every
 /// other key.
 pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), AgentError> {
@@ -224,21 +202,55 @@ pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), Ag
     Ok(())
 }
 
-/// Asks once whether to trust the working directory. EOF counts as no and is not recorded.
-async fn ensure_trust(home: &Path, cfg: &Config, lines: &mut UnboundedReceiver<String>) {
+/// How the trust prompt ended.
+enum Trust {
+    /// Go on. A line that was not an answer is handed back as the first input.
+    Go(Option<String>),
+    /// `SIGTERM` arrived: exit `143`.
+    Terminate,
+}
+
+/// Asks once whether to trust the working directory. Only `y`/`yes` and `n`/`no` are
+/// recorded. Anything else (an empty line, EOF, `Ctrl-C`, or a message piped in) leaves the
+/// folder untrusted for this run without a record, and a non-empty line is not lost.
+async fn ensure_trust(
+    home: &Path,
+    cfg: &Config,
+    lines: &mut UnboundedReceiver<String>,
+    signals: &mut Signals,
+) -> Trust {
     if trust_decision(&cfg.projects, &cfg.workdir).is_some() {
-        return;
+        return Trust::Go(None);
     }
     eprint!(
         "barehand: trust {}? AGENTS.md, CLAUDE.md, and skills in it will be loaded into the prompt. [y/N] ",
         cfg.workdir.display()
     );
     let _ = std::io::stderr().flush();
-    let Some(answer) = lines.recv().await else {
-        eprintln!();
-        return;
+    let answer = tokio::select! {
+        a = lines.recv() => a,
+        _ = signals.int.recv() => {
+            eprintln!();
+            return Trust::Go(None);
+        }
+        _ = signals.term.recv() => return Trust::Terminate,
     };
-    let trusted = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    let Some(answer) = answer else {
+        eprintln!();
+        return Trust::Go(None);
+    };
+    let trusted = match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        "" => return Trust::Go(None),
+        _ => {
+            eprintln!(
+                "\nbarehand: not trusting {} this time",
+                cfg.workdir.display()
+            );
+            return Trust::Go(Some(answer));
+        }
+    };
     match record_trust(home, &cfg.workdir, trusted) {
         Ok(()) => eprintln!(
             "barehand: {} {}",
@@ -247,6 +259,7 @@ async fn ensure_trust(home: &Path, cfg: &Config, lines: &mut UnboundedReceiver<S
         ),
         Err(e) => eprintln!("barehand: cannot save the trust decision: {e}"),
     }
+    Trust::Go(None)
 }
 
 // ----- session lookup -----
@@ -432,7 +445,10 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
-    ensure_trust(&home, &first_cfg, &mut lines).await;
+    let mut pending = match ensure_trust(&home, &first_cfg, &mut lines, &mut signals).await {
+        Trust::Go(line) => line,
+        Trust::Terminate => return 143,
+    };
     let root = home.join("sessions");
     let ui = Ui {
         home: home.clone(),
@@ -472,7 +488,12 @@ async fn run_async(opts: Options) -> i32 {
         eprint!("> ");
         let _ = std::io::stderr().flush();
         let line = tokio::select! {
-            l = lines.recv() => l,
+            l = async {
+                match pending.take() {
+                    Some(line) => Some(line),
+                    None => lines.recv().await,
+                }
+            } => l,
             _ = signals.int.recv() => {
                 // Ctrl-C at an idle prompt only abandons the line being typed.
                 eprintln!();
@@ -559,20 +580,22 @@ async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Turn
     match result {
         Ok(outcome) => {
             report(ui, &outcome);
-            match caught {
-                Some(Sig::Term) => {
-                    // The turn already ran `interrupted()`; add the final record.
-                    let _ = agent.write_final(&TurnOutcome {
-                        status: SessionStatus::Interrupted,
-                        text: outcome.text,
-                    });
-                    return TurnEnd::Terminated;
+            // A signal that lands as the turn ends on its own changes nothing: only a turn
+            // that ran `interrupted()` is rewritten.
+            if outcome.status == SessionStatus::Interrupted {
+                match caught {
+                    Some(Sig::Term) => {
+                        let _ = agent.write_final(&outcome);
+                    }
+                    Some(Sig::Int) => {
+                        let _ = agent.set_idle();
+                        eprintln!("barehand: interrupted; the session can be resumed");
+                    }
+                    None => {}
                 }
-                Some(Sig::Int) => {
-                    let _ = agent.set_idle();
-                    eprintln!("barehand: interrupted; the session can be resumed");
-                }
-                None => {}
+            }
+            if caught == Some(Sig::Term) {
+                return TurnEnd::Terminated;
             }
         }
         Err(e) => {

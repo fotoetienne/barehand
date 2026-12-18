@@ -560,7 +560,20 @@ impl Agent {
 
     /// Saves `meta.json` with `status = "idle"`: the session waits at the prompt and can be
     /// resumed.
+    /// Only a session that ran and was left `running`, `interrupted`, `replied`, or `done` is
+    /// changed: an agent that never started has not recovered its state, and an `error` or
+    /// `stopped_*` status is the truth about the last turn.
     pub fn set_idle(&mut self) -> Result<(), AgentError> {
+        let changes = matches!(
+            self.session.meta.status,
+            SessionStatus::Running
+                | SessionStatus::Interrupted
+                | SessionStatus::Replied
+                | SessionStatus::Done
+        );
+        if !self.started || !changes {
+            return Ok(());
+        }
         let meta_path = self.session.meta_path();
         self.session.meta.status = SessionStatus::Idle;
         self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
@@ -593,6 +606,7 @@ impl Agent {
         }
         self.provider = build_provider(&cfg, &self.home)?;
         self.cfg = cfg;
+        // A switch changes the request prefix on purpose, like a recovery step does.
         self.turn_had_recovery = true;
         Ok(())
     }
@@ -1797,19 +1811,30 @@ fn watch_signals(
     Ok(tokio::spawn(async {}))
 }
 
-/// The folder of the `projects` registry (user-level config) that contains `cfg.workdir`,
-/// the deepest one if several do. A folder maps to `true` or `{"trusted": true}`. Project
-/// instructions and skills are read only from this folder and below.
-fn trusted_root(cfg: &Config) -> Option<PathBuf> {
-    let work = std::fs::canonicalize(&cfg.workdir).ok()?;
-    cfg.projects
+/// What the `projects` registry says about `workdir`: `Some(true)` trusted, `Some(false)`
+/// declined, `None` no decision. The deepest registered folder containing `workdir` decides.
+/// A folder maps to `true` or `{"trusted": true}` (`false` for a declined one).
+pub fn trust_decision(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<bool> {
+    trust_root(projects, workdir).map(|(_, decision)| decision)
+}
+
+fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(PathBuf, bool)> {
+    let work = std::fs::canonicalize(workdir).ok()?;
+    projects
         .iter()
-        .filter(|(_, v)| {
-            v.as_bool()
-                .or_else(|| v.get("trusted").and_then(Value::as_bool))
-                == Some(true)
+        .filter_map(|(path, v)| {
+            let decision = v
+                .as_bool()
+                .or_else(|| v.get("trusted").and_then(Value::as_bool))?;
+            let root = std::fs::canonicalize(path).ok()?;
+            work.starts_with(&root).then_some((root, decision))
         })
-        .filter_map(|(path, _)| std::fs::canonicalize(path).ok())
-        .filter(|root| work.starts_with(root))
-        .max_by_key(|root| root.components().count())
+        .max_by_key(|(root, _)| root.components().count())
+}
+
+/// The trusted folder that contains `cfg.workdir`: the deepest registered one, unless that
+/// one is a declined folder. Project instructions and skills are read only from this folder
+/// and below.
+fn trusted_root(cfg: &Config) -> Option<PathBuf> {
+    trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
 }
