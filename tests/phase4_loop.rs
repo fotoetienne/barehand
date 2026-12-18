@@ -843,3 +843,16 @@ async fn a_signal_during_post_turn_is_an_interruption() {
     let out = agent.run_turn(false).await.unwrap();
     assert_eq!(out.status, SessionStatus::Interrupted);
 }
+
+#[tokio::test]
+async fn container_dirs_with_the_same_name_get_distinct_session_ids() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut ids = Vec::new();
+    for parent in ["a", "b"] {
+        let dir = env.root.path().join(parent).join("session");
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = env.reopen(&dir, env.cfg());
+        ids.push(agent.meta().session_id.clone());
+    }
+    assert_ne!(ids[0], ids[1]);
+}

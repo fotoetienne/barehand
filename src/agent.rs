@@ -275,12 +275,9 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
             .map_err(SessionError::from)?
     } else {
-        let id = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(name) if !name.is_empty() && !name.contains(['/', '\\']) => {
-                SessionId(name.to_string())
-            }
-            _ => generate_session_id(),
-        };
+        // Never the directory name: `/jobs/a/session` and `/jobs/b/session` would share an
+        // id, and with it a call-trace directory.
+        let id = generate_session_id();
         let mut meta = Meta::new(
             id.as_str().to_string(),
             generate_cache_key().as_str().to_string(),
