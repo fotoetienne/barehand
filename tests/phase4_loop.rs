@@ -980,3 +980,26 @@ async fn an_edit_that_leaves_an_open_call_is_repaired_and_saved_before_the_reque
     assert!(sent.contains("function_call_output"), "{sent}");
     assert!(flat(agent.items()).contains("transcript.json was edited"));
 }
+
+#[tokio::test]
+async fn the_error_path_leaves_an_unreadable_transcript_edit_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    // An edit the process cannot read: synchronization fails with an I/O error.
+    let edited =
+        TranscriptStore::serialize_items(&[user_text("edited"), user_text("more")]).unwrap();
+    let path = dir.join("transcript.json");
+    write_bytes_atomic(&path, &edited).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        return; // running as root: permissions do not apply
+    }
+    let out = agent.run_headless().await.unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(std::fs::read(&path).unwrap(), edited, "the edit survives");
+    assert_eq!(disk_meta(&dir)["status"], "error");
+}

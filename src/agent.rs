@@ -657,7 +657,12 @@ impl Agent {
                 // Before `start` loaded the transcript, `items` is empty: saving it would
                 // overwrite the real history.
                 if self.started {
-                    let _ = self.commit(false);
+                    // Adopt an external edit first. If that fails, `transcript.json` may hold
+                    // an edit we cannot read, so it is left alone; `finish` still writes the
+                    // error status to `meta.json`.
+                    if self.sync_transcript("mid-turn").is_ok() {
+                        let _ = self.commit(false);
+                    }
                 }
             }
             let outcome = TurnOutcome {
