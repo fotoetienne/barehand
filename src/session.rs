@@ -550,7 +550,13 @@ pub fn build_context_block_in(
     trust_root: Option<&Path>,
     cfg: &Config,
 ) -> String {
-    let trusted = trust_root.is_some();
+    // Trust covers `trust_root` and what is below it: a workdir outside it is untrusted.
+    let trusted = trust_root.is_some_and(|r| {
+        let root = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+        let wd = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        wd.starts_with(root)
+    });
+    let trust_root = trust_root.filter(|_| trusted);
     let mut sections = Vec::new();
 
     // <environment>
@@ -1421,6 +1427,22 @@ disable-model-invocation: false
         let summary = parse_skill_frontmatter(no_desc, path).expect("missing description");
         assert_eq!(summary.name, "no-desc");
         assert_eq!(summary.description, "");
+    }
+
+    #[test]
+    fn a_workdir_outside_the_trust_root_gets_no_project_instructions() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let trusted = dir.path().join("trusted");
+        let other = dir.path().join("other");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&trusted).expect("mkdir");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        std::fs::write(other.join("AGENTS.md"), "untrusted rules").expect("write");
+        let cfg = Config::defaults(false);
+        let ctx = build_context_block_in(&other, &home, Some(&trusted), &cfg);
+        assert!(!ctx.contains("untrusted rules"), "{ctx}");
+        let ctx = build_context_block_in(&other, &home, Some(&other), &cfg);
+        assert!(ctx.contains("untrusted rules"), "{ctx}");
     }
 
     #[test]

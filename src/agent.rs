@@ -241,7 +241,7 @@ impl AgentBuilder {
             task: self.task,
             started: false,
             failure_recorded: false,
-            transcript_unreadable: false,
+            unreadable_sha: None,
             result_error: None,
             signal: Arc::new(AtomicI32::new(0)),
             _lock: lock,
@@ -356,8 +356,9 @@ pub struct Agent {
     task: Option<String>,
     started: bool,
     failure_recorded: bool,
-    /// The last `sync_transcript` found `transcript.json` edited but unusable.
-    transcript_unreadable: bool,
+    /// Hash of a `transcript.json` found edited but unusable. While the file still has these
+    /// bytes, saves leave it alone and write only `meta.json`.
+    unreadable_sha: Option<String>,
     result_error: Option<String>,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
@@ -690,8 +691,7 @@ impl Agent {
                     // Adopt an external edit first. If that fails, `transcript.json` may hold
                     // an edit we cannot read, so it is left alone; `finish` still writes the
                     // error status to `meta.json`.
-                    self.transcript_unreadable = false;
-                    if self.sync_transcript("mid-turn").is_ok() && !self.transcript_unreadable {
+                    if self.sync_transcript("mid-turn").is_ok() {
                         let _ = self.commit(false);
                     }
                 }
@@ -841,8 +841,12 @@ impl Agent {
                 // before the fallible acceptance writes and before any tool side effect, so
                 // neither a failed save nor a crash can lose them.
                 self.store.persist_meta(&self.session.meta, &meta_path)?;
-                self.store
-                    .confirm_accepted(&mut self.session.meta, &meta_path)?;
+                // Acceptance rewrites `transcript.json` and `last_good`; an unreadable edit
+                // must not be replaced by that.
+                if !self.holding_unreadable_edit() {
+                    self.store
+                        .confirm_accepted(&mut self.session.meta, &meta_path)?;
+                }
                 if self.cfg.provider == ProviderKind::Anthropic {
                     self.session.meta.cache_anchors.push(sent_item_count);
                     self.store.persist_meta(&self.session.meta, &meta_path)?;
@@ -893,6 +897,17 @@ impl Agent {
                         () = tokio::time::sleep(EMPTY_RETRY_DELAY) => {}
                     }
                     continue;
+                }
+                // An unpriced run under a cost cap cannot be enforced: stop before any tool
+                // call runs, not after.
+                if !digest.tool_calls.is_empty()
+                    && self.cfg.max_cost_usd.is_some()
+                    && !self.session.meta.cost_known
+                    && let Some((status, text)) = self.cost_stop()
+                {
+                    self.sync_transcript("mid-turn")?;
+                    self.commit(false)?;
+                    return self.stop(status, text);
                 }
                 break (resp, digest.items, digest.tool_calls, digest.reply_text);
             };
@@ -1151,11 +1166,33 @@ impl Agent {
         self.cfg.image_max_bytes.unwrap_or(DEFAULT_IMAGE_MAX_BYTES)
     }
 
+    /// Whether `transcript.json` still holds the unusable edit found earlier. Clears the
+    /// record once the file has changed.
+    fn holding_unreadable_edit(&mut self) -> bool {
+        let Some(bad) = &self.unreadable_sha else {
+            return false;
+        };
+        let live = std::fs::read(self.session.dir.join("transcript.json"))
+            .ok()
+            .map(|raw| sha256_hex(&raw));
+        if live.as_ref() == Some(bad) {
+            return true;
+        }
+        self.unreadable_sha = None;
+        false
+    }
+
     /// Saves `self.items` and `meta` through `TranscriptStore::commit`, which owns the write
     /// order (`meta.json` before `transcript.json` while an edit is pending).
     fn commit(&mut self, good: bool) -> Result<(), AgentError> {
         let meta_path = self.session.meta_path();
         self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
+        if self.holding_unreadable_edit() {
+            // The user's unreadable edit stays on disk until they repair it; only the
+            // counters and status are saved.
+            self.store.persist_meta(&self.session.meta, &meta_path)?;
+            return Ok(());
+        }
         self.store
             .commit(good, &mut self.session.meta, &meta_path)?;
         Ok(())
@@ -1211,7 +1248,9 @@ impl Agent {
         match outcome {
             EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
             EditOutcome::Invalid { error } => {
-                self.transcript_unreadable = true;
+                self.unreadable_sha = std::fs::read(self.session.dir.join("transcript.json"))
+                    .ok()
+                    .map(|raw| sha256_hex(&raw));
                 self.notes.push(format!(
                     "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
                 ));

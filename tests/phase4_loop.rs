@@ -724,7 +724,7 @@ async fn a_cost_cap_with_an_unpriced_model_fails_instead_of_running_unbounded() 
     let unpriced = sse(
         "response.completed",
         json!({"id": "r", "status": "completed", "model": "mystery-model-1",
-               "output": [bash_item("c1", "true", "completed")], "usage": usage()}),
+               "output": [bash_item("c1", "touch unpriced-marker", "completed")], "usage": usage()}),
     );
     let env = Env::new(vec![unpriced]).await;
     let mut cfg = env.cfg();
@@ -735,6 +735,30 @@ async fn a_cost_cap_with_an_unpriced_model_fails_instead_of_running_unbounded() 
     assert_eq!(out.exit_code, 1);
     assert!(out.summary.contains("no known price"), "{}", out.summary);
     assert_eq!(env.server.request_count(), 1);
+    assert!(!env.work().join("unpriced-marker").exists(), "a tool ran");
+}
+
+#[tokio::test]
+async fn a_malformed_transcript_edit_survives_a_successful_run() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let path = dir.join("transcript.json");
+    write_bytes_atomic(&path, b"{ not json").unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{ not json",
+        "the edit survives"
+    );
+    // Once repaired, saves resume.
+    let fixed = TranscriptStore::serialize_items(&[user_text("fixed")]).unwrap();
+    write_bytes_atomic(&path, &fixed).unwrap();
+    agent.queue_user_message("again");
+    agent.run_turn(false).await.unwrap();
+    assert!(flat(agent.items()).contains("fixed"));
 }
 
 #[tokio::test]
