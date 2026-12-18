@@ -700,7 +700,7 @@
   {
    "name": "openrouter no endpoints support image input",
    "provider": "openrouter",
-   "source": "https://openrouter.ai/docs/api-reference/errors (error shape)",
+   "source": "https://openrouter.ai/docs/api-reference/errors (error shape); wording as reported, status code unverified",
    "error": {
     "kind": "http",
     "status": 400,
@@ -719,7 +719,7 @@
   {
    "name": "vision unsupported with 422",
    "provider": "openai-chat",
-   "source": "422 variant used by OpenAI-compatible hosts",
+   "source": "synthetic: 422 variant for OpenAI-compatible hosts; not taken from a provider document",
    "error": {
     "kind": "http",
     "status": 422,

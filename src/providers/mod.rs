@@ -390,7 +390,12 @@ impl ModelError {
 
     /// Step 6: an HTTP 400 that names reasoning items.
     pub fn rejects_reasoning(&self) -> bool {
+        // A `thinking.budget_tokens: ...` message is a parameter error, not a bad item.
+        let parameter_error = self
+            .text()
+            .is_some_and(|t| t.contains("thinking.") || t.contains("thinking:"));
         self.http_status() == Some(400)
+            && !parameter_error
             && self.text().is_some_and(|t| {
                 ["reasoning", "encrypted", "thinking", "signature", "thought"]
                     .iter()

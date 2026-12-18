@@ -1285,7 +1285,9 @@ impl Agent {
             edit_pending: self.session.meta.transcript_edit_pending,
             edit_grew_context: self.session.meta.edit_grew_context,
             last_good_exists: self.store.last_good_path.exists(),
-            has_open_calls: !self.provider.open_calls(&self.store.items).is_empty(),
+            // Step 4 only counts when the repair would insert something.
+            has_open_calls: self.provider.pair_calls(&self.store.items).len()
+                > self.store.items.len(),
             has_images: self.provider.strip_images(&mut images) > 0,
             has_reasoning: self.provider.strip_reasoning(&mut reasoning) > 0,
         }
