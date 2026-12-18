@@ -12,6 +12,7 @@ use crate::calltrace::CallTrace;
 use crate::config::{Config, Meta, ProviderKind};
 
 pub mod client;
+pub mod convert;
 pub mod responses;
 pub mod retry;
 pub mod sse;

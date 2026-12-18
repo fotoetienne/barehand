@@ -9,8 +9,8 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 
 ## Covered code and sync record
 
-- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5 (Anthropic and Chat conversion and pairing) is not implemented yet; add it here as it lands.
-- **sync_commit:** `5235806` (`cargo test --test phase4_loop` and `--test phase3_responses` pass; the scratch break below fails the image-input tests and the table)
+- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5 cross-provider conversion (`src/providers/convert.rs`) and provider-switch persistence are active; Anthropic and Chat pairing land with their providers.
+- **sync_commit:** `3a9dac1` (`cargo test --test phase4_loop` and `--test phase3_responses` pass; the scratch break below fails the image-input tests and the table)
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
@@ -18,6 +18,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
   - `src/providers/mod.rs`: `canonicalize_json`, `map_effort`
   - `src/providers/responses.rs`: `build_body`, `wire_items`, `ResponsesProvider::{send, digest, pair_calls}`, `open_calls`, `parse_non_stream`, `StreamState`
   - `src/providers/mod.rs`: `ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit, reports_unpaired_tool_calls, rejects_image, rejects_reasoning, is_quota_exhausted}`; `src/providers/responses.rs`: `strip_images`, `strip_reasoning`; `src/agent.rs`: `cascade_step`
+  - `src/providers/convert.rs`: `convert`, `bijective_ids`; `src/transcript.rs`: `TranscriptStore::switch_api`; `src/agent.rs`: `Agent::switch_api`; `tests/phase5_providers.rs` (`conversion` and `switching` modules: round trips across all three schemas, `call.1` vs `call:1` bijection, `tool_result` image hoisting, `developer` to `user`, `path` image preservation, `last_good` overwrite on switch)
   - `tests/fixtures/provider_errors.json` and `provider_error_table` in `tests/phase4_loop.rs`
   - `tests/phase3_responses.rs`: SSE unit tests, the chunking `proptest`, and the `responses` module (fixture replay against `tests/support/mock_server.rs`, golden wire snapshot, and the `canonicalize_json` / `pair_calls` proptests)
 
@@ -56,6 +57,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ```bash
 cargo test --test phase2_transcript
 cargo test --test phase3_responses
+cargo test --test phase5_providers
 # Replay a shrunk failure: proptest writes tests/phase2_transcript.proptest-regressions
 cargo test --test phase2_transcript transcript_state_machine
 ```

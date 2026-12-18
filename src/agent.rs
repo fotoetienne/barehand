@@ -497,6 +497,30 @@ impl Agent {
         self.cancel.clone()
     }
 
+    /// Switches to another API mid-session: converts the transcript to `dst`'s schema, saves
+    /// it over `last_good` at once, installs `provider`, and queues a note for the model.
+    pub fn switch_api(
+        &mut self,
+        dst: ProviderKind,
+        provider: AnyProvider,
+    ) -> Result<(), AgentError> {
+        let src = self.cfg.provider;
+        if src != dst {
+            let meta_path = self.session.meta_path();
+            self.store
+                .switch_api(src, dst, &mut self.session.meta, &meta_path)?;
+            self.cfg.provider = dst;
+            self.notes.push(
+                "[harness] the API changed, so the transcript was converted to the new format \
+                 (reasoning was dropped and tool call ids may have been renamed)."
+                    .to_string(),
+            );
+            self.turn_had_recovery = true;
+        }
+        self.provider = provider;
+        Ok(())
+    }
+
     /// Queues a user message; the next iteration of the loop appends it.
     pub fn queue_user_message(&mut self, text: impl Into<String>) {
         self.queued.push_back(text.into());
