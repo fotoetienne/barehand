@@ -150,7 +150,11 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         cfg.max_cost_usd = Some(c);
     }
     if let Some(t) = &cli.cache_ttl {
-        cfg.cache_ttl = parse_enum("cache-ttl", t)?;
+        cfg.cache_ttl = match t.as_str() {
+            "5m" => barehand::config::CacheTtl::FiveMin,
+            "1h" => barehand::config::CacheTtl::OneHour,
+            _ => return Err(format!("invalid value for --cache-ttl: {t}")),
+        };
     }
     cfg.validate().map_err(|e| e.to_string())
 }
