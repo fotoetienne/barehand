@@ -12,7 +12,7 @@
 //! `TranscriptLifecycle.tla`: `start` (`StartResume`) and the inflight write in step 9
 //! (`WriteInflightAndStartBash`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -244,6 +244,7 @@ impl AgentBuilder {
             unreadable_sha: None,
             result_error: None,
             signal: Arc::new(AtomicI32::new(0)),
+            signal_task: std::sync::Mutex::new(None),
             _lock: lock,
         })
     }
@@ -362,7 +363,15 @@ pub struct Agent {
     result_error: Option<String>,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
+    /// The task [`Agent::handle_signals`] started; it ends with the run or the agent.
+    signal_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _lock: SessionLock,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.stop_signal_task();
+    }
 }
 
 impl Agent {
@@ -499,14 +508,28 @@ impl Agent {
                 if missing_calls {
                     // Restore the batch in its original order (reasoning and messages
                     // included), skipping what the transcript already holds.
+                    // Items with neither a call id nor an `id` (a plain assistant message)
+                    // match by content and occurrence: the nth identical item of the batch
+                    // is saved when the transcript holds at least n of them.
+                    let mut held: BTreeMap<String, usize> = BTreeMap::new();
+                    for item in &self.store.items {
+                        *held.entry(item.to_string()).or_insert(0) += 1;
+                    }
+                    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                     for item in &recovered.interrupted {
                         let saved_call =
                             call_id_of(item).is_some_and(|id| known_calls.contains(id));
-                        let saved_id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| known_ids.contains(id));
-                        if !saved_call && !saved_id {
+                        let has_id = item.get("id").and_then(Value::as_str);
+                        let saved_id = has_id.is_some_and(|id| known_ids.contains(id));
+                        let saved_plain = if call_id_of(item).is_none() && has_id.is_none() {
+                            let key = item.to_string();
+                            let nth = seen.entry(key.clone()).or_insert(0);
+                            *nth += 1;
+                            held.get(&key).copied().unwrap_or(0) >= *nth
+                        } else {
+                            false
+                        };
+                        if !saved_call && !saved_id && !saved_plain {
                             self.push_item(item.clone());
                         }
                     }
@@ -562,11 +585,33 @@ impl Agent {
 
     /// Cancels the running turn on `SIGINT` or `SIGTERM`, so `run_headless` ends as
     /// `interrupted` with exit code 130 or 143. Opt-in: installing process-wide handlers is
-    /// the host's decision, so `run_headless` does not do it. The handlers stay installed
-    /// until the process exits. Call inside the Tokio runtime.
+    /// the host's decision, so `run_headless` does not do it. Tokio keeps its handlers for
+    /// the life of the process; the watcher of this agent ends when `run_headless` returns
+    /// or the agent is dropped, so call it again before the next run (also on a reopened
+    /// agent). A second signal while the first is being handled ends the process with
+    /// `128 + signal`. Call inside the Tokio runtime.
     pub fn handle_signals(&self) -> Result<(), AgentError> {
-        watch_signals(self.cancel.clone(), self.signal.clone())?;
+        let task = watch_signals(self.cancel.clone(), self.signal.clone())?;
+        if let Some(old) = self
+            .signal_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(task)
+        {
+            old.abort();
+        }
         Ok(())
+    }
+
+    fn stop_signal_task(&self) {
+        if let Some(task) = self
+            .signal_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
     }
 
     /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
@@ -578,6 +623,7 @@ impl Agent {
         self.failure_recorded = false;
         self.result_error = None;
         let result = self.run_headless_inner().await;
+        self.stop_signal_task();
         let outcome = match result {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
@@ -1421,8 +1467,8 @@ fn describe_call(item: &Value) -> String {
 
 /// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
 /// are installed before this returns, so a signal sent right after cannot kill the process.
-/// After the first signal the default actions are restored, so a second one ends the
-/// process even if the cancellation path hangs.
+/// Tokio's handlers are never reset (it installs each only once per process); a second
+/// signal while the run is being cancelled ends the process.
 #[cfg(unix)]
 fn watch_signals(
     cancel: CancellationToken,
@@ -1432,16 +1478,17 @@ fn watch_signals(
     let mut sigint = unix_signal(SignalKind::interrupt())?;
     let mut sigterm = unix_signal(SignalKind::terminate())?;
     Ok(tokio::spawn(async move {
-        let got = tokio::select! {
-            _ = sigint.recv() => libc::SIGINT,
-            _ = sigterm.recv() => libc::SIGTERM,
-        };
-        signal.store(got, Ordering::SeqCst);
-        cancel.cancel();
-        // SAFETY: resetting dispositions to the defaults.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        loop {
+            let got = tokio::select! {
+                _ = sigint.recv() => libc::SIGINT,
+                _ = sigterm.recv() => libc::SIGTERM,
+            };
+            if cancel.is_cancelled() {
+                // A second signal: the cancellation path is taking too long.
+                std::process::exit(128 + got);
+            }
+            signal.store(got, Ordering::SeqCst);
+            cancel.cancel();
         }
     }))
 }
