@@ -36,11 +36,20 @@ impl Journal {
         let dir = session_dir.join("log");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("journal.jsonl");
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok();
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).ok();
+        #[cfg(unix)]
+        if file.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            // An existing journal may have been created with looser permissions.
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         Self { path, file }
     }
 

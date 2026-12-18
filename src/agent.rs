@@ -87,6 +87,8 @@ pub struct HeadlessOutcome {
     pub status: SessionStatus,
     pub summary: String,
     pub exit_code: i32,
+    /// Set when `log/result.md` could not be written (the status itself is in `meta.json`).
+    pub result_error: Option<String>,
 }
 
 /// What [`Agent::recover_model_error`] decided.
@@ -171,8 +173,7 @@ impl AgentBuilder {
             Source::Create { root, cfg } => {
                 let root = std::path::absolute(&root)?;
                 let cfg = *cfg;
-                let session = Session::create(&root, &cfg, self.interactive)?;
-                let lock = SessionLock::acquire(&session.dir)?;
+                let (session, lock) = Session::create_locked(&root, &cfg, self.interactive)?;
                 (session, cfg, lock)
             }
             Source::Open { dir } => {
@@ -196,6 +197,17 @@ impl AgentBuilder {
                 (session, cfg, lock)
             }
         };
+        // Callers may hand over a `Config` that never went through the JSON loader.
+        cfg.validate()?;
+        // `meta.json` is data on disk: its id becomes a path under `$BAREHAND_HOME/trace`.
+        let id = session.session_id.as_str();
+        let mut parts = Path::new(id).components();
+        if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some()
+        {
+            return Err(AgentError::Other(format!(
+                "invalid session_id {id:?} in meta.json: it must be a single path component"
+            )));
+        }
         let provider = match self.provider {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
@@ -224,6 +236,7 @@ impl AgentBuilder {
             task: self.task,
             started: false,
             failure_recorded: false,
+            result_error: None,
             signal: Arc::new(AtomicI32::new(0)),
             _lock: lock,
         })
@@ -326,6 +339,7 @@ pub struct Agent {
     task: Option<String>,
     started: bool,
     failure_recorded: bool,
+    result_error: Option<String>,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     _lock: SessionLock,
@@ -406,26 +420,53 @@ impl Agent {
         let mut changed = false;
         let mut note = None;
         if !recovered.interrupted.is_empty() {
-            let known: HashSet<String> = self
+            let known_calls: HashSet<String> = self
                 .store
                 .items
                 .iter()
                 .filter_map(call_id_of)
                 .map(str::to_string)
                 .collect();
-            // A crash between the save and the removal of `inflight.json` leaves calls that
-            // are already in the transcript (an edit may also have dropped some of them).
-            // Only the calls the transcript lacks are restored and reported.
-            let missing: Vec<&Value> = recovered
-                .interrupted
+            let known_ids: HashSet<String> = self
+                .store
+                .items
                 .iter()
-                .filter(|i| call_id_of(i).is_some_and(|id| !known.contains(id)))
+                .filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string))
                 .collect();
-            if !missing.is_empty() {
+            let unanswered: HashSet<String> = self
+                .provider
+                .open_calls(&self.store.items)
+                .into_iter()
+                .collect();
+            let batch_calls = |keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+                recovered
+                    .interrupted
+                    .iter()
+                    .filter(|i| call_id_of(i).is_some_and(keep))
+                    .map(describe_call)
+                    .collect()
+            };
+            // Calls the transcript lacks, and calls it retains without a result (an edit
+            // saved the call, then the process died): both may have run.
+            let mut commands = batch_calls(&|id| !known_calls.contains(id));
+            let missing_calls = !commands.is_empty();
+            commands.extend(batch_calls(&|id| unanswered.contains(id)));
+            if !commands.is_empty() {
                 self.session.meta.crashes += 1;
-                let commands: Vec<String> = missing.iter().map(|i| describe_call(i)).collect();
-                for item in missing {
-                    self.push_item(item.clone());
+                if missing_calls {
+                    // Restore the batch in its original order (reasoning and messages
+                    // included), skipping what the transcript already holds.
+                    for item in &recovered.interrupted {
+                        let saved_call =
+                            call_id_of(item).is_some_and(|id| known_calls.contains(id));
+                        let saved_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| known_ids.contains(id));
+                        if !saved_call && !saved_id {
+                            self.push_item(item.clone());
+                        }
+                    }
                 }
                 note = Some(format!(
                     "[harness] the agent process stopped while these tool calls were running; they may have run, and their results are lost: {}",
@@ -446,6 +487,15 @@ impl Agent {
             self.commit(false)?;
         }
         self.started = true;
+        Ok(())
+    }
+
+    /// Repairs open calls and saves at once. A repair inserts items into the saved prefix,
+    /// so the store's saved boundary and pending tail are only right after a save.
+    fn repair_and_save(&mut self) -> Result<(), AgentError> {
+        if self.repair_tool_pairs() {
+            self.commit(false)?;
+        }
         Ok(())
     }
 
@@ -481,6 +531,8 @@ impl Agent {
     /// calls, and end the run as `interrupted`.
     pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
         let signal = self.signal.clone();
+        self.failure_recorded = false;
+        self.result_error = None;
         let result = self.run_headless_inner().await;
         let outcome = match result {
             Ok(o) => o,
@@ -496,6 +548,7 @@ impl Agent {
             status: outcome.status,
             summary: outcome.text,
             exit_code,
+            result_error: self.result_error.take(),
         })
     }
 
@@ -513,6 +566,9 @@ impl Agent {
             self.push_item(item);
             self.commit(false)?;
         } else if let Some(task) = self.task.clone() {
+            if task.trim().is_empty() {
+                return Err(AgentError::Usage("the task is empty".to_string()));
+            }
             // Resuming with a new task: it follows the existing history.
             let turn = self.session.meta.turn;
             self.journal.emit(
@@ -524,12 +580,13 @@ impl Agent {
             self.push_item(item);
             self.commit(false)?;
         }
-        let outcome = self.run_turn(false).await?;
+        let outcome = self.run_turn_recording(false).await?;
         // The run's status is already saved in `meta.json`; a failed `result.md` must not
-        // turn `done` or `interrupted` into an error.
+        // turn `done` or `interrupted` into an error, but the caller is told.
         if let Err(e) = self.finish(&outcome) {
             let state = self.session.state_dir();
             let _ = write_bytes_atomic(&state.join("last_error.txt"), e.to_string().as_bytes());
+            self.result_error = Some(e.to_string());
         }
         Ok(outcome)
     }
@@ -627,6 +684,13 @@ impl Agent {
     /// An `Err` (a failed save, an I/O error) is recorded before it is returned: `meta.json`
     /// says `error`, `crashes` is incremented, and `.state/last_error.txt` holds the cause.
     pub async fn run_turn(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
+        self.failure_recorded = false;
+        self.run_turn_recording(interactive).await
+    }
+
+    /// `run_turn` without resetting the failure flag, so `run_headless` does not record a
+    /// failure twice.
+    async fn run_turn_recording(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
         match self.run_turn_inner(interactive).await {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
@@ -666,7 +730,7 @@ impl Agent {
             self.sync_transcript("before the call")?;
             self.flush_notes();
             self.drain_queue();
-            self.repair_tool_pairs();
+            self.repair_and_save()?;
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
@@ -874,6 +938,12 @@ impl Agent {
             // Step 11: termination.
             if tool_calls.is_empty() {
                 if resp.status != ResponseStatus::Incomplete {
+                    if self.cfg.max_cost_usd.is_some()
+                        && !self.session.meta.cost_known
+                        && let Some((status, text)) = self.cost_stop()
+                    {
+                        return self.stop(status, text);
+                    }
                     let status = if interactive {
                         SessionStatus::Replied
                     } else {
@@ -1114,6 +1184,11 @@ impl Agent {
                         })
                         .collect::<Vec<_>>()
                 });
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited: {} items before, {} after; {tail_kept} newer items kept after the edit.",
+                    old_items.len(),
+                    new_items.len(),
+                ));
                 self.journal.emit(
                     turn,
                     "transcript_edit",

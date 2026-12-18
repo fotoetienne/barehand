@@ -35,6 +35,9 @@ pub struct SendContext<'a> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Usage {
+    /// Whether the response carried a usage object. Without one (and without a reported
+    /// cost) the call's cost is unknown, not zero.
+    pub reported: bool,
     /// Always inclusive of cached + cache-write tokens.
     pub input_tokens: u64,
     pub cached_tokens: u64,

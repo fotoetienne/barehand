@@ -220,6 +220,9 @@ fn run_headless(cli: &Cli) -> i32 {
         Ok(outcome) => {
             let name = barehand::journal::status_name(outcome.status);
             eprintln!("barehand: {name}");
+            if let Some(e) = &outcome.result_error {
+                eprintln!("barehand: warning: could not write log/result.md: {e}");
+            }
             if outcome.status == barehand::SessionStatus::Done {
                 println!("{}", outcome.summary);
             } else {
@@ -234,25 +237,68 @@ fn run_headless(cli: &Cli) -> i32 {
     }
 }
 
-/// Reads one line from stdin, with terminal echo off when stdin is a terminal.
+static SAVED_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+/// Restores the terminal and re-raises the signal with its default action.
+extern "C" fn restore_and_die(sig: libc::c_int) {
+    if let Some(t) = SAVED_TERMIOS.get() {
+        // SAFETY: tcsetattr, signal, and raise are async-signal-safe.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Reads one line from stdin. On a terminal echo is turned off, and restored afterwards or
+/// when `SIGINT` or `SIGTERM` ends the read. Fails when echo cannot be turned off.
 fn read_secret_line() -> std::io::Result<String> {
     // SAFETY: termios calls on fd 0 with a zeroed, then kernel-filled, struct.
-    let saved = unsafe {
-        let mut t: libc::termios = std::mem::zeroed();
-        if libc::isatty(0) == 1 && libc::tcgetattr(0, &mut t) == 0 {
-            let mut quiet = t;
-            quiet.c_lflag &= !libc::ECHO;
-            libc::tcsetattr(0, libc::TCSANOW, &quiet);
-            Some(t)
-        } else {
-            None
+    let is_tty = unsafe { libc::isatty(0) == 1 };
+    let mut old: Option<libc::termios> = None;
+    if is_tty {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `t` is a valid termios.
+        if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-    };
+        let _ = SAVED_TERMIOS.set(t);
+        let mut quiet = t;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: handlers are installed before echo goes off.
+        unsafe {
+            libc::signal(
+                libc::SIGINT,
+                restore_and_die as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGTERM,
+                restore_and_die as *const () as libc::sighandler_t,
+            );
+        }
+        // SAFETY: `quiet` is a valid termios.
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: back to the defaults.
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            }
+            return Err(err);
+        }
+        old = Some(t);
+    }
     let mut line = String::new();
     let res = std::io::stdin().read_line(&mut line);
-    if let Some(t) = saved {
-        // SAFETY: restores the settings read above.
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+    if let Some(t) = old {
+        // SAFETY: restores the settings read above and the default signal actions.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
         eprintln!();
     }
     res.map(|_| line)
@@ -262,7 +308,11 @@ fn login(service: &str) -> i32 {
     eprintln!("API key for {service}:");
     let key = match read_secret_line() {
         Ok(k) if !k.trim().is_empty() => k,
-        _ => {
+        Err(e) => {
+            eprintln!("barehand: cannot read the key: {e}");
+            return 1;
+        }
+        Ok(_) => {
             eprintln!("barehand: no key read from stdin");
             return 1;
         }

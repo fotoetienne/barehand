@@ -705,6 +705,7 @@ fn parse_usage(usage: Option<&Value>) -> Usage {
             .unwrap_or(0)
     };
     Usage {
+        reported: usage.is_some_and(|u| u.is_object()),
         input_tokens: n("/input_tokens"),
         cached_tokens: n("/input_tokens_details/cached_tokens"),
         output_tokens: n("/output_tokens"),

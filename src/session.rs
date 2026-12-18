@@ -192,13 +192,34 @@ impl Session {
         Self::create_with_id_source(sessions_root, cfg, interactive, generate_session_id)
     }
 
+    /// [`Self::create`], returning the `SessionLock` taken before any session file is
+    /// written, so a concurrent `open` of the new directory finds it busy.
+    pub fn create_locked(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+    ) -> Result<(Self, SessionLock), SessionError> {
+        Self::create_locked_with_id_source(sessions_root, cfg, interactive, generate_session_id)
+    }
+
     fn create_with_id_source(
         sessions_root: &Path,
         cfg: &Config,
         interactive: bool,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<Self, SessionError> {
+        Self::create_locked_with_id_source(sessions_root, cfg, interactive, next_id)
+            .map(|(session, _lock)| session)
+    }
+
+    fn create_locked_with_id_source(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+        next_id: impl FnMut() -> SessionId,
+    ) -> Result<(Self, SessionLock), SessionError> {
         let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
+        let lock = SessionLock::acquire(&dir)?;
         let cache_key = generate_cache_key();
         std::fs::create_dir_all(dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(dir.join(".state").join("images"))?;
@@ -236,12 +257,15 @@ impl Session {
         meta.transcript_sha = sha256_hex(initial_transcript);
         write_json_atomic(&dir.join(".state").join("meta.json"), &meta)?;
 
-        Ok(Self {
-            dir,
-            session_id,
-            cache_key,
-            meta,
-        })
+        Ok((
+            Self {
+                dir,
+                session_id,
+                cache_key,
+                meta,
+            },
+            lock,
+        ))
     }
 
     /// Forks an existing session into a fresh `session_id` directory while inheriting

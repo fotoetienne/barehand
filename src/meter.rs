@@ -52,7 +52,12 @@ pub fn account(
         meta.throttle_waits += 1;
         meta.throttle_wait_s += retry_sleep_s;
     }
+    // A response without usage has no token counts to price: its cost is unknown.
+    let priceable = usage.reported || usage.reported_cost_usd.is_some();
     let cost = usage.reported_cost_usd.or_else(|| {
+        if !priceable {
+            return None;
+        }
         estimate_call_cost(
             cfg,
             model,

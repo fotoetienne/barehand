@@ -856,3 +856,127 @@ async fn container_dirs_with_the_same_name_get_distinct_session_ids() {
     }
     assert_ne!(ids[0], ids[1]);
 }
+
+#[tokio::test]
+async fn a_reply_without_usage_on_a_capped_run_is_not_a_success() {
+    let no_usage = sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "gpt-5.4", "output": [message("hi")]}),
+    );
+    let env = Env::new(vec![no_usage]).await;
+    let mut cfg = env.cfg();
+    cfg.max_cost_usd = Some(1.0);
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert!(!agent.meta().cost_known);
+}
+
+#[tokio::test]
+async fn the_journal_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(vec![say("ok")]).await;
+    let (_out, agent) = run(&env, env.cfg()).await;
+    let mode = std::fs::metadata(agent.session().dir.join("log/journal.jsonl"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn an_empty_task_on_an_existing_session_is_refused_before_any_call() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("old")]);
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .task("  ")
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(env.server.request_count(), 0);
+    assert_eq!(agent.items().len(), 1);
+}
+
+#[tokio::test]
+async fn an_invalid_caller_config_is_rejected() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("old")]);
+    let mut cfg = env.cfg();
+    cfg.max_cost_usd = Some(f64::NAN);
+    let err = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .build()
+        .err()
+        .expect("NaN cap is invalid");
+    assert!(err.to_string().contains("max_cost_usd"), "{err}");
+}
+
+#[tokio::test]
+async fn a_session_id_that_escapes_the_trace_dir_is_rejected() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("old")]);
+    let mut meta = disk_meta(&dir);
+    meta["session_id"] = json!("../../escape");
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    let err = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .build()
+        .err()
+        .expect("unsafe id");
+    assert!(err.to_string().contains("session_id"), "{err}");
+}
+
+#[tokio::test]
+async fn a_retained_call_without_a_result_is_reported_as_possibly_run() {
+    let env = Env::new(vec![say("ok")]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    // An edit saved the call, then the process died before bash returned.
+    let dir = saved_session(&env, &[user_text("task"), c1.clone()]);
+    write_inflight(&dir, &[c1]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let text = flat(agent.items());
+    assert!(text.contains("lost: bash: make deploy"), "{text}");
+    assert_eq!(agent.meta().crashes, 1);
+}
+
+#[tokio::test]
+async fn the_whole_missing_batch_is_restored_in_order() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let batch = vec![
+        json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+        message("let me run it"),
+        bash_item("c1", "ls", "completed"),
+    ];
+    write_inflight(&dir, &batch);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let types = item_types(agent.items());
+    assert_eq!(
+        &types[1..4],
+        ["reasoning", "message", "function_call"],
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_that_leaves_an_open_call_is_repaired_and_saved_before_the_request() {
+    let env = Env::new(vec![say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let edited =
+        TranscriptStore::serialize_items(&[user_text("task"), bash_item("c9", "ls", "completed")])
+            .unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done);
+    let sent = flat(env.server.requests()[0].json()["input"].as_array().unwrap());
+    assert!(sent.contains("function_call_output"), "{sent}");
+    assert!(flat(agent.items()).contains("transcript.json was edited"));
+}
