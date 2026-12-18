@@ -9,8 +9,8 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 
 ## Covered code and sync record
 
-- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5 cross-provider conversion (`src/providers/convert.rs`) and provider-switch persistence are active; Anthropic and Chat pairing land with their providers.
-- **sync_commit:** `3a9dac1` (`cargo test --test phase4_loop` and `--test phase3_responses` pass; the scratch break below fails the image-input tests and the table)
+- **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5's Anthropic Messages provider (wire builder, cache breakpoints, SSE, `pair_calls`), cross-provider conversion (`src/providers/convert.rs`), and provider-switch persistence are active; Chat Completions lands next.
+- **sync_commit:** `5ae7604` (`cargo test --test phase5_providers`, `--test phase4_loop`, and `--test phase3_responses` pass; each scratch break below fails its named tests)
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
@@ -20,6 +20,8 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
   - `src/providers/mod.rs`: `ModelError::{is_non_history_config_error, is_context_overflow, rejects_transcript_edit, reports_unpaired_tool_calls, rejects_image, rejects_reasoning, is_quota_exhausted}`; `src/providers/responses.rs`: `strip_images`, `strip_reasoning`; `src/agent.rs`: `cascade_step`
   - `src/providers/convert.rs`: `convert`, `bijective_ids`; `src/transcript.rs`: `TranscriptStore::switch_api`; `src/agent.rs`: `Agent::switch_api`; `tests/phase5_providers.rs` (`conversion` and `switching` modules: round trips across all three schemas, `call.1` vs `call:1` bijection, `tool_result` image hoisting, `developer` to `user`, `path` image preservation, `last_good` overwrite on switch)
   - `tests/fixtures/provider_errors.json` and `provider_error_table` in `tests/phase4_loop.rs`
+  - `src/providers/anthropic.rs`: `build_body`, `wire_messages`, `wire_message`, `apply_cache_points`, `thinking_mode`, `AnthropicProvider::{send, digest, pair_calls}`, `open_calls`, `insert_tool_result`, `StreamState`, `parse_non_stream`, `parse_usage`; `src/config.rs`: `default_max_output_tokens`, `claude_version`; `crates/barehand-core/src/cache_points.rs` (as called)
+  - `tests/phase5_providers.rs` (`anthropic` module) and `tests/fixtures/anthropic_*.sse`
   - `tests/phase3_responses.rs`: SSE unit tests, the chunking `proptest`, and the `responses` module (fixture replay against `tests/support/mock_server.rs`, golden wire snapshot, and the `canonicalize_json` / `pair_calls` proptests)
 
 ## Properties and harm
@@ -49,7 +51,7 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ### Phase 3: `canonicalize_json` and `pair_calls`
 - **Property:** `canonicalize_is_idempotent_permutation_invariant_and_lossless` generates nested JSON (objects, arrays, scalars) and checks that canonicalizing twice equals once, that rotating or reversing every object's keys first gives byte-identical output, and that the result equals the input as a value (nothing dropped or changed). `canonicalize_keeps_unknown_vendor_fields` inserts a random `*_vendor` field and checks it survives intact with sorted top-level keys. `pair_calls_closes_every_call_in_order_and_is_idempotent` generates item lists mixing `function_call` (ids `c0` to `c3`), `function_call_output`, `message`, and `reasoning` items, and checks that `open_calls(&pair_calls(items))` is empty, the original items remain an in-order subsequence, and a second pass changes nothing.
 - **Harm:** A non-canonical or lossy `input` busts the prompt cache or drops vendor fields; an open call makes the API reject the request (HTTP 400, "No tool output found").
-- **Bounds and exclusions:** Default 256 cases, JSON depth 4 with at most 4 keys per object from a 10-key alphabet, up to 13 items and 4 call ids. `canonicalize_json` sorts by UTF-8 byte order of keys. Only the Responses `pair_calls` exists; Anthropic and Chat pairing land in Phase 5.
+- **Bounds and exclusions:** Default 256 cases, JSON depth 4 with at most 4 keys per object from a 10-key alphabet, up to 13 items and 4 call ids. `canonicalize_json` sorts by UTF-8 byte order of keys. The Anthropic `pair_calls` is covered under Phase 5 below; Chat pairing lands later in Phase 5.
 - **Scratch break (verified to fail, then reverted):** In `build_body`, map `ctx.tools` through `canonicalize_json`. `golden_wire_sorts_input_but_not_tools` fails (`tools[].parameters.properties` reorders).
 
 ## How to run
@@ -67,6 +69,14 @@ cargo test --test phase2_transcript transcript_state_machine
 - **Harm:** Breaking this sends a parameter error to rollback (reverting a valid edit), sends an image rejection to step 1 (killing a recoverable run), or treats a history rejection as a config error.
 - **Bounds and exclusions:** The bodies are reconstructed from the documented error shapes and widely reported wording, not captured from live calls (see `tests/fixtures/README.md`). Only the Responses provider exists, so the Anthropic and Chat bodies exercise the classifiers, not provider code.
 - **Scratch break (verified to fail, then reverted):** in `ModelError::is_non_history_config_error`, also match any message containing `model`. `provider_error_table`, `image_input_unsupported_reaches_strip_images_not_step_one`, and `image_input_unsupported_rolls_back_when_an_edit_is_pending` fail.
+
+### Phase 5: Anthropic wire, cache breakpoints, SSE, and pairing
+- **Property:** `tests/phase5_providers.rs` (`anthropic` module) checks, against `build_body` and the mock server: the headers (`x-api-key`, never `Authorization`, no `anthropic-beta`) and an explicit integer `max_tokens`; adaptive thinking on 4.6+ and 5.x and `budget_tokens < max_tokens` on 3.7 and 4.5; string-content normalization and the drop of unsigned `thinking`, empty `redacted_thinking`, blank `text`, and empty messages; recursive removal of stale `cache_control` (so at most 4 markers and no mixed TTLs); no explicit breakpoints under 2 messages and no underflow in the downward walk; sticky, stride (`20` for 22 to 41 messages, `40` for 42 to 61), and previous-anchor slots across 45+ messages for the 512, 1024, 2048, and 4096 token minimums, with anchors mapped through dropped items, pruned on edit, and restored on rollback and resume; one-hour TTL ordering; byte-identical `user` prefixes across follow-ups; `usage.cache_creation` billing; the SSE replays (text, thinking with signature, `tool_use`, `max_tokens`, `refusal`, error) and non-stream completeness checks; `pair_calls` merging into a partial `user` message; `max_tokens` blocking only unfinished `tool_use` blocks; and `refusal` staying `Completed`.
+- **Harm:** A stale or extra `cache_control` marker, an unsigned `thinking` block, or an unpaired `tool_use` makes the API answer HTTP 400. A misplaced breakpoint silently loses the prompt cache. A cut-off `tool_use` that runs executes a command with truncated input.
+- **Bounds and exclusions:** Fixtures are synthetic (see `tests/fixtures/README.md`), so request shapes are checked against the documented API, not a live call. The estimated token count for the sticky slot is characters / 4. Chat Completions is not covered yet.
+- **Scratch breaks (each verified to fail, then reverted):**
+  - In `wire_message`, skip `strip_cache_control_keys`. `pre_existing_cache_control_is_stripped_so_markers_never_exceed_four` fails.
+  - In `AnthropicProvider::pair_calls`, never merge into the following `user` message (`Some(user) if false && ...`). `pair_calls_merges_into_a_partial_user_message` fails.
 
 ## Judging failures and updating the suites
 
