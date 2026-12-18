@@ -96,11 +96,15 @@ impl Env {
     }
 
     fn spawn(&self, extra: &[&str]) -> Interactive {
+        self.spawn_in(&self.work(), extra)
+    }
+
+    fn spawn_in(&self, cwd: &Path, extra: &[&str]) -> Interactive {
         let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .args(["--api-base", &self.server.api_base()])
             .args(["--api-key-env", "BH_TEST_API_KEY"])
             .args(extra)
-            .current_dir(self.work())
+            .current_dir(cwd)
             .env("BAREHAND_HOME", self.home())
             .env("BH_TEST_API_KEY", API_KEY)
             .env_remove("BAREHAND_SESSION")
@@ -554,6 +558,44 @@ async fn sigterm_at_the_trust_prompt_exits_143() {
     p.signal(libc::SIGTERM);
     assert_eq!(p.exit_code().await, Some(143));
     assert!(env.session_dirs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_asks_about_the_sessions_workdir_not_the_cwd() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("first");
+    p.wait_for("one", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let id = env
+        .session_dirs()
+        .remove(0)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // The session's folder loses its trust; the cwd of the resuming process is another one.
+    env.write_home_config(false);
+    let other = env.root.path().join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let work = std::fs::canonicalize(env.work()).unwrap();
+    let mut r = env.spawn_in(&other, &["--resume", &id]);
+    r.wait_for("trust ", 1).await;
+    assert!(
+        r.stderr().contains(work.to_string_lossy().as_ref()),
+        "{}",
+        r.stderr()
+    );
+    r.send("n");
+    r.wait_for("barehand: session ", 1).await;
+    r.close_stdin();
+    assert_eq!(r.exit_code().await, Some(0));
+    let cfg = read_json(&env.home().join("config.json"));
+    assert_eq!(cfg["projects"][work.to_string_lossy().as_ref()], false);
 }
 
 // ----- cross-process sync -----

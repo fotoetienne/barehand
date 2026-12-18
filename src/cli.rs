@@ -51,6 +51,11 @@ Ctrl-C interrupts the running turn; the session stays resumable.";
 // ----- streaming output -----
 
 /// Writes streamed text to stdout and takes it back on `StreamEvent::Reset`.
+///
+/// On a terminal the discarded text is erased, counting rows that the terminal wrapped.
+/// When stdout is not a terminal the text already written cannot be taken back: a
+/// `[retrying]` marker goes to stderr and the retried reply follows the failed partial on
+/// stdout.
 pub struct StreamPrinter {
     tty: bool,
     state: Mutex<PrinterState>,
@@ -58,12 +63,58 @@ pub struct StreamPrinter {
 
 #[derive(Default)]
 struct PrinterState {
-    /// Newlines printed since the response began.
-    lines: usize,
+    /// Where the cursor is relative to the start of the response.
+    cursor: Cursor,
     /// Text is on the current line or screen (cleared by `Completed` and `Reset`).
     printed: bool,
     /// Some text of this turn was shown and kept.
     streamed: bool,
+}
+
+/// Tracks how many terminal rows printed text spans, wrapping included.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// Rows below the row where the response began.
+    pub rows: usize,
+    col: usize,
+}
+
+impl Cursor {
+    /// Moves over `text` printed on a terminal `width` columns wide. Every character counts
+    /// as one column, and a character that would pass the last column wraps first.
+    pub fn advance(&mut self, text: &str, width: usize) {
+        let width = width.max(1);
+        for c in text.chars() {
+            match c {
+                '\n' => {
+                    self.rows += 1;
+                    self.col = 0;
+                }
+                '\r' => self.col = 0,
+                '\t' => self.col = ((self.col / 8 + 1) * 8).min(width),
+                c if c.is_control() => {}
+                _ => {
+                    if self.col >= width {
+                        self.rows += 1;
+                        self.col = 0;
+                    }
+                    self.col += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The width of the terminal on stdout, 80 when it cannot be read.
+fn terminal_width() -> usize {
+    // SAFETY: TIOCGWINSZ fills a zeroed winsize on a valid fd.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 {
+        usize::from(ws.ws_col)
+    } else {
+        80
+    }
 }
 
 /// The bytes that erase `lines` printed lines and the current partial line on a terminal.
@@ -106,7 +157,7 @@ impl StreamPrinter {
         if st.printed {
             println!();
             st.printed = false;
-            st.lines = 0;
+            st.cursor = Cursor::default();
         }
     }
 
@@ -114,7 +165,7 @@ impl StreamPrinter {
         let mut st = self.lock();
         match ev {
             StreamEvent::TextDelta(t) => {
-                st.lines += t.matches('\n').count();
+                st.cursor.advance(&t, terminal_width());
                 st.printed = true;
                 st.streamed = true;
                 let mut out = std::io::stdout().lock();
@@ -124,12 +175,12 @@ impl StreamPrinter {
             StreamEvent::Reset => {
                 if self.tty {
                     let mut out = std::io::stdout().lock();
-                    let _ = out.write_all(reset_sequence(st.lines).as_bytes());
+                    let _ = out.write_all(reset_sequence(st.cursor.rows).as_bytes());
                     let _ = out.flush();
                 } else if st.printed {
                     eprintln!("\n[retrying]");
                 }
-                st.lines = 0;
+                st.cursor = Cursor::default();
                 st.printed = false;
                 st.streamed = false;
             }
@@ -137,7 +188,7 @@ impl StreamPrinter {
                 if st.printed {
                     println!();
                     st.printed = false;
-                    st.lines = 0;
+                    st.cursor = Cursor::default();
                 }
             }
             StreamEvent::ReasoningDelta(_) | StreamEvent::ReasoningPartDone => {}
@@ -173,6 +224,16 @@ fn spawn_stdin_reader() -> UnboundedReceiver<String> {
 /// Records a trust decision for `workdir` in `$BAREHAND_HOME/config.json`, keeping every
 /// other key.
 pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), AgentError> {
+    std::fs::create_dir_all(home)?;
+    // Two processes answering at once must not drop each other's entry: the whole
+    // read-modify-write runs under an exclusive lock on a sidecar file (the config itself
+    // is replaced by rename, so it cannot carry the lock).
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join("config.lock"))?;
+    lock.lock()?;
     let path = home.join("config.json");
     let mut root = match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<Value>(&raw)
@@ -349,8 +410,7 @@ impl Ui {
         move |ev| printer.event(ev)
     }
 
-    fn create(&self) -> Result<Agent, String> {
-        let cfg = (self.load_config)(None)?;
+    fn create(&self, cfg: Config) -> Result<Agent, String> {
         Agent::create(&self.root, cfg)
             .barehand_home(&self.home)
             .interactive(true)
@@ -359,8 +419,7 @@ impl Ui {
             .map_err(|e| e.to_string())
     }
 
-    fn open(&self, dir: &Path) -> Result<Agent, String> {
-        let cfg = (self.load_config)(Some(dir))?;
+    fn open(&self, dir: &Path, cfg: Config) -> Result<Agent, String> {
         Agent::open(dir)
             .barehand_home(&self.home)
             .config(cfg)
@@ -436,19 +495,6 @@ async fn run_async(opts: Options) -> i32 {
     let tty = std::io::stdout().is_terminal();
     let printer = Arc::new(StreamPrinter::new(tty));
 
-    // Trust is decided before the first session exists, so the context block of its first
-    // message already knows about it.
-    let first_cfg = match (load_config)(None) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("barehand: {e}");
-            return 1;
-        }
-    };
-    let mut pending = match ensure_trust(&home, &first_cfg, &mut lines, &mut signals).await {
-        Trust::Go(line) => line,
-        Trust::Terminate => return 143,
-    };
     let root = home.join("sessions");
     let ui = Ui {
         home: home.clone(),
@@ -457,33 +503,40 @@ async fn run_async(opts: Options) -> i32 {
         printer,
     };
 
-    let opened = match start {
-        Start::New => ui.create(),
-        Start::Continue => match latest_in(&root, &first_cfg.workdir) {
-            Some(s) => ui.open(&s.dir),
-            None => Err(format!(
-                "no session to continue in {}",
-                first_cfg.workdir.display()
-            )),
-        },
-        Start::Resume { prefix, fork } => find_by_prefix(&root, &prefix).and_then(|s| {
-            if fork {
-                let child = Session::fork(&s.dir, &root).map_err(|e| e.to_string())?;
-                ui.open(&child.dir)
-            } else {
-                ui.open(&s.dir)
+    // The session to start in, found first so trust is asked about the folder it will
+    // really work in, which for a resumed session is its recorded workdir.
+    let target = match start {
+        Start::New => Target::New,
+        Start::Continue => {
+            let cwd = match (ui.load_config)(None) {
+                Ok(c) => c.workdir,
+                Err(e) => {
+                    eprintln!("barehand: {e}");
+                    return 1;
+                }
+            };
+            match latest_in(&root, &cwd) {
+                Some(s) => Target::Dir(s.dir),
+                None => {
+                    eprintln!("barehand: no session to continue in {}", cwd.display());
+                    return 1;
+                }
             }
-        }),
-    };
-    let mut agent = match opened {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("barehand: {e}");
-            return 1;
         }
+        Start::Resume { prefix, fork } => match find_by_prefix(&root, &prefix) {
+            Ok(s) if fork => Target::Fork(s.dir),
+            Ok(s) => Target::Dir(s.dir),
+            Err(e) => {
+                eprintln!("barehand: {e}");
+                return 1;
+            }
+        },
     };
-    banner(&agent);
-
+    let (mut agent, mut pending) = match switch(&ui, target, &mut lines, &mut signals).await {
+        Switch::Opened(a, line) => (*a, line),
+        Switch::Failed => return 1,
+        Switch::Terminate => return 143,
+    };
     loop {
         eprint!("> ");
         let _ = std::io::stderr().flush();
@@ -516,10 +569,16 @@ async fn run_async(opts: Options) -> i32 {
                     let _ = agent.set_idle();
                     return 0;
                 }
-                Command::Replace(next) => {
-                    let _ = agent.set_idle();
-                    agent = *next;
-                    banner(&agent);
+                Command::Switch(target) => {
+                    match switch(&ui, target, &mut lines, &mut signals).await {
+                        Switch::Opened(next, line) => {
+                            pending = line.or(pending);
+                            let _ = agent.set_idle();
+                            agent = *next;
+                        }
+                        Switch::Failed => {}
+                        Switch::Terminate => return terminate(&mut agent),
+                    }
                 }
             }
             continue;
@@ -536,6 +595,72 @@ async fn run_async(opts: Options) -> i32 {
         match run_one_turn(&ui, &mut agent, &mut signals).await {
             TurnEnd::Finished => {}
             TurnEnd::Terminated => return 143,
+        }
+    }
+}
+
+/// A session to open.
+enum Target {
+    New,
+    Dir(PathBuf),
+    /// A copy of the session in this directory.
+    Fork(PathBuf),
+}
+
+enum Switch {
+    /// The agent, and a line typed at the trust prompt that was not an answer.
+    Opened(Box<Agent>, Option<String>),
+    /// The reason was printed.
+    Failed,
+    /// `SIGTERM` arrived at the trust prompt.
+    Terminate,
+}
+
+/// Opens `target` after the trust question for its working directory has been settled.
+async fn switch(
+    ui: &Ui,
+    target: Target,
+    lines: &mut UnboundedReceiver<String>,
+    signals: &mut Signals,
+) -> Switch {
+    let source = match &target {
+        Target::New => None,
+        Target::Dir(d) | Target::Fork(d) => Some(d.as_path()),
+    };
+    let cfg = match (ui.load_config)(source) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            return Switch::Failed;
+        }
+    };
+    let line = match ensure_trust(&ui.home, &cfg, lines, signals).await {
+        Trust::Go(line) => line,
+        Trust::Terminate => return Switch::Terminate,
+    };
+    // A decision just recorded must be in the configuration the agent runs with.
+    let cfg = match (ui.load_config)(source) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            return Switch::Failed;
+        }
+    };
+    let opened = match target {
+        Target::New => ui.create(cfg),
+        Target::Dir(dir) => ui.open(&dir, cfg),
+        Target::Fork(parent) => Session::fork(&parent, &ui.root)
+            .map_err(|e| format!("cannot fork: {e}"))
+            .and_then(|child| ui.open(&child.dir, cfg)),
+    };
+    match opened {
+        Ok(agent) => {
+            banner(&agent);
+            Switch::Opened(Box::new(agent), line)
+        }
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            Switch::Failed
         }
     }
 }
@@ -601,6 +726,11 @@ async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Turn
         Err(e) => {
             eprintln!("barehand: {e}");
             if caught == Some(Sig::Term) {
+                // The turn failed instead of reporting the cancellation; the exit is still
+                // an interrupt, so record it as one.
+                if let Ok(outcome) = agent.interrupted() {
+                    let _ = agent.write_final(&outcome);
+                }
                 return TurnEnd::Terminated;
             }
         }
@@ -641,7 +771,7 @@ fn terminate(agent: &mut Agent) -> i32 {
 enum Command {
     Continue,
     Exit,
-    Replace(Box<Agent>),
+    Switch(Target),
 }
 
 fn command(ui: &Ui, agent: &mut Agent, cmd: &str) -> Command {
@@ -666,17 +796,8 @@ fn command(ui: &Ui, agent: &mut Agent, cmd: &str) -> Command {
             println!("{}", cost_report(agent));
             Command::Continue
         }
-        "new" => replace(ui.create()),
-        "fork" => {
-            let parent = agent.session().dir.clone();
-            match Session::fork(&parent, &ui.root) {
-                Ok(child) => replace(ui.open(&child.dir)),
-                Err(e) => {
-                    eprintln!("barehand: cannot fork: {e}");
-                    Command::Continue
-                }
-            }
-        }
+        "new" => Command::Switch(Target::New),
+        "fork" => Command::Switch(Target::Fork(agent.session().dir.clone())),
         "resume" => match args.first() {
             None => {
                 let sessions = list_sessions(&ui.root);
@@ -693,11 +814,9 @@ fn command(ui: &Ui, agent: &mut Agent, cmd: &str) -> Command {
                     println!("already in session {}", s.id);
                     Command::Continue
                 }
-                Ok(s) => {
-                    // The lock of the current session is released only when it is dropped,
-                    // so a failure to open the target keeps the current one running.
-                    replace(ui.open(&s.dir))
-                }
+                // The current session stays open until the new one is built, so a failure
+                // leaves it running.
+                Ok(s) => Command::Switch(Target::Dir(s.dir)),
                 Err(e) => {
                     eprintln!("barehand: {e}");
                     Command::Continue
@@ -706,16 +825,6 @@ fn command(ui: &Ui, agent: &mut Agent, cmd: &str) -> Command {
         },
         other => {
             eprintln!("barehand: unknown command /{other}; /help lists them");
-            Command::Continue
-        }
-    }
-}
-
-fn replace(next: Result<Agent, String>) -> Command {
-    match next {
-        Ok(a) => Command::Replace(Box::new(a)),
-        Err(e) => {
-            eprintln!("barehand: {e}");
             Command::Continue
         }
     }
@@ -752,7 +861,9 @@ fn model_command(agent: &mut Agent, args: &[&str]) {
         }
     };
     match agent.switch_model(provider, Some(model.clone())) {
-        Ok(()) => println!("model is now {model}"),
+        Ok(()) => println!(
+            "model is now {model} for this run; pass --model or set it in config.json to keep it"
+        ),
         Err(e) => eprintln!("barehand: {e}"),
     }
 }
@@ -785,6 +896,28 @@ fn cost_report(agent: &Agent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_counts_wrapped_rows() {
+        let mut c = Cursor::default();
+        c.advance("abcde", 5);
+        assert_eq!(c.rows, 0, "exactly full: the wrap is deferred");
+        c.advance("f", 5);
+        assert_eq!(c.rows, 1);
+        c.advance(&"x".repeat(10), 5);
+        assert_eq!(c.rows, 3);
+        c.advance("\nab", 5);
+        assert_eq!(c.rows, 4);
+        // Text arriving in pieces lands on the same row as the whole.
+        let mut a = Cursor::default();
+        let mut b = Cursor::default();
+        let text = "hello wrapped\nworld of text";
+        a.advance(text, 7);
+        for ch in text.chars() {
+            b.advance(&ch.to_string(), 7);
+        }
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn reset_sequence_moves_up_and_clears() {
