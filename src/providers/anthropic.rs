@@ -539,9 +539,8 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     let tools: Vec<Value> = ctx.tools.iter().map(wire_tool).collect();
 
     let mut wire = wire_messages(ctx);
-    let used = count_cache_control(&tools);
-    let add_top_level = used < 4;
-    apply_cache_points(
+    let tool_ttls = tool_cache_ttls(&tools);
+    let add_top_level = apply_cache_points(
         cfg,
         model,
         ctx.system_prompt,
@@ -549,7 +548,7 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         &mut wire.messages,
         &wire.transcript_to_wire,
         &ctx.meta.cache_anchors,
-        used,
+        &tool_ttls,
     );
 
     let mut body = Map::new();
@@ -559,6 +558,12 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     body.insert("messages".into(), Value::Array(wire.messages));
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
+        if !cfg.parallel_tool_calls {
+            body.insert(
+                "tool_choice".into(),
+                json!({"type": "auto", "disable_parallel_tool_use": true}),
+            );
+        }
     }
     body.insert("stream".into(), json!(stream));
     let effort = cfg.reasoning_effort.as_str();
@@ -620,20 +625,21 @@ fn wire_tool(tool: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `cache_control` markers in `value` that are objects (a property named `cache_control`
-/// inside a schema is not one).
-fn count_cache_control(tools: &[Value]) -> usize {
-    fn walk(v: &Value) -> usize {
-        match v {
-            Value::Object(m) => m
-                .iter()
-                .map(|(k, v)| usize::from(k == "cache_control" && v.is_object()) + walk(v))
-                .sum(),
-            Value::Array(a) => a.iter().map(walk).sum(),
-            _ => 0,
-        }
+/// Top-level `cache_control` markers attached to tool definitions (in order), ignoring any
+/// schema properties inside `input_schema`.
+fn tool_cache_ttls(tools: &[Value]) -> Vec<CacheTtl> {
+    tools
+        .iter()
+        .filter_map(|tool| tool.get("cache_control").and_then(parse_cache_ttl))
+        .collect()
+}
+
+fn parse_cache_ttl(v: &Value) -> Option<CacheTtl> {
+    let obj = v.as_object()?;
+    match obj.get("ttl").and_then(Value::as_str) {
+        Some("1h") => Some(CacheTtl::OneHour),
+        _ => Some(CacheTtl::FiveMin),
     }
-    tools.iter().map(walk).sum()
 }
 
 struct Wire {
@@ -791,8 +797,9 @@ fn is_cacheable(msg: &Value) -> bool {
         && !contains_cache_control(msg)
 }
 
-/// Choose and attach up to 3 explicit message breakpoints (the top-level marker is added by
-/// the caller). `used` is the number of markers already in `system` and `tools`.
+/// Choose and attach up to 3 explicit message breakpoints and report whether the caller
+/// should also attach the automatic top-level `cache_control` marker. `tool_ttls` holds the
+/// TTLs of markers already attached to `tools` in request order.
 #[allow(clippy::too_many_arguments)]
 fn apply_cache_points(
     cfg: &Config,
@@ -802,8 +809,10 @@ fn apply_cache_points(
     messages: &mut [Value],
     transcript_to_wire: &[Option<usize>],
     anchors: &[usize],
-    used: usize,
-) {
+    tool_ttls: &[CacheTtl],
+) -> bool {
+    let used = tool_ttls.len();
+    let want_top_level = used < 4;
     let cacheable: Vec<bool> = messages.iter().map(is_cacheable).collect();
     let sticky_eligible = messages.first().is_some_and(|first| {
         let chars = system.len()
@@ -820,11 +829,21 @@ fn apply_cache_points(
         anchors,
         transcript_to_wire,
     );
-    // Every slot shares the configured TTL today, so the ordering holds; the check guards a
-    // future per-slot TTL.
-    let slots: Vec<(WireIdx, CacheTtl)> = picked.iter().map(|i| (*i, cfg.cache_ttl)).collect();
+    // Validate the complete breakpoint sequence (existing tool markers, selected message
+    // breakpoints, and the trailing top-level marker) against Anthropic's 1h-before-5m rule.
+    let mut slots: Vec<(WireIdx, CacheTtl)> = tool_ttls
+        .iter()
+        .enumerate()
+        .map(|(i, ttl)| (WireIdx(i), *ttl))
+        .collect();
+    for WireIdx(i) in &picked {
+        slots.push((WireIdx(used + *i), cfg.cache_ttl));
+    }
+    if want_top_level {
+        slots.push((WireIdx(used + messages.len()), cfg.cache_ttl));
+    }
     if !validate_ttl_order(&slots) {
-        return;
+        return false;
     }
     let marker = cache_control_obj(cfg.cache_ttl);
     for WireIdx(i) in picked {
@@ -840,6 +859,7 @@ fn apply_cache_points(
         }
         *msg = canonicalize_json(msg);
     }
+    want_top_level
 }
 
 // ---------------------------------------------------------------------------

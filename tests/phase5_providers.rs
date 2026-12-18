@@ -559,6 +559,24 @@ mod anthropic {
             body_for(&cfg("claude-3-5-sonnet-20241022"), &items, &[], &[])["max_tokens"],
             8192
         );
+        for model in [
+            "claude-3-haiku-20240307",
+            "claude-3-sonnet-20240229",
+            "claude-3-opus-20240229",
+        ] {
+            let mut c = cfg(model);
+            assert_eq!(
+                body_for(&c, &items, &[], &[])["max_tokens"],
+                4096,
+                "{model}"
+            );
+            c.stream = false;
+            assert_eq!(
+                body_for(&c, &items, &[], &[])["max_tokens"],
+                4096,
+                "{model}"
+            );
+        }
     }
 
     #[test]
@@ -1343,5 +1361,116 @@ mod anthropic {
         ];
         assert_eq!(provider.strip_reasoning(&mut items), 2);
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn parallel_tool_calls_false_sets_disable_parallel_tool_use_and_request_extra_wins() {
+        let items = [user("hi")];
+        let tools = [json!({
+            "name": "bash",
+            "description": "run",
+            "input_schema": {"type": "object", "properties": {}}
+        })];
+        let mut c = cfg("claude-sonnet-4-6");
+        c.parallel_tool_calls = false;
+
+        let without_tools = body_for(&c, &items, &[], &[]);
+        assert!(without_tools.get("tool_choice").is_none());
+
+        let with_tools = body_for(&c, &items, &tools, &[]);
+        assert_eq!(
+            with_tools["tool_choice"],
+            json!({"type": "auto", "disable_parallel_tool_use": true})
+        );
+
+        c.request_extra
+            .insert("tool_choice".into(), json!({"type": "any"}));
+        let overridden = body_for(&c, &items, &tools, &[]);
+        assert_eq!(overridden["tool_choice"], json!({"type": "any"}));
+    }
+
+    #[test]
+    fn tool_schema_property_named_cache_control_does_not_exhaust_budget() {
+        let tools: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "name": format!("tool_{i}"),
+                    "description": "d",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "cache_control": {"type": "string"}
+                        }
+                    }
+                })
+            })
+            .collect();
+        let items = [
+            user(&"a".repeat(8000)),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
+            user("next"),
+        ];
+        let b = body_for(&cfg("claude-sonnet-4-6"), &items, &tools, &[]);
+        assert!(
+            b.get("cache_control").is_some(),
+            "top-level cache_control should still be emitted"
+        );
+        let msg_markers: usize = b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|blk| blk.get("cache_control").is_some())
+            })
+            .count();
+        assert!(
+            msg_markers >= 1,
+            "message breakpoints should still be emitted"
+        );
+    }
+
+    #[test]
+    fn five_minute_tool_marker_suppresses_one_hour_message_and_top_level_markers() {
+        let items = [
+            user(&"a".repeat(8000)),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
+            user("next"),
+        ];
+        let five_min_tool = [json!({
+            "name": "bash",
+            "description": "run",
+            "input_schema": {"type": "object", "properties": {}},
+            "cache_control": {"type": "ephemeral"}
+        })];
+        let mut c = cfg("claude-sonnet-4-6");
+        c.cache_ttl = CacheTtl::OneHour;
+        let b = body_for(&c, &items, &five_min_tool, &[]);
+        assert!(
+            b.get("cache_control").is_none(),
+            "must not emit 1h top-level marker after a 5m tool marker"
+        );
+        for msg in b["messages"].as_array().unwrap() {
+            for blk in msg["content"].as_array().unwrap() {
+                assert!(
+                    blk.get("cache_control").is_none(),
+                    "must not emit 1h message marker after a 5m tool marker"
+                );
+            }
+        }
+
+        // A 1h tool marker followed by 5m message/top-level markers is valid.
+        let one_hour_tool = [json!({
+            "name": "bash",
+            "description": "run",
+            "input_schema": {"type": "object", "properties": {}},
+            "cache_control": {"type": "ephemeral", "ttl": "1h"}
+        })];
+        c.cache_ttl = CacheTtl::FiveMin;
+        let ok = body_for(&c, &items, &one_hour_tool, &[]);
+        assert_eq!(ok["cache_control"], json!({"type": "ephemeral"}));
     }
 }

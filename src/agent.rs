@@ -782,8 +782,13 @@ impl Agent {
                         } else {
                             false
                         };
-                        if !saved_call && !saved_id && !saved_plain {
-                            self.push_item(item.clone());
+                        if !saved_call
+                            && !saved_id
+                            && !saved_plain
+                            && let Some(restored) =
+                                strip_known_tool_uses(item, &item_calls, &known_calls)
+                        {
+                            self.push_item(restored);
                         }
                     }
                 }
@@ -1835,6 +1840,42 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
             Some((id, describe(&name_of(b), command, &input.to_string())))
         })
         .collect()
+}
+
+/// For an interrupted Anthropic `assistant` message that holds multiple `tool_use` blocks
+/// where an edited transcript already retains some of them, returns a clone carrying only
+/// the missing `tool_use` blocks so retained calls (and their results) are not duplicated.
+/// Every other item is returned unchanged.
+fn strip_known_tool_uses(
+    item: &Value,
+    item_calls: &[(&str, String)],
+    known_calls: &HashSet<String>,
+) -> Option<Value> {
+    let any_known = item_calls.iter().any(|(id, _)| known_calls.contains(*id));
+    if !any_known || item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Some(item.clone());
+    }
+    let Some(blocks) = item.get("content").and_then(Value::as_array) else {
+        return Some(item.clone());
+    };
+    let missing: Vec<Value> = blocks
+        .iter()
+        .filter(|b| {
+            b.get("type").and_then(Value::as_str) == Some("tool_use")
+                && b.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !known_calls.contains(id))
+        })
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut restored = item.clone();
+    if let Some(obj) = restored.as_object_mut() {
+        obj.insert("content".into(), Value::Array(missing));
+    }
+    Some(restored)
 }
 
 /// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
