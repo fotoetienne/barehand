@@ -564,7 +564,8 @@ async fn cancelling_mid_bash_closes_open_calls_and_marks_interrupted() {
 #[cfg(feature = "cli")]
 mod binary {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::io::Write;
+    use std::process::{Command, Output, Stdio};
 
     /// A container-mode session directory for the real binary.
     fn container(env: &Env, task: &str) -> PathBuf {
@@ -771,6 +772,108 @@ mod binary {
         )
         .await;
         assert_eq!(out.status.code(), Some(1));
+    }
+
+    /// Runs the binary in the work directory with `input` piped to stdin.
+    async fn run_with_stdin(env: &Env, args: &[&std::ffi::OsStr], input: &[u8]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(args)
+            .current_dir(env.work())
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Dropping the handle closes the pipe. A child that never reads stdin may exit first.
+        let _ = child.stdin.take().unwrap().write_all(input);
+        wait(child).await
+    }
+
+    /// Points runs without `--session` at the mock server.
+    fn home_config(env: &Env) {
+        let dir = container(env, "unused");
+        std::fs::create_dir_all(env.home()).unwrap();
+        std::fs::copy(dir.join("config.json"), env.home().join("config.json")).unwrap();
+    }
+
+    /// Every text part in the input of the first request.
+    fn sent_texts(env: &Env) -> Vec<String> {
+        let body = env.server.requests()[0].json();
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .filter_map(|part| part["text"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dash_prompt_reads_a_multi_line_task_from_stdin() {
+        for flag in ["-p", "--prompt"] {
+            let env = Env::new(vec![say("the final reply")]).await;
+            home_config(&env);
+            let task = "summarize this repo\n\n- first\n- caf\u{e9}\n";
+            let out = run_with_stdin(&env, &[flag.as_ref(), "-".as_ref()], task.as_bytes()).await;
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "the final reply\n");
+            let texts = sent_texts(&env);
+            assert!(texts.iter().any(|t| t == task), "{texts:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dash_prompt_overrides_the_session_task() {
+        let env = Env::new(vec![say("ok")]).await;
+        let dir = container(&env, "task from the file");
+        // Larger than a pipe buffer and than Linux's 128 KiB limit on one argument.
+        let task = format!("task from stdin {}", "x".repeat(200 * 1024));
+        let args = [
+            "--session".as_ref(),
+            dir.as_os_str(),
+            "-p".as_ref(),
+            "-".as_ref(),
+        ];
+        let out = run_with_stdin(&env, &args, task.as_bytes()).await;
+        assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+        let texts = sent_texts(&env);
+        assert!(texts.contains(&task));
+        assert!(!texts.iter().any(|t| t.contains("task from the file")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_or_unreadable_stdin_prompt_exits_one_without_a_session() {
+        let env = Env::new(vec![say("never sent")]).await;
+        home_config(&env);
+        let cases: [(&[u8], &str); 3] = [
+            (b"", "prompt on stdin is empty"),
+            (b" \n\t\n", "prompt on stdin is empty"),
+            (b"\xff\xfe", "cannot read the prompt from stdin"),
+        ];
+        for (input, expected) in cases {
+            let out = run_with_stdin(&env, &["-p".as_ref(), "-".as_ref()], input).await;
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(expected), "{stderr}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+        }
+        assert_eq!(env.server.request_count(), 0);
+        assert!(!env.home().join("sessions").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_literal_prompt_ignores_stdin() {
+        let env = Env::new(vec![say("ok")]).await;
+        home_config(&env);
+        let args = ["-p".as_ref(), "literal -".as_ref()];
+        let out = run_with_stdin(&env, &args, b"from stdin").await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let texts = sent_texts(&env);
+        assert!(texts.iter().any(|t| t == "literal -"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("from stdin")));
     }
 
     async fn interrupted_run(signal: i32, expected_exit: i32) {

@@ -95,6 +95,7 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 
 - `barehand` (interactive session in cwd), `barehand -c` (continue most recent session in cwd), `barehand --resume <prefix> [--fork]`.
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout).
+- `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`. An empty or whitespace-only prompt exits `1`).
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`).
 - Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`).
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
