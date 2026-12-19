@@ -229,6 +229,10 @@ pub struct Meta {
     /// The usage of every response is known, so the token counters are whole.
     #[serde(default = "default_true")]
     pub usage_complete: bool,
+    /// A model call was started and its usage is not settled yet. Saved before the request,
+    /// so a process that dies, or a run that is dropped, leaves it behind.
+    #[serde(default)]
+    pub usage_pending: bool,
     pub last_context_tokens: u64,
     pub last_cached_tokens: u64,
     pub last_cache_write_tokens: u64,
@@ -280,6 +284,7 @@ impl Meta {
             cost_usd: 0.0,
             cost_known: true,
             usage_complete: true,
+            usage_pending: false,
             last_context_tokens: 0,
             last_cached_tokens: 0,
             last_cache_write_tokens: 0,
@@ -302,6 +307,20 @@ impl Meta {
             cache_key,
             auth,
             version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// Whether the token counters cover every response so far.
+    pub fn usage_is_complete(&self) -> bool {
+        self.usage_complete && !self.usage_pending
+    }
+
+    /// Ends the pending model call. `known` says whether nothing is missing from the
+    /// counters because of it.
+    pub(crate) fn settle_usage(&mut self, known: bool) {
+        if self.usage_pending {
+            self.usage_pending = false;
+            self.usage_complete &= known;
         }
     }
 

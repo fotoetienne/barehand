@@ -28,7 +28,8 @@ pub struct UsageTotals {
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     /// Whether the usage of every response is known. `false` once a call did not report it, or
-    /// a response was cut short by a failure or a cancellation: the counts are then too low.
+    /// a call was cut short by a failure, a cancellation, or a crash: the counts may then be
+    /// too low.
     pub complete: bool,
     /// `None` when `complete` is `false` or the price of any call is unknown.
     pub cost_usd: Option<f64>,
@@ -59,8 +60,8 @@ impl From<&Meta> for UsageTotals {
             cache_write_tokens: meta.cache_write_tokens,
             output_tokens: meta.output_tokens,
             reasoning_tokens: meta.reasoning_tokens,
-            complete: meta.usage_complete,
-            cost_usd: (meta.cost_known && meta.usage_complete).then_some(meta.cost_usd),
+            complete: meta.usage_is_complete(),
+            cost_usd: (meta.cost_known && meta.usage_is_complete()).then_some(meta.cost_usd),
         }
     }
 }

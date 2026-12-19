@@ -755,6 +755,8 @@ impl Agent {
             }
         }
         let report_all = marker.exists();
+        // The previous process died during a model call.
+        self.session.meta.settle_usage(false);
         let recovered = self.store.recover_on_start(
             &mut self.session.meta,
             &meta_path,
@@ -1174,7 +1176,7 @@ impl Agent {
                 let sent_item_count = self.store.items.len();
                 let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
                 let started = Instant::now();
-                let retried = self.call_model().await;
+                let retried = self.call_model().await?;
                 let latency_s = started.elapsed().as_secs_f64();
                 let resp = match retried.result {
                     Ok(resp) => resp,
@@ -1783,7 +1785,17 @@ impl Agent {
         })
     }
 
-    async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
+    /// Sends the request. `meta.json` says that a call is pending before anything goes out, so
+    /// whatever happens to this process or future, its usage is never silently missing; the
+    /// caller saves the settled state.
+    async fn call_model(
+        &mut self,
+    ) -> Result<crate::providers::retry::Retried<NormalizedResponse>, AgentError> {
+        // Still pending: the previous call was dropped before it returned.
+        self.session.meta.settle_usage(false);
+        self.session.meta.usage_pending = true;
+        self.store
+            .persist_meta(&self.session.meta, &self.session.meta_path())?;
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
@@ -1792,17 +1804,8 @@ impl Agent {
         };
         self.partial_stream.store(false, Ordering::SeqCst);
         let observer = self.stream_observer();
-        // Saved at once, so a crash during the retries cannot lose the fact that the totals
-        // are too low. A failure to save shows up at the next save.
         let abandoned = AtomicBool::new(false);
-        let mut incomplete = self.session.meta.clone();
-        incomplete.usage_complete = false;
-        let meta_path = self.session.meta_path();
-        let on_abandoned = || {
-            if !abandoned.swap(true, Ordering::SeqCst) {
-                let _ = write_json_atomic(&meta_path, &incomplete);
-            }
-        };
+        let on_abandoned = || abandoned.store(true, Ordering::SeqCst);
         let mut ctx = SendContext {
             cfg: &self.cfg,
             meta: &self.session.meta,
@@ -1817,10 +1820,12 @@ impl Agent {
             cancel: self.cancel.clone(),
         };
         let retried = self.provider.send(&mut ctx).await;
-        if abandoned.load(Ordering::SeqCst) {
-            self.session.meta.usage_complete = false;
-        }
-        retried
+        // A cancelled request may be billed even if no response had begun.
+        let cancelled = matches!(&retried.result, Err(e) if e.is_cancelled());
+        self.session
+            .meta
+            .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
+        Ok(retried)
     }
 
     /// The stop the turn or cost cap demands before another turn, if any.
@@ -2185,11 +2190,11 @@ fn watch_signals(
                 _ = sigint.recv() => libc::SIGINT,
                 _ = sigterm.recv() => libc::SIGTERM,
             };
-            if cancel.is_cancelled() {
+            // Only an earlier signal counts: the host may have cancelled the token itself.
+            if signal.swap(got, Ordering::SeqCst) != 0 {
                 // A second signal: the cancellation path is taking too long.
                 std::process::exit(128 + got);
             }
-            signal.store(got, Ordering::SeqCst);
             cancel.cancel();
         }
     }))
@@ -2301,5 +2306,91 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), agent.cancel.cancelled())
             .await
             .expect("the watcher still acts on signals");
+    }
+
+    /// A signal after the host cancelled the run itself is the first one, not the second.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_after_a_programmatic_cancel_does_not_end_the_process() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .task("task")
+            .build()
+            .unwrap();
+        agent.handle_signals().unwrap();
+        agent.cancel_token().cancel();
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::Interrupted);
+        // SAFETY: the handler is installed, so this only wakes the watcher.
+        unsafe { libc::raise(libc::SIGTERM) };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while agent.signal.load(Ordering::SeqCst) != libc::SIGTERM {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the signal is recorded and the process lives on");
+    }
+
+    /// Crash right after the save that marks a model call as pending, with a clean
+    /// transcript and with an edit waiting: the transcript recovers as it would without that
+    /// save, and the totals are known to be incomplete.
+    #[tokio::test]
+    async fn a_crash_after_the_pending_call_save_keeps_the_transcript_and_the_doubt() {
+        let note = |text: &str| json!({"type": "message", "role": "user", "content": text});
+        for edited in [false, true] {
+            let root = tempfile::TempDir::new().unwrap();
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = root.path().to_path_buf();
+            // Nothing listens here, and no request may get this far.
+            cfg.api_base = Some("http://127.0.0.1:9/v1".into());
+            let mut agent = Agent::create(root.path().join("sessions"), cfg.clone())
+                .barehand_home(root.path())
+                .build()
+                .unwrap();
+            let dir = agent.session.dir.clone();
+            let meta_path = agent.session.meta_path();
+            agent.start().unwrap();
+            agent.push_item(note("original"));
+            agent.commit(true).unwrap();
+            let last_good = std::fs::read(&agent.store.last_good_path).unwrap();
+            let expected = if edited {
+                let bytes = TranscriptStore::serialize_items(&[note("edited")]).unwrap();
+                std::fs::write(dir.join("transcript.json"), bytes).unwrap();
+                "edited"
+            } else {
+                "original"
+            };
+
+            let at = meta_path.clone();
+            agent.store.set_crash_hook(move |_| {
+                let raw = std::fs::read_to_string(&at).unwrap();
+                serde_json::from_str::<Meta>(&raw).unwrap().usage_pending
+            });
+            let err = agent.run_turn_inner(false).await.unwrap_err();
+            assert!(err.to_string().contains("injected crash"), "{err}");
+            drop(agent);
+
+            let mut agent = Agent::open(&dir)
+                .barehand_home(root.path())
+                .config(cfg)
+                .build()
+                .unwrap();
+            assert!(!UsageTotals::from(agent.meta()).complete);
+            agent.start().unwrap();
+            assert!(!agent.meta().usage_pending);
+            assert!(!agent.meta().usage_complete);
+            assert_eq!(agent.items()[0], note(expected));
+            assert_eq!(agent.meta().transcript_edit_pending, edited);
+            assert_eq!(
+                std::fs::read(&agent.store.last_good_path).unwrap(),
+                last_good
+            );
+        }
     }
 }

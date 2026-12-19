@@ -296,8 +296,14 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
 /// The `--json` event stream on stdout.
 type Events = Option<Arc<JsonlWriter>>;
 
-/// How long an interrupted run waits for a reader that takes no more output.
+/// How long a cancelled run waits for a reader that takes no more output.
 const INTERRUPTED_STALL: Duration = Duration::from_secs(10);
+
+/// How long the final output may wait for a stalled reader. One signal must be enough to end
+/// the process, also when nobody reads, and also when it arrived too late to change `status`.
+fn stall_limit(status: SessionStatus, cancelled: bool) -> Option<Duration> {
+    (cancelled || status == SessionStatus::Interrupted).then_some(INTERRUPTED_STALL)
+}
 
 /// Writes the last event of a `--json` run and waits until stdout has taken everything.
 fn emit_end(
@@ -316,8 +322,8 @@ fn emit_end(
             turns: agent.map_or(0, |a| a.meta().turn),
             usage: agent.map_or_else(UsageTotals::default, |a| a.meta().into()),
         });
-        // One signal must be enough to end the process, also when nobody reads.
-        w.drain((status == SessionStatus::Interrupted).then_some(INTERRUPTED_STALL));
+        let cancelled = agent.is_some_and(|a| a.cancel_token().is_cancelled());
+        w.drain(stall_limit(status, cancelled));
     }
 }
 
@@ -584,4 +590,20 @@ fn main() {
         std::process::exit(fail_headless(&events, None, "the prompt is empty"));
     }
     std::process::exit(run_headless(&cli, &events));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_run_nobody_cancelled_waits_forever() {
+        use SessionStatus::{Done, Error, Interrupted};
+        assert_eq!(stall_limit(Done, false), None);
+        assert_eq!(stall_limit(Error, false), None);
+        assert_eq!(stall_limit(Interrupted, false), Some(INTERRUPTED_STALL));
+        // A signal during the final saves.
+        assert_eq!(stall_limit(Done, true), Some(INTERRUPTED_STALL));
+        assert_eq!(stall_limit(Error, true), Some(INTERRUPTED_STALL));
+    }
 }

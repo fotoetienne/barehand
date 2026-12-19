@@ -457,7 +457,7 @@ async fn an_abandoned_response_is_saved_as_incomplete_usage() {
                 while server.request_count() < 2 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                assert_eq!(disk_meta(&at)["usage_complete"], false);
+                assert_eq!(disk_meta(&at)["usage_pending"], true);
             } else {
                 streaming.cancelled().await;
             }
@@ -471,6 +471,48 @@ async fn an_abandoned_response_is_saved_as_incomplete_usage() {
         // Still so after a resume.
         assert!(!env.reopen(&dir, cfg).meta().usage_complete);
     }
+}
+
+#[tokio::test]
+async fn usage_stays_incomplete_after_a_dropped_run() {
+    let env = Env::new(vec![
+        Reply::sse("responses_text.sse").hang_after_frames(5),
+        say("ok"),
+    ])
+    .await;
+    let streaming = tokio_util::sync::CancellationToken::new();
+    let seen = streaming.clone();
+    let mut agent = Agent::create(env.root.path().join("sessions"), env.cfg())
+        .barehand_home(env.home())
+        .task("do the task")
+        .on_stream(move |_| seen.cancel())
+        .build()
+        .unwrap();
+    tokio::select! {
+        _ = agent.run_headless() => panic!("the response hangs"),
+        () = streaming.cancelled() => {}
+    }
+    // The same agent goes on, and its saves keep the doubt.
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done);
+    for meta in [disk_meta(&agent.session().dir), json!(agent.meta())] {
+        assert_eq!(meta["usage_complete"], false);
+        assert_eq!(meta["usage_pending"], false);
+        assert_eq!(meta["model_calls"], 1);
+    }
+}
+
+#[tokio::test]
+async fn settled_calls_leave_the_totals_complete() {
+    // A refused request, an HTTP error, was never answered, so nothing is missing.
+    let env = Env::new(vec![http_error(503, "busy"), call("c1", "true"), say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.request_max_retries = 1;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    let meta = disk_meta(&agent.session().dir);
+    assert_eq!(meta["usage_complete"], true);
+    assert_eq!(meta["usage_pending"], false);
 }
 
 #[tokio::test]
@@ -1593,6 +1635,39 @@ mod binary {
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         assert_eq!(exit_code(child).await, Some(143));
         assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_process_killed_mid_response_leaves_the_totals_incomplete() {
+        use std::io::{BufRead, BufReader};
+        let env = Env::new(vec![
+            Reply::sse("responses_text.sse").hang_after_frames(5),
+            say("ok"),
+        ])
+        .await;
+        let dir = container(&env, "task");
+        let mut child = json_command(&env, &dir).spawn().unwrap();
+        let pid = child.id() as i32;
+        let reading = tokio::task::spawn_blocking(move || {
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("\"text_delta\"") {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0, "early EOF");
+            }
+            // SIGKILL: nothing in the process gets to run.
+            child.kill().unwrap();
+            child.wait().unwrap();
+        });
+        or_kill(pid, reading).await;
+
+        let out = wait(json_command(&env, &dir).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = parse_events(&out.stdout);
+        assert_eq!(find(&events, "usage")["reported"], true);
+        let end = events.last().unwrap();
+        assert_eq!(end["usage"]["complete"], false);
+        assert_eq!(end["usage"]["cost_usd"], Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]

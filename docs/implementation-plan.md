@@ -176,6 +176,7 @@ pub struct Meta {
     pub cost_usd: f64,                    // Accumulated unrounded; round only on display
     pub cost_known: bool,
     pub usage_complete: bool,             // false once the usage of any response is unknown
+    pub usage_pending: bool,              // true while a model call is in flight
     pub last_context_tokens: u64,
     pub last_cached_tokens: u64,
     pub last_cache_write_tokens: u64,
