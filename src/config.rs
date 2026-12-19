@@ -205,6 +205,10 @@ impl SessionStatus {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub turn: u64,
@@ -222,6 +226,9 @@ pub struct Meta {
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
     pub cost_known: bool,
+    /// The usage of every response is known, so the token counters are whole.
+    #[serde(default = "default_true")]
+    pub usage_complete: bool,
     pub last_context_tokens: u64,
     pub last_cached_tokens: u64,
     pub last_cache_write_tokens: u64,
@@ -272,6 +279,7 @@ impl Meta {
             reasoning_tokens: 0,
             cost_usd: 0.0,
             cost_known: true,
+            usage_complete: true,
             last_context_tokens: 0,
             last_cached_tokens: 0,
             last_cache_write_tokens: 0,
@@ -634,6 +642,14 @@ impl Config {
         self.model
             .as_deref()
             .unwrap_or_else(|| self.provider.default_model())
+    }
+
+    /// The model requests name: `request_extra.model` replaces the configured one in the body.
+    pub fn request_model(&self) -> &str {
+        self.request_extra
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| self.effective_model())
     }
 
     pub fn effective_api_base(&self) -> &str {

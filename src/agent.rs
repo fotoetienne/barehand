@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ use crate::config::{
     Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus, render_session_prompt,
     rerender_for_tool_mode,
 };
+use crate::events::{AgentEvent, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -125,6 +126,22 @@ pub enum CascadeStep {
     Other = 8,
 }
 
+impl CascadeStep {
+    /// The snake_case name used in events.
+    fn name(self) -> &'static str {
+        match self {
+            Self::ConfigError => "config_error",
+            Self::ContextOverflow => "context_overflow",
+            Self::RollbackEdit => "rollback_edit",
+            Self::RepairToolPairs => "repair_tool_pairs",
+            Self::StripImages => "strip_images",
+            Self::StripReasoning => "strip_reasoning",
+            Self::Quota => "quota",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// What the cascade needs to know about the session besides the error.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CascadeFacts {
@@ -185,6 +202,8 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     CascadeStep::Other
 }
 
+type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
 enum Source {
     Create { root: PathBuf, cfg: Box<Config> },
     Open { dir: PathBuf },
@@ -198,6 +217,7 @@ pub struct AgentBuilder {
     task: Option<String>,
     config: Option<Config>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
+    events: Option<EventSink>,
     provider: Option<AnyProvider>,
 }
 
@@ -210,6 +230,7 @@ impl AgentBuilder {
             task: None,
             config: None,
             observer: None,
+            events: None,
             provider: None,
         }
     }
@@ -243,6 +264,14 @@ impl AgentBuilder {
     /// Receive streamed text and reasoning while a response arrives.
     pub fn on_stream(mut self, f: impl Fn(StreamEvent) + Send + Sync + 'static) -> Self {
         self.observer = Some(Arc::new(f));
+        self
+    }
+
+    /// Receive structured events while turns run: streamed output, tool calls and results,
+    /// usage, errors, and recoveries. `SessionStart` and `SessionEnd` are left to the
+    /// caller, which also knows about failures outside the agent.
+    pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
+        self.events = Some(Arc::new(f));
         self
     }
 
@@ -351,6 +380,8 @@ impl AgentBuilder {
             notes,
             queued: VecDeque::new(),
             observer: self.observer,
+            events: self.events,
+            partial_stream: Arc::new(AtomicBool::new(false)),
             interactive: self.interactive,
             task: self.task,
             started: false,
@@ -467,6 +498,9 @@ pub struct Agent {
     /// User messages submitted while a turn runs.
     queued: VecDeque<String>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
+    events: Option<EventSink>,
+    /// Deltas went out for a response that has not completed or been reset.
+    partial_stream: Arc<AtomicBool>,
     interactive: bool,
     task: Option<String>,
     started: bool,
@@ -479,7 +513,7 @@ pub struct Agent {
     turn_had_recovery: bool,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
-    /// The task [`Agent::handle_signals`] started; it ends with the run or the agent.
+    /// The task [`Agent::handle_signals`] started; it ends with the agent.
     signal_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _lock: SessionLock,
 }
@@ -733,6 +767,21 @@ impl Agent {
             "recovery",
             json!({"branch": format!("{:?}", recovered.branch)}),
         );
+        let found = match recovered.branch {
+            StartRecovery::Consistent => None,
+            StartRecovery::CommittedLastGood => Some("an unfinished save was completed"),
+            StartRecovery::PendingEdit => Some("an edit of transcript.json was adopted"),
+            StartRecovery::RestoredLastGood => {
+                Some("transcript.json was unusable; the last accepted transcript was restored")
+            }
+        };
+        if let Some(message) = found {
+            self.event(AgentEvent::Recovery {
+                turn,
+                action: "resume",
+                message: message.to_string(),
+            });
+        }
 
         let mut changed = false;
         let mut note = None;
@@ -825,6 +874,11 @@ impl Agent {
             changed = true;
         }
         if let Some(note) = note {
+            self.event(AgentEvent::Recovery {
+                turn,
+                action: "interrupted_tool_calls",
+                message: note.clone(),
+            });
             let item = self.provider.user_message(&[&note]);
             self.push_item(item);
             changed = true;
@@ -865,10 +919,10 @@ impl Agent {
     /// Cancels the running turn on `SIGINT` or `SIGTERM`, so `run_headless` ends as
     /// `interrupted` with exit code 130 or 143. Opt-in: installing process-wide handlers is
     /// the host's decision, so `run_headless` does not do it. Tokio keeps its handlers for
-    /// the life of the process; the watcher of this agent ends when `run_headless` returns
-    /// or the agent is dropped, so call it again before the next run (also on a reopened
-    /// agent). A second signal while the first is being handled ends the process with
-    /// `128 + signal`. Call inside the Tokio runtime.
+    /// the life of the process; the watcher of this agent ends when the agent is dropped, so
+    /// a signal is never ignored while a run is being wrapped up. Call it again after
+    /// [`Agent::rearm`] or on a reopened agent. A second signal after the first ends the
+    /// process with `128 + signal`. Call inside the Tokio runtime.
     pub fn handle_signals(&self) -> Result<(), AgentError> {
         let task = watch_signals(self.cancel.clone(), self.signal.clone())?;
         if let Some(old) = self
@@ -902,7 +956,6 @@ impl Agent {
         self.failure_recorded = false;
         self.result_error = None;
         let result = self.run_headless_inner().await;
-        self.stop_signal_task();
         let outcome = match result {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
@@ -1022,6 +1075,10 @@ impl Agent {
         let text = err.to_string();
         if !self.failure_recorded {
             self.failure_recorded = true;
+            self.event(AgentEvent::Error {
+                turn: self.session.meta.turn,
+                message: text.clone(),
+            });
             if !matches!(err, AgentError::Usage(_)) {
                 let state = self.session.state_dir();
                 let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
@@ -1089,16 +1146,8 @@ impl Agent {
 
         loop {
             // Step 1: budget and cancellation.
-            if let Some(max) = self.cfg.max_turns
-                && self.session.meta.turn - start_turn >= max
-            {
-                return self.stop(
-                    SessionStatus::StoppedMaxTurns,
-                    format!("reached max_turns ({max})"),
-                );
-            }
-            if let Some((status, text)) = self.cost_stop() {
-                return self.stop(status, text);
+            if let Some((status, text)) = self.budget_stop(start_turn) {
+                return self.stop_reporting(status, text);
             }
             if self.cancel.is_cancelled() {
                 return self.interrupted();
@@ -1142,6 +1191,12 @@ impl Agent {
                                         "gave up after {MAX_INNER_ITERATIONS} recovery retries in one turn"
                                     ));
                                 }
+                                // The provider resets only the retries it makes itself.
+                                if self.partial_stream.load(Ordering::SeqCst)
+                                    && let Some(observe) = self.stream_observer()
+                                {
+                                    observe(StreamEvent::Reset);
+                                }
                                 continue;
                             }
                         }
@@ -1166,7 +1221,7 @@ impl Agent {
                 let model = resp
                     .model
                     .clone()
-                    .unwrap_or_else(|| self.cfg.effective_model().to_string());
+                    .unwrap_or_else(|| self.cfg.request_model().to_string());
                 let account = meter::account(
                     &mut self.session.meta,
                     &self.cfg,
@@ -1187,6 +1242,19 @@ impl Agent {
                 // before the fallible acceptance writes and before any tool side effect, so
                 // neither a failed save nor a crash can lose them.
                 self.store.persist_meta(&self.session.meta, &meta_path)?;
+                self.event(AgentEvent::Usage {
+                    turn: self.session.meta.turn,
+                    model: model.clone(),
+                    reported: resp.usage.reported,
+                    input_tokens: resp.usage.input_tokens,
+                    cached_tokens: resp.usage.cached_tokens,
+                    cache_write_tokens: resp.usage.cache_write_tokens,
+                    output_tokens: resp.usage.output_tokens,
+                    reasoning_tokens: resp.usage.reasoning_tokens,
+                    cost_usd: account.cost_usd,
+                    latency_s: account.latency_s,
+                    total: UsageTotals::from(&self.session.meta),
+                });
                 // Acceptance rewrites `transcript.json` and `last_good`; an unreadable edit
                 // must not be replaced by that.
                 if !self.holding_unreadable_edit() {
@@ -1241,13 +1309,18 @@ impl Agent {
                     self.commit(false)?;
                     // Each empty reply was billed; the cap applies to the retries too.
                     if let Some((status, text)) = self.cost_stop() {
-                        return self.stop(status, text);
+                        return self.stop_reporting(status, text);
                     }
                     if empty_replies >= MAX_EMPTY_REPLIES {
                         return self.fail_turn(format!(
                             "the model returned an empty reply {MAX_EMPTY_REPLIES} times in a row"
                         ));
                     }
+                    self.event(AgentEvent::Recovery {
+                        turn: self.session.meta.turn,
+                        action: "retry_empty_reply",
+                        message: "the model returned an empty reply; asking again".to_string(),
+                    });
                     tokio::select! {
                         biased;
                         () = self.cancel.cancelled() => return self.interrupted(),
@@ -1264,7 +1337,7 @@ impl Agent {
                 {
                     self.sync_transcript("mid-turn")?;
                     self.commit(false)?;
-                    return self.stop(status, text);
+                    return self.stop_reporting(status, text);
                 }
                 break (resp, digest.items, digest.tool_calls, digest.reply_text);
             };
@@ -1282,7 +1355,7 @@ impl Agent {
                 && self.holding_unreadable_edit()
             {
                 self.commit(false)?;
-                return self.stop(
+                return self.stop_reporting(
                     SessionStatus::Error,
                     "transcript.json is unreadable, so the history cannot be saved; repair it before running more tool calls".to_string(),
                 );
@@ -1293,6 +1366,10 @@ impl Agent {
             if !reply_text.trim().is_empty() {
                 self.journal
                     .emit(turn, "assistant", json!({"text": reply_text}));
+                self.event(AgentEvent::AssistantMessage {
+                    turn,
+                    text: reply_text.clone(),
+                });
             }
             self.store.items.extend(new_items.iter().cloned());
             if resp.status == ResponseStatus::Incomplete {
@@ -1312,20 +1389,47 @@ impl Agent {
                     "tool_call",
                     json!({"tool": tc.name, "args": tc.arguments_json}),
                 );
+                let command = command_of(&tc.arguments_json);
+                self.event(AgentEvent::ToolCall {
+                    turn,
+                    call_id: tc.call_id.clone(),
+                    tool: tc.name.clone(),
+                    command: command.clone(),
+                    arguments: tc.arguments_json.clone(),
+                });
+                let started = Instant::now();
+                let failed = |error: &str| AgentEvent::ToolResult {
+                    turn,
+                    call_id: tc.call_id.clone(),
+                    tool: tc.name.clone(),
+                    command: command.clone(),
+                    exit_code: None,
+                    killed: false,
+                    duration_s: started.elapsed().as_secs_f64(),
+                    output: summarize_output(error),
+                    output_path: None,
+                    error: Some(summarize_output(error)),
+                };
                 let output = if let Some(reason) = &tc.invalid_reason {
+                    self.event(failed(reason));
                     self.tool_error(turn, &tc.name, reason)
                 } else if tc.name != "bash" {
-                    self.tool_error(turn, &tc.name, &format!("unknown tool `{}`", tc.name))
+                    let error = format!("unknown tool `{}`", tc.name);
+                    self.event(failed(&error));
+                    self.tool_error(turn, &tc.name, &error)
                 } else {
                     match serde_json::from_str::<Value>(&tc.arguments_json) {
-                        Err(e) => self.tool_error(
-                            turn,
-                            &tc.name,
-                            &format!("bash: invalid arguments: {e}"),
-                        ),
+                        Err(e) => {
+                            let error = format!("bash: invalid arguments: {e}");
+                            self.event(failed(&error));
+                            self.tool_error(turn, &tc.name, &error)
+                        }
                         Ok(args) => {
                             if !inflight_written {
-                                self.store.write_inflight(&new_items)?;
+                                if let Err(e) = self.store.write_inflight(&new_items) {
+                                    self.event(failed(&e.to_string()));
+                                    return Err(e.into());
+                                }
                                 inflight_written = true;
                             }
                             self.session.meta.bash_calls += 1;
@@ -1347,16 +1451,46 @@ impl Agent {
                                             "output": out.output_path,
                                         }),
                                     );
+                                    let event = if out.ran {
+                                        AgentEvent::ToolResult {
+                                            turn,
+                                            call_id: tc.call_id.clone(),
+                                            tool: tc.name.clone(),
+                                            command: command.clone(),
+                                            exit_code: out.exit_code,
+                                            killed: out.killed,
+                                            duration_s: out.duration_s,
+                                            output: summarize_output(&out.text),
+                                            output_path: Some(
+                                                out.output_path.to_string_lossy().into_owned(),
+                                            ),
+                                            error: None,
+                                        }
+                                    } else {
+                                        failed(&out.text)
+                                    };
+                                    self.event(event);
                                     out.text
                                 }
-                                Err(BashError::Cancelled) => return self.interrupted(),
-                                Err(e) => self.tool_error(turn, &tc.name, &e.to_string()),
+                                Err(BashError::Cancelled) => {
+                                    self.event(failed(INTERRUPTED_OUTPUT));
+                                    return self.interrupted();
+                                }
+                                Err(e) => {
+                                    let error = e.to_string();
+                                    self.event(failed(&error));
+                                    self.tool_error(turn, &tc.name, &error)
+                                }
                             }
                         }
                     }
                 };
                 let result = self.provider.tool_result(&tc.call_id, &output);
                 self.insert_tool_result(&tc.call_id, result);
+                // Cancelled in a `post_bash` hook: the result above is kept.
+                if self.cancel.is_cancelled() {
+                    return self.interrupted();
+                }
             }
 
             // Step 10: mid-turn edit check, meter, save.
@@ -1379,7 +1513,7 @@ impl Agent {
                         && !self.session.meta.cost_known
                         && let Some((status, text)) = self.cost_stop()
                     {
-                        return self.stop(status, text);
+                        return self.stop_reporting(status, text);
                     }
                     let status = if interactive {
                         SessionStatus::Replied
@@ -1406,6 +1540,17 @@ impl Agent {
             } else {
                 incomplete_continuations = 0;
             }
+            // Only when the next iteration will really call the model.
+            if resp.status == ResponseStatus::Incomplete
+                && self.budget_stop(start_turn).is_none()
+                && !self.cancel.is_cancelled()
+            {
+                self.event(AgentEvent::Recovery {
+                    turn,
+                    action: "continue_incomplete",
+                    message: "the model response was cut off; asking it to go on".to_string(),
+                });
+            }
         }
     }
 
@@ -1424,6 +1569,10 @@ impl Agent {
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "model_error", json!({"error": err.to_string()}));
+        self.event(AgentEvent::Error {
+            turn,
+            message: err.to_string(),
+        });
         self.sync_transcript("mid-turn")?;
 
         let facts = self.cascade_facts();
@@ -1527,6 +1676,11 @@ impl Agent {
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "recovery", json!({"step": step as u8}));
+        self.event(AgentEvent::Recovery {
+            turn,
+            action: step.name(),
+            message: note.to_string(),
+        });
         self.commit(false)?;
         let item = self.provider.user_message(&[note]);
         self.push_item(item);
@@ -1534,8 +1688,27 @@ impl Agent {
         Ok(Recovery::Retry)
     }
 
+    /// [`Agent::stop`] for a reason no event has reported yet.
+    fn stop_reporting(
+        &mut self,
+        status: SessionStatus,
+        text: String,
+    ) -> Result<TurnOutcome, AgentError> {
+        if status == SessionStatus::Error {
+            self.event(AgentEvent::Error {
+                turn: self.session.meta.turn,
+                message: text.clone(),
+            });
+        }
+        self.stop(status, text)
+    }
+
     /// Saves state and ends the turn with `status = "error"`.
     fn fail_turn(&mut self, text: String) -> Result<TurnOutcome, AgentError> {
+        self.event(AgentEvent::Error {
+            turn: self.session.meta.turn,
+            message: text.clone(),
+        });
         self.sync_transcript("mid-turn")?;
         self.commit(false)?;
         self.stop(SessionStatus::Error, text)
@@ -1580,12 +1753,55 @@ impl Agent {
 
     // ----- helpers -----
 
+    fn event(&self, event: AgentEvent) {
+        if let Some(sink) = &self.events {
+            sink(event);
+        }
+    }
+
+    /// Passes stream events of the current turn to both observers, or `None` without any.
+    fn stream_observer(&self) -> Option<impl Fn(StreamEvent) + Send + Sync + use<>> {
+        let turn = self.session.meta.turn;
+        let (events, stream) = (self.events.clone(), self.observer.clone());
+        let partial = self.partial_stream.clone();
+        (events.is_some() || stream.is_some()).then_some(move |ev: StreamEvent| {
+            match ev {
+                StreamEvent::TextDelta(_)
+                | StreamEvent::ReasoningDelta(_)
+                | StreamEvent::ReasoningPartDone => partial.store(true, Ordering::SeqCst),
+                StreamEvent::Reset | StreamEvent::Completed => {
+                    partial.store(false, Ordering::SeqCst);
+                }
+                StreamEvent::Retrying { .. } => {}
+            }
+            if let Some(sink) = &events {
+                sink(AgentEvent::from_stream(turn, &ev));
+            }
+            if let Some(f) = &stream {
+                f(ev);
+            }
+        })
+    }
+
     async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
         } else {
             None
+        };
+        self.partial_stream.store(false, Ordering::SeqCst);
+        let observer = self.stream_observer();
+        // Saved at once, so a crash during the retries cannot lose the fact that the totals
+        // are too low. A failure to save shows up at the next save.
+        let abandoned = AtomicBool::new(false);
+        let mut incomplete = self.session.meta.clone();
+        incomplete.usage_complete = false;
+        let meta_path = self.session.meta_path();
+        let on_abandoned = || {
+            if !abandoned.swap(true, Ordering::SeqCst) {
+                let _ = write_json_atomic(&meta_path, &incomplete);
+            }
         };
         let mut ctx = SendContext {
             cfg: &self.cfg,
@@ -1596,10 +1812,28 @@ impl Agent {
             workdir: &self.cfg.workdir,
             images_dir: &self.store.images_dir,
             trace: self.trace.as_mut(),
-            observer: self.observer.as_deref(),
+            observer: observer.as_ref().map(|f| f as _),
+            on_abandoned: Some(&on_abandoned),
             cancel: self.cancel.clone(),
         };
-        self.provider.send(&mut ctx).await
+        let retried = self.provider.send(&mut ctx).await;
+        if abandoned.load(Ordering::SeqCst) {
+            self.session.meta.usage_complete = false;
+        }
+        retried
+    }
+
+    /// The stop the turn or cost cap demands before another turn, if any.
+    fn budget_stop(&self, start_turn: u64) -> Option<(SessionStatus, String)> {
+        if let Some(max) = self.cfg.max_turns
+            && self.session.meta.turn - start_turn >= max
+        {
+            return Some((
+                SessionStatus::StoppedMaxTurns,
+                format!("reached max_turns ({max})"),
+            ));
+        }
+        self.cost_stop()
     }
 
     /// The stop the cost cap demands, if any. A cap on an unpriced model cannot be enforced,
@@ -1792,7 +2026,7 @@ impl Agent {
             json!({
                 "request": request,
                 "model": model,
-                "request_model": self.cfg.effective_model(),
+                "request_model": self.cfg.request_model(),
                 "status": match resp.status {
                     ResponseStatus::Completed => "completed",
                     ResponseStatus::Incomplete => "incomplete",
@@ -1837,6 +2071,15 @@ impl Agent {
     }
 }
 
+/// The `command` in the JSON arguments of a tool call.
+fn command_of(arguments: &str) -> Option<String> {
+    serde_json::from_str::<Value>(arguments)
+        .ok()?
+        .get("command")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// The tool calls one transcript item holds, as `(call id, "bash: <command>")` for the
 /// recovery note: a Responses `function_call` item, or the `tool_use` blocks of an
 /// Anthropic `assistant` message.
@@ -1856,10 +2099,7 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
             return Vec::new();
         };
         let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-        let command = serde_json::from_str::<Value>(args)
-            .ok()
-            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
-        return vec![(id, describe(&name_of(item), command, args))];
+        return vec![(id, describe(&name_of(item), command_of(args), args))];
     }
     if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return Vec::new();
@@ -1990,4 +2230,76 @@ fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(Pat
 /// and below.
 fn trusted_root(cfg: &Config) -> Option<PathBuf> {
     trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ModelErrorKind;
+
+    /// The loop closes open calls before every request, so this cascade step is only a
+    /// safety net and cannot be reached through a session.
+    #[test]
+    fn repairing_tool_pairs_is_reported_after_the_error() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.api_base = Some("http://127.0.0.1:9/v1".into());
+        cfg.workdir = root.path().to_path_buf();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .on_event(move |e| sink.lock().unwrap().push(e))
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        agent
+            .store
+            .items
+            .push(json!({"type": "function_call", "call_id": "c1",
+            "name": "bash", "arguments": "{}"}));
+        let err = ModelError::new(ModelErrorKind::HttpStatus {
+            status: 400,
+            body: "No tool output found for function call c1.".into(),
+            retry_after: None,
+        });
+        assert_eq!(agent.recover_model_error(&err).unwrap(), Recovery::Retry);
+        let events = events.lock().unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AgentEvent::Error { message, .. },
+                    AgentEvent::Recovery { action: "repair_tool_pairs", message: note, .. },
+                ] if message.contains("No tool output") && note.contains("unpaired tool calls")
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// A failed start ends in bookkeeping that may block; signals must work until the host
+    /// takes over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_signal_watcher_outlives_a_failed_run() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .task(" ")
+            .build()
+            .unwrap();
+        agent.handle_signals().unwrap();
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::Error);
+        assert!(!agent.cancel.is_cancelled());
+        // SAFETY: the handler is installed, so this only wakes the watcher.
+        unsafe { libc::raise(libc::SIGTERM) };
+        tokio::time::timeout(Duration::from_secs(30), agent.cancel.cancelled())
+            .await
+            .expect("the watcher still acts on signals");
+    }
 }

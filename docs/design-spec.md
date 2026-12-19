@@ -62,7 +62,7 @@ $BAREHAND_SESSION/
 Persist these keys in `.state/meta.json` after every turn and on shutdown:
 
 - Lifecycle: `turn` (u64), `t0` (Unix timestamp f64), `elapsed_s` (f64), `status` (`SessionStatus` enum serialized as snake_case: `"running"`, `"idle"`, `"done"`, `"replied"`, `"interrupted"`, `"error"`, `"context_full"`, `"stopped_max_turns"`, `"stopped_max_cost"`, `"stopped_refusal"`, `"stopped_incomplete"`, or `"stopped_usage_limit"`), `finish_summary` (string or `null`), `session_id` (directory slug), `cache_key` (32-hex UUID), `auth` (string or `null`), `version` (string).
-- Usage and cost: `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `output_tokens`, `reasoning_tokens`, `last_context_tokens`, `last_cached_tokens`, `last_cache_write_tokens`, `last_call_ts` (f64), `cost_usd` (unrounded f64 accumulated across calls; round only on display), `cost_known` (bool), `model_latency_s`, `throttle_waits`, `throttle_wait_s`.
+- Usage and cost: `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `output_tokens`, `reasoning_tokens`, `last_context_tokens`, `last_cached_tokens`, `last_cache_write_tokens`, `last_call_ts` (f64), `cost_usd` (unrounded f64 accumulated across calls; round only on display), `cost_known` (bool), `usage_complete` (bool; `false` once the usage of any response is unknown), `model_latency_s`, `throttle_waits`, `throttle_wait_s`.
 - Activity and integrity: `tool_calls`, `bash_calls`, `transcript_edits`, `crashes`, `transcript_sha`, `transcript_edit_pending` (bool), `edit_grew_context` (bool), `rollback_tried_with_tail` (bool, stored in `Meta` only), `cache_anchors` (array of usize transcript-item counts for Anthropic prompt-cache breakpoints, persisted across resumes), `prev_cache_anchors` (snapshot of `cache_anchors` before the pending edit so rollback restores them).
 
 ### Journal event schema (`log/journal.jsonl`) and `log/result.md`
@@ -96,9 +96,28 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 - `barehand` (interactive session in cwd), `barehand -c` (continue most recent session in cwd), `barehand --resume <prefix> [--fork]`.
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout). Combine with `-c` or `--resume <prefix> [--fork]` to append the prompt to an existing session; a missing or ambiguous prefix exits `1`. When the session's recorded `max_turns` is `null` (it was interactive), the user-level or default headless cap applies.
 - `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`, and with `-c` or `--resume`. An empty or whitespace-only prompt exits `1`).
+- `--json` (with `-p` or `--session`): stream events to stdout as JSON lines instead of the final reply (see below).
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`). Cannot be combined with `-c` or `--resume`.
 - Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`), `--no-tools`.
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
+
+#### Headless JSONL events (`--json`)
+
+Stdout carries one JSON object per line, flushed as each event occurs, and nothing else; status logs and warnings stay on stderr. Every object has `type` and `ts` (f64 Unix seconds). All but `session_start` and `session_end` have `turn`. Consumers should ignore unknown types and fields.
+
+- `session_start`: `session_id`, `session_dir`, `provider`, `model` (as requests name it, so `request_extra.model` wins). Absent when startup fails. `SIGINT` and `SIGTERM` are handled from this event on.
+- `text_delta`, `reasoning_delta`: `text`. `reasoning_part_done`, `response_completed`: no other fields.
+- `stream_reset`: the response failed midway and is requested again, by a `retry` or after a `recovery`; discard the deltas since the last `response_completed`.
+- `retry`: `error`, `delay_ms`. The failed request is sent again after the delay.
+- `usage` (one per model call, sent once its counters are saved): `model`, `reported` (`false` when the response carried no usage, so the counts are 0), `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `latency_s`, and `total`.
+- `assistant_message`: `text`, the whole reply text of the turn (also when the response was not streamed).
+- `tool_call`: `call_id`, `tool`, `command` (or `null`), `arguments` (raw JSON string).
+- `tool_result`: `call_id`, `tool`, `command`, `exit_code` (`null` if nothing ran or a signal or the timeout ended the command), `killed` (it hit the timeout), `duration_s`, `output` (truncated to about 2,000 characters), `output_path` (or `null`), `error` (or `null`; why the harness could not run the call or lost its result).
+- `error`: `message`. A model error may be followed by a `recovery`.
+- `recovery`: `action` (`resume`, `interrupted_tool_calls`, `retry_empty_reply`, `continue_incomplete`, `rollback_edit`, `repair_tool_pairs`, `strip_images`, `strip_reasoning`), `message`.
+- `session_end` (always last, also when startup fails; a stream that ends without it, possibly in a partial line, means that the process died, a signal cut the output off, or the reader fell too far behind): `session_id` (or `null`), `status` (`SessionStatus`), `summary`, `exit_code`, `turns`, `usage`.
+
+`total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `complete` (`false` once the usage of any response is unknown, because the call did not report it or the response was cut short by a failure or a cancellation; the counts are then too low), and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown, and in the totals also when `complete` is `false`; `--max-cost` then keeps counting the known cost. Arguments the parser rejects exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events. Events are written by a separate thread, so a slow reader never blocks the run. If more than 16 MiB of events wait to be read, no more are sent (with a warning on stderr), so keep draining stdout until EOF. At the end of the run the process waits until stdout has taken every queued event; an interrupted run stops waiting once nothing was read for 10 seconds. A second signal, or any signal once the run is over and only the final output remains, ends the process at once with `128 + signal`.
 
 Process exit codes in headless mode:
 

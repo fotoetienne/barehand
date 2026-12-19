@@ -403,6 +403,7 @@ mod anthropic {
             images_dir: &images,
             trace: None,
             observer: None,
+            on_abandoned: None,
             cancel: CancellationToken::new(),
         };
         build_body(&ctx)
@@ -449,6 +450,7 @@ mod anthropic {
                 images_dir: &images,
                 trace,
                 observer: Some(&observer),
+                on_abandoned: None,
                 cancel: CancellationToken::new(),
             };
             provider.send(&mut ctx).await
@@ -732,6 +734,7 @@ mod anthropic {
             images_dir: &images,
             trace: None,
             observer: None,
+            on_abandoned: None,
             cancel: CancellationToken::new(),
         };
         let b = build_body(&ctx);
@@ -1613,6 +1616,7 @@ mod anthropic {
                 images_dir: &images,
                 trace: None,
                 observer: None,
+                on_abandoned: None,
                 cancel: CancellationToken::new(),
             };
             let retried = provider.send(&mut ctx).await;

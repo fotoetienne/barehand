@@ -1,12 +1,15 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, resolve_start};
 use barehand::config::Config;
+use barehand::events::{AgentEvent, JsonlWriter, UsageTotals};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, Session, SessionLock};
+use barehand::{Agent, Session, SessionLock, SessionStatus};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -89,6 +92,10 @@ struct Cli {
     /// Container mode: read task.md, config.json, and prompt.md from this directory.
     #[arg(long, conflicts_with_all = ["continue_session", "resume"])]
     session: Option<PathBuf>,
+    /// With -p or --session, stream events to stdout as JSON lines instead of the final
+    /// reply.
+    #[arg(long)]
+    json: bool,
     /// Continue the most recent session in the current directory.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     continue_session: bool,
@@ -225,7 +232,7 @@ fn load_resumed_config(cli: &Cli, home: &Path, dir: &Path) -> Result<Config, Str
 }
 
 /// Creates, opens, or forks the session the flags select, ready to run headless.
-fn build_agent(cli: &Cli, home: &Path) -> Result<Agent, String> {
+fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String> {
     let root = home.join("sessions");
     let target = match &cli.session {
         Some(dir) => Target::Dir(dir.clone()),
@@ -257,6 +264,9 @@ fn build_agent(cli: &Cli, home: &Path) -> Result<Agent, String> {
     if let Some(p) = &cli.prompt {
         builder = builder.task(p.clone());
     }
+    if let Some(w) = events.clone() {
+        builder = builder.on_event(move |e| w.write(&e));
+    }
     builder.build().map_err(|e| {
         // A bad setup (a missing API key, say) leaves no unused copy behind. The lock keeps
         // a copy that another process has already opened.
@@ -283,15 +293,71 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
     Ok(text)
 }
 
+/// The `--json` event stream on stdout.
+type Events = Option<Arc<JsonlWriter>>;
+
+/// How long an interrupted run waits for a reader that takes no more output.
+const INTERRUPTED_STALL: Duration = Duration::from_secs(10);
+
+/// Writes the last event of a `--json` run and waits until stdout has taken everything.
+fn emit_end(
+    events: &Events,
+    agent: Option<&Agent>,
+    status: SessionStatus,
+    summary: &str,
+    exit_code: i32,
+) {
+    if let Some(w) = events {
+        w.write(&AgentEvent::SessionEnd {
+            session_id: agent.map(|a| a.meta().session_id.clone()),
+            status,
+            summary: summary.to_string(),
+            exit_code,
+            turns: agent.map_or(0, |a| a.meta().turn),
+            usage: agent.map_or_else(UsageTotals::default, |a| a.meta().into()),
+        });
+        // One signal must be enough to end the process, also when nobody reads.
+        w.drain((status == SessionStatus::Interrupted).then_some(INTERRUPTED_STALL));
+    }
+}
+
+/// Reports a failure outside the agent loop and returns the exit code.
+fn fail_headless(events: &Events, agent: Option<&Agent>, message: &str) -> i32 {
+    eprintln!("barehand: {message}");
+    if let Some(w) = events {
+        w.write(&AgentEvent::Error {
+            turn: agent.map_or(0, |a| a.meta().turn),
+            message: message.to_string(),
+        });
+    }
+    emit_end(events, agent, SessionStatus::Error, message, 1);
+    1
+}
+
+/// Makes `SIGINT` and `SIGTERM` end the process at once with `128 + signal`. Called when the
+/// run is over and saved: there is nothing left to cancel, and writing the result may block
+/// on a reader that stopped draining stdout.
+#[cfg(unix)]
+fn exit_on_signals() {
+    extern "C" fn exit_now(sig: libc::c_int) {
+        // SAFETY: `_exit` is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) }
+    }
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only calls `_exit`.
+        unsafe { libc::signal(sig, exit_now as *const () as libc::sighandler_t) };
+    }
+}
+
+#[cfg(not(unix))]
+fn exit_on_signals() {}
+
 /// Runs a headless session and returns the process exit code.
-fn run_headless(cli: &Cli) -> i32 {
+fn run_headless(cli: &Cli, events: &Events) -> i32 {
     let home = barehand_home();
-    let mut agent = match build_agent(cli, &home) {
+    let mut agent = match build_agent(cli, &home, events) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("barehand: {e}");
-            return 1;
-        }
+        Err(e) => return fail_headless(events, None, &e),
     };
     eprintln!("barehand: session {}", agent.session().dir.display());
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -299,15 +365,28 @@ fn run_headless(cli: &Cli) -> i32 {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("barehand: runtime error: {e}");
-            return 1;
-        }
+        Err(e) => return fail_headless(events, Some(&agent), &format!("runtime error: {e}")),
     };
-    let result = rt.block_on(async {
-        agent.handle_signals()?;
-        agent.run_headless().await
-    });
+    // Before `session_start`, whose reader may send a signal right away.
+    let handlers = {
+        let _runtime = rt.enter();
+        agent.handle_signals()
+    };
+    if let Err(e) = handlers {
+        exit_on_signals();
+        return fail_headless(events, Some(&agent), &e.to_string());
+    }
+    if let Some(w) = events {
+        w.write(&AgentEvent::SessionStart {
+            session_id: agent.meta().session_id.clone(),
+            session_dir: agent.session().dir.to_string_lossy().into_owned(),
+            provider: agent.config().provider,
+            model: agent.config().request_model().to_string(),
+        });
+    }
+    let result = rt.block_on(agent.run_headless());
+    // Takes over from the agent's signal watcher, which is still running.
+    exit_on_signals();
     match result {
         Ok(outcome) => {
             let name = barehand::journal::status_name(outcome.status);
@@ -315,17 +394,21 @@ fn run_headless(cli: &Cli) -> i32 {
             if let Some(e) = &outcome.result_error {
                 eprintln!("barehand: warning: could not write log/result.md: {e}");
             }
-            if outcome.status == barehand::SessionStatus::Done {
-                println!("{}", outcome.summary);
-            } else {
+            if outcome.status != SessionStatus::Done {
                 eprintln!("barehand: {}", outcome.summary);
+            } else if !cli.json {
+                println!("{}", outcome.summary);
             }
+            emit_end(
+                events,
+                Some(&agent),
+                outcome.status,
+                &outcome.summary,
+                outcome.exit_code,
+            );
             outcome.exit_code
         }
-        Err(e) => {
-            eprintln!("barehand: {e}");
-            1
-        }
+        Err(e) => fail_headless(events, Some(&agent), &e.to_string()),
     }
 }
 
@@ -472,12 +555,19 @@ fn main() {
             std::process::exit(if e.use_stderr() { 1 } else { 0 });
         }
     };
+    if cli.json && cli.prompt.is_none() && cli.session.is_none() {
+        eprintln!("barehand: --json needs -p or --session");
+        std::process::exit(1);
+    }
     if let Some(Cmd::Login { service }) = &cli.command {
         std::process::exit(login(service));
     }
     if cli.prompt.is_none() && cli.session.is_none() {
         std::process::exit(run_interactive(cli));
     }
+    let events: Events = cli
+        .json
+        .then(|| Arc::new(JsonlWriter::new(std::io::stdout())));
     // Before any session is created, so a bad prompt leaves nothing behind.
     if cli.prompt.as_deref() == Some(STDIN_PROMPT) {
         let stdin = std::io::stdin();
@@ -486,16 +576,12 @@ fn main() {
         }
         match read_prompt(stdin.lock()) {
             Ok(text) => cli.prompt = Some(text),
-            Err(e) => {
-                eprintln!("barehand: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => std::process::exit(fail_headless(&events, None, &e)),
         }
     }
     // Likewise a blank `-p`, which would otherwise mark the resumed session as failed.
     if cli.prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
-        eprintln!("barehand: the prompt is empty");
-        std::process::exit(1);
+        std::process::exit(fail_headless(&events, None, "the prompt is empty"));
     }
-    std::process::exit(run_headless(&cli));
+    std::process::exit(run_headless(&cli, &events));
 }

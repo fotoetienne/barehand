@@ -43,6 +43,8 @@ To run a single task headless and print the final reply to stdout, pass `-p`:
 ./target/release/barehand --provider anthropic --model claude-sonnet-4-6 -p "Summarize this repository."
 ```
 
+Add `--json` to stream events (text, tool calls, usage, errors, and the final status) to stdout as JSON lines while the task runs. The schema is in [docs/design-spec.md](docs/design-spec.md#headless-jsonl-events---json).
+
 In interactive mode, use these slash commands:
 
 - `/model <name>`: switch models for the current run.
