@@ -107,7 +107,7 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 
 - `session_start`: `session_id`, `session_dir`, `provider`, `model`. Absent when the session cannot be created or opened.
 - `text_delta`, `reasoning_delta`: `text`. `reasoning_part_done`, `response_completed`: no other fields.
-- `stream_reset`: the response failed midway; discard the deltas since the last `response_completed`.
+- `stream_reset`: the response failed midway and is requested again, by a `retry` or after a `recovery`; discard the deltas since the last `response_completed`.
 - `retry`: `error`, `delay_ms`. The failed request is sent again after the delay.
 - `usage` (one per model call): `model`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `latency_s`, and `total`.
 - `assistant_message`: `text`, the whole reply text of the turn (also when the response was not streamed).
@@ -117,7 +117,7 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 - `recovery`: `action` (`resume`, `interrupted_tool_calls`, `retry_empty_reply`, `continue_incomplete`, `rollback_edit`, `repair_tool_pairs`, `strip_images`, `strip_reasoning`), `message`.
 - `session_end` (always last, also when startup fails; a stream that ends without it means the process died or a second signal ended it): `session_id` (or `null`), `status` (`SessionStatus`), `summary`, `exit_code`, `turns`, `usage`.
 
-`total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown. Arguments the parser rejects exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events.
+`total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown. Arguments the parser rejects exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events. Writes block, so consumers must keep draining stdout until EOF, also after sending a signal: while the pipe is full the run stalls and cannot act on a first `SIGINT` or `SIGTERM`. A second signal, or any signal once the run is over and only the final output remains, ends the process at once with `128 + signal`.
 
 Process exit codes in headless mode:
 

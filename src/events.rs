@@ -65,7 +65,7 @@ pub enum AgentEvent {
     ReasoningPartDone {
         turn: u64,
     },
-    /// The response failed midway and is retried: discard the deltas since the last
+    /// The response failed midway and is requested again: discard the deltas since the last
     /// `response_completed`.
     StreamReset {
         turn: u64,

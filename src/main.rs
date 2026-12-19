@@ -328,6 +328,24 @@ fn fail_headless(events: &Events, agent: Option<&Agent>, message: &str) -> i32 {
     1
 }
 
+/// Makes `SIGINT` and `SIGTERM` end the process at once with `128 + signal`. Called when the
+/// run is over and saved: its signal task is gone, and writing the result may block on a
+/// reader that stopped draining stdout.
+#[cfg(unix)]
+fn exit_on_signals() {
+    extern "C" fn exit_now(sig: libc::c_int) {
+        // SAFETY: `_exit` is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) }
+    }
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only calls `_exit`.
+        unsafe { libc::signal(sig, exit_now as *const () as libc::sighandler_t) };
+    }
+}
+
+#[cfg(not(unix))]
+fn exit_on_signals() {}
+
 /// Runs a headless session and returns the process exit code.
 fn run_headless(cli: &Cli, events: &Events) -> i32 {
     let home = barehand_home();
@@ -355,6 +373,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         agent.handle_signals()?;
         agent.run_headless().await
     });
+    exit_on_signals();
     match result {
         Ok(outcome) => {
             let name = barehand::journal::status_name(outcome.status);

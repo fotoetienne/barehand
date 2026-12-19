@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -381,6 +381,7 @@ impl AgentBuilder {
             queued: VecDeque::new(),
             observer: self.observer,
             events: self.events,
+            partial_stream: Arc::new(AtomicBool::new(false)),
             interactive: self.interactive,
             task: self.task,
             started: false,
@@ -498,6 +499,8 @@ pub struct Agent {
     queued: VecDeque<String>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
+    /// Deltas went out for a response that has not completed or been reset.
+    partial_stream: Arc<AtomicBool>,
     interactive: bool,
     task: Option<String>,
     started: bool,
@@ -1197,6 +1200,12 @@ impl Agent {
                                         "gave up after {MAX_INNER_ITERATIONS} recovery retries in one turn"
                                     ));
                                 }
+                                // The provider resets only the retries it makes itself.
+                                if self.partial_stream.load(Ordering::SeqCst)
+                                    && let Some(observe) = self.stream_observer()
+                                {
+                                    observe(StreamEvent::Reset);
+                                }
                                 continue;
                             }
                         }
@@ -1750,6 +1759,30 @@ impl Agent {
         }
     }
 
+    /// Passes stream events of the current turn to both observers, or `None` without any.
+    fn stream_observer(&self) -> Option<impl Fn(StreamEvent) + Send + Sync + use<>> {
+        let turn = self.session.meta.turn;
+        let (events, stream) = (self.events.clone(), self.observer.clone());
+        let partial = self.partial_stream.clone();
+        (events.is_some() || stream.is_some()).then_some(move |ev: StreamEvent| {
+            match ev {
+                StreamEvent::TextDelta(_)
+                | StreamEvent::ReasoningDelta(_)
+                | StreamEvent::ReasoningPartDone => partial.store(true, Ordering::SeqCst),
+                StreamEvent::Reset | StreamEvent::Completed => {
+                    partial.store(false, Ordering::SeqCst);
+                }
+                StreamEvent::Retrying { .. } => {}
+            }
+            if let Some(sink) = &events {
+                sink(AgentEvent::from_stream(turn, &ev));
+            }
+            if let Some(f) = &stream {
+                f(ev);
+            }
+        })
+    }
+
     async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
@@ -1757,17 +1790,8 @@ impl Agent {
         } else {
             None
         };
-        let turn = self.session.meta.turn;
-        let (events, stream) = (self.events.clone(), self.observer.clone());
-        let observed = events.is_some() || stream.is_some();
-        let observer = move |ev: StreamEvent| {
-            if let Some(sink) = &events {
-                sink(AgentEvent::from_stream(turn, &ev));
-            }
-            if let Some(f) = &stream {
-                f(ev);
-            }
-        };
+        self.partial_stream.store(false, Ordering::SeqCst);
+        let observer = self.stream_observer();
         let mut ctx = SendContext {
             cfg: &self.cfg,
             meta: &self.session.meta,
@@ -1777,7 +1801,7 @@ impl Agent {
             workdir: &self.cfg.workdir,
             images_dir: &self.store.images_dir,
             trace: self.trace.as_mut(),
-            observer: observed.then_some(&observer as _),
+            observer: observer.as_ref().map(|f| f as _),
             cancel: self.cancel.clone(),
         };
         self.provider.send(&mut ctx).await

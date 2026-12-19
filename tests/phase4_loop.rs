@@ -367,11 +367,18 @@ async fn empty_replies_retry_without_incrementing_the_turn_or_burning_max_turns(
 
 /// Runs a new session and returns its outcome and events.
 async fn run_events(env: &Env, cfg: Config) -> (HeadlessOutcome, Vec<Value>) {
+    let builder = Agent::create(env.root.path().join("sessions"), cfg).task("do the task");
+    collect_events(env, builder).await
+}
+
+async fn collect_events(
+    env: &Env,
+    builder: barehand::AgentBuilder,
+) -> (HeadlessOutcome, Vec<Value>) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = events.clone();
-    let mut agent = Agent::create(env.root.path().join("sessions"), cfg)
+    let mut agent = builder
         .barehand_home(env.home())
-        .task("do the task")
         .on_event(move |e| sink.lock().unwrap().push(serde_json::to_value(e).unwrap()))
         .build()
         .unwrap();
@@ -382,6 +389,62 @@ async fn run_events(env: &Env, cfg: Config) -> (HeadlessOutcome, Vec<Value>) {
 
 fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
     events.iter().filter(|e| e["type"] == kind).collect()
+}
+
+fn event_types(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn events_reset_partial_output_before_a_provider_retry() {
+    let env = Env::new(vec![
+        Reply::sse("responses_text.sse").eof_after_frames(5),
+        Reply::sse("responses_text.sse"),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.stream_max_retries = 1;
+    let (out, events) = run_events(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    let kinds = event_types(&events);
+    let reset = kinds.iter().position(|k| *k == "stream_reset").unwrap();
+    assert_eq!(kinds[reset - 1], "text_delta");
+    assert_eq!(kinds[reset + 1], "retry");
+    assert_eq!(of_type(&events, "stream_reset").len(), 1);
+    let text: String = of_type(&events[reset..], "text_delta")
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, out.summary);
+}
+
+#[tokio::test]
+async fn events_reset_partial_output_before_a_recovery_retry() {
+    let frame = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+    let delta = frame(json!({"type": "response.output_text.delta", "delta": "half"}));
+    let failed = frame(json!({"type": "response.failed", "response": {"error": {
+        "code": "invalid_request_error", "message": "could not process image"}}}));
+    for (body, expected) in [
+        (
+            format!("{delta}{failed}"),
+            &["text_delta", "error", "recovery", "stream_reset"][..],
+        ),
+        // Nothing was streamed, so there is nothing to discard.
+        (failed.clone(), &["error", "recovery"][..]),
+    ] {
+        let env = Env::new(vec![Reply::sse_bytes(body.as_bytes()), say("ok")]).await;
+        let dir = saved_session(&env, &[image_message()]);
+        let (out, events) = collect_events(&env, Agent::open(&dir).config(env.cfg())).await;
+        assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+        assert_eq!(
+            event_types(&events),
+            [
+                expected,
+                &["response_completed", "usage", "assistant_message"]
+            ]
+            .concat()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1195,6 +1258,44 @@ mod binary {
         let end = events.last().unwrap();
         assert_eq!(end["status"], "interrupted");
         assert_eq!(end["exit_code"], 143);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signal_ends_a_final_write_the_reader_does_not_drain() {
+        use std::io::{BufRead, BufReader};
+        // Larger than a pipe buffer, so `session_end` blocks once the test stops reading.
+        let env = Env::new(vec![say(&"x".repeat(1 << 20))]).await;
+        let dir = container(&env, "say a lot");
+        let mut child = json_command(&env, &dir).spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let run = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            while !line.contains("\"assistant_message\"") {
+                line.clear();
+                assert!(stdout.read_line(&mut line).unwrap() > 0, "early EOF");
+            }
+            while line != "barehand: done\n" {
+                line.clear();
+                assert!(stderr.read_line(&mut line).unwrap() > 0, "early EOF");
+            }
+            // SAFETY: `pid` is our own live child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            // `stdout` stays open and undrained until the process is gone.
+            let status = child.wait().unwrap();
+            drop(stdout);
+            status.code()
+        });
+        match tokio::time::timeout(Duration::from_secs(60), run).await {
+            Ok(code) => assert_eq!(code.unwrap(), Some(143)),
+            Err(_) => {
+                // SAFETY: as above; frees the blocked thread so the test can fail.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("SIGTERM was ignored during the final write");
+            }
+        }
+        assert_eq!(disk_meta(&dir)["status"], "done");
     }
 
     #[tokio::test(flavor = "multi_thread")]
