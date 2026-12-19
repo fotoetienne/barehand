@@ -392,18 +392,20 @@ async fn slash_commands_work_end_to_end() {
     p.send("/model bogus nothing");
     p.wait_for("unknown provider bogus", 1).await;
 
-    // /new starts a second session.
+    // /new starts a second session. Capture the first session before /new so
+    // same-second session IDs cannot invert alphabetical ordering.
+    let first = env.session_dirs().remove(0);
+    let first_id = first.file_name().unwrap().to_string_lossy().into_owned();
     p.send("/new");
     p.wait_for("barehand: session ", 2).await;
     let dirs = env.session_dirs();
     assert_eq!(dirs.len(), 2, "{dirs:?}");
-    let first = dirs[0].clone();
-    let first_id = first.file_name().unwrap().to_string_lossy().into_owned();
-    assert_eq!(meta(&first)["status"], "idle");
 
-    // /resume lists, then returns to the first session with its history.
+    // /resume lists (after the loop has marked the prior session idle), then
+    // returns to the first session with its history.
     p.send("/resume");
     p.wait_for(&first_id, 3).await;
+    assert_eq!(meta(&first)["status"], "idle");
     p.send(&format!("/resume {first_id}"));
     p.wait_for("barehand: session ", 3).await;
 
