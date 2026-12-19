@@ -6,17 +6,76 @@
 
 ## Status
 
-As of 2026-12-09, `barehand` is in early development and does not yet ship a runnable agent CLI (`src/main.rs` prints the package version only). Phases 0 and 1 are implemented on `main`:
+As of 2026-12-19, `barehand` ships a runnable interactive, headless, and container CLI on `main`. The current implementation includes these pieces:
 
-- `crates/barehand-core`: zero-dependency pure types, cost accounting, and UTF-8 middle truncation with Kani proofs.
-- `src/`: session persistence and file locking, configuration loading, `0600` API-key storage, `bash` execution, timed hooks, and shell environment filtering.
+- `crates/barehand-core`: zero-dependency pure types, cost accounting, UTF-8 middle truncation, image sniffing, retry decisions, and Anthropic cache-breakpoint selection with Kani proofs.
+- `src/providers/`: OpenAI Responses (`openai-responses`) and Anthropic Messages (`anthropic`) providers with SSE streaming, 4-slot Anthropic prompt caching, custom HTTP headers, unified retries, and cross-provider transcript conversion.
+- `src/transcript.rs` and `src/agent.rs`: editable `transcript.json` persistence, two-stage rollback, `bash` execution, timed hooks, crash recovery, and the 8-step recovery cascade.
+- `src/cli.rs` and `src/main.rs`: interactive REPL with slash commands, headless (`-p`), and container (`--session`) modes, plus folder trust prompts and `SIGINT` and `SIGTERM` handling.
 - `verification/tla/`: TLA+ models for transcript lifecycle and recovery cascade invariants.
 
-Model providers, the transcript store, the ReAct agent loop, and the CLI are tracked in [docs/implementation-plan.md](docs/implementation-plan.md).
+OpenAI Chat Completions (`openai-chat`) is not implemented yet. Track remaining work in [docs/implementation-plan.md](docs/implementation-plan.md) and the repository issues.
+
+## Quick start
+
+Building requires Rust 1.89 or newer. Build the release binary from the repository root:
+
+```sh
+cargo build --release
+```
+
+Store an API key with `barehand login`, or export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in your shell:
+
+```sh
+./target/release/barehand login anthropic
+```
+
+Start an interactive session with Anthropic or OpenAI Responses:
+
+```sh
+./target/release/barehand --provider anthropic --model claude-sonnet-4-6
+./target/release/barehand --provider openai-responses --model gpt-5.4
+```
+
+To run a single task headless and print the final reply to stdout, pass `-p`:
+
+```sh
+./target/release/barehand --provider anthropic --model claude-sonnet-4-6 -p "Summarize this repository."
+```
+
+In interactive mode, use these slash commands:
+
+- `/model <name>`: switch models for the current run.
+- `/context` and `/cost`: show context usage and session cost.
+- `/new`, `/resume [prefix]`, and `/fork`: start, list, reopen, or branch sessions.
+- `/exit`: save the session as idle and quit.
+
+Pass `-c` to continue the most recent session in the current directory, or `--resume <prefix>` (optionally with `--fork`) to reopen a specific session.
+
+## Configuration and gateways
+
+User-level defaults live in `$BAREHAND_HOME/config.json` (default `~/.barehand/config.json`). For example, to point `barehand` at a local proxy or custom gateway with an extra HTTP header:
+
+```json
+{
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "api_base": "http://127.0.0.1:11434",
+  "auth": "none",
+  "cache_ttl": "1h",
+  "extra_headers": {
+    "x-project-id": "my-project"
+  }
+}
+```
+
+You can also pass custom headers per invocation with repeatable `-H "Name: Value"` flags. For the Anthropic provider, `barehand` also reads newline-separated `Name: Value` pairs from `ANTHROPIC_CUSTOM_HEADERS` below config and CLI headers.
+
+Local Ollama servers (which expose `/v1/messages` and `/v1/responses`) work directly with `--api-base http://127.0.0.1:11434` (for `anthropic`) or `--api-base http://127.0.0.1:11434/v1` (for `openai-responses`) and `"auth": "none"` (or a dummy API key).
 
 ## Development
 
-Building and testing require Rust 1.89 or newer. Run the workspace checks with:
+Run the workspace checks:
 
 ```sh
 cargo fmt --all -- --check
