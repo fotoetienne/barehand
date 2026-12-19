@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use barehand::agent::default_home as barehand_home;
@@ -11,6 +12,9 @@ use serde_json::Value;
 /// HTTPS GET and prints which root store was used. Exits 0 on any HTTP response.
 const TLS_CHECK_ARG: &str = "__tls-check";
 const TLS_CHECK_DEFAULT_URL: &str = "https://example.com/";
+
+/// `-p -` reads the prompt from stdin.
+const STDIN_PROMPT: &str = "-";
 
 fn tls_check(url: &str) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -77,7 +81,7 @@ fn tls_check(url: &str) -> i32 {
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
-    /// Run headless: do this task, print the final reply on stdout.
+    /// Run headless: do this task, print the final reply on stdout. `-` reads the task from stdin.
     #[arg(short = 'p', long = "prompt")]
     prompt: Option<String>,
     /// Container mode: read task.md, config.json, and prompt.md from this directory.
@@ -185,6 +189,20 @@ fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
     Ok(Agent::create(home.join("sessions"), cfg)
         .barehand_home(home)
         .task(prompt.clone()))
+}
+
+/// Reads the whole task from `input` for `-p -`. The text is kept verbatim, like `task.md`.
+fn read_prompt(mut input: impl Read) -> Result<String, String> {
+    let mut text = String::new();
+    input
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read the prompt from stdin: {e}"))?;
+    if text.trim().is_empty() {
+        return Err(
+            "the prompt on stdin is empty; usage: barehand -p - reads the task from stdin".into(),
+        );
+    }
+    Ok(text)
 }
 
 /// Runs a headless session and returns the process exit code.
@@ -377,7 +395,7 @@ fn main() {
         std::process::exit(tls_check(&url));
     }
     // Usage errors exit 1; exit code 2 is reserved for bounded stops.
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
             let _ = e.print();
@@ -393,6 +411,16 @@ fn main() {
     if cli.continue_session || cli.resume.is_some() {
         eprintln!("barehand: --continue and --resume are interactive; drop -p and --session");
         std::process::exit(1);
+    }
+    // Before any session is created, so a bad prompt leaves nothing behind.
+    if cli.prompt.as_deref() == Some(STDIN_PROMPT) {
+        match read_prompt(std::io::stdin().lock()) {
+            Ok(text) => cli.prompt = Some(text),
+            Err(e) => {
+                eprintln!("barehand: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     std::process::exit(run_headless(&cli));
 }
