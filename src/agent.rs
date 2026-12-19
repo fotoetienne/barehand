@@ -2414,4 +2414,63 @@ mod tests {
             assert_eq!(total, fail_at + 1 + 3, "the rollback makes three writes");
         }
     }
+
+    #[tokio::test]
+    async fn a_fork_during_a_prompt_change_is_consistent() {
+        let parent = Crashable::new(None, Some("FIRST"));
+        let forks = parent.root.path().join("forks");
+        // Another process changes the prompt just before read `at`, and is done with it or
+        // stopped before one of its writes when the fork reads on.
+        for at in 0..5 {
+            for stop in [0, 1, 2, usize::MAX] {
+                let case = format!("read {at}, stopped at write {stop}");
+                parent.restore();
+                let mut reads = 0;
+                let child =
+                    Session::fork_with_reader(&parent.dir, &forks, generate_session_id, |path| {
+                        if reads == at {
+                            failpoint::arm(None, stop);
+                            let _ = parent.open(false, Some("SECOND"));
+                            failpoint::disarm();
+                        }
+                        reads += 1;
+                        std::fs::read(path)
+                    })
+                    .expect(&case);
+                let read = || std::fs::read_to_string(child.dir.join("prompt.md")).unwrap();
+                let Some(PromptOverride::Append(text)) = &child.meta.prompt_override else {
+                    panic!("{case}: {:?}", child.meta.prompt_override);
+                };
+                assert!(read().ends_with(&format!("\n{text}\n")), "{case}");
+                assert_eq!(
+                    child.meta.prompt_sha,
+                    Some(sha256_hex(read().as_bytes())),
+                    "{case}"
+                );
+                assert_eq!(child.meta.prompt_pending, None, "{case}");
+
+                let mut cfg = Config::defaults(false);
+                cfg.auth = "none".into();
+                let agent = Agent::open(&child.dir)
+                    .barehand_home(parent.root.path().join("home"))
+                    .config(cfg)
+                    .prompt_override(PromptOverride::Append("THIRD".into()))
+                    .build()
+                    .expect(&case);
+                drop(agent);
+                let prompt = read();
+                assert!(prompt.ends_with("\nTHIRD\n"), "{case}: {prompt}");
+                assert!(!prompt.contains("FIRST"), "{case}: {prompt}");
+                assert!(!prompt.contains("SECOND"), "{case}: {prompt}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_session_can_be_forked() {
+        let parent = Crashable::new(None, Some("FIRST"));
+        let agent = parent.open(false, None).unwrap();
+        let child = Session::fork(&parent.dir, &parent.root.path().join("forks")).unwrap();
+        assert_eq!(child.meta.cache_key, agent.meta().cache_key);
+    }
 }

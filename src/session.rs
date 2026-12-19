@@ -323,6 +323,8 @@ impl Session {
 
     /// Forks an existing session into a fresh `session_id` directory while inheriting
     /// the parent's `cache_key` and copying `.state/images/` for immediate cache warmth.
+    ///
+    /// Takes no lock, so a session that is open, here or in another process, can be forked.
     pub fn fork(parent_dir: &Path, sessions_root: &Path) -> Result<Self, SessionError> {
         Self::fork_with_id_source(parent_dir, sessions_root, generate_session_id)
     }
@@ -332,8 +334,20 @@ impl Session {
         sessions_root: &Path,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<Self, SessionError> {
-        let parent_meta_raw = std::fs::read_to_string(parent_dir.join(".state").join("meta.json"))?;
-        let mut meta: Meta = serde_json::from_str(&parent_meta_raw)?;
+        Self::fork_with_reader(parent_dir, sessions_root, next_id, |path| {
+            std::fs::read(path)
+        })
+    }
+
+    /// [`Self::fork`], reading the parent's state through `read`.
+    pub(crate) fn fork_with_reader(
+        parent_dir: &Path,
+        sessions_root: &Path,
+        next_id: impl FnMut() -> SessionId,
+        read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, SessionError> {
+        let parent = ParentSnapshot::take(parent_dir, read)?;
+        let mut meta: Meta = serde_json::from_slice(&parent.meta)?;
 
         // Sessions created before user-level keys were excluded from session `config.json`
         // may still carry `hooks`, `mcp_servers`, or `projects`. Parse and strip before
@@ -369,9 +383,7 @@ impl Session {
             None => {}
         }
 
-        let parent_transcript = parent_dir.join("transcript.json");
-        if parent_transcript.exists() {
-            let bytes = std::fs::read(&parent_transcript)?;
+        if let Some(bytes) = parent.transcript {
             write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
         }
 
@@ -382,9 +394,7 @@ impl Session {
             .join("transcript.json")
             .to_string_lossy()
             .into_owned();
-        let parent_prompt = parent_dir.join("prompt.md");
-        if parent_prompt.exists() {
-            let prompt = std::fs::read_to_string(&parent_prompt)?;
+        if let Some(prompt) = parent.prompt {
             meta.settle_prompt(prompt.as_bytes());
             // A prompt changed behind the parent's back stays recognizable in the child.
             let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
@@ -420,9 +430,7 @@ impl Session {
         // The child inherits the parent's `meta.json`, including `transcript_edit_pending`,
         // so it needs the rollback target those flags refer to. (A pending edit's tail lives
         // only in the parent's memory; the child rolls back to bare `last_good`.)
-        let last_good = parent_dir.join(".state").join("transcript.last_good.json");
-        if last_good.exists() {
-            let bytes = std::fs::read(&last_good)?;
+        if let Some(bytes) = parent.last_good {
             write_bytes_atomic(
                 &new_dir.join(".state").join("transcript.last_good.json"),
                 &bytes,
@@ -479,6 +487,58 @@ impl Session {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+/// The files of a fork's parent that have to fit together.
+struct ParentSnapshot {
+    meta: Vec<u8>,
+    prompt: Option<String>,
+    transcript: Option<Vec<u8>>,
+    last_good: Option<Vec<u8>>,
+}
+
+impl ParentSnapshot {
+    /// Reads them without the parent's lock, which a running agent holds all its life. Writers
+    /// save `meta.json` before and after they replace `prompt.md`, and after a transcript. So
+    /// when `meta.json` is the same before and after the other reads, the files are what a
+    /// crash could have left, and opening the fork recovers from that.
+    fn take(
+        dir: &Path,
+        mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, SessionError> {
+        const ATTEMPTS: usize = 20;
+        let meta_path = dir.join(".state").join("meta.json");
+        let mut meta = read(&meta_path)?;
+        for _ in 0..ATTEMPTS {
+            let mut optional = |path: PathBuf| match read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+            // The reverse of the order they are written in: `last_good` is never the newer one.
+            let last_good = optional(dir.join(".state").join("transcript.last_good.json"))?;
+            let transcript = optional(dir.join("transcript.json"))?;
+            let prompt = optional(dir.join("prompt.md"))?;
+            let meta_after = read(&meta_path)?;
+            if meta_after == meta {
+                let prompt = prompt
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                return Ok(Self {
+                    meta,
+                    prompt,
+                    transcript,
+                    last_good,
+                });
+            }
+            meta = meta_after;
+        }
+        Err(SessionError::Io(std::io::Error::other(format!(
+            "session {} keeps changing; try again",
+            dir.display()
+        ))))
     }
 }
 
