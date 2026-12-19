@@ -31,6 +31,7 @@ use crate::config::{
     BASE_PROMPT_TEMPLATE, Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus,
     render_prompt,
 };
+use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::meter;
@@ -279,6 +280,8 @@ impl AgentBuilder {
         };
         // Callers may hand over a `Config` that never went through the JSON loader.
         cfg.validate()?;
+        // Also covers `ANTHROPIC_CUSTOM_HEADERS`, which `validate` does not read.
+        custom_headers(&cfg, cfg.provider)?;
         let provider = match self.provider {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
@@ -655,6 +658,8 @@ impl Agent {
             cfg.model = Some(m);
         }
         cfg.validate()?;
+        // Also covers `ANTHROPIC_CUSTOM_HEADERS`, which `validate` does not read.
+        custom_headers(&cfg, cfg.provider)?;
         if switching_provider {
             return Err(AgentError::Other(format!(
                 "cannot switch to provider {:?} yet: cross-provider conversion is not available",

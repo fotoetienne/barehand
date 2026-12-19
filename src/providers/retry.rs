@@ -113,7 +113,9 @@ pub fn classify(kind: &ModelErrorKind) -> RetryErrorClass {
             }
         }
         ModelErrorKind::JsonDecode { .. } => RetryErrorClass::Json,
-        ModelErrorKind::AuthMissing { .. } | ModelErrorKind::Cancelled => RetryErrorClass::Fatal,
+        ModelErrorKind::AuthMissing { .. }
+        | ModelErrorKind::InvalidConfig { .. }
+        | ModelErrorKind::Cancelled => RetryErrorClass::Fatal,
     }
 }
 

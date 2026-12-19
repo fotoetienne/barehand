@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::headers::{ExtraHeaders, to_header_map};
+
 pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
 
 const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
@@ -402,6 +404,9 @@ pub struct Config {
     pub retry_budget_s: Option<f64>,
     pub stream_idle_timeout_ms: u64,
     pub request_extra: BTreeMap<String, Value>,
+    /// HTTP headers added to every provider request, replacing generated ones with the same
+    /// name. Values may be credentials: never log them or write them to a session.
+    pub extra_headers: ExtraHeaders,
     pub hooks: HooksConfig,
     pub mcp_servers: BTreeMap<String, Value>,
     pub projects: BTreeMap<String, Value>,
@@ -453,6 +458,7 @@ impl Config {
             retry_budget_s: None,
             stream_idle_timeout_ms: 300_000,
             request_extra: BTreeMap::new(),
+            extra_headers: ExtraHeaders::default(),
             hooks: HooksConfig::default(),
             mcp_servers: BTreeMap::new(),
             projects: BTreeMap::new(),
@@ -516,14 +522,22 @@ impl Config {
 
     /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
     /// `mcp_servers`, `projects`) omitted, suitable for writing a session's `config.json`.
+    ///
+    /// `extra_headers` is omitted too. A session's `config.json` may set it by hand, but
+    /// values from the user-level config or the command line are never copied there.
     pub fn to_session_json(&self) -> Result<Value, ConfigError> {
         let mut value = serde_json::to_value(self)?;
         strip_user_level_keys(&mut value);
+        if let Some(map) = value.as_object_mut() {
+            map.shift_remove("extra_headers");
+        }
         Ok(value)
     }
 
     fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
+        check_header_types(&overlay)?;
+        drop_overridden_headers(&mut base, &overlay);
         merge_json_value(&mut base, overlay);
         let cfg: Self = serde_json::from_value(base)?;
         cfg.validate()?;
@@ -569,6 +583,7 @@ impl Config {
             }
             validate_pricing_rate(model_key, rate)?;
         }
+        to_header_map(&self.extra_headers)?;
         Ok(())
     }
 
@@ -624,6 +639,28 @@ pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
         }
     }
     stripped
+}
+
+/// Rejects an `extra_headers` that is not an object of strings. Serde would too, but its
+/// message quotes the offending value, which may be a credential.
+fn check_header_types(overlay: &Value) -> Result<(), ConfigError> {
+    match overlay.get("extra_headers") {
+        None => Ok(()),
+        Some(Value::Object(map)) if map.values().all(Value::is_string) => Ok(()),
+        Some(_) => Err(ConfigError::Validation(
+            "extra_headers must be an object of header names to string values".to_string(),
+        )),
+    }
+}
+
+/// Removes from `base.extra_headers` every header that `overlay.extra_headers` sets under any
+/// capitalization, because header names are case-insensitive and JSON keys are not.
+fn drop_overridden_headers(base: &mut Value, overlay: &Value) {
+    if let Some(Value::Object(old)) = base.get_mut("extra_headers")
+        && let Some(Value::Object(new)) = overlay.get("extra_headers")
+    {
+        old.retain(|k, _| !new.keys().any(|n| n.eq_ignore_ascii_case(k)));
+    }
 }
 
 fn merge_json_value(base: &mut Value, overlay: Value) {

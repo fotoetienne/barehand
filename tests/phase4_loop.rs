@@ -635,6 +635,129 @@ mod binary {
         assert_eq!(out.status.code(), Some(2), "{out:?}");
     }
 
+    /// Runs the binary with `args` and `ANTHROPIC_CUSTOM_HEADERS` set to `env_headers`.
+    async fn run_with_headers(
+        env: &Env,
+        dir: &Path,
+        args: &[&str],
+        env_headers: &str,
+    ) -> std::process::Output {
+        let child = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .arg("--session")
+            .arg(dir)
+            .args(args)
+            .env("BAREHAND_HOME", env.home())
+            .env("ANTHROPIC_CUSTOM_HEADERS", env_headers)
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait(child).await
+    }
+
+    fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn anthropic_headers_follow_env_config_cli_precedence_and_stay_off_disk() {
+        let reply = Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }));
+        let env = Env::new(vec![reply]).await;
+        let dir = container(&env, "say something");
+        std::fs::create_dir_all(env.home()).unwrap();
+        let user_cfg = json!({"extra_headers": {"X-B": "val-cfg-b", "X-C": "val-cfg-c"}});
+        std::fs::write(env.home().join("config.json"), user_cfg.to_string()).unwrap();
+        let api_base = env.server.root();
+        let out = run_with_headers(
+            &env,
+            &dir,
+            &[
+                "--provider",
+                "anthropic",
+                "--api-base",
+                &api_base,
+                "-H",
+                "x-c: val-cli-c",
+                "--header",
+                "x-d: val-cli-d",
+            ],
+            "x-a: val-env-a\nx-b: val-env-b\nx-c: val-env-c",
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let req = &env.server.requests()[0];
+        for (name, want) in [
+            ("x-a", "val-env-a"),
+            ("x-b", "val-cfg-b"),
+            ("x-c", "val-cli-c"),
+            ("x-d", "val-cli-d"),
+        ] {
+            let got: Vec<_> = req.headers.get_all(name).iter().collect();
+            assert_eq!(got, [want], "{name}");
+        }
+
+        // The session and the call traces (under the home directory) hold no value.
+        let mut files = Vec::new();
+        files_under(&dir, &mut files);
+        files_under(&env.home().join("trace"), &mut files);
+        for name in ["transcript.json", "journal.jsonl"] {
+            assert!(files.iter().any(|f| f.ends_with(name)), "{name}: {files:?}");
+        }
+        assert!(files.iter().any(|f| f.starts_with(env.home())), "no trace");
+        for f in files {
+            let raw = std::fs::read(&f).unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            for value in ["val-env", "val-cfg", "val-cli"] {
+                assert!(!text.contains(value), "{value} in {}", f.display());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn anthropic_custom_headers_are_ignored_by_other_providers() {
+        let env = Env::new(vec![say("ok")]).await;
+        let dir = container(&env, "say something");
+        let out = run_with_headers(&env, &dir, &["-H", "x-b: cli"], "x-a: env").await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let req = &env.server.requests()[0];
+        assert_eq!(req.header("x-a"), None);
+        assert_eq!(req.header("x-b"), Some("cli"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_headers_exit_one_before_any_request_or_session_state() {
+        let env = Env::new(vec![say("never")]).await;
+        let dir = container(&env, "say something");
+        for (args, env_headers) in [
+            (&["-H", "s3cret"][..], ""),
+            (&["-H", "bad name: s3cret"][..], ""),
+            (&["-H", "Authorization Basic s3cret:pw"][..], ""),
+            (&["-H", "x-a: s3cret\u{e9}"][..], ""),
+            (&["--provider", "anthropic"][..], "s3cret"),
+            (&["--provider", "anthropic"][..], "bad name: s3cret"),
+        ] {
+            let out = run_with_headers(&env, &dir, args, env_headers).await;
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.to_lowercase().contains("header"), "{stderr}");
+            assert!(!stderr.contains("s3cret"), "{stderr}");
+        }
+        assert_eq!(env.server.request_count(), 0);
+        assert!(!dir.join(".state").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_missing_session_dir_exits_one() {
         let out = wait(
