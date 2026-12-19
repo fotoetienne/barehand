@@ -37,6 +37,8 @@ pub enum SessionError {
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
+    #[cfg(test)]
+    failpoint::before_write()?;
     // A bare relative target has an empty parent, which is the current directory.
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -54,6 +56,51 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionErro
     #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+/// Makes atomic writes of the current thread fail, for crash tests: a rename happens wholly or
+/// not at all, so a process that dies is one whose writes all fail from some point on.
+#[cfg(test)]
+pub(crate) mod failpoint {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    struct Plan {
+        seen: usize,
+        fail_at: Option<usize>,
+        crash_at: usize,
+    }
+
+    thread_local! {
+        static PLAN: Cell<Option<Plan>> = const { Cell::new(None) };
+    }
+
+    /// Counts writes from 0. Write `fail_at` fails alone; `crash_at` and all later ones fail.
+    pub(crate) fn arm(fail_at: Option<usize>, crash_at: usize) {
+        PLAN.set(Some(Plan {
+            seen: 0,
+            fail_at,
+            crash_at,
+        }));
+    }
+
+    /// Lets writes through again and returns how many were attempted.
+    pub(crate) fn disarm() -> usize {
+        PLAN.take().map_or(0, |p| p.seen)
+    }
+
+    pub(super) fn before_write() -> std::io::Result<()> {
+        let Some(mut plan) = PLAN.get() else {
+            return Ok(());
+        };
+        let n = plan.seen;
+        plan.seen += 1;
+        PLAN.set(Some(plan));
+        if n >= plan.crash_at || plan.fail_at == Some(n) {
+            return Err(std::io::Error::other("failpoint"));
+        }
+        Ok(())
+    }
 }
 
 /// Serializes `value` as pretty JSON with trailing newline and writes it atomically.

@@ -2188,6 +2188,7 @@ fn trusted_root(cfg: &Config) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::failpoint;
 
     #[test]
     fn an_unfinished_prompt_rollback_stays_recoverable() {
@@ -2231,5 +2232,180 @@ mod tests {
         assert_eq!(meta.prompt_pending, None);
         assert_eq!(load().prompt_pending, None);
         assert_eq!(load().prompt_sha, old.prompt_sha);
+    }
+
+    /// An operation to crash. It calls its second argument once its setup is done.
+    type Op<'a> = dyn Fn(&Crashable, &dyn Fn()) -> Result<(), AgentError> + 'a;
+
+    /// A session on disk that crash tests put back before every run.
+    struct Crashable {
+        root: tempfile::TempDir,
+        dir: PathBuf,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    }
+
+    impl Crashable {
+        /// A session with a message, after `change` was applied to its prompt (the caller's own
+        /// with `own_prompt`).
+        fn new(own_prompt: Option<&str>, change: Option<&str>) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("session");
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(own) = own_prompt {
+                std::fs::write(dir.join("prompt.md"), own).unwrap();
+            }
+            let mut this = Self {
+                root,
+                dir,
+                files: Vec::new(),
+            };
+            let mut agent = this.open(false, change).unwrap();
+            agent.submit_user_message("hello").unwrap();
+            drop(agent);
+            for dir in [this.dir.clone(), this.dir.join(".state")] {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() && !path.ends_with("session.lock") {
+                        this.files
+                            .push((path.clone(), std::fs::read(path).unwrap()));
+                    }
+                }
+            }
+            this
+        }
+
+        fn open(&self, no_tools: bool, append: Option<&str>) -> Result<Agent, AgentError> {
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = self.root.path().to_path_buf();
+            cfg.no_tools = no_tools;
+            let mut b = Agent::open(&self.dir)
+                .barehand_home(self.root.path().join("home"))
+                .config(cfg);
+            if let Some(text) = append {
+                b = b.prompt_override(PromptOverride::Append(text.into()));
+            }
+            b.build()
+        }
+
+        fn restore(&self) {
+            for dir in [&self.dir, &self.dir.join(".state")] {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() && !path.ends_with("session.lock") {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+            }
+            for (path, bytes) in &self.files {
+                std::fs::write(path, bytes).unwrap();
+            }
+        }
+
+        /// What must hold on the next opens, wherever the last process died.
+        fn check(&self, own_prompt: Option<&str>, at: &str) {
+            let read = || std::fs::read_to_string(self.dir.join("prompt.md")).unwrap();
+            let mut agent = self.open(false, None).expect(at);
+            let prompt = read();
+            let meta = agent.meta().clone();
+            assert_eq!(meta.prompt_pending, None, "{at}");
+            if let Some(PromptOverride::Append(text)) = &meta.prompt_override {
+                // The recorded override is the one in the file, and the file is known as ours.
+                assert!(prompt.ends_with(&format!("\n{text}\n")), "{at}: {prompt}");
+                assert_eq!(meta.prompt_sha, Some(sha256_hex(prompt.as_bytes())), "{at}");
+            }
+            agent.start().expect(at);
+            let items = serde_json::to_string(agent.items()).unwrap();
+            assert!(items.contains("hello"), "{at}: {items}");
+            drop(agent);
+
+            drop(self.open(false, Some("LAST")).expect(at));
+            let prompt = read();
+            assert!(prompt.ends_with("\nLAST\n"), "{at}: {prompt}");
+            for gone in ["FIRST", "SECOND"] {
+                assert!(!prompt.contains(gone), "{at}: {prompt}");
+            }
+            if let Some(own) = own_prompt {
+                assert_eq!(prompt, format!("{own}\nLAST\n"), "{at}");
+            }
+        }
+
+        /// Runs `op` with a crash before each of its writes. Returns the number of writes of a run without a crash.
+        fn crash_everywhere(
+            &self,
+            name: &str,
+            fail_at: Option<usize>,
+            own_prompt: Option<&str>,
+            op: &Op,
+        ) -> usize {
+            for crash_at in fail_at.map_or(0, |f| f + 1).. {
+                self.restore();
+                let result = op(self, &|| failpoint::arm(fail_at, crash_at));
+                let writes = failpoint::disarm();
+                self.check(
+                    own_prompt,
+                    &format!("{name}, failed write {fail_at:?}, crash at {crash_at}"),
+                );
+                if writes <= crash_at {
+                    assert_eq!(result.is_ok(), fail_at.is_none(), "{name}: {fail_at:?}");
+                    return writes;
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_any_write_of_a_prompt_change_is_recovered() {
+        let generated = Crashable::new(None, Some("FIRST"));
+        let reopen = |no_tools, append: Option<&'static str>| {
+            move |s: &Crashable, arm: &dyn Fn()| {
+                arm();
+                s.open(no_tools, append).map(drop)
+            }
+        };
+        let writes =
+            generated.crash_everywhere("append", None, None, &reopen(false, Some("SECOND")));
+        assert!(writes >= 3, "{writes}");
+        generated.crash_everywhere("no tools", None, None, &reopen(true, None));
+        generated.crash_everywhere("both", None, None, &reopen(true, Some("SECOND")));
+        let writes = generated.crash_everywhere("missing prompt", None, None, &|s, arm| {
+            std::fs::remove_file(s.dir.join("prompt.md"))?;
+            arm();
+            s.open(false, None).map(drop)
+        });
+        assert!(writes >= 3, "{writes}");
+
+        let own = Some("CUSTOM\n");
+        let container = Crashable::new(own, None);
+        container.crash_everywhere("own prompt", None, own, &reopen(false, Some("SECOND")));
+        let container = Crashable::new(own, Some("FIRST"));
+        container.crash_everywhere(
+            "own prompt again",
+            None,
+            own,
+            &reopen(false, Some("SECOND")),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_any_write_of_an_api_switch_or_its_rollback_is_recovered() {
+        let session = Crashable::new(None, Some("FIRST"));
+        let switch = |s: &Crashable, arm: &dyn Fn()| {
+            let mut agent = s.open(false, None)?;
+            agent.start()?;
+            let client = build_client("http://127.0.0.1:1")?;
+            let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+            arm();
+            agent.switch_api(ProviderKind::Anthropic, provider)
+        };
+        // pending record, prompt.md, transcript.json, clean meta.json, last_good, meta.json
+        let writes = session.crash_everywhere("switch", None, None, &switch);
+        assert!(writes >= 6, "{writes}");
+        // One write fails, the switch rolls back, and the process dies during that.
+        for fail_at in 0..writes {
+            let total = session.crash_everywhere("switch", Some(fail_at), None, &switch);
+            assert_eq!(total, fail_at + 1 + 3, "the rollback makes three writes");
+        }
     }
 }
