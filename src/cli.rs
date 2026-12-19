@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::StreamEvent;
-use crate::agent::{Agent, AgentError, TurnOutcome, trust_decision};
-use crate::config::{Config, ProviderKind, SessionStatus};
+use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
+use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
 use crate::journal::status_name;
 use crate::session::{Session, write_json_atomic};
 
@@ -36,6 +36,11 @@ pub struct Options {
     pub home: PathBuf,
     pub load_config: ConfigLoader,
     pub start: Start,
+    /// System prompt change for the session started in and for new ones (`/new`). Sessions
+    /// switched to later keep their own prompt.
+    pub prompt_override: Option<PromptOverride>,
+    /// Sent as the first message, before anything is read from stdin. Never a slash command.
+    pub initial_prompt: Option<String>,
 }
 
 const HELP: &str = "\
@@ -267,6 +272,8 @@ pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), Ag
 enum Trust {
     /// Go on. A line that was not an answer is handed back as the first input.
     Go(Option<String>),
+    /// `Ctrl-C`: go on untrusted, but send nothing the user has not typed since.
+    Interrupted,
     /// `SIGTERM` arrived: exit `143`.
     Terminate,
 }
@@ -292,7 +299,7 @@ async fn ensure_trust(
         a = lines.recv() => a,
         _ = signals.int.recv() => {
             eprintln!();
-            return Trust::Go(None);
+            return Trust::Interrupted;
         }
         _ = signals.term.recv() => return Trust::Terminate,
     };
@@ -440,6 +447,7 @@ struct Ui {
     home: PathBuf,
     root: PathBuf,
     load_config: ConfigLoader,
+    prompt_override: Option<PromptOverride>,
     printer: Arc<StreamPrinter>,
 }
 
@@ -450,18 +458,18 @@ impl Ui {
     }
 
     fn create(&self, cfg: Config) -> Result<Agent, String> {
-        Agent::create(&self.root, cfg)
-            .barehand_home(&self.home)
-            .interactive(true)
-            .on_stream(self.observer())
-            .build()
-            .map_err(|e| e.to_string())
+        self.build(Agent::create(&self.root, cfg), true)
     }
 
-    fn open(&self, dir: &Path, cfg: Config) -> Result<Agent, String> {
-        Agent::open(dir)
-            .barehand_home(&self.home)
-            .config(cfg)
+    fn open(&self, dir: &Path, cfg: Config, override_prompt: bool) -> Result<Agent, String> {
+        self.build(Agent::open(dir).config(cfg), override_prompt)
+    }
+
+    fn build(&self, mut b: AgentBuilder, override_prompt: bool) -> Result<Agent, String> {
+        if let Some(change) = self.prompt_override.as_ref().filter(|_| override_prompt) {
+            b = b.prompt_override(change.clone());
+        }
+        b.barehand_home(&self.home)
             .interactive(true)
             .on_stream(self.observer())
             .build()
@@ -522,6 +530,8 @@ async fn run_async(opts: Options) -> i32 {
         home,
         load_config,
         start,
+        prompt_override,
+        initial_prompt: mut initial,
     } = opts;
     let mut signals = match Signals::new() {
         Ok(s) => s,
@@ -539,6 +549,7 @@ async fn run_async(opts: Options) -> i32 {
         home: home.clone(),
         root: root.clone(),
         load_config,
+        prompt_override,
         printer,
     };
 
@@ -551,23 +562,31 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
-    let (mut agent, mut pending) = match switch(&ui, target, &mut lines, &mut signals).await {
-        Switch::Opened(a, line) => (*a, line),
+    let (mut agent, mut pending) = match switch(&ui, target, true, &mut lines, &mut signals).await {
+        Switch::Opened(a, line, interrupted) => {
+            if interrupted {
+                initial = None;
+            }
+            (*a, line)
+        }
         Switch::Failed => return 1,
         Switch::Terminate => return 143,
     };
     loop {
         eprint!("> ");
         let _ = std::io::stderr().flush();
+        let is_initial = initial.is_some();
         let line = tokio::select! {
             l = async {
-                match pending.take() {
+                match initial.take().or_else(|| pending.take()) {
                     Some(line) => Some(line),
                     None => lines.recv().await,
                 }
             } => l,
             _ = signals.int.recv() => {
-                // Ctrl-C at an idle prompt only abandons the line being typed.
+                // Ctrl-C at an idle prompt only abandons the line being typed, or a first
+                // message not sent yet.
+                initial = None;
                 eprintln!();
                 continue;
             }
@@ -577,11 +596,17 @@ async fn run_async(opts: Options) -> i32 {
             let _ = agent.set_idle();
             return 0;
         };
-        let line = line.trim();
-        if line.is_empty() {
+        // The first message goes out verbatim: its indentation may matter.
+        let line = if is_initial {
+            eprintln!("{line}");
+            line.as_str()
+        } else {
+            line.trim()
+        };
+        if line.trim().is_empty() {
             continue;
         }
-        if let Some(cmd) = line.strip_prefix('/') {
+        if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_initial) {
             match command(&ui, &mut agent, cmd) {
                 Command::Continue => {}
                 Command::Exit => {
@@ -589,8 +614,8 @@ async fn run_async(opts: Options) -> i32 {
                     return 0;
                 }
                 Command::Switch(target) => {
-                    match switch(&ui, target, &mut lines, &mut signals).await {
-                        Switch::Opened(next, line) => {
+                    match switch(&ui, target, false, &mut lines, &mut signals).await {
+                        Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
                             let _ = agent.set_idle();
                             agent = *next;
@@ -619,18 +644,21 @@ async fn run_async(opts: Options) -> i32 {
 }
 
 enum Switch {
-    /// The agent, and a line typed at the trust prompt that was not an answer.
-    Opened(Box<Agent>, Option<String>),
+    /// The agent, a line typed at the trust prompt that was not an answer, and whether
+    /// `Ctrl-C` ended that prompt.
+    Opened(Box<Agent>, Option<String>, bool),
     /// The reason was printed.
     Failed,
     /// `SIGTERM` arrived at the trust prompt.
     Terminate,
 }
 
-/// Opens `target` after the trust question for its working directory has been settled.
+/// Opens `target` after the trust question for its working directory has been settled. An
+/// existing session gets the command line's system prompt only with `override_prompt`.
 async fn switch(
     ui: &Ui,
     target: Target,
+    override_prompt: bool,
     lines: &mut UnboundedReceiver<String>,
     signals: &mut Signals,
 ) -> Switch {
@@ -645,8 +673,9 @@ async fn switch(
             return Switch::Failed;
         }
     };
-    let line = match ensure_trust(&ui.home, &cfg, lines, signals).await {
-        Trust::Go(line) => line,
+    let (line, interrupted) = match ensure_trust(&ui.home, &cfg, lines, signals).await {
+        Trust::Go(line) => (line, false),
+        Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
     };
     // A decision just recorded must be in the configuration the agent runs with.
@@ -659,15 +688,15 @@ async fn switch(
     };
     let opened = match target {
         Target::New => ui.create(cfg),
-        Target::Dir(dir) => ui.open(&dir, cfg),
+        Target::Dir(dir) => ui.open(&dir, cfg, override_prompt),
         Target::Fork(parent) => Session::fork(&parent, &ui.root)
             .map_err(|e| format!("cannot fork: {e}"))
-            .and_then(|child| ui.open(&child.dir, cfg)),
+            .and_then(|child| ui.open(&child.dir, cfg, override_prompt)),
     };
     match opened {
         Ok(agent) => {
             banner(&agent);
-            Switch::Opened(Box::new(agent), line)
+            Switch::Opened(Box::new(agent), line, interrupted)
         }
         Err(e) => {
             eprintln!("barehand: {e}");

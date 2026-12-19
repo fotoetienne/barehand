@@ -15,7 +15,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::{
-    Config, ConfigError, Meta, parse_config_slice, render_session_prompt, strip_user_level_keys,
+    Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
+    render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -247,7 +248,7 @@ impl Session {
         let transcript_path = dir.join("transcript.json");
         let transcript_path_str = transcript_path.to_string_lossy().into_owned();
         let rendered_prompt =
-            render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive);
+            render_session_prompt(cfg, cfg.provider, None, &transcript_path_str, interactive);
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
         let session_config = cfg.to_session_json()?;
@@ -308,7 +309,6 @@ impl Session {
         };
 
         let (new_session_id, new_dir) = create_unique_session_dir(sessions_root, next_id)?;
-        let inherited_cache_key = CacheKey(meta.cache_key.clone());
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
@@ -338,13 +338,35 @@ impl Session {
         let parent_prompt = parent_dir.join("prompt.md");
         if parent_prompt.exists() {
             let prompt = std::fs::read_to_string(&parent_prompt)?;
-            let prompt = retarget_transcript_path(
-                &prompt,
-                meta.prompt_transcript_path.as_deref(),
-                parent_dir,
-                &child_transcript,
-            );
+            meta.settle_prompt(prompt.as_bytes());
+            // A prompt changed behind the parent's back stays recognizable in the child.
+            let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
+            let retarget = |text: &str| {
+                retarget_transcript_path(
+                    text,
+                    meta.prompt_transcript_path.as_deref(),
+                    parent_dir,
+                    &child_transcript,
+                )
+            };
+            // The caller's text is recorded, so it is not searched for paths: appended text is
+            // literal, and a template says itself where the path goes (`file://{...}` too).
+            let retargeted = match &meta.prompt_override {
+                Some(PromptOverride::Append(text)) => {
+                    strip_appended(&prompt, text).map(|base| append_to_prompt(retarget(base), text))
+                }
+                Some(PromptOverride::Replace(template)) => meta
+                    .prompt_transcript_path
+                    .as_deref()
+                    .and_then(|old| retarget_replacement(&prompt, template, old, &child_transcript))
+                    .map(|(text, notes)| text + &retarget(notes)),
+                None => None,
+            };
+            let prompt = retargeted.unwrap_or_else(|| retarget(&prompt));
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
+            if ours {
+                meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
+            }
         }
         meta.prompt_transcript_path = Some(child_transcript);
 
@@ -383,7 +405,8 @@ impl Session {
         Ok(Self {
             dir: new_dir,
             session_id: new_session_id,
-            cache_key: inherited_cache_key,
+            // Read last: settling an interrupted prompt change may have renewed it.
+            cache_key: CacheKey(meta.cache_key.clone()),
             meta,
         })
     }

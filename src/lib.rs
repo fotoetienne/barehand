@@ -19,6 +19,6 @@ pub mod transcript;
 
 pub use agent::{Agent, AgentBuilder};
 pub use barehand_core as core;
-pub use config::{Config, SessionStatus};
+pub use config::{Config, PromptOverride, SessionStatus};
 pub use providers::{AnyProvider, ModelError, StreamEvent};
 pub use session::{Session, SessionLock};

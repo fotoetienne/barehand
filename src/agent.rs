@@ -28,8 +28,8 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus, render_session_prompt,
-    rerender_for_tool_mode,
+    Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
+    SessionStatus, append_to_prompt, render_session_prompt, rerender_for_tool_mode, strip_appended,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
@@ -197,6 +197,7 @@ pub struct AgentBuilder {
     interactive: bool,
     task: Option<String>,
     config: Option<Config>,
+    prompt_override: Option<PromptOverride>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     provider: Option<AnyProvider>,
 }
@@ -209,6 +210,7 @@ impl AgentBuilder {
             interactive: false,
             task: None,
             config: None,
+            prompt_override: None,
             observer: None,
             provider: None,
         }
@@ -240,6 +242,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Changes the system prompt and records the change in the session, so later opens keep it
+    /// without asking again. On an existing session a change that differs from the recorded
+    /// one rewrites `prompt.md`; text is appended to the `prompt.md` already there, which may
+    /// be a container's own.
+    pub fn prompt_override(mut self, change: PromptOverride) -> Self {
+        self.prompt_override = Some(change);
+        self
+    }
+
     /// Receive streamed text and reasoning while a response arrives.
     pub fn on_stream(mut self, f: impl Fn(StreamEvent) + Send + Sync + 'static) -> Self {
         self.observer = Some(Arc::new(f));
@@ -256,6 +267,16 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
+        let prompt_override = match self.prompt_override {
+            Some(PromptOverride::Replace(t)) if t.trim().is_empty() => {
+                return Err(AgentError::Usage("the system prompt is empty".to_string()));
+            }
+            // Nothing to append.
+            Some(PromptOverride::Append(t)) if t.trim().is_empty() => None,
+            // A trailing newline is not a change.
+            Some(PromptOverride::Append(t)) => Some(PromptOverride::Append(t.trim_end().into())),
+            other => other,
+        };
         // Validate the configuration and resolve the provider (API key included) before
         // touching the disk, so a bad setup leaves no empty session behind.
         let (mut cfg, open_dir) = match self.source {
@@ -287,7 +308,7 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
-        let (session, lock) = match open_dir {
+        let (mut session, lock) = match open_dir {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
@@ -310,7 +331,7 @@ impl AgentBuilder {
             )));
         }
         let prompt_path = session.dir.join("prompt.md");
-        let mut system_prompt = std::fs::read_to_string(&prompt_path)?;
+        let current = std::fs::read_to_string(&prompt_path)?;
         // A session resumed with the other `no_tools` setting needs the other prompt.
         // Sessions older than `prompt_transcript_path` do not say which spelling of the path
         // the prompt holds, so a directory opened through a symlink tries the real one too.
@@ -321,13 +342,26 @@ impl AgentBuilder {
                 .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
                 .collect(),
         };
-        if let Some(rendered) = transcript_paths
-            .iter()
-            .find_map(|path| rerender_for_tool_mode(&system_prompt, &cfg, path, self.interactive))
-        {
-            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
-            system_prompt = rendered;
+        if let Some(rendered) = transcript_paths.iter().find_map(|path| {
+            rerender_for_tool_mode(&current, &cfg, &session.meta, path, self.interactive)
+        }) {
+            let meta_path = session.meta_path();
+            let meta = &mut session.meta;
+            let pending = PendingPrompt {
+                change: meta.prompt_override.clone(),
+                sha: sha256_hex(rendered.as_bytes()),
+                no_tools: cfg.no_tools,
+                transcript_path: meta.prompt_transcript_path.clone(),
+                cache_key: meta.cache_key.clone(),
+            };
+            write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+            write_json_atomic(&meta_path, meta)?;
         }
+        // After the switch, so the text lands on the prompt for this mode.
+        if let Some(change) = prompt_override {
+            apply_prompt_override(&mut session, &cfg, self.interactive, change)?;
+        }
+        let system_prompt = std::fs::read_to_string(&prompt_path)?;
         let tools = if cfg.no_tools {
             Vec::new()
         } else {
@@ -404,19 +438,54 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     // The exact spelling baked into a prompt rendered here, recorded in the metadata so a
     // fork can retarget it.
     let mut rendered_path: Option<String> = None;
-    if !dir.join("prompt.md").exists() {
-        let path_str = transcript.to_string_lossy().into_owned();
-        let rendered = render_session_prompt(cfg, cfg.provider, &path_str, interactive);
-        write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
-        rendered_path = Some(path_str);
+    let mut saved_meta = if meta_path.exists() {
+        Some(
+            serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
+                .map_err(SessionError::from)?,
+        )
+    } else {
+        None
+    };
+    let prompt_path = dir.join("prompt.md");
+    // Any other error says nothing about which prompt is there, so nothing is settled on it.
+    let prompt = match std::fs::read(&prompt_path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(meta) = &mut saved_meta
+        && meta.settle_prompt(prompt.as_deref().unwrap_or_default())
+    {
+        write_json_atomic(&meta_path, meta)?;
     }
-    let meta = if meta_path.exists() {
-        let mut meta = serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
-            .map_err(SessionError::from)?;
-        if rendered_path.is_some() && meta.prompt_transcript_path != rendered_path {
-            meta.prompt_transcript_path = rendered_path;
-            write_json_atomic(&meta_path, &meta)?;
+    if prompt.is_none() {
+        let path_str = transcript.to_string_lossy().into_owned();
+        let rendered = render_session_prompt(
+            cfg,
+            cfg.provider,
+            saved_meta.as_ref().and_then(|m| m.prompt_override.as_ref()),
+            &path_str,
+            interactive,
+        );
+        match &mut saved_meta {
+            Some(meta) => {
+                let pending = PendingPrompt {
+                    change: meta.prompt_override.clone(),
+                    sha: sha256_hex(rendered.as_bytes()),
+                    no_tools: cfg.no_tools,
+                    transcript_path: Some(path_str),
+                    cache_key: meta.cache_key.clone(),
+                };
+                write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+                write_json_atomic(&meta_path, meta)?;
+            }
+            None => {
+                write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
+                rendered_path = Some(path_str);
+            }
         }
+    }
+    let meta = if let Some(meta) = saved_meta {
         meta
     } else {
         // Never the directory name: `/jobs/a/session` and `/jobs/b/session` would share an
@@ -447,6 +516,114 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         cache_key: CacheKey(meta.cache_key.clone()),
         meta,
     })
+}
+
+/// Replaces `prompt.md` after announcing it in `meta.json`, so a crash in between is resolved
+/// by [`Meta::settle_prompt`] on the next open. On success `meta` describes the new file and
+/// is still to be saved by the caller.
+fn write_prompt(
+    prompt_path: &Path,
+    prompt: &str,
+    meta: &mut Meta,
+    meta_path: &Path,
+    pending: PendingPrompt,
+) -> Result<(), AgentError> {
+    meta.prompt_pending = Some(pending);
+    write_json_atomic(meta_path, meta)?;
+    write_bytes_atomic(prompt_path, prompt.as_bytes())?;
+    meta.settle_prompt(prompt.as_bytes());
+    Ok(())
+}
+
+/// Puts `prompt` back after the write announced by `failed` was followed by an error. `meta`
+/// is the metadata from before that write, whatever is on disk now. `failed` stays announced
+/// until the old file is back, so either file is recognized if this stops halfway; when the
+/// file cannot be restored, it stays in `meta` as well, and later saves keep it.
+fn restore_prompt(
+    prompt_path: &Path,
+    prompt: &str,
+    meta: &mut Meta,
+    meta_path: &Path,
+    failed: PendingPrompt,
+) {
+    meta.prompt_pending = Some(failed);
+    if write_json_atomic(meta_path, meta).is_ok()
+        && write_bytes_atomic(prompt_path, prompt.as_bytes()).is_ok()
+    {
+        meta.prompt_pending = None;
+        // If this fails, the next open drops the record: it does not match the file.
+        let _ = write_json_atomic(meta_path, meta);
+    }
+}
+
+/// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
+/// already has it, so passing the same flags on every resume keeps the cached prefix.
+///
+/// `prompt_sha` tells a prompt written here from one the caller wrote (a container's own, or a
+/// new one put there since). Text is appended to the caller's prompt as it is; only text
+/// appended here is ever taken out again.
+fn apply_prompt_override(
+    session: &mut Session,
+    cfg: &Config,
+    interactive: bool,
+    change: PromptOverride,
+) -> Result<(), AgentError> {
+    let prompt_path = session.dir.join("prompt.md");
+    let meta_path = session.meta_path();
+    let current = std::fs::read_to_string(&prompt_path)?;
+    let meta = &mut session.meta;
+    // Not a comparison with a fresh render: the notes in it depend on how the session is
+    // opened, and a plain resume must not renew the cache key.
+    let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(current.as_bytes()).as_str());
+    let recorded = meta.prompt_override.as_ref();
+    if ours && recorded == Some(&change) {
+        return Ok(());
+    }
+    let mut transcript_path = meta.prompt_transcript_path.clone();
+    let prompt = match (&change, recorded) {
+        (PromptOverride::Append(text), _) if !ours && strip_appended(&current, text).is_some() => {
+            // The caller's prompt says it already. Without a hash it stays the caller's.
+            if recorded != Some(&change) {
+                meta.prompt_override = Some(change);
+                meta.prompt_sha = None;
+                write_json_atomic(&meta_path, meta)?;
+            }
+            return Ok(());
+        }
+        (PromptOverride::Append(text), Some(PromptOverride::Append(old))) if ours => {
+            let kept = strip_appended(&current, old).unwrap_or(&current);
+            append_to_prompt(kept.to_string(), text)
+        }
+        (PromptOverride::Append(text), recorded)
+            if !ours || !matches!(recorded, Some(PromptOverride::Replace(_))) =>
+        {
+            append_to_prompt(current, text)
+        }
+        _ => {
+            let path_str = session
+                .dir
+                .join("transcript.json")
+                .to_string_lossy()
+                .into_owned();
+            let rendered =
+                render_session_prompt(cfg, cfg.provider, Some(&change), &path_str, interactive);
+            transcript_path = Some(path_str);
+            rendered
+        }
+    };
+    let pending = PendingPrompt {
+        change: Some(change),
+        sha: sha256_hex(prompt.as_bytes()),
+        no_tools: cfg.no_tools,
+        transcript_path,
+        // A new prompt shares no prefix with what the old key (perhaps a fork's parent)
+        // routes to.
+        cache_key: generate_cache_key().as_str().to_string(),
+    };
+    write_prompt(&prompt_path, &prompt, meta, &meta_path, pending)?;
+    write_json_atomic(&meta_path, meta)?;
+    session.cache_key = CacheKey(session.meta.cache_key.clone());
+    Ok(())
 }
 
 /// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
@@ -538,7 +715,8 @@ impl Agent {
         let src = self.cfg.provider;
         if src != dst {
             // Everything fallible runs before any in-memory state moves. `prompt.md` goes
-            // first (restored if the store then fails), the store rolls itself back.
+            // first (restored with its metadata if a later step fails), the store rolls itself
+            // back.
             let path_str = self
                 .session
                 .meta
@@ -550,16 +728,31 @@ impl Agent {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let rendered = render_session_prompt(&self.cfg, dst, &path_str, self.interactive);
+            let rendered = render_session_prompt(
+                &self.cfg,
+                dst,
+                self.session.meta.prompt_override.as_ref(),
+                &path_str,
+                self.interactive,
+            );
             let prompt_path = self.session.dir.join("prompt.md");
-            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
             let meta_path = self.session.meta_path();
-            if let Err(e) = self
-                .store
-                .switch_api(src, dst, &mut self.session.meta, &meta_path)
-            {
-                let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
-                return Err(e.into());
+            let old_meta = self.session.meta.clone();
+            let meta = &mut self.session.meta;
+            let pending = PendingPrompt {
+                change: meta.prompt_override.clone(),
+                sha: sha256_hex(rendered.as_bytes()),
+                no_tools: self.cfg.no_tools,
+                transcript_path: Some(path_str),
+                cache_key: meta.cache_key.clone(),
+            };
+            let switched = write_prompt(&prompt_path, &rendered, meta, &meta_path, pending.clone())
+                .and_then(|()| Ok(self.store.switch_api(src, dst, meta, &meta_path)?));
+            if let Err(e) = switched {
+                self.session.meta = old_meta;
+                let meta = &mut self.session.meta;
+                restore_prompt(&prompt_path, &self.system_prompt, meta, &meta_path, pending);
+                return Err(e);
             }
             self.cfg.provider = dst;
             self.system_prompt = rendered;
@@ -1990,4 +2183,53 @@ fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(Pat
 /// and below.
 fn trusted_root(cfg: &Config) -> Option<PathBuf> {
     trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unfinished_prompt_rollback_stays_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("meta.json");
+        let prompt_path = dir.path().join("prompt.md");
+        let mut old = Meta::new("id".into(), "key".into(), 0.0, None);
+        old.prompt_override = Some(PromptOverride::Append("OLD".into()));
+        old.prompt_sha = Some(sha256_hex(b"old prompt"));
+        let failed = PendingPrompt {
+            change: old.prompt_override.clone(),
+            sha: sha256_hex(b"new prompt"),
+            no_tools: false,
+            transcript_path: None,
+            cache_key: "key".into(),
+        };
+        let load =
+            || -> Meta { serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap() };
+
+        // Nothing can be renamed onto a directory, so the old prompt cannot be put back.
+        std::fs::create_dir(&prompt_path).unwrap();
+        let mut meta = old.clone();
+        restore_prompt(
+            &prompt_path,
+            "old prompt",
+            &mut meta,
+            &meta_path,
+            failed.clone(),
+        );
+        assert_eq!(meta.prompt_pending, Some(failed.clone()));
+        // Whichever prompt is there on the next open, its hash is the recorded one.
+        for prompt in ["old prompt", "new prompt"] {
+            let mut disk = load();
+            assert!(disk.settle_prompt(prompt.as_bytes()));
+            assert_eq!(disk.prompt_sha, Some(sha256_hex(prompt.as_bytes())));
+        }
+
+        std::fs::remove_dir(&prompt_path).unwrap();
+        restore_prompt(&prompt_path, "old prompt", &mut meta, &meta_path, failed);
+        assert_eq!(std::fs::read(&prompt_path).unwrap(), b"old prompt");
+        assert_eq!(meta.prompt_pending, None);
+        assert_eq!(load().prompt_pending, None);
+        assert_eq!(load().prompt_sha, old.prompt_sha);
+    }
 }
