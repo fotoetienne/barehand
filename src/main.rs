@@ -2,10 +2,11 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use barehand::agent::default_home as barehand_home;
+use barehand::cli::{Start, Target, resolve_start};
 use barehand::config::Config;
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, AgentBuilder, PromptOverride};
+use barehand::{Agent, PromptOverride, Session, SessionLock};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -86,16 +87,18 @@ struct Cli {
     #[arg(short = 'p', long = "prompt")]
     prompt: Option<String>,
     /// Container mode: read task.md, config.json, and prompt.md from this directory.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["continue_session", "resume"])]
     session: Option<PathBuf>,
     /// Continue the most recent session in the current directory.
-    #[arg(short = 'c', long = "continue")]
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     continue_session: bool,
     /// Resume the session whose id starts with this prefix.
     #[arg(long)]
     resume: Option<String>,
     /// With --resume, branch into a new session.
-    #[arg(long, requires = "resume")]
+    // clap waives `requires` when the required flag conflicts with one that is present, so
+    // `-c --fork` and `--session <dir> --fork` need their own conflicts.
+    #[arg(long, requires = "resume", conflicts_with_all = ["continue_session", "session"])]
     fork: bool,
     /// openai-responses, anthropic, or openai-chat.
     #[arg(long)]
@@ -207,39 +210,92 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())
 }
 
-fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
-    if let Some(dir) = &cli.session {
-        let loaded = Config::load(home, Some(dir), false).map_err(|e| e.to_string())?;
-        for w in &loaded.warnings {
-            eprintln!("barehand: warning: {w}");
+impl Cli {
+    /// The session `--resume`, `--fork`, and `--continue` select.
+    fn start(&self) -> Start {
+        match (&self.resume, self.continue_session) {
+            (Some(prefix), _) => Start::Resume {
+                prefix: prefix.clone(),
+                fork: self.fork,
+            },
+            (None, true) => Start::Continue,
+            (None, false) => Start::New,
         }
-        let mut cfg = loaded.config;
-        apply_overrides(&mut cfg, cli)?;
-        let mut b = Agent::open(dir).barehand_home(home).config(cfg);
-        if let Some(p) = &cli.prompt {
-            b = b.task(p.clone());
-        }
-        if let Some(change) = cli.prompt_override() {
-            b = b.prompt_override(change);
-        }
-        return Ok(b);
     }
-    let Some(prompt) = &cli.prompt else {
-        return Err("interactive mode does not build a headless session".into());
-    };
-    let loaded = Config::load(home, None, false).map_err(|e| e.to_string())?;
+}
+
+/// The headless configuration for a new session (`None`) or the one in `dir`, with the
+/// override flags applied.
+fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Config, String> {
+    let loaded = Config::load(home, dir, false).map_err(|e| e.to_string())?;
     for w in &loaded.warnings {
         eprintln!("barehand: warning: {w}");
     }
     let mut cfg = loaded.config;
     apply_overrides(&mut cfg, cli)?;
-    let mut b = Agent::create(home.join("sessions"), cfg)
-        .barehand_home(home)
-        .task(prompt.clone());
-    if let Some(change) = cli.prompt_override() {
-        b = b.prompt_override(change);
+    Ok(cfg)
+}
+
+/// [`load_headless_config`] for a session found by `--resume` or `--continue`. An
+/// interactive session records `max_turns: null`; a headless run of it gets the headless
+/// cap back instead of running unbounded.
+fn load_resumed_config(cli: &Cli, home: &Path, dir: &Path) -> Result<Config, String> {
+    let mut cfg = load_headless_config(cli, home, Some(dir))?;
+    if cfg.max_turns.is_none() {
+        cfg.max_turns = Config::load(home, None, false)
+            .map_err(|e| e.to_string())?
+            .config
+            .max_turns;
     }
-    Ok(b)
+    Ok(cfg)
+}
+
+/// Creates, opens, or forks the session the flags select, ready to run headless.
+fn build_agent(cli: &Cli, home: &Path) -> Result<Agent, String> {
+    let root = home.join("sessions");
+    let target = match &cli.session {
+        Some(dir) => Target::Dir(dir.clone()),
+        None => resolve_start(&cli.start(), &root, || {
+            Config::load(home, None, false)
+                .map(|l| l.config.workdir)
+                .map_err(|e| e.to_string())
+        })?,
+    };
+    let mut forked = None;
+    let mut builder = match target {
+        Target::New => Agent::create(root, load_headless_config(cli, home, None)?),
+        Target::Dir(dir) => {
+            let cfg = if cli.session.is_some() {
+                load_headless_config(cli, home, Some(&dir))?
+            } else {
+                load_resumed_config(cli, home, &dir)?
+            };
+            Agent::open(dir).config(cfg)
+        }
+        Target::Fork(parent) => {
+            let cfg = load_resumed_config(cli, home, &parent)?;
+            let child = Session::fork(&parent, &root).map_err(|e| format!("cannot fork: {e}"))?;
+            forked = Some(child.dir.clone());
+            Agent::open(child.dir).config(cfg)
+        }
+    };
+    builder = builder.barehand_home(home);
+    if let Some(p) = &cli.prompt {
+        builder = builder.task(p.clone());
+    }
+    if let Some(change) = cli.prompt_override() {
+        builder = builder.prompt_override(change);
+    }
+    builder.build().map_err(|e| {
+        // A bad setup (a missing API key, say) leaves no unused copy behind. The lock keeps
+        // a copy that another process has already opened.
+        if let Some(dir) = forked
+            && let Ok(_lock) = SessionLock::acquire(&dir)
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        e.to_string()
+    })
 }
 
 /// Reads the whole task from `input` for `-p -`. The text is kept verbatim, like `task.md`.
@@ -259,8 +315,7 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
 /// Runs a headless session and returns the process exit code.
 fn run_headless(cli: &Cli) -> i32 {
     let home = barehand_home();
-    let agent = builder(cli, &home).and_then(|b| b.build().map_err(|e| e.to_string()));
-    let mut agent = match agent {
+    let mut agent = match build_agent(cli, &home) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("barehand: {e}");
@@ -415,14 +470,7 @@ fn login(service: &str) -> i32 {
 /// Runs the interactive loop (`barehand`, `-c`, `--resume <prefix> [--fork]`).
 fn run_interactive(cli: Cli) -> i32 {
     let home = barehand_home();
-    let start = match (&cli.resume, cli.continue_session) {
-        (Some(prefix), _) => barehand::cli::Start::Resume {
-            prefix: prefix.clone(),
-            fork: cli.fork,
-        },
-        (None, true) => barehand::cli::Start::Continue,
-        (None, false) => barehand::cli::Start::New,
-    };
+    let start = cli.start();
     let load_home = home.clone();
     barehand::cli::run(barehand::cli::Options {
         home,
@@ -461,10 +509,6 @@ fn main() {
     if cli.prompt.is_none() && cli.session.is_none() {
         std::process::exit(run_interactive(cli));
     }
-    if cli.continue_session || cli.resume.is_some() {
-        eprintln!("barehand: --continue and --resume are interactive; drop -p and --session");
-        std::process::exit(1);
-    }
     // Before any session is created, so a bad prompt leaves nothing behind.
     if cli.prompt.as_deref() == Some(STDIN_PROMPT) {
         let stdin = std::io::stdin();
@@ -478,6 +522,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    // Likewise a blank `-p`, which would otherwise mark the resumed session as failed.
+    if cli.prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        eprintln!("barehand: the prompt is empty");
+        std::process::exit(1);
     }
     std::process::exit(run_headless(&cli));
 }

@@ -468,6 +468,279 @@ async fn continue_and_resume_flags_reopen_sessions() {
     assert!(!transcript_text(&dir).contains("third"));
 }
 
+// ----- headless resume -----
+
+impl Env {
+    /// Runs the binary to completion and returns `(exit code, stdout, stderr)`.
+    async fn run_to_exit(&self, cwd: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+        self.run_with_stdin(cwd, args, Stdio::null()).await
+    }
+
+    async fn run_with_stdin(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        stdin: Stdio,
+    ) -> (Option<i32>, String, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.args(["--api-base", &self.server.api_base()])
+            .args(args)
+            .current_dir(cwd)
+            .env("BAREHAND_HOME", self.home())
+            .env("BH_TEST_API_KEY", API_KEY)
+            .env_remove("BAREHAND_SESSION")
+            .stdin(stdin);
+        if !args.contains(&"--api-key-env") {
+            cmd.args(["--api-key-env", "BH_TEST_API_KEY"]);
+        }
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Runs `-p prompt` in `cwd` as a new session and returns its directory.
+    async fn new_headless(&self, cwd: &Path, prompt: &str) -> PathBuf {
+        let before = self.session_dirs();
+        let (code, _, err) = self.run_to_exit(cwd, &["-p", prompt]).await;
+        assert_eq!(code, Some(0), "{err}");
+        let mut new = self.session_dirs();
+        new.retain(|d| !before.contains(d));
+        assert_eq!(new.len(), 1);
+        new.remove(0)
+    }
+}
+
+fn id_of(dir: &Path) -> String {
+    dir.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_resume_appends_to_the_session_from_any_cwd() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first prompt").await;
+
+    let id = id_of(&dir);
+    let (code, out, err) = env
+        .run_to_exit(
+            env.root.path(),
+            &["--resume", &id[..id.len() - 1], "-p", "follow-up prompt"],
+        )
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "two\n");
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
+    assert_eq!(meta(&dir)["status"], "done");
+    let sent = env.server.requests()[1].json().to_string();
+    for text in ["first prompt", "one", "follow-up prompt"] {
+        assert!(sent.contains(text), "{text} missing from {sent}");
+    }
+    assert!(transcript_text(&dir).contains("follow-up prompt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_fork_leaves_the_parent_unchanged() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.write_home_config(true);
+    let parent = env.new_headless(&env.work(), "first prompt").await;
+    let before = transcript_text(&parent);
+    let id = id_of(&parent);
+
+    // A setup error after the copy was made does not leave the copy behind.
+    let (code, _, err) = env
+        .run_to_exit(
+            &env.work(),
+            &[
+                "--resume",
+                &id,
+                "--fork",
+                "-p",
+                "x",
+                "--api-key-env",
+                "BH_TEST_UNSET_KEY",
+            ],
+        )
+        .await;
+    assert_eq!(code, Some(1));
+    assert!(err.contains("BH_TEST_UNSET_KEY"), "{err}");
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&parent));
+
+    let (code, out, err) = env
+        .run_to_exit(
+            &env.work(),
+            &["--resume", &id, "--fork", "-p", "follow-up prompt"],
+        )
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "two\n");
+    assert_eq!(transcript_text(&parent), before);
+    let mut dirs = env.session_dirs();
+    dirs.retain(|d| *d != parent);
+    assert_eq!(dirs.len(), 1);
+    let child = transcript_text(&dirs[0]);
+    assert!(child.contains("first prompt") && child.contains("follow-up prompt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_continue_picks_the_latest_session_of_the_cwd() {
+    let env = Env::new(vec![say("one"), say("two"), say("three"), say("four")]).await;
+    env.write_home_config(true);
+    let other = env.root.path().join("elsewhere");
+    let empty = env.root.path().join("empty");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let older = env.new_headless(&env.work(), "older").await;
+    let latest = env.new_headless(&env.work(), "latest").await;
+    let elsewhere = env.new_headless(&other, "elsewhere").await;
+
+    let (code, out, err) = env
+        .run_to_exit(&env.work(), &["-c", "-p", "follow-up prompt"])
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "four\n");
+    assert_eq!(env.session_dirs().len(), 3);
+    assert!(transcript_text(&latest).contains("follow-up prompt"));
+    assert!(!transcript_text(&older).contains("follow-up prompt"));
+    assert!(!transcript_text(&elsewhere).contains("follow-up prompt"));
+
+    let (code, _, err) = env.run_to_exit(&empty, &["-c", "-p", "x"]).await;
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no session to continue in"), "{err}");
+    assert_eq!(env.server.request_count(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_continue_takes_the_prompt_from_stdin() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first prompt").await;
+    let input = env.root.path().join("input");
+    std::fs::write(&input, "piped follow-up").unwrap();
+    let stdin = std::fs::File::open(&input).unwrap().into();
+    let (code, out, err) = env
+        .run_with_stdin(&env.work(), &["-c", "-p", "-"], stdin)
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "two\n");
+    assert!(transcript_text(&dir).contains("piped follow-up"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_resume_rejects_bad_prefixes_and_conflicting_flags() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.write_home_config(true);
+    let a = env.new_headless(&env.work(), "first").await;
+    let b = env.new_headless(&env.work(), "second").await;
+    let (id_a, id_b) = (id_of(&a), id_of(&b));
+    let common: String = id_a
+        .chars()
+        .zip(id_b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect();
+    let dir = a.to_string_lossy().into_owned();
+
+    let cases: [(&[&str], &str); 7] = [
+        (&["--resume", "nope"], "no session starts with \"nope\""),
+        (&["--resume", &common], "2 sessions start with"),
+        (
+            &["--session", &dir, "--resume", &id_a],
+            "cannot be used with",
+        ),
+        (&["--session", &dir, "-c"], "cannot be used with"),
+        (&["--resume", &id_a, "-c"], "cannot be used with"),
+        (&["-c", "--fork"], "cannot be used with"),
+        (&["--session", &dir, "--fork"], "cannot be used with"),
+    ];
+    for (flags, expected) in cases {
+        let args = [flags, &["-p", "x"]].concat();
+        let (code, out, err) = env.run_to_exit(&env.work(), &args).await;
+        assert_eq!(code, Some(1), "{flags:?}: {err}");
+        assert!(err.contains(expected), "{flags:?}: {err}");
+        assert_eq!(out, "", "{flags:?}");
+    }
+    assert_eq!(env.server.request_count(), 2);
+    assert_eq!(env.session_dirs().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_resume_prefix_does_not_select_the_only_session() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first").await;
+    let before = transcript_text(&dir);
+    let cases: [&[&str]; 4] = [
+        &["--resume", "", "-p", "x"],
+        &["--resume", " ", "-p", "x"],
+        &["--resume", "", "--fork", "-p", "x"],
+        &["--resume", ""],
+    ];
+    for args in cases {
+        let (code, _, err) = env.run_to_exit(&env.work(), args).await;
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains("prefix is empty"), "{args:?}: {err}");
+    }
+    assert_eq!(transcript_text(&dir), before);
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
+    assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_headless_prompt_leaves_the_session_alone() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first").await;
+    let id = id_of(&dir);
+    let before = meta(&dir);
+    let cases: [&[&str]; 3] = [
+        &["-c", "-p", ""],
+        &["--resume", &id, "-p", " \n"],
+        &["--resume", &id, "--fork", "-p", ""],
+    ];
+    for args in cases {
+        let (code, _, err) = env.run_to_exit(&env.work(), args).await;
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains("the prompt is empty"), "{args:?}: {err}");
+    }
+    assert_eq!(meta(&dir), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("log/result.md")).unwrap(),
+        "# done\n\none\n"
+    );
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_resume_of_an_interactive_session_has_a_turn_cap() {
+    // The last reply repeats, so without a cap this run would not end.
+    let env = Env::new(vec![say("one"), call("c1", "true")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("first");
+    p.wait_for("one", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let dir = env.session_dirs().remove(0);
+    assert_eq!(
+        read_json(&dir.join("config.json"))["max_turns"],
+        Value::Null
+    );
+
+    let home_config = env.home().join("config.json");
+    let mut cfg = read_json(&home_config);
+    cfg["max_turns"] = json!(2);
+    std::fs::write(&home_config, cfg.to_string()).unwrap();
+    let (code, _, err) = env.run_to_exit(&env.work(), &["-c", "-p", "loop"]).await;
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("reached max_turns (2)"), "{err}");
+}
+
 // ----- folder trust -----
 
 fn first_request_text(env: &Env) -> String {
@@ -872,4 +1145,41 @@ async fn the_initial_prompt_keeps_its_indentation() {
         .flatten()
         .any(|part| part["text"] == message);
     assert!(sent, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_resumes_keep_or_change_the_system_prompt() {
+    let env = Env::new(vec![say("one"), say("two"), say("three"), say("four")]).await;
+    env.write_home_config(true);
+    let run = async |args: &[&str]| {
+        let mut p = env.spawn(args);
+        assert_eq!(p.exit_code().await, Some(0), "{}", p.stderr());
+    };
+    run(&["--append-system-prompt", "ROLE", "-p", "a"]).await;
+    let dir = env.session_dirs().remove(0);
+    let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let key = meta(&dir)["cache_key"].clone();
+    run(&["-c", "-p", "b"]).await;
+    run(&["--resume", &id, "--append-system-prompt", "ROLE", "-p", "c"]).await;
+    for i in 0..3 {
+        assert!(instructions(&env, i).ends_with("\n\nROLE\n"), "{i}");
+        assert_eq!(env.server.requests()[i].json()["prompt_cache_key"], key);
+    }
+
+    // A fork with another prompt leaves the parent alone.
+    let args = [
+        "--resume",
+        &id,
+        "--fork",
+        "--system-prompt",
+        "NEW",
+        "-p",
+        "d",
+    ];
+    run(&args).await;
+    assert_eq!(instructions(&env, 3), "NEW");
+    assert_ne!(env.server.requests()[3].json()["prompt_cache_key"], key);
+    assert_eq!(meta(&dir)["cache_key"], key);
+    let parent = std::fs::read_to_string(dir.join("prompt.md")).unwrap();
+    assert!(parent.ends_with("\n\nROLE\n"), "{parent}");
 }

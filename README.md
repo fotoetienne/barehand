@@ -50,7 +50,7 @@ In interactive mode, use these slash commands:
 - `/new`, `/resume [prefix]`, and `/fork`: start, list, reopen, or branch sessions.
 - `/exit`: save the session as idle and quit.
 
-Pass `-c` to continue the most recent session in the current directory, or `--resume <prefix>` (optionally with `--fork`) to reopen a specific session.
+Pass `-c` to continue the most recent session in the current directory, or `--resume <prefix>` (optionally with `--fork`) to reopen a specific session. Both also work with `-p`, which appends the prompt to that session and runs headless.
 
 To give a session a role, pass `--append-system-prompt <text>` (adds to the built-in system prompt) or `--system-prompt <text>` (replaces it). Both work in interactive and headless runs, and resumed sessions keep them. Text after `--` is sent as the first message of an interactive session:
 
