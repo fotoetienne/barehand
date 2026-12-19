@@ -36,8 +36,8 @@ use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
-    AnyProvider, ModelError, NormalizedResponse, ResponseStatus, ResponsesProvider, SendContext,
-    StreamEvent,
+    AnthropicProvider, AnyProvider, ModelError, NormalizedResponse, ResponseStatus,
+    ResponsesProvider, SendContext, StreamEvent,
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
@@ -349,6 +349,11 @@ fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> 
             let key = resolve_api_key(cfg, home)?;
             let client = build_client(cfg.effective_api_base())?;
             Ok(AnyProvider::Responses(ResponsesProvider::new(client, key)))
+        }
+        ProviderKind::Anthropic => {
+            let key = resolve_api_key(cfg, home)?;
+            let client = build_client(cfg.effective_api_base())?;
+            Ok(AnyProvider::Anthropic(AnthropicProvider::new(client, key)))
         }
         other => Err(AgentError::Other(format!(
             "provider {other:?} is not implemented yet"
@@ -714,8 +719,8 @@ impl Agent {
                 .store
                 .items
                 .iter()
-                .filter_map(call_id_of)
-                .map(str::to_string)
+                .flat_map(calls_of)
+                .map(|(id, _)| id.to_string())
                 .collect();
             let known_ids: HashSet<String> = self
                 .store
@@ -732,8 +737,9 @@ impl Agent {
                 recovered
                     .interrupted
                     .iter()
-                    .filter(|i| call_id_of(i).is_some_and(keep))
-                    .map(describe_call)
+                    .flat_map(calls_of)
+                    .filter(|(id, _)| keep(id))
+                    .map(|(_, described)| described)
                     .collect()
             };
             // Calls the transcript lacks, and calls it retains without a result (an edit
@@ -763,11 +769,12 @@ impl Agent {
                     }
                     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                     for item in &recovered.interrupted {
-                        let saved_call =
-                            call_id_of(item).is_some_and(|id| known_calls.contains(id));
+                        let item_calls = calls_of(item);
+                        let saved_call = !item_calls.is_empty()
+                            && item_calls.iter().all(|(id, _)| known_calls.contains(*id));
                         let has_id = item.get("id").and_then(Value::as_str);
                         let saved_id = has_id.is_some_and(|id| known_ids.contains(id));
-                        let saved_plain = if call_id_of(item).is_none() && has_id.is_none() {
+                        let saved_plain = if item_calls.is_empty() && has_id.is_none() {
                             let key = item.to_string();
                             let nth = seen.entry(key.clone()).or_insert(0);
                             *nth += 1;
@@ -775,8 +782,13 @@ impl Agent {
                         } else {
                             false
                         };
-                        if !saved_call && !saved_id && !saved_plain {
-                            self.push_item(item.clone());
+                        if !saved_call
+                            && !saved_id
+                            && !saved_plain
+                            && let Some(restored) =
+                                strip_known_tool_uses(item, &item_calls, &known_calls)
+                        {
+                            self.push_item(restored);
                         }
                     }
                 }
@@ -815,12 +827,11 @@ impl Agent {
     /// Inserts a synthetic result for every tool call left open. Returns whether it changed
     /// the transcript.
     fn repair_tool_pairs(&mut self) -> bool {
-        let paired = self.provider.pair_calls(&self.store.items);
-        if paired.len() == self.store.items.len() {
+        let added = self.provider.open_calls(&self.store.items).len();
+        if added == 0 {
             return false;
         }
-        let added = paired.len() - self.store.items.len();
-        self.store.items = paired;
+        self.store.items = self.provider.pair_calls(&self.store.items);
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "tool_result_repair", json!({"inserted": added}));
@@ -1469,8 +1480,7 @@ impl Agent {
             edit_grew_context: self.session.meta.edit_grew_context,
             last_good_exists: self.store.last_good_path.exists(),
             // Step 4 only counts when the repair would insert something.
-            has_open_calls: self.provider.pair_calls(&self.store.items).len()
-                > self.store.items.len(),
+            has_open_calls: !self.provider.open_calls(&self.store.items).is_empty(),
             has_images: self.provider.strip_images(&mut images) > 0,
             has_reasoning: self.provider.strip_reasoning(&mut reasoning) > 0,
         }
@@ -1576,25 +1586,8 @@ impl Agent {
     /// result items holding that call, so it stays paired when other items separate
     /// call groups. Falls back to appending.
     fn insert_tool_result(&mut self, call_id: &str, result: Value) {
-        let is_call_item = |i: &Value| {
-            matches!(
-                i.get("type").and_then(Value::as_str),
-                Some("function_call" | "function_call_output")
-            )
-        };
-        let items = &mut self.store.items;
-        let at = items
-            .iter()
-            .rposition(|i| call_id_of(i) == Some(call_id))
-            .map(|start| {
-                let mut end = start;
-                while end < items.len() && is_call_item(&items[end]) {
-                    end += 1;
-                }
-                end
-            })
-            .unwrap_or(items.len());
-        items.insert(at, result);
+        self.provider
+            .insert_tool_result(&mut self.store.items, call_id, result);
     }
 
     fn max_image_bytes(&self) -> usize {
@@ -1805,25 +1798,94 @@ impl Agent {
     }
 }
 
-fn call_id_of(item: &Value) -> Option<&str> {
+/// The tool calls one transcript item holds, as `(call id, "bash: <command>")` for the
+/// recovery note: a Responses `function_call` item, or the `tool_use` blocks of an
+/// Anthropic `assistant` message.
+fn calls_of(item: &Value) -> Vec<(&str, String)> {
+    let describe = |name: &str, command: Option<String>, raw: &str| match command {
+        Some(c) => format!("{name}: {c}"),
+        None => format!("{name}: {raw}"),
+    };
+    let name_of = |v: &Value| {
+        v.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string()
+    };
     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-        item.get("call_id").and_then(Value::as_str)
-    } else {
-        None
+        let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+        let command = serde_json::from_str::<Value>(args)
+            .ok()
+            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
+        return vec![(id, describe(&name_of(item), command, args))];
     }
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| {
+            let id = b.get("id").and_then(Value::as_str)?;
+            let input = b.get("input").unwrap_or(&Value::Null);
+            let command = input
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some((id, describe(&name_of(b), command, &input.to_string())))
+        })
+        .collect()
 }
 
-/// `bash: <command>` for a `function_call` item, for the recovery note.
-fn describe_call(item: &Value) -> String {
-    let name = item.get("name").and_then(Value::as_str).unwrap_or("?");
-    let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-    let command = serde_json::from_str::<Value>(args)
-        .ok()
-        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
-    match command {
-        Some(c) => format!("{name}: {c}"),
-        None => format!("{name}: {args}"),
+/// For an interrupted Anthropic `assistant` message that holds multiple `tool_use` blocks
+/// where an edited transcript already retains some of them, returns a clone carrying only
+/// the missing `tool_use` blocks (plus any `thinking`/`redacted_thinking` blocks so legacy
+/// extended-thinking validation stays satisfied) so retained calls and their results are not
+/// duplicated. Every other item is returned unchanged.
+fn strip_known_tool_uses(
+    item: &Value,
+    item_calls: &[(&str, String)],
+    known_calls: &HashSet<String>,
+) -> Option<Value> {
+    let any_known = item_calls.iter().any(|(id, _)| known_calls.contains(*id));
+    if !any_known || item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Some(item.clone());
     }
+    let Some(blocks) = item.get("content").and_then(Value::as_array) else {
+        return Some(item.clone());
+    };
+    let mut has_missing_call = false;
+    let kept: Vec<Value> = blocks
+        .iter()
+        .filter(|b| match b.get("type").and_then(Value::as_str) {
+            Some("thinking" | "redacted_thinking") => true,
+            Some("tool_use") => {
+                let missing = b
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !known_calls.contains(id));
+                if missing {
+                    has_missing_call = true;
+                }
+                missing
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if !has_missing_call {
+        return None;
+    }
+    let mut restored = item.clone();
+    if let Some(obj) = restored.as_object_mut() {
+        obj.insert("content".into(), Value::Array(kept));
+    }
+    Some(restored)
 }
 
 /// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers

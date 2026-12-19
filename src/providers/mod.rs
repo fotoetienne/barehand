@@ -11,12 +11,14 @@ use tokio_util::sync::CancellationToken;
 use crate::calltrace::CallTrace;
 use crate::config::{Config, Meta, ProviderKind};
 
+pub mod anthropic;
 pub mod client;
 pub mod convert;
 pub mod responses;
 pub mod retry;
 pub mod sse;
 
+pub use anthropic::AnthropicProvider;
 pub use responses::ResponsesProvider;
 
 /// Everything one provider call needs. `trace` is mutable so `send` can record
@@ -91,6 +93,7 @@ pub struct Digest {
 /// dyn-compatible, so there is no `Box<dyn Provider>`).
 pub enum AnyProvider {
     Responses(ResponsesProvider),
+    Anthropic(AnthropicProvider),
 }
 
 impl AnyProvider {
@@ -98,18 +101,21 @@ impl AnyProvider {
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
         match self {
             Self::Responses(p) => p.send(ctx).await,
+            Self::Anthropic(p) => p.send(ctx).await,
         }
     }
 
     pub fn digest(&self, resp: &NormalizedResponse, keep_reasoning_items: bool) -> Digest {
         match self {
             Self::Responses(_) => ResponsesProvider::digest(resp, keep_reasoning_items),
+            Self::Anthropic(_) => AnthropicProvider::digest(resp, keep_reasoning_items),
         }
     }
 
     pub fn pair_calls(&self, items: &[Value]) -> Vec<Value> {
         match self {
             Self::Responses(_) => ResponsesProvider::pair_calls(items),
+            Self::Anthropic(_) => AnthropicProvider::pair_calls(items),
         }
     }
 
@@ -117,6 +123,7 @@ impl AnyProvider {
     pub fn strip_images(&self, items: &mut [Value]) -> usize {
         match self {
             Self::Responses(_) => responses::strip_images(items),
+            Self::Anthropic(_) => anthropic::strip_images(items),
         }
     }
 
@@ -124,6 +131,7 @@ impl AnyProvider {
     pub fn strip_reasoning(&self, items: &mut Vec<Value>) -> usize {
         match self {
             Self::Responses(_) => responses::strip_reasoning(items),
+            Self::Anthropic(_) => anthropic::strip_reasoning(items),
         }
     }
 
@@ -131,6 +139,7 @@ impl AnyProvider {
     pub fn open_calls(&self, items: &[Value]) -> Vec<String> {
         match self {
             Self::Responses(_) => responses::open_calls(items),
+            Self::Anthropic(_) => anthropic::open_calls(items),
         }
     }
 
@@ -142,6 +151,39 @@ impl AnyProvider {
                 "call_id": call_id,
                 "output": output,
             }),
+            Self::Anthropic(_) => anthropic::tool_result_message(call_id, output),
+        }
+    }
+
+    /// Put the result of `call_id` where it pairs with its call. Responses keeps results
+    /// after the contiguous group of call items; Anthropic keeps them all in the one `user`
+    /// message right after the call's `assistant` message.
+    pub fn insert_tool_result(&self, items: &mut Vec<Value>, call_id: &str, result: Value) {
+        match self {
+            Self::Responses(_) => {
+                let is_call_item = |i: &Value| {
+                    matches!(
+                        i.get("type").and_then(Value::as_str),
+                        Some("function_call" | "function_call_output")
+                    )
+                };
+                let at = items
+                    .iter()
+                    .rposition(|i| {
+                        i.get("type").and_then(Value::as_str) == Some("function_call")
+                            && i.get("call_id").and_then(Value::as_str) == Some(call_id)
+                    })
+                    .map(|start| {
+                        let mut end = start;
+                        while end < items.len() && is_call_item(&items[end]) {
+                            end += 1;
+                        }
+                        end
+                    })
+                    .unwrap_or(items.len());
+                items.insert(at, result);
+            }
+            Self::Anthropic(_) => anthropic::insert_tool_result(items, call_id, result),
         }
     }
 
@@ -156,6 +198,7 @@ impl AnyProvider {
                     .map(|t| serde_json::json!({"type": "input_text", "text": t}))
                     .collect::<Vec<_>>(),
             }),
+            Self::Anthropic(_) => anthropic::user_message(parts),
         }
     }
 }

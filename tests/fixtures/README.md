@@ -16,6 +16,22 @@ passing unchanged, apart from the exact ids, text, and token counts).
 | `responses_incomplete.sse` | `response.incomplete`: one completed call, one call cut off before `output_item.done`, one done with `status: "incomplete"` |
 | `responses_failed.sse` | `response.failed` with an `error` object |
 
+## `anthropic_*.sse`
+
+All of these are **synthetic**, written by hand from the documented Anthropic Messages
+streaming event shapes (not recorded from the real API, which needs an API key). Replace them
+with real recordings when one is available; the replay tests in `tests/phase5_providers.rs`
+should keep passing unchanged, apart from ids, text, and token counts.
+
+| File | Covers |
+| --- | --- |
+| `anthropic_text.sse` | A `ping`, text deltas, `end_turn` |
+| `anthropic_thinking.sse` | A `thinking` block with `signature_delta`, then text; `usage.cache_creation` split by TTL |
+| `anthropic_tool_use.sse` | Text and two `tool_use` blocks built from `input_json_delta` |
+| `anthropic_max_tokens.sse` | `stop_reason: max_tokens`: one complete call, one with truncated JSON, one never stopped |
+| `anthropic_refusal.sse` | `stop_reason: refusal` |
+| `anthropic_error.sse` | An `error` event (`overloaded_error`) in mid-stream |
+
 ## Other files
 
 - `test_root.pem`: a throwaway root certificate for TLS client tests.
