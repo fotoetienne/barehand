@@ -2242,6 +2242,12 @@ mod tests {
     use super::*;
     use crate::providers::ModelErrorKind;
 
+    /// Held by tests that raise a signal. `cargo test` runs tests as threads of one process,
+    /// so every live watcher sees the signal, and a second one ends the process. Take it
+    /// before creating the agent, so that the agent is dropped first.
+    #[cfg(unix)]
+    static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// The loop closes open calls before every request, so this cascade step is only a
     /// safety net and cannot be reached through a session.
     #[test]
@@ -2288,6 +2294,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_signal_watcher_outlives_a_failed_run() {
+        let _serial = SIGNAL_TESTS.lock().await;
         let root = tempfile::TempDir::new().unwrap();
         let mut cfg = Config::defaults(false);
         cfg.auth = "none".into();
@@ -2312,6 +2319,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_signal_after_a_programmatic_cancel_does_not_end_the_process() {
+        let _serial = SIGNAL_TESTS.lock().await;
         let root = tempfile::TempDir::new().unwrap();
         let mut cfg = Config::defaults(false);
         cfg.auth = "none".into();
