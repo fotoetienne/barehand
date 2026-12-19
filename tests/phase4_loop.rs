@@ -3000,3 +3000,20 @@ async fn prompt_overrides_follow_the_tool_mode() {
     drop(open(&dir, true, None));
     assert_eq!(prompt_md(&dir), "CUSTOM\n\nROLE\n");
 }
+
+#[tokio::test]
+async fn appended_text_keeps_its_trailing_whitespace() {
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let base = prompt_md(&dir);
+    for text in ["hard break  ", "code:\n\n    \n", "blank lines\n\n\n"] {
+        let flag = PromptOverride::Append(text.into());
+        let key = open_with(&env, &dir, flag.clone()).meta().cache_key.clone();
+        let end = if text.ends_with('\n') { "" } else { "\n" };
+        assert_eq!(prompt_md(&dir), format!("{base}\n{text}{end}"));
+        // The same text again is recognized, and the next one replaces it whole.
+        assert_eq!(open_with(&env, &dir, flag).meta().cache_key, key);
+    }
+    drop(open_with(&env, &dir, PromptOverride::Append("END".into())));
+    assert_eq!(prompt_md(&dir), format!("{base}\nEND\n"));
+}

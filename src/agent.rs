@@ -29,7 +29,8 @@ use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
-    SessionStatus, append_to_prompt, render_session_prompt, rerender_for_tool_mode, strip_appended,
+    SessionStatus, append_to_prompt, render_overridden_prompt, rerender_for_tool_mode,
+    strip_appended,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
@@ -273,8 +274,13 @@ impl AgentBuilder {
             }
             // Nothing to append.
             Some(PromptOverride::Append(t)) if t.trim().is_empty() => None,
-            // A trailing newline is not a change.
-            Some(PromptOverride::Append(t)) => Some(PromptOverride::Append(t.trim_end().into())),
+            // `a` and `a\n` give the same prompt, so they are not a change.
+            Some(PromptOverride::Append(t)) => {
+                Some(PromptOverride::Append(match t.strip_suffix('\n') {
+                    Some(line) if !line.ends_with('\n') => line.to_string(),
+                    _ => t,
+                }))
+            }
             other => other,
         };
         // Validate the configuration and resolve the provider (API key included) before
@@ -460,7 +466,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     }
     if prompt.is_none() {
         let path_str = transcript.to_string_lossy().into_owned();
-        let rendered = render_session_prompt(
+        let rendered = render_overridden_prompt(
             cfg,
             cfg.provider,
             saved_meta.as_ref().and_then(|m| m.prompt_override.as_ref()),
@@ -606,7 +612,7 @@ fn apply_prompt_override(
                 .to_string_lossy()
                 .into_owned();
             let rendered =
-                render_session_prompt(cfg, cfg.provider, Some(&change), &path_str, interactive);
+                render_overridden_prompt(cfg, cfg.provider, Some(&change), &path_str, interactive);
             transcript_path = Some(path_str);
             rendered
         }
@@ -728,7 +734,7 @@ impl Agent {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let rendered = render_session_prompt(
+            let rendered = render_overridden_prompt(
                 &self.cfg,
                 dst,
                 self.session.meta.prompt_override.as_ref(),

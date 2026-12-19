@@ -1346,8 +1346,18 @@ pub struct PendingPrompt {
 }
 
 /// Renders the `prompt.md` of a session that talks to `provider`: [`NO_TOOLS_PROMPT`] with
-/// `no_tools`, else the base prompt, with the caller's change applied.
+/// `no_tools`, else the base prompt.
 pub fn render_session_prompt(
+    cfg: &Config,
+    provider: ProviderKind,
+    transcript_path: &str,
+    interactive: bool,
+) -> String {
+    render_overridden_prompt(cfg, provider, None, transcript_path, interactive)
+}
+
+/// [`render_session_prompt`] with the caller's change applied.
+pub fn render_overridden_prompt(
     cfg: &Config,
     provider: ProviderKind,
     change: Option<&PromptOverride>,
@@ -1390,7 +1400,8 @@ pub(crate) fn rerender_for_tool_mode(
     interactive: bool,
 ) -> Option<String> {
     let change = meta.prompt_override.as_ref();
-    let render = || render_session_prompt(cfg, cfg.provider, change, transcript_path, interactive);
+    let render =
+        || render_overridden_prompt(cfg, cfg.provider, change, transcript_path, interactive);
     // Sessions without an override may predate the hash and go by the text alone. With one, a
     // caller's own prompt can read like a generated one, so the hash decides.
     if change.is_some() && meta.prompt_sha.as_deref() != Some(&sha256_hex(prompt.as_bytes())) {
@@ -1417,7 +1428,7 @@ pub(crate) fn rerender_for_tool_mode(
                 .any(|(interactive, hint)| {
                     other.prompt_cache_hint = hint;
                     prompt
-                        == render_session_prompt(
+                        == render_overridden_prompt(
                             &other,
                             provider,
                             change,
@@ -1427,7 +1438,8 @@ pub(crate) fn rerender_for_tool_mode(
                 })
         })
     } else {
-        prompt == render_session_prompt(&other, cfg.provider, change, transcript_path, interactive)
+        prompt
+            == render_overridden_prompt(&other, cfg.provider, change, transcript_path, interactive)
     };
     stale.then(render)
 }
@@ -1470,8 +1482,10 @@ pub(crate) fn retarget_replacement<'a>(
     })
 }
 
+/// `text` as it is, with a final newline if it has none.
 fn appended_paragraph(text: &str) -> String {
-    format!("\n{}\n", text.trim_end())
+    let end = if text.ends_with('\n') { "" } else { "\n" };
+    format!("\n{text}{end}")
 }
 
 /// Renders `prompt.md` in a single pass so literal `{image_part}` or `{transcript_path}`
@@ -1558,7 +1572,7 @@ mod tests {
     fn appended_text_is_literal_and_follows_the_notes() {
         let cfg = Config::defaults(true);
         let render = |change: Option<&PromptOverride>| {
-            render_session_prompt(&cfg, ProviderKind::Anthropic, change, "/s/t.json", true)
+            render_overridden_prompt(&cfg, ProviderKind::Anthropic, change, "/s/t.json", true)
         };
         let base = render(None);
         let append = PromptOverride::Append("Keep {transcript_path} literal.\n".into());
@@ -1572,6 +1586,12 @@ mod tests {
             Some(base.as_str())
         );
         assert_eq!(strip_appended(&base, "something else"), None);
+        // Only a missing final newline is added.
+        for (text, end) in [("a  ", "a  \n"), ("a\n\n", "a\n\n"), ("  a\t\n", "  a\t\n")] {
+            let appended = append_to_prompt(base.clone(), text);
+            assert_eq!(appended, format!("{base}\n{end}"));
+            assert_eq!(strip_appended(&appended, text), Some(base.as_str()));
+        }
     }
 
     #[test]
@@ -1579,7 +1599,7 @@ mod tests {
         let replace = PromptOverride::Replace("You are a PM. See {transcript_path}.".into());
         let cfg = Config::defaults(false);
         let render = |interactive| {
-            render_session_prompt(
+            render_overridden_prompt(
                 &cfg,
                 ProviderKind::Anthropic,
                 Some(&replace),

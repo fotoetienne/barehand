@@ -295,7 +295,7 @@ impl Session {
         let transcript_path = dir.join("transcript.json");
         let transcript_path_str = transcript_path.to_string_lossy().into_owned();
         let rendered_prompt =
-            render_session_prompt(cfg, cfg.provider, None, &transcript_path_str, interactive);
+            render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive);
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
         let session_config = cfg.to_session_json()?;
