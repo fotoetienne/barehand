@@ -520,6 +520,49 @@ struct SkillSummary {
     path: PathBuf,
 }
 
+/// A request copy of `items` for a `no_tools` session whose first message was saved with
+/// tools on: its generated `<context>` block loses what [`build_context_block_in`] leaves
+/// out under `no_tools`. `None` when there is nothing to remove.
+pub(crate) fn without_tool_hints(items: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
+    let text = items
+        .first()?
+        .get("content")?
+        .get(0)?
+        .get("text")?
+        .as_str()?;
+    let stripped = strip_tool_hints(text)?;
+    let mut copy = items.to_vec();
+    copy[0]["content"][0]["text"] = serde_json::Value::String(stripped);
+    Some(copy)
+}
+
+/// Removes the generated `shell` line, `<skills>`, and `<mcp_servers>` from a `<context>`
+/// block. Only their exact generated positions are matched (the first section, and the last
+/// ones), so lookalikes inside user or project instructions stay.
+fn strip_tool_hints(context: &str) -> Option<String> {
+    let body = context
+        .strip_prefix("<context>\n<environment>\n")?
+        .strip_suffix("\n</context>")?;
+    let (env, rest) = body.split_once("\n</environment>")?;
+    let env: Vec<&str> = env
+        .lines()
+        .filter(|l| !(l.starts_with("shell: ") && l.ends_with(" (commands run in bash -lc)")))
+        .collect();
+    let mut rest = rest;
+    for tag in ["mcp_servers", "skills"] {
+        if rest.ends_with(&format!("\n</{tag}>"))
+            && let Some(at) = rest.rfind(&format!("\n\n<{tag}>\n"))
+        {
+            rest = &rest[..at];
+        }
+    }
+    let out = format!(
+        "<context>\n<environment>\n{}\n</environment>{rest}\n</context>",
+        env.join("\n")
+    );
+    (out != context).then_some(out)
+}
+
 /// Builds the first-message `<context>` block once at session creation.
 ///
 /// Project instructions (`AGENTS.md` / `CLAUDE.md`) and project skills load only when
@@ -1443,6 +1486,39 @@ disable-model-invocation: false
         assert!(!ctx.contains("untrusted rules"), "{ctx}");
         let ctx = build_context_block_in(&other, &home, Some(&other), &cfg);
         assert!(ctx.contains("untrusted rules"), "{ctx}");
+    }
+
+    #[test]
+    fn stripping_tool_hints_matches_a_no_tools_block_and_keeps_user_text() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (home, work) = (tmp.path().join("home"), tmp.path().join("work"));
+        std::fs::create_dir_all(home.join("skills/demo")).expect("skills");
+        std::fs::create_dir_all(&work).expect("work");
+        std::fs::write(
+            home.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: a demo skill\n---\n",
+        )
+        .expect("skill");
+        let lookalikes = "shell: zsh (commands run in bash -lc)\n\n<skills>\n- mine\n</skills>\n\n<mcp_servers>\nmine\n</mcp_servers>";
+        std::fs::write(home.join("AGENTS.md"), lookalikes).expect("agents");
+
+        for (skills, mcp) in [(true, true), (true, false), (false, true), (false, false)] {
+            if !skills {
+                let _ = std::fs::remove_dir_all(home.join("skills"));
+            }
+            let mut cfg = Config::defaults(false);
+            if mcp {
+                cfg.mcp_servers
+                    .insert("srv".into(), serde_json::json!({"command": "x"}));
+            }
+            let with_tools = build_context_block(&work, &home, false, &cfg);
+            cfg.no_tools = true;
+            let no_tools = build_context_block(&work, &home, false, &cfg);
+            assert!(no_tools.contains(lookalikes));
+            assert_eq!(strip_tool_hints(&with_tools).as_ref(), Some(&no_tools));
+            assert_eq!(strip_tool_hints(&no_tools), None);
+        }
+        assert_eq!(strip_tool_hints(lookalikes), None);
     }
 
     #[test]

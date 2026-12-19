@@ -424,8 +424,13 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     body.insert("instructions".into(), json!(ctx.system_prompt));
     body.insert("input".into(), Value::Array(wire_items(ctx)));
     body.insert("tools".into(), Value::Array(ctx.tools.to_vec()));
-    // Meaningless without tools, and an API may reject it then.
-    if !ctx.tools.is_empty() {
+    // Meaningless without tools, and an API may reject it then. `request_extra` is merged
+    // last, so its `tools` are the ones sent.
+    let has_tools = match cfg.request_extra.get("tools") {
+        Some(tools) => tools.as_array().is_some_and(|t| !t.is_empty()),
+        None => !ctx.tools.is_empty(),
+    };
+    if has_tools {
         body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
     }
     let mut reasoning = Map::new();

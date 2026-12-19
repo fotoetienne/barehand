@@ -372,6 +372,11 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert!(!overlaid.no_tools);
     let no_tools = Config::from_json_overlay(r#"{"no_tools":true}"#, false).expect("overlay");
     assert!(no_tools.no_tools);
+    // A `Config` serialized before the field existed still deserializes directly.
+    let mut legacy = serde_json::to_value(&no_tools).expect("serialize");
+    legacy.as_object_mut().expect("object").remove("no_tools");
+    let legacy: Config = serde_json::from_value(legacy).expect("legacy config");
+    assert!(!legacy.no_tools);
     assert!(Config::from_json_overlay(r#"{"cache_stride":0}"#, false).is_err());
     assert!(Config::from_json_overlay(r#"{"bash_timeout_s":0}"#, false).is_err());
 

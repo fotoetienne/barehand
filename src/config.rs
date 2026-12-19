@@ -395,6 +395,7 @@ pub struct Config {
     pub send_reasoning: Option<bool>,
     pub parallel_tool_calls: bool,
     /// Offer the model no tools and never run one it asks for.
+    #[serde(default)]
     pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
     pub service_tier: Option<String>,

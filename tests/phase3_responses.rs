@@ -1041,6 +1041,28 @@ mod responses {
     }
 
     #[test]
+    fn parallel_tool_calls_follows_the_tools_actually_sent() {
+        let (meta, dir) = (meta(), std::path::Path::new("."));
+        let tool = json!({"type": "function", "name": "t", "parameters": {}});
+        let sent = |tools: &[Value], extra: Option<Value>| {
+            let mut cfg = Config {
+                parallel_tool_calls: false,
+                ..Config::default()
+            };
+            if let Some(extra) = extra {
+                cfg.request_extra.insert("tools".into(), extra);
+            }
+            let body = build_body(&golden_ctx(&cfg, &meta, tools, &[], dir));
+            body.get("parallel_tool_calls").cloned()
+        };
+        let tools = [tool.clone()];
+        assert_eq!(sent(&tools, None), Some(json!(false)));
+        assert_eq!(sent(&[], Some(json!([tool]))), Some(json!(false)));
+        assert_eq!(sent(&[], None), None);
+        assert_eq!(sent(&tools, Some(json!([]))), None);
+    }
+
+    #[test]
     fn golden_wire_sorts_input_but_not_tools() {
         let cfg = Config {
             model: Some("gpt-5.4".into()),

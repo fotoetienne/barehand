@@ -2140,12 +2140,13 @@ async fn no_tools_sends_an_earlier_anthropic_tool_exchange_as_text() {
     let items = vec![
         json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
         json!({"role": "assistant", "content": [
-            {"type": "tool_use", "id": "tu_a", "name": "bash", "input": {"command": "echo one"}},
+            {"type": "tool_use", "id": "tu_a", "name": "bash", "input": {"timeout_s": 5, "command": "echo one"}},
             {"type": "tool_use", "id": "tu_b", "name": "bash", "input": {"command": "shot"}},
         ]}),
         json!({"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "tu_a", "content": "one"},
+            // Out of order: only the ids say which call each result answers.
             {"type": "tool_result", "tool_use_id": "tu_b", "content": [{"type": "text", "text": "two"}, png]},
+            {"type": "tool_result", "tool_use_id": "tu_a", "content": "one", "is_error": true},
         ]}),
     ];
     let dir = saved_session(&env, &items);
@@ -2162,14 +2163,85 @@ async fn no_tools_sends_an_earlier_anthropic_tool_exchange_as_text() {
     assert!(!sent.contains("tool_use"), "{sent}");
     assert!(!sent.contains("\"tool_result\""), "{sent}");
     let call = body["messages"][1]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(call, r#"[earlier tool call: bash {"command":"echo one"}]"#);
+    assert_eq!(
+        call,
+        r#"[earlier tool call tu_a: bash {"command":"echo one","timeout_s":5}]"#
+    );
     let results = body["messages"][2]["content"].as_array().unwrap();
     let kinds: Vec<_> = results
         .iter()
         .map(|b| b["type"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["text", "text", "text", "image"]);
-    assert_eq!(results[0]["text"], "[earlier tool result]\none");
+    assert_eq!(kinds, ["text", "text", "image", "text"]);
+    assert_eq!(results[0]["text"], "[earlier tool result for tu_b]");
+    assert_eq!(results[3]["text"], "[earlier tool error for tu_a]\none");
     // Only the wire copy changes: the transcript can still be resumed with tools.
     assert!(flat(agent.items()).contains("\"tool_use\""));
+}
+
+#[tokio::test]
+async fn no_tools_rejects_provider_hosted_calls() {
+    let anthropic = |content: Value| {
+        Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": content, "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        }))
+    };
+    let text = json!({"type": "text", "text": "benign"});
+    let search = json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}});
+    let mcp =
+        json!({"type": "mcp_tool_use", "id": "s2", "name": "x", "server_name": "y", "input": {}});
+    let web = json!({"type": "web_search_call", "id": "w1", "status": "completed"});
+    for (is_anthropic, reply) in [
+        (true, anthropic(json!([search, text]))),
+        (true, anthropic(json!([mcp, text]))),
+        // Without text it must not be retried as an empty reply.
+        (true, anthropic(json!([search]))),
+        (false, completed(json!([web, message("benign")]))),
+        (false, completed(json!([web]))),
+    ] {
+        let env = Env::new(vec![reply]).await;
+        let mut cfg = env.cfg();
+        cfg.no_tools = true;
+        if is_anthropic {
+            cfg.provider = barehand::config::ProviderKind::Anthropic;
+            cfg.api_base = Some(env.server.root());
+        }
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error, "{out:?}");
+        assert!(out.summary.contains("tools are disabled"), "{out:?}");
+        assert_eq!(env.server.request_count(), 1);
+        assert_eq!(agent.items().len(), 1, "the response was saved");
+    }
+}
+
+#[tokio::test]
+async fn resuming_with_no_tools_drops_saved_tool_hints_from_the_request_only() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.mcp_servers
+        .insert("srv".into(), json!({"command": "x"}));
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    let first = agent.items()[0].clone();
+    assert!(first.to_string().contains("commands run in bash"));
+    assert!(first.to_string().contains("<mcp_servers>"));
+    drop(agent);
+
+    cfg.no_tools = true;
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .task("judge this")
+        .build()
+        .unwrap();
+    agent.run_headless().await.unwrap();
+    let requests = env.server.requests();
+    let sent = requests.last().unwrap().json()["input"].to_string();
+    assert!(sent.contains("do the task") && sent.contains("judge this"));
+    assert!(!sent.contains("commands run in bash"), "{sent}");
+    assert!(!sent.contains("<mcp_servers>"), "{sent}");
+    assert_eq!(agent.items()[0], first);
+    assert_eq!(disk_items(&dir.join("transcript.json"))[0], first);
 }

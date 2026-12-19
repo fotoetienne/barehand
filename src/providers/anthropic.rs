@@ -768,26 +768,37 @@ fn wire_message(item: &Value, ctx: &SendContext<'_>, max_bytes: usize) -> Option
 }
 
 /// Rewrites a `tool_use` or `tool_result` block of an earlier turn as text, keeping any images
-/// of the result. Other blocks pass through.
+/// of the result. The call id stays in both labels, since parallel results may come in any
+/// order. Other blocks pass through.
 fn flatten_tool_block(block: Value) -> Vec<Value> {
     let text = |s: String| json!({"type": "text", "text": s});
     match block_type(&block) {
         Some("tool_use") => {
+            // Sorted here: `canonicalize_json` cannot reach inside the string later.
             let input = block
                 .get("input")
-                .map_or_else(String::new, Value::to_string);
+                .map_or_else(String::new, |i| canonicalize_json(i).to_string());
             vec![text(format!(
-                "[earlier tool call: {} {input}]",
+                "[earlier tool call {}: {} {input}]",
+                str_field(&block, "id"),
                 str_field(&block, "name")
             ))]
         }
-        Some("tool_result") => match block.get("content") {
-            Some(Value::String(s)) => vec![text(format!("[earlier tool result]\n{s}"))],
-            Some(Value::Array(inner)) => std::iter::once(text("[earlier tool result]".into()))
-                .chain(inner.iter().filter(|b| keep_block(b)).cloned())
-                .collect(),
-            _ => vec![text("[earlier tool result]".into())],
-        },
+        Some("tool_result") => {
+            let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+            let label = format!(
+                "[earlier tool {} for {}]",
+                if failed { "error" } else { "result" },
+                str_field(&block, "tool_use_id")
+            );
+            match block.get("content") {
+                Some(Value::String(s)) => vec![text(format!("{label}\n{s}"))],
+                Some(Value::Array(inner)) => std::iter::once(text(label))
+                    .chain(inner.iter().filter(|b| keep_block(b)).cloned())
+                    .collect(),
+                _ => vec![text(label)],
+            }
+        }
         _ => vec![block],
     }
 }

@@ -38,11 +38,11 @@ use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ModelError, NormalizedResponse, ResponseStatus,
-    ResponsesProvider, SendContext, StreamEvent,
+    ResponsesProvider, SendContext, StreamEvent, first_tool_item,
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
-    generate_session_id, sha256_hex, write_bytes_atomic, write_json_atomic,
+    generate_session_id, sha256_hex, without_tool_hints, write_bytes_atomic, write_json_atomic,
 };
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
@@ -1205,6 +1205,17 @@ impl Agent {
                     );
                 }
 
+                // No tool was offered, so any call is unexpected, hosted ones included: reject
+                // the whole response before anything is retried, appended or run. Every
+                // `BashExecutor` use is below this check.
+                if self.cfg.no_tools
+                    && let Some(name) = first_tool_item(&resp.output)
+                {
+                    return self.fail_turn(format!(
+                        "the model returned a tool call ({name:?}), but tools are disabled (no_tools); no command was run"
+                    ));
+                }
+
                 // Step 7: digest.
                 let digest = self.provider.digest(&resp, self.cfg.keep_reasoning_items);
 
@@ -1246,17 +1257,6 @@ impl Agent {
                 }
                 break (resp, digest.items, digest.tool_calls, digest.reply_text);
             };
-
-            // No tool was offered, so any call is unexpected: reject the whole response before
-            // anything is appended or run. Every `BashExecutor` use is below this check.
-            if self.cfg.no_tools
-                && let Some(tc) = tool_calls.first()
-            {
-                return self.fail_turn(format!(
-                    "the model returned a tool call ({:?}), but tools are disabled (no_tools); nothing was run",
-                    tc.name
-                ));
-            }
 
             // A call without an id cannot be answered or recovered: reject the response
             // before anything is appended or run.
@@ -1570,12 +1570,18 @@ impl Agent {
     // ----- helpers -----
 
     async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
+        // The saved history keeps its hints; only this request loses them.
+        let without_hints = if self.cfg.no_tools {
+            without_tool_hints(&self.store.items)
+        } else {
+            None
+        };
         let mut ctx = SendContext {
             cfg: &self.cfg,
             meta: &self.session.meta,
             system_prompt: &self.system_prompt,
             tools: &self.tools,
-            items: &self.store.items,
+            items: without_hints.as_deref().unwrap_or(&self.store.items),
             workdir: &self.cfg.workdir,
             images_dir: &self.store.images_dir,
             trace: self.trace.as_mut(),
