@@ -21,7 +21,7 @@ use crate::session::{Session, write_json_atomic};
 /// directory, with command-line overrides applied. Warnings are the loader's business.
 pub type ConfigLoader = Box<dyn Fn(Option<&Path>) -> Result<Config, String>>;
 
-/// Which session the loop starts in.
+/// Which session to start in.
 pub enum Start {
     New,
     /// The most recent session whose working directory is the current one.
@@ -395,6 +395,41 @@ pub fn latest_in(root: &Path, cwd: &Path) -> Option<SessionEntry> {
     })
 }
 
+/// A session to open.
+#[derive(Debug)]
+pub enum Target {
+    New,
+    Dir(PathBuf),
+    /// A copy of the session in this directory.
+    Fork(PathBuf),
+}
+
+/// Finds the session `start` names under `root`. `cwd` is only called for
+/// [`Start::Continue`].
+pub fn resolve_start(
+    start: &Start,
+    root: &Path,
+    cwd: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<Target, String> {
+    match start {
+        Start::New => Ok(Target::New),
+        Start::Continue => {
+            let cwd = cwd()?;
+            latest_in(root, &cwd)
+                .map(|s| Target::Dir(s.dir))
+                .ok_or_else(|| format!("no session to continue in {}", cwd.display()))
+        }
+        Start::Resume { prefix, fork } => {
+            let dir = find_by_prefix(root, prefix)?.dir;
+            Ok(if *fork {
+                Target::Fork(dir)
+            } else {
+                Target::Dir(dir)
+            })
+        }
+    }
+}
+
 // ----- the loop -----
 
 struct Ui {
@@ -505,32 +540,12 @@ async fn run_async(opts: Options) -> i32 {
 
     // The session to start in, found first so trust is asked about the folder it will
     // really work in, which for a resumed session is its recorded workdir.
-    let target = match start {
-        Start::New => Target::New,
-        Start::Continue => {
-            let cwd = match (ui.load_config)(None) {
-                Ok(c) => c.workdir,
-                Err(e) => {
-                    eprintln!("barehand: {e}");
-                    return 1;
-                }
-            };
-            match latest_in(&root, &cwd) {
-                Some(s) => Target::Dir(s.dir),
-                None => {
-                    eprintln!("barehand: no session to continue in {}", cwd.display());
-                    return 1;
-                }
-            }
+    let target = match resolve_start(&start, &root, || (ui.load_config)(None).map(|c| c.workdir)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            return 1;
         }
-        Start::Resume { prefix, fork } => match find_by_prefix(&root, &prefix) {
-            Ok(s) if fork => Target::Fork(s.dir),
-            Ok(s) => Target::Dir(s.dir),
-            Err(e) => {
-                eprintln!("barehand: {e}");
-                return 1;
-            }
-        },
     };
     let (mut agent, mut pending) = match switch(&ui, target, &mut lines, &mut signals).await {
         Switch::Opened(a, line) => (*a, line),
@@ -597,14 +612,6 @@ async fn run_async(opts: Options) -> i32 {
             TurnEnd::Terminated => return 143,
         }
     }
-}
-
-/// A session to open.
-enum Target {
-    New,
-    Dir(PathBuf),
-    /// A copy of the session in this directory.
-    Fork(PathBuf),
 }
 
 enum Switch {
