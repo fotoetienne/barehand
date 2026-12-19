@@ -14,6 +14,20 @@ use crate::headers::{ExtraHeaders, to_header_map};
 
 pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
 
+/// The whole system prompt of a `no_tools` session. It names no tool and no transcript path,
+/// since the model has no way to edit the file.
+pub const NO_TOOLS_PROMPT: &str = include_str!("prompt_no_tools.md");
+
+/// `request_extra` keys that would hand the model tools behind `no_tools`.
+const TOOL_REQUEST_KEYS: &[&str] = &[
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+    "mcp_servers",
+];
+
 const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
@@ -380,6 +394,9 @@ pub struct Config {
     pub keep_reasoning_items: bool,
     pub send_reasoning: Option<bool>,
     pub parallel_tool_calls: bool,
+    /// Offer the model no tools and never run one it asks for.
+    #[serde(default)]
+    pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
     pub service_tier: Option<String>,
     pub workdir: PathBuf,
@@ -438,6 +455,7 @@ impl Config {
             keep_reasoning_items: true,
             send_reasoning: None,
             parallel_tool_calls: true,
+            no_tools: false,
             max_output_tokens: None,
             service_tier: None,
             workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/app")),
@@ -477,6 +495,8 @@ impl Config {
     /// Loads the effective configuration by layering defaults, then optional user-level
     /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
     /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    /// `no_tools` is the exception to the layering: either file can turn it on, and neither
+    /// can turn off the other's.
     ///
     /// Returns a warning for each user-level-only key found in the session JSON so the
     /// caller can queue it as a harness note.
@@ -490,7 +510,8 @@ impl Config {
             None => Self::defaults(interactive),
         };
         let mut warnings = Vec::new();
-        let config = match session_raw {
+        let user_no_tools = base.no_tools;
+        let mut config = match session_raw {
             Some(raw) => {
                 let mut overlay = parse_config_object(raw)?;
                 for key in strip_user_level_keys(&mut overlay) {
@@ -502,6 +523,8 @@ impl Config {
             }
             None => base,
         };
+        // A safety setting: every session saves a value, and it must not undo the user's.
+        config.no_tools |= user_no_tools;
         Ok(LoadedConfig { config, warnings })
     }
 
@@ -585,6 +608,26 @@ impl Config {
         }
         to_header_map(&self.extra_headers)?;
         Ok(())
+    }
+
+    /// The `request_extra` keys that define or select tools and that `no_tools` keeps out of
+    /// requests, so a frontend can warn about them.
+    pub fn ignored_tool_keys(&self) -> Vec<&'static str> {
+        if !self.no_tools {
+            return Vec::new();
+        }
+        TOOL_REQUEST_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.request_extra.contains_key(*key))
+            .collect()
+    }
+
+    /// Drops [`Self::ignored_tool_keys`] from the configuration requests are built with.
+    pub(crate) fn enforce_no_tools(&mut self) {
+        for key in self.ignored_tool_keys() {
+            self.request_extra.remove(key);
+        }
     }
 
     pub fn effective_model(&self) -> &str {
@@ -1236,6 +1279,62 @@ pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Opt
         &rate.to_core(),
         cfg.cache_ttl,
     ))
+}
+
+/// Renders the `prompt.md` of a session that talks to `provider`: [`NO_TOOLS_PROMPT`] with
+/// `no_tools`, else the base prompt.
+pub fn render_session_prompt(
+    cfg: &Config,
+    provider: ProviderKind,
+    transcript_path: &str,
+    interactive: bool,
+) -> String {
+    if cfg.no_tools {
+        return NO_TOOLS_PROMPT.to_string();
+    }
+    render_prompt(
+        BASE_PROMPT_TEMPLATE,
+        transcript_path,
+        provider,
+        interactive,
+        cfg.prompt_cache_hint,
+    )
+}
+
+/// The replacement for a `prompt.md` rendered under the other `no_tools` setting, or `None`
+/// when `prompt` already fits. A prompt the user wrote or changed is never replaced.
+pub(crate) fn rerender_for_tool_mode(
+    prompt: &str,
+    cfg: &Config,
+    transcript_path: &str,
+    interactive: bool,
+) -> Option<String> {
+    let stale = if cfg.no_tools {
+        // The session may have been created with another provider, `interactive`, or hint.
+        [
+            ProviderKind::OpenaiResponses,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenaiChat,
+        ]
+        .into_iter()
+        .any(|provider| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .any(|(interactive, hint)| {
+                    prompt
+                        == render_prompt(
+                            BASE_PROMPT_TEMPLATE,
+                            transcript_path,
+                            provider,
+                            interactive,
+                            hint,
+                        )
+                })
+        })
+    } else {
+        prompt == NO_TOOLS_PROMPT
+    };
+    stale.then(|| render_session_prompt(cfg, cfg.provider, transcript_path, interactive))
 }
 
 /// Renders `prompt.md` in a single pass so literal `{image_part}` or `{transcript_path}`
