@@ -343,14 +343,14 @@ impl AgentBuilder {
                 .collect(),
         };
         if let Some(rendered) = transcript_paths.iter().find_map(|path| {
-            let change = session.meta.prompt_override.as_ref();
-            rerender_for_tool_mode(&current, &cfg, change, path, self.interactive)
+            rerender_for_tool_mode(&current, &cfg, &session.meta, path, self.interactive)
         }) {
             let meta_path = session.meta_path();
             let meta = &mut session.meta;
             let pending = PendingPrompt {
                 change: meta.prompt_override.clone(),
                 sha: sha256_hex(rendered.as_bytes()),
+                no_tools: cfg.no_tools,
                 transcript_path: meta.prompt_transcript_path.clone(),
                 cache_key: meta.cache_key.clone(),
             };
@@ -472,6 +472,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
                 let pending = PendingPrompt {
                     change: meta.prompt_override.clone(),
                     sha: sha256_hex(rendered.as_bytes()),
+                    no_tools: cfg.no_tools,
                     transcript_path: Some(path_str),
                     cache_key: meta.cache_key.clone(),
                 };
@@ -534,6 +535,27 @@ fn write_prompt(
     Ok(())
 }
 
+/// Puts `prompt` back after the write announced by `failed` was followed by an error. `meta`
+/// is the metadata from before that write, whatever is on disk now. `failed` stays announced
+/// until the old file is back, so either file is recognized if this stops halfway; when the
+/// file cannot be restored, it stays in `meta` as well, and later saves keep it.
+fn restore_prompt(
+    prompt_path: &Path,
+    prompt: &str,
+    meta: &mut Meta,
+    meta_path: &Path,
+    failed: PendingPrompt,
+) {
+    meta.prompt_pending = Some(failed);
+    if write_json_atomic(meta_path, meta).is_ok()
+        && write_bytes_atomic(prompt_path, prompt.as_bytes()).is_ok()
+    {
+        meta.prompt_pending = None;
+        // If this fails, the next open drops the record: it does not match the file.
+        let _ = write_json_atomic(meta_path, meta);
+    }
+}
+
 /// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
 /// already has it, so passing the same flags on every resume keeps the cached prefix.
 ///
@@ -592,6 +614,7 @@ fn apply_prompt_override(
     let pending = PendingPrompt {
         change: Some(change),
         sha: sha256_hex(prompt.as_bytes()),
+        no_tools: cfg.no_tools,
         transcript_path,
         // A new prompt shares no prefix with what the old key (perhaps a fork's parent)
         // routes to.
@@ -719,15 +742,16 @@ impl Agent {
             let pending = PendingPrompt {
                 change: meta.prompt_override.clone(),
                 sha: sha256_hex(rendered.as_bytes()),
+                no_tools: self.cfg.no_tools,
                 transcript_path: Some(path_str),
                 cache_key: meta.cache_key.clone(),
             };
-            let switched = write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)
+            let switched = write_prompt(&prompt_path, &rendered, meta, &meta_path, pending.clone())
                 .and_then(|()| Ok(self.store.switch_api(src, dst, meta, &meta_path)?));
             if let Err(e) = switched {
                 self.session.meta = old_meta;
-                let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
-                let _ = write_json_atomic(&meta_path, &self.session.meta);
+                let meta = &mut self.session.meta;
+                restore_prompt(&prompt_path, &self.system_prompt, meta, &meta_path, pending);
                 return Err(e);
             }
             self.cfg.provider = dst;
@@ -2159,4 +2183,53 @@ fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(Pat
 /// and below.
 fn trusted_root(cfg: &Config) -> Option<PathBuf> {
     trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unfinished_prompt_rollback_stays_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("meta.json");
+        let prompt_path = dir.path().join("prompt.md");
+        let mut old = Meta::new("id".into(), "key".into(), 0.0, None);
+        old.prompt_override = Some(PromptOverride::Append("OLD".into()));
+        old.prompt_sha = Some(sha256_hex(b"old prompt"));
+        let failed = PendingPrompt {
+            change: old.prompt_override.clone(),
+            sha: sha256_hex(b"new prompt"),
+            no_tools: false,
+            transcript_path: None,
+            cache_key: "key".into(),
+        };
+        let load =
+            || -> Meta { serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap() };
+
+        // Nothing can be renamed onto a directory, so the old prompt cannot be put back.
+        std::fs::create_dir(&prompt_path).unwrap();
+        let mut meta = old.clone();
+        restore_prompt(
+            &prompt_path,
+            "old prompt",
+            &mut meta,
+            &meta_path,
+            failed.clone(),
+        );
+        assert_eq!(meta.prompt_pending, Some(failed.clone()));
+        // Whichever prompt is there on the next open, its hash is the recorded one.
+        for prompt in ["old prompt", "new prompt"] {
+            let mut disk = load();
+            assert!(disk.settle_prompt(prompt.as_bytes()));
+            assert_eq!(disk.prompt_sha, Some(sha256_hex(prompt.as_bytes())));
+        }
+
+        std::fs::remove_dir(&prompt_path).unwrap();
+        restore_prompt(&prompt_path, "old prompt", &mut meta, &meta_path, failed);
+        assert_eq!(std::fs::read(&prompt_path).unwrap(), b"old prompt");
+        assert_eq!(meta.prompt_pending, None);
+        assert_eq!(load().prompt_pending, None);
+        assert_eq!(load().prompt_sha, old.prompt_sha);
+    }
 }

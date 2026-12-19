@@ -2734,6 +2734,7 @@ fn with_pending(meta: &Value, after: &Value) -> Value {
     crashed["prompt_pending"] = json!({
         "change": after["prompt_override"],
         "sha": after["prompt_sha"],
+        "no_tools": after["prompt_no_tools"],
         "transcript_path": after["prompt_transcript_path"],
         "cache_key": after["cache_key"],
     });
@@ -2822,6 +2823,21 @@ async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
     assert_eq!(prompt_md(&dir), prompt_before);
     assert_eq!(disk_meta(&dir), before);
     std::fs::remove_dir(&blocker).unwrap();
+
+    // Nor can it promote `last_good` here, after it saved the new metadata.
+    let last_good = dir.join(".state/transcript.last_good.json");
+    let saved = std::fs::read(&last_good).unwrap();
+    std::fs::remove_file(&last_good).unwrap();
+    std::fs::create_dir(&last_good).unwrap();
+    assert!(
+        agent
+            .switch_api(ProviderKind::Anthropic, provider())
+            .is_err()
+    );
+    assert_eq!(prompt_md(&dir), prompt_before);
+    assert_eq!(disk_meta(&dir), before);
+    std::fs::remove_dir(&last_good).unwrap();
+    std::fs::write(&last_good, saved).unwrap();
 
     agent
         .switch_api(ProviderKind::Anthropic, provider())
@@ -2926,7 +2942,6 @@ async fn prompt_overrides_follow_the_tool_mode() {
     // Resuming without tools swaps the built-in part, keeps the text, and is still ours.
     let dir = env.agent(env.cfg()).session().dir.clone();
     drop(open(&dir, false, append("ROLE")));
-    let with_tools = prompt_md(&dir);
     let key = disk_meta(&dir)["cache_key"].clone();
     drop(open(&dir, true, None));
     let no_tools = format!("{NO_TOOLS_PROMPT}\nROLE\n");
@@ -2941,7 +2956,6 @@ async fn prompt_overrides_follow_the_tool_mode() {
     assert!(prompt_md(&dir).ends_with("\n\nROLE\n"));
 
     // Both changes at once.
-    std::fs::write(dir.join("prompt.md"), &with_tools).unwrap();
     drop(open(&dir, true, append("OTHER")));
     assert!(!prompt_md(&dir).contains("coding agent"));
     assert!(prompt_md(&dir).ends_with("\n\nOTHER\n"));
@@ -2954,6 +2968,29 @@ async fn prompt_overrides_follow_the_tool_mode() {
     let key = disk_meta(&dir)["cache_key"].clone();
     assert_eq!(open(&dir, true, Some(replace)).meta().cache_key, key);
     assert_eq!(prompt_md(&dir), "You are a judge.");
+
+    // The notes come back with the tools, though nothing in the text tells the modes apart.
+    drop(open(&dir, false, None));
+    let prompt = prompt_md(&dir);
+    assert!(prompt.starts_with("You are a judge.\n"), "{prompt}");
+    assert!(prompt.contains("tool call"), "{prompt}");
+    assert!(prompt.contains("Prompt caching matches"), "{prompt}");
+    assert_eq!(disk_meta(&dir)["cache_key"], key);
+    // A prompt someone else wrote over it stays.
+    std::fs::write(dir.join("prompt.md"), "MINE").unwrap();
+    drop(open(&dir, true, None));
+    assert_eq!(prompt_md(&dir), "MINE");
+
+    // A container's prompt that reads like a generated one is still the container's.
+    let dir = env.root.path().join("lookalike");
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = format!("{NO_TOOLS_PROMPT}\nEXTRA\n");
+    std::fs::write(dir.join("prompt.md"), &own).unwrap();
+    drop(open(&dir, true, append("EXTRA")));
+    drop(open(&dir, false, None));
+    assert_eq!(prompt_md(&dir), own);
+    drop(open(&dir, false, append("OTHER")));
+    assert_eq!(prompt_md(&dir), format!("{own}\nOTHER\n"));
 
     // The caller's own prompt is not swapped.
     let dir = env.root.path().join("container");

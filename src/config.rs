@@ -259,6 +259,9 @@ pub struct Meta {
     /// append.
     #[serde(default)]
     pub prompt_sha: Option<String>,
+    /// The `no_tools` setting `prompt.md` was written for, along with `prompt_sha`.
+    #[serde(default)]
+    pub prompt_no_tools: Option<bool>,
     /// A change of `prompt.md` announced before the file is written, so that a crash between
     /// the two files leaves no doubt about which prompt is on disk.
     #[serde(default)]
@@ -307,6 +310,7 @@ impl Meta {
             prompt_transcript_path: None,
             prompt_override: None,
             prompt_sha: None,
+            prompt_no_tools: None,
             prompt_pending: None,
             session_id,
             cache_key,
@@ -324,6 +328,7 @@ impl Meta {
         if pending.sha == sha256_hex(prompt_md) {
             self.prompt_override = pending.change;
             self.prompt_sha = Some(pending.sha);
+            self.prompt_no_tools = Some(pending.no_tools);
             self.prompt_transcript_path = pending.transcript_path;
             self.cache_key = pending.cache_key;
         }
@@ -1333,6 +1338,9 @@ pub struct PendingPrompt {
     pub change: Option<PromptOverride>,
     /// SHA-256 of the new file.
     pub sha: String,
+    /// The setting the file is written for.
+    #[serde(default)]
+    pub no_tools: bool,
     pub transcript_path: Option<String>,
     pub cache_key: String,
 }
@@ -1372,15 +1380,27 @@ pub fn render_session_prompt(
 }
 
 /// The replacement for a `prompt.md` rendered under the other `no_tools` setting, or `None`
-/// when `prompt` already fits. `change` is the one recorded for the session. A prompt the user
-/// wrote or changed is never replaced.
+/// when `prompt` already fits. `meta` is the session's. A prompt the user wrote or changed is
+/// never replaced.
 pub(crate) fn rerender_for_tool_mode(
     prompt: &str,
     cfg: &Config,
-    change: Option<&PromptOverride>,
+    meta: &Meta,
     transcript_path: &str,
     interactive: bool,
 ) -> Option<String> {
+    let change = meta.prompt_override.as_ref();
+    let render = || render_session_prompt(cfg, cfg.provider, change, transcript_path, interactive);
+    // Sessions without an override may predate the hash and go by the text alone. With one, a
+    // caller's own prompt can read like a generated one, so the hash decides.
+    if change.is_some() && meta.prompt_sha.as_deref() != Some(&sha256_hex(prompt.as_bytes())) {
+        return None;
+    }
+    // A replaced prompt is always rendered whole, but its text does not tell the mode: a
+    // headless run with tools adds no notes either.
+    if let Some(PromptOverride::Replace(_)) = change {
+        return (meta.prompt_no_tools != Some(cfg.no_tools)).then(render);
+    }
     let mut other = cfg.clone();
     other.no_tools = !cfg.no_tools;
     let stale = if cfg.no_tools {
@@ -1407,14 +1427,9 @@ pub(crate) fn rerender_for_tool_mode(
                 })
         })
     } else {
-        // A replaced prompt without notes is also what a headless run with tools writes.
-        !matches!(change, Some(PromptOverride::Replace(_)))
-            && prompt
-                == render_session_prompt(&other, cfg.provider, change, transcript_path, interactive)
+        prompt == render_session_prompt(&other, cfg.provider, change, transcript_path, interactive)
     };
-    stale
-        .then(|| render_session_prompt(cfg, cfg.provider, change, transcript_path, interactive))
-        .filter(|rendered| rendered != prompt)
+    stale.then(render)
 }
 
 /// Adds `text` to `prompt` as its own paragraph. `text` is literal: placeholders in it are
