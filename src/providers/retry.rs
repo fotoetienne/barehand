@@ -207,8 +207,14 @@ pub async fn run_with_retry_jittered<T>(
                 sleep_ms,
                 emit_reset,
             } => {
-                if emit_reset && let Some(obs) = observer {
-                    obs(StreamEvent::Reset);
+                if let Some(obs) = observer {
+                    if emit_reset {
+                        obs(StreamEvent::Reset);
+                    }
+                    obs(StreamEvent::Retrying {
+                        error: err.to_string(),
+                        delay_ms: sleep_ms,
+                    });
                 }
                 let slept = tokio::time::Instant::now();
                 let cancelled = tokio::select! {

@@ -366,6 +366,40 @@ async fn empty_replies_retry_without_incrementing_the_turn_or_burning_max_turns(
 }
 
 #[tokio::test]
+async fn events_report_retries_and_recoveries() {
+    let env = Env::new(vec![http_error(503, "busy"), empty(), say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.request_max_retries = 1;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut agent = Agent::create(env.root.path().join("sessions"), cfg)
+        .barehand_home(env.home())
+        .task("do the task")
+        .on_event(move |e| sink.lock().unwrap().push(serde_json::to_value(e).unwrap()))
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done);
+    let events = events.lock().unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "retry",
+            "response_completed",
+            "usage",
+            "recovery",
+            "response_completed",
+            "usage",
+            "assistant_message",
+        ]
+    );
+    assert!(events[0]["error"].as_str().unwrap().contains("busy"));
+    assert!(events[0]["delay_ms"].as_u64().unwrap() > 0);
+    assert_eq!(events[3]["action"], "retry_empty_reply");
+}
+
+#[tokio::test]
 async fn the_third_empty_reply_fails_with_exit_one() {
     let env = Env::new(vec![empty()]).await;
     let (out, agent) = run(&env, env.cfg()).await;
@@ -918,6 +952,233 @@ mod binary {
         assert!(out.stdout.is_empty(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("tools are disabled"));
         assert!(!env.work().join("marker").exists());
+    }
+
+    // ----- --json -----
+
+    fn json_command(env: &Env, dir: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.arg("--session")
+            .arg(dir)
+            .arg("--json")
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Parses stdout, checking what holds for every `--json` stream.
+    fn parse_events(stdout: &[u8]) -> Vec<Value> {
+        let text = std::str::from_utf8(stdout).unwrap();
+        assert!(text.ends_with('\n'), "{text}");
+        let events: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        for e in &events {
+            assert!(e["type"].is_string() && e["ts"].is_f64(), "{e}");
+        }
+        let ends = events.iter().filter(|e| e["type"] == "session_end").count();
+        assert_eq!(ends, 1, "{events:?}");
+        assert_eq!(events.last().unwrap()["type"], "session_end");
+        events
+    }
+
+    fn types(events: &[Value]) -> Vec<&str> {
+        events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+    }
+
+    fn find<'a>(events: &'a [Value], kind: &str) -> &'a Value {
+        events
+            .iter()
+            .find(|e| e["type"] == kind)
+            .unwrap_or_else(|| panic!("no {kind}: {events:?}"))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_events_arrive_while_the_tool_runs() {
+        use std::io::{BufRead, BufReader, Read};
+        // The command ends only once the test has read its `tool_call` line.
+        let cmd = "until [ -e gate ]; do sleep 0.05; done; echo opened; exit 3";
+        let env = Env::new(vec![call("c1", cmd), Reply::sse("responses_text.sse")]).await;
+        let dir = container(&env, "wait for the gate");
+        let gate = env.work().join("gate");
+        let mut child = json_command(&env, &dir).spawn().unwrap();
+        let (stdout, code) = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(child.stdout.take().unwrap());
+                let mut all = String::new();
+                loop {
+                    let start = all.len();
+                    assert!(reader.read_line(&mut all).unwrap() > 0, "early EOF: {all}");
+                    if all[start..].contains("\"tool_call\"") {
+                        break;
+                    }
+                }
+                std::fs::write(&gate, "").unwrap();
+                reader.read_to_string(&mut all).unwrap();
+                (all, child.wait().unwrap().code())
+            }),
+        )
+        .await
+        .expect("events are flushed while the command runs")
+        .unwrap();
+        assert_eq!(code, Some(0), "{stdout}");
+
+        let events = parse_events(stdout.as_bytes());
+        let start = &events[0];
+        assert_eq!(start["type"], "session_start");
+        assert_eq!(start["session_id"], disk_meta(&dir)["session_id"]);
+        assert_eq!(start["session_dir"], dir.to_string_lossy().as_ref());
+        assert_eq!(start["provider"], "openai-responses");
+        assert!(start["model"].is_string());
+
+        let tool = find(&events, "tool_call");
+        assert_eq!(tool["turn"], 1);
+        assert_eq!(tool["call_id"], "c1");
+        assert_eq!(tool["command"], cmd);
+        let result = find(&events, "tool_result");
+        assert_eq!(result["call_id"], "c1");
+        assert_eq!(result["command"], cmd);
+        assert_eq!(result["exit_code"], 3);
+        assert_eq!(result["error"], Value::Null);
+        assert!(result["output"].as_str().unwrap().contains("opened"));
+        assert!(Path::new(result["output_path"].as_str().unwrap()).exists());
+
+        let text: String = events
+            .iter()
+            .filter(|e| e["type"] == "text_delta")
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert!(!text.is_empty());
+        assert_eq!(find(&events, "assistant_message")["text"], text);
+
+        let usages: Vec<&Value> = events.iter().filter(|e| e["type"] == "usage").collect();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["input_tokens"], 100);
+        assert_eq!(usages[0]["cached_tokens"], 40);
+        assert!(usages[0]["cost_usd"].as_f64().unwrap() > 0.0);
+        let end = events.last().unwrap();
+        assert_eq!(end["status"], "done");
+        assert_eq!(end["summary"], text);
+        assert_eq!(end["exit_code"], 0);
+        assert_eq!(end["turns"], 2);
+        assert_eq!(end["usage"], usages[1]["total"]);
+        let sum = |k: &str| usages.iter().map(|u| u[k].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(end["usage"]["input_tokens"], sum("input_tokens"));
+        assert_eq!(end["usage"]["output_tokens"], sum("output_tokens"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_reports_bounded_stops_and_unrunnable_calls() {
+        let bad = completed(json!([{"type": "function_call", "status": "completed",
+            "call_id": "c1", "name": "nope", "arguments": "{}"}]));
+        let env = Env::new(vec![bad]).await;
+        let dir = container(&env, "loop forever");
+        let child = json_command(&env, &dir)
+            .args(["--max-turns", "1"])
+            .spawn()
+            .unwrap();
+        let out = wait(child).await;
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let events = parse_events(&out.stdout);
+        let result = find(&events, "tool_result");
+        assert!(result["error"].as_str().unwrap().contains("unknown tool"));
+        assert_eq!(result["exit_code"], Value::Null);
+        let end = events.last().unwrap();
+        assert_eq!(end["status"], "stopped_max_turns");
+        assert_eq!(end["exit_code"], 2);
+        assert_eq!(end["usage"]["model_calls"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_reports_model_errors() {
+        let env = Env::new(vec![http_error(500, "boom")]).await;
+        let dir = container(&env, "fail");
+        let out = wait(json_command(&env, &dir).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let events = parse_events(&out.stdout);
+        assert_eq!(types(&events), ["session_start", "error", "session_end"]);
+        assert!(events[1]["message"].as_str().unwrap().contains("boom"));
+        assert_eq!(events[2]["status"], "error");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_closes_the_running_call_on_a_signal() {
+        use std::io::{BufRead, BufReader, Read};
+        let env = Env::new(vec![call("c1", "sleep 100")]).await;
+        let dir = container(&env, "sleep");
+        let mut child = json_command(&env, &dir).spawn().unwrap();
+        let (stdout, code) = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(child.stdout.take().unwrap());
+                let mut all = String::new();
+                while !all.contains("\"tool_call\"") {
+                    assert!(reader.read_line(&mut all).unwrap() > 0, "early EOF: {all}");
+                }
+                // SAFETY: the pid is our own live child.
+                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+                reader.read_to_string(&mut all).unwrap();
+                (all, child.wait().unwrap().code())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(code, Some(143), "{stdout}");
+        let events = parse_events(stdout.as_bytes());
+        let result = find(&events, "tool_result");
+        assert!(result["error"].as_str().unwrap().contains("interrupted"));
+        let end = events.last().unwrap();
+        assert_eq!(end["status"], "interrupted");
+        assert_eq!(end["exit_code"], 143);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_startup_failures_still_end_the_stream() {
+        let env = Env::new(vec![]).await;
+        let missing = env.root.path().join("missing");
+        let out = wait(json_command(&env, &missing).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let events = parse_events(&out.stdout);
+        assert_eq!(types(&events), ["error", "session_end"]);
+        assert_eq!(events[1]["session_id"], Value::Null);
+        assert_eq!(events[1]["status"], "error");
+        assert_eq!(events[1]["exit_code"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_works_with_a_prompt_and_is_refused_without_a_headless_run() {
+        let env = Env::new(vec![say("hi")]).await;
+        // `-p` overrides task.md here, which keeps the mock server's config.
+        let dir = container(&env, "unused");
+        let out = wait(
+            json_command(&env, &dir)
+                .args(["-p", "greet"])
+                .spawn()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(parse_events(&out.stdout).last().unwrap()["summary"], "hi");
+
+        let args = ["-p".as_ref(), "-".as_ref(), "--json".as_ref()];
+        let out = run_with_stdin(&env, &args, b"").await;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(types(&parse_events(&out.stdout)), ["error", "session_end"]);
+
+        let alone = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .arg("--json")
+            .env("BAREHAND_HOME", env.home())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(alone.status.code(), Some(1));
+        assert!(alone.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&alone.stderr).contains("--json needs"));
     }
 
     async fn interrupted_run(signal: i32, expected_exit: i32) {

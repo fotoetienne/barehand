@@ -31,6 +31,7 @@ use crate::config::{
     Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus, render_session_prompt,
     rerender_for_tool_mode,
 };
+use crate::events::{AgentEvent, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -125,6 +126,22 @@ pub enum CascadeStep {
     Other = 8,
 }
 
+impl CascadeStep {
+    /// The snake_case name used in events.
+    fn name(self) -> &'static str {
+        match self {
+            Self::ConfigError => "config_error",
+            Self::ContextOverflow => "context_overflow",
+            Self::RollbackEdit => "rollback_edit",
+            Self::RepairToolPairs => "repair_tool_pairs",
+            Self::StripImages => "strip_images",
+            Self::StripReasoning => "strip_reasoning",
+            Self::Quota => "quota",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// What the cascade needs to know about the session besides the error.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CascadeFacts {
@@ -185,6 +202,8 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     CascadeStep::Other
 }
 
+type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
 enum Source {
     Create { root: PathBuf, cfg: Box<Config> },
     Open { dir: PathBuf },
@@ -198,6 +217,7 @@ pub struct AgentBuilder {
     task: Option<String>,
     config: Option<Config>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
+    events: Option<EventSink>,
     provider: Option<AnyProvider>,
 }
 
@@ -210,6 +230,7 @@ impl AgentBuilder {
             task: None,
             config: None,
             observer: None,
+            events: None,
             provider: None,
         }
     }
@@ -243,6 +264,14 @@ impl AgentBuilder {
     /// Receive streamed text and reasoning while a response arrives.
     pub fn on_stream(mut self, f: impl Fn(StreamEvent) + Send + Sync + 'static) -> Self {
         self.observer = Some(Arc::new(f));
+        self
+    }
+
+    /// Receive structured events while turns run: streamed output, tool calls and results,
+    /// usage, errors, and recoveries. `SessionStart` and `SessionEnd` are left to the
+    /// caller, which also knows about failures outside the agent.
+    pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
+        self.events = Some(Arc::new(f));
         self
     }
 
@@ -351,6 +380,7 @@ impl AgentBuilder {
             notes,
             queued: VecDeque::new(),
             observer: self.observer,
+            events: self.events,
             interactive: self.interactive,
             task: self.task,
             started: false,
@@ -467,6 +497,7 @@ pub struct Agent {
     /// User messages submitted while a turn runs.
     queued: VecDeque<String>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
+    events: Option<EventSink>,
     interactive: bool,
     task: Option<String>,
     started: bool,
@@ -733,6 +764,21 @@ impl Agent {
             "recovery",
             json!({"branch": format!("{:?}", recovered.branch)}),
         );
+        let found = match recovered.branch {
+            StartRecovery::Consistent => None,
+            StartRecovery::CommittedLastGood => Some("an unfinished save was completed"),
+            StartRecovery::PendingEdit => Some("an edit of transcript.json was adopted"),
+            StartRecovery::RestoredLastGood => {
+                Some("transcript.json was unusable; the last accepted transcript was restored")
+            }
+        };
+        if let Some(message) = found {
+            self.event(AgentEvent::Recovery {
+                turn,
+                action: "resume",
+                message: message.to_string(),
+            });
+        }
 
         let mut changed = false;
         let mut note = None;
@@ -825,6 +871,11 @@ impl Agent {
             changed = true;
         }
         if let Some(note) = note {
+            self.event(AgentEvent::Recovery {
+                turn,
+                action: "interrupted_tool_calls",
+                message: note.clone(),
+            });
             let item = self.provider.user_message(&[&note]);
             self.push_item(item);
             changed = true;
@@ -1022,6 +1073,10 @@ impl Agent {
         let text = err.to_string();
         if !self.failure_recorded {
             self.failure_recorded = true;
+            self.event(AgentEvent::Error {
+                turn: self.session.meta.turn,
+                message: text.clone(),
+            });
             if !matches!(err, AgentError::Usage(_)) {
                 let state = self.session.state_dir();
                 let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
@@ -1182,6 +1237,18 @@ impl Agent {
                     .filter(|t| t.len() > trace_before)
                     .map(|t| t.len() - 1);
                 self.journal_model_call(&resp, &model, request, &account);
+                self.event(AgentEvent::Usage {
+                    turn: self.session.meta.turn,
+                    model: model.clone(),
+                    input_tokens: resp.usage.input_tokens,
+                    cached_tokens: resp.usage.cached_tokens,
+                    cache_write_tokens: resp.usage.cache_write_tokens,
+                    output_tokens: resp.usage.output_tokens,
+                    reasoning_tokens: resp.usage.reasoning_tokens,
+                    cost_usd: account.cost_usd,
+                    latency_s: account.latency_s,
+                    total: UsageTotals::from(&self.session.meta),
+                });
                 self.store.context_est = Some(resp.usage.input_tokens);
                 // The call is paid for once the response arrived: persist its counters
                 // before the fallible acceptance writes and before any tool side effect, so
@@ -1248,6 +1315,11 @@ impl Agent {
                             "the model returned an empty reply {MAX_EMPTY_REPLIES} times in a row"
                         ));
                     }
+                    self.event(AgentEvent::Recovery {
+                        turn: self.session.meta.turn,
+                        action: "retry_empty_reply",
+                        message: "the model returned an empty reply; asking again".to_string(),
+                    });
                     tokio::select! {
                         biased;
                         () = self.cancel.cancelled() => return self.interrupted(),
@@ -1293,6 +1365,10 @@ impl Agent {
             if !reply_text.trim().is_empty() {
                 self.journal
                     .emit(turn, "assistant", json!({"text": reply_text}));
+                self.event(AgentEvent::AssistantMessage {
+                    turn,
+                    text: reply_text.clone(),
+                });
             }
             self.store.items.extend(new_items.iter().cloned());
             if resp.status == ResponseStatus::Incomplete {
@@ -1300,6 +1376,11 @@ impl Agent {
                     .incomplete_details
                     .as_ref()
                     .map_or_else(|| "no details".to_string(), Value::to_string);
+                self.event(AgentEvent::Recovery {
+                    turn,
+                    action: "continue_incomplete",
+                    message: format!("the model response was cut off: {details}"),
+                });
                 self.notes.push(format!(
                     "[harness] the model response was cut off: {details}"
                 ));
@@ -1312,17 +1393,40 @@ impl Agent {
                     "tool_call",
                     json!({"tool": tc.name, "args": tc.arguments_json}),
                 );
+                let command = command_of(&tc.arguments_json);
+                self.event(AgentEvent::ToolCall {
+                    turn,
+                    call_id: tc.call_id.clone(),
+                    tool: tc.name.clone(),
+                    command: command.clone(),
+                    arguments: tc.arguments_json.clone(),
+                });
+                let failed = |error: &str| AgentEvent::ToolResult {
+                    turn,
+                    call_id: tc.call_id.clone(),
+                    tool: tc.name.clone(),
+                    command: command.clone(),
+                    exit_code: None,
+                    killed: false,
+                    duration_s: 0.0,
+                    output: summarize_output(error),
+                    output_path: None,
+                    error: Some(summarize_output(error)),
+                };
                 let output = if let Some(reason) = &tc.invalid_reason {
+                    self.event(failed(reason));
                     self.tool_error(turn, &tc.name, reason)
                 } else if tc.name != "bash" {
-                    self.tool_error(turn, &tc.name, &format!("unknown tool `{}`", tc.name))
+                    let error = format!("unknown tool `{}`", tc.name);
+                    self.event(failed(&error));
+                    self.tool_error(turn, &tc.name, &error)
                 } else {
                     match serde_json::from_str::<Value>(&tc.arguments_json) {
-                        Err(e) => self.tool_error(
-                            turn,
-                            &tc.name,
-                            &format!("bash: invalid arguments: {e}"),
-                        ),
+                        Err(e) => {
+                            let error = format!("bash: invalid arguments: {e}");
+                            self.event(failed(&error));
+                            self.tool_error(turn, &tc.name, &error)
+                        }
                         Ok(args) => {
                             if !inflight_written {
                                 self.store.write_inflight(&new_items)?;
@@ -1347,10 +1451,31 @@ impl Agent {
                                             "output": out.output_path,
                                         }),
                                     );
+                                    self.event(AgentEvent::ToolResult {
+                                        turn,
+                                        call_id: tc.call_id.clone(),
+                                        tool: tc.name.clone(),
+                                        command: command.clone(),
+                                        exit_code: out.exit_code,
+                                        killed: out.killed,
+                                        duration_s: out.duration_s,
+                                        output: summarize_output(&out.text),
+                                        output_path: Some(
+                                            out.output_path.to_string_lossy().into_owned(),
+                                        ),
+                                        error: None,
+                                    });
                                     out.text
                                 }
-                                Err(BashError::Cancelled) => return self.interrupted(),
-                                Err(e) => self.tool_error(turn, &tc.name, &e.to_string()),
+                                Err(BashError::Cancelled) => {
+                                    self.event(failed(INTERRUPTED_OUTPUT));
+                                    return self.interrupted();
+                                }
+                                Err(e) => {
+                                    let error = e.to_string();
+                                    self.event(failed(&error));
+                                    self.tool_error(turn, &tc.name, &error)
+                                }
                             }
                         }
                     }
@@ -1424,6 +1549,10 @@ impl Agent {
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "model_error", json!({"error": err.to_string()}));
+        self.event(AgentEvent::Error {
+            turn,
+            message: err.to_string(),
+        });
         self.sync_transcript("mid-turn")?;
 
         let facts = self.cascade_facts();
@@ -1527,6 +1656,11 @@ impl Agent {
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "recovery", json!({"step": step as u8}));
+        self.event(AgentEvent::Recovery {
+            turn,
+            action: step.name(),
+            message: note.to_string(),
+        });
         self.commit(false)?;
         let item = self.provider.user_message(&[note]);
         self.push_item(item);
@@ -1536,6 +1670,10 @@ impl Agent {
 
     /// Saves state and ends the turn with `status = "error"`.
     fn fail_turn(&mut self, text: String) -> Result<TurnOutcome, AgentError> {
+        self.event(AgentEvent::Error {
+            turn: self.session.meta.turn,
+            message: text.clone(),
+        });
         self.sync_transcript("mid-turn")?;
         self.commit(false)?;
         self.stop(SessionStatus::Error, text)
@@ -1580,12 +1718,29 @@ impl Agent {
 
     // ----- helpers -----
 
+    fn event(&self, event: AgentEvent) {
+        if let Some(sink) = &self.events {
+            sink(event);
+        }
+    }
+
     async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
         } else {
             None
+        };
+        let turn = self.session.meta.turn;
+        let (events, stream) = (self.events.clone(), self.observer.clone());
+        let observed = events.is_some() || stream.is_some();
+        let observer = move |ev: StreamEvent| {
+            if let Some(sink) = &events {
+                sink(AgentEvent::from_stream(turn, &ev));
+            }
+            if let Some(f) = &stream {
+                f(ev);
+            }
         };
         let mut ctx = SendContext {
             cfg: &self.cfg,
@@ -1596,7 +1751,7 @@ impl Agent {
             workdir: &self.cfg.workdir,
             images_dir: &self.store.images_dir,
             trace: self.trace.as_mut(),
-            observer: self.observer.as_deref(),
+            observer: observed.then_some(&observer as _),
             cancel: self.cancel.clone(),
         };
         self.provider.send(&mut ctx).await
@@ -1837,6 +1992,15 @@ impl Agent {
     }
 }
 
+/// The `command` in the JSON arguments of a tool call.
+fn command_of(arguments: &str) -> Option<String> {
+    serde_json::from_str::<Value>(arguments)
+        .ok()?
+        .get("command")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// The tool calls one transcript item holds, as `(call id, "bash: <command>")` for the
 /// recovery note: a Responses `function_call` item, or the `tool_use` blocks of an
 /// Anthropic `assistant` message.
@@ -1856,10 +2020,7 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
             return Vec::new();
         };
         let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-        let command = serde_json::from_str::<Value>(args)
-            .ok()
-            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string));
-        return vec![(id, describe(&name_of(item), command, args))];
+        return vec![(id, describe(&name_of(item), command_of(args), args))];
     }
     if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return Vec::new();

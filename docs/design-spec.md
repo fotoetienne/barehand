@@ -96,9 +96,28 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 - `barehand` (interactive session in cwd), `barehand -c` (continue most recent session in cwd), `barehand --resume <prefix> [--fork]`.
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout). Combine with `-c` or `--resume <prefix> [--fork]` to append the prompt to an existing session; a missing or ambiguous prefix exits `1`. When the session's recorded `max_turns` is `null` (it was interactive), the user-level or default headless cap applies.
 - `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`, and with `-c` or `--resume`. An empty or whitespace-only prompt exits `1`).
+- `--json` (with `-p` or `--session`): stream events to stdout as JSON lines instead of the final reply (see below).
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`). Cannot be combined with `-c` or `--resume`.
 - Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`), `--no-tools`.
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
+
+#### Headless JSONL events (`--json`)
+
+Stdout carries one JSON object per line, flushed as each event occurs, and nothing else; status logs and warnings stay on stderr. Every object has `type` and `ts` (f64 Unix seconds). All but `session_start` and `session_end` have `turn`. Consumers should ignore unknown types and fields.
+
+- `session_start`: `session_id`, `session_dir`, `provider`, `model`. Absent when the session cannot be created or opened.
+- `text_delta`, `reasoning_delta`: `text`. `reasoning_part_done`, `response_completed`: no other fields.
+- `stream_reset`: the response failed midway; discard the deltas since the last `response_completed`.
+- `retry`: `error`, `delay_ms`. The failed request is sent again after the delay.
+- `usage` (one per model call): `model`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `latency_s`, and `total`.
+- `assistant_message`: `text`, the whole reply text of the turn (also when the response was not streamed).
+- `tool_call`: `call_id`, `tool`, `command` (or `null`), `arguments` (raw JSON string).
+- `tool_result`: `call_id`, `tool`, `command`, `exit_code` (`null` if nothing ran or a signal or the timeout ended the command), `killed`, `duration_s`, `output` (truncated to about 2,000 characters), `output_path` (or `null`), `error` (or `null`; why the harness could not run the call or lost its result).
+- `error`: `message`. A model error may be followed by a `recovery`.
+- `recovery`: `action` (`resume`, `interrupted_tool_calls`, `retry_empty_reply`, `continue_incomplete`, `rollback_edit`, `repair_tool_pairs`, `strip_images`, `strip_reasoning`), `message`.
+- `session_end` (always last, also when startup fails): `session_id` (or `null`), `status` (`SessionStatus`), `summary`, `exit_code`, `turns`, `usage`.
+
+`total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown. Invalid command-line arguments exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events.
 
 Process exit codes in headless mode:
 

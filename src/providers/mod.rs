@@ -258,6 +258,11 @@ pub enum StreamEvent {
     ReasoningPartDone,
     /// Emitted before retrying a mid-stream failure so UIs clear partial output.
     Reset,
+    /// The request failed and is sent again after `delay_ms` (after any `Reset`).
+    Retrying {
+        error: String,
+        delay_ms: u64,
+    },
     Completed,
 }
 

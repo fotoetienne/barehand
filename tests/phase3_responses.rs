@@ -319,7 +319,19 @@ mod retry_loop {
         })
         .await;
         assert_eq!(out.result.unwrap(), 7);
-        assert_eq!(*events.lock().unwrap(), vec![StreamEvent::Reset]);
+        // Every retry is announced; only the started one resets, and before its announcement.
+        let events = events.lock().unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    StreamEvent::Retrying { error, .. },
+                    StreamEvent::Reset,
+                    StreamEvent::Retrying { .. }
+                ] if error.contains("503")
+            ),
+            "{events:?}"
+        );
         assert!(out.retry_sleep >= Duration::from_millis(300));
     }
 
@@ -1188,7 +1200,8 @@ mod responses {
             .position(|e| *e == StreamEvent::Reset)
             .unwrap();
         assert_eq!(events[reset - 1], StreamEvent::TextDelta("world!".into()));
-        assert_eq!(events[reset + 1], StreamEvent::TextDelta("Hello, ".into()));
+        assert!(matches!(events[reset + 1], StreamEvent::Retrying { .. }));
+        assert_eq!(events[reset + 2], StreamEvent::TextDelta("Hello, ".into()));
         assert_eq!(events.last(), Some(&StreamEvent::Completed));
     }
 

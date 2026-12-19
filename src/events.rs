@@ -1,0 +1,333 @@
+//! Structured events of a run, and the JSONL writer behind `barehand --json`.
+//!
+//! The schema is documented in `docs/design-spec.md` ("Headless JSONL events").
+
+use std::io::Write;
+use std::sync::Mutex;
+
+use barehand_core::truncate::middle_truncate_utf8;
+use serde::Serialize;
+
+use crate::config::{Meta, ProviderKind, SessionStatus};
+use crate::journal::now_ts;
+use crate::providers::StreamEvent;
+
+/// Characters of tool output kept in [`AgentEvent::ToolResult`]; the full text is in the
+/// file at `output_path`.
+const OUTPUT_SUMMARY_CHARS: usize = 2_000;
+
+/// Token and cost counters accumulated over the whole session, earlier runs included.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct UsageTotals {
+    pub model_calls: u64,
+    /// Includes cached and cache-write tokens.
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    /// `None` when the price of any call is unknown.
+    pub cost_usd: Option<f64>,
+}
+
+impl From<&Meta> for UsageTotals {
+    fn from(meta: &Meta) -> Self {
+        Self {
+            model_calls: meta.model_calls,
+            input_tokens: meta.input_tokens,
+            cached_tokens: meta.cached_tokens,
+            cache_write_tokens: meta.cache_write_tokens,
+            output_tokens: meta.output_tokens,
+            reasoning_tokens: meta.reasoning_tokens,
+            cost_usd: meta.cost_known.then_some(meta.cost_usd),
+        }
+    }
+}
+
+/// Something that happened during a run. Serializes to an object tagged by `type`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    SessionStart {
+        session_id: String,
+        session_dir: String,
+        provider: ProviderKind,
+        model: String,
+    },
+    TextDelta {
+        turn: u64,
+        text: String,
+    },
+    ReasoningDelta {
+        turn: u64,
+        text: String,
+    },
+    ReasoningPartDone {
+        turn: u64,
+    },
+    /// The response failed midway and is retried: discard the deltas since the last
+    /// `response_completed`.
+    StreamReset {
+        turn: u64,
+    },
+    ResponseCompleted {
+        turn: u64,
+    },
+    /// A failed request is sent again after `delay_ms`.
+    Retry {
+        turn: u64,
+        error: String,
+        delay_ms: u64,
+    },
+    /// Usage of one model call, and the session totals after it.
+    Usage {
+        turn: u64,
+        model: String,
+        input_tokens: u64,
+        cached_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+        cost_usd: Option<f64>,
+        latency_s: f64,
+        total: UsageTotals,
+    },
+    /// The whole text of an accepted reply, also when the response was not streamed.
+    AssistantMessage {
+        turn: u64,
+        text: String,
+    },
+    ToolCall {
+        turn: u64,
+        call_id: String,
+        tool: String,
+        /// `None` when the arguments hold no command.
+        command: Option<String>,
+        /// The raw JSON arguments.
+        arguments: String,
+    },
+    ToolResult {
+        turn: u64,
+        call_id: String,
+        tool: String,
+        command: Option<String>,
+        /// `None` when nothing ran, or a signal or the timeout ended the command.
+        exit_code: Option<i32>,
+        killed: bool,
+        duration_s: f64,
+        /// What the model sees, middle-truncated.
+        output: String,
+        output_path: Option<String>,
+        /// Why the harness could not run the call, or lost its result.
+        error: Option<String>,
+    },
+    Error {
+        turn: u64,
+        message: String,
+    },
+    /// The harness repaired something and the run goes on.
+    Recovery {
+        turn: u64,
+        action: &'static str,
+        message: String,
+    },
+    /// Always the last event.
+    SessionEnd {
+        /// `None` when the session could not be created or opened.
+        session_id: Option<String>,
+        status: SessionStatus,
+        summary: String,
+        exit_code: i32,
+        turns: u64,
+        usage: UsageTotals,
+    },
+}
+
+impl AgentEvent {
+    /// The event for a streamed piece of the response of `turn`.
+    pub fn from_stream(turn: u64, ev: &StreamEvent) -> Self {
+        match ev {
+            StreamEvent::TextDelta(t) => Self::TextDelta {
+                turn,
+                text: t.clone(),
+            },
+            StreamEvent::ReasoningDelta(t) => Self::ReasoningDelta {
+                turn,
+                text: t.clone(),
+            },
+            StreamEvent::ReasoningPartDone => Self::ReasoningPartDone { turn },
+            StreamEvent::Reset => Self::StreamReset { turn },
+            StreamEvent::Completed => Self::ResponseCompleted { turn },
+            StreamEvent::Retrying { error, delay_ms } => Self::Retry {
+                turn,
+                error: error.clone(),
+                delay_ms: *delay_ms,
+            },
+        }
+    }
+}
+
+/// Shortens tool output for [`AgentEvent::ToolResult`].
+pub(crate) fn summarize_output(text: &str) -> String {
+    middle_truncate_utf8(text, OUTPUT_SUMMARY_CHARS, "\n…[truncated]…\n")
+}
+
+#[derive(Serialize)]
+struct Line<'a> {
+    ts: f64,
+    #[serde(flatten)]
+    event: &'a AgentEvent,
+}
+
+/// Writes events as JSON lines, flushing after each one.
+///
+/// A write failure never fails the run: it is reported once on stderr and later events are
+/// dropped, so a reader never sees a line after a torn one.
+pub struct JsonlWriter<W> {
+    /// `None` after a failed write.
+    out: Mutex<Option<W>>,
+}
+
+impl<W: Write> JsonlWriter<W> {
+    pub fn new(out: W) -> Self {
+        Self {
+            out: Mutex::new(Some(out)),
+        }
+    }
+
+    pub fn write(&self, event: &AgentEvent) {
+        let mut guard = self
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(out) = guard.as_mut() else {
+            return;
+        };
+        let line = Line {
+            ts: now_ts(),
+            event,
+        };
+        let res = serde_json::to_vec(&line)
+            .map_err(std::io::Error::from)
+            .and_then(|mut bytes| {
+                bytes.push(b'\n');
+                out.write_all(&bytes)?;
+                out.flush()
+            });
+        if let Err(e) = res {
+            *guard = None;
+            let _ = writeln!(
+                std::io::stderr(),
+                "barehand: warning: cannot write events to stdout: {e}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    /// Records writes, what was flushed, and fails once `fail` is set.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<SinkState>>);
+
+    #[derive(Default)]
+    struct SinkState {
+        pending: Vec<u8>,
+        flushed: Vec<u8>,
+        fail: bool,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut st = self.0.lock().unwrap();
+            if st.fail {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            st.pending.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let mut st = self.0.lock().unwrap();
+            let pending = std::mem::take(&mut st.pending);
+            st.flushed.extend(pending);
+            Ok(())
+        }
+    }
+
+    fn lines(sink: &Sink) -> Vec<Value> {
+        String::from_utf8(sink.0.lock().unwrap().flushed.clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn each_event_is_one_flushed_line_with_type_and_ts() {
+        let sink = Sink::default();
+        let w = JsonlWriter::new(sink.clone());
+        w.write(&AgentEvent::TextDelta {
+            turn: 1,
+            text: "two\nlines \u{2028}".into(),
+        });
+        assert_eq!(lines(&sink).len(), 1, "flushed before the next event");
+        w.write(&AgentEvent::SessionEnd {
+            session_id: None,
+            status: SessionStatus::StoppedMaxTurns,
+            summary: "s".into(),
+            exit_code: 2,
+            turns: 3,
+            usage: UsageTotals::default(),
+        });
+        let got = lines(&sink);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|l| l["ts"].as_f64().unwrap() > 0.0));
+        assert_eq!(got[0]["type"], "text_delta");
+        assert_eq!(got[0]["text"], "two\nlines \u{2028}");
+        assert_eq!(got[1]["type"], "session_end");
+        assert_eq!(got[1]["status"], "stopped_max_turns");
+        assert_eq!(got[1]["usage"]["cost_usd"], Value::Null);
+    }
+
+    #[test]
+    fn a_failed_write_drops_later_events() {
+        let sink = Sink::default();
+        let w = JsonlWriter::new(sink.clone());
+        sink.0.lock().unwrap().fail = true;
+        w.write(&AgentEvent::ResponseCompleted { turn: 1 });
+        sink.0.lock().unwrap().fail = false;
+        w.write(&AgentEvent::ResponseCompleted { turn: 2 });
+        assert!(lines(&sink).is_empty());
+    }
+
+    #[test]
+    fn stream_events_map_to_tagged_events() {
+        let tag = |ev| serde_json::to_value(AgentEvent::from_stream(4, &ev)).unwrap();
+        assert_eq!(
+            tag(StreamEvent::ReasoningDelta("r".into())),
+            json!({"type": "reasoning_delta", "turn": 4, "text": "r"})
+        );
+        assert_eq!(
+            tag(StreamEvent::Reset),
+            json!({"type": "stream_reset", "turn": 4})
+        );
+        assert_eq!(
+            tag(StreamEvent::Retrying {
+                error: "e".into(),
+                delay_ms: 5
+            }),
+            json!({"type": "retry", "turn": 4, "error": "e", "delay_ms": 5})
+        );
+    }
+
+    #[test]
+    fn long_output_is_summarized() {
+        let s = summarize_output(&"é".repeat(5_000));
+        assert!(s.chars().count() < 2_100 && s.contains("[truncated]"));
+        assert_eq!(summarize_output("short"), "short");
+    }
+}
