@@ -669,6 +669,28 @@ async fn headless_resume_rejects_bad_prefixes_and_conflicting_flags() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_blank_resume_prefix_does_not_select_the_only_session() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first").await;
+    let before = transcript_text(&dir);
+    let cases: [&[&str]; 4] = [
+        &["--resume", "", "-p", "x"],
+        &["--resume", " ", "-p", "x"],
+        &["--resume", "", "--fork", "-p", "x"],
+        &["--resume", ""],
+    ];
+    for args in cases {
+        let (code, _, err) = env.run_to_exit(&env.work(), args).await;
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains("prefix is empty"), "{args:?}: {err}");
+    }
+    assert_eq!(transcript_text(&dir), before);
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
+    assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_blank_headless_prompt_leaves_the_session_alone() {
     let env = Env::new(vec![say("one")]).await;
     env.write_home_config(true);

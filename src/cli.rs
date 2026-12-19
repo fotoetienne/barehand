@@ -372,6 +372,10 @@ pub fn list_sessions(root: &Path) -> Vec<SessionEntry> {
 
 /// The one session whose id starts with `prefix`.
 pub fn find_by_prefix(root: &Path, prefix: &str) -> Result<SessionEntry, String> {
+    // Every id starts with "", so an unset shell variable would select the only session.
+    if prefix.trim().is_empty() {
+        return Err("the session id prefix is empty".into());
+    }
     let mut found: Vec<SessionEntry> = list_sessions(root)
         .into_iter()
         .filter(|s| s.id.starts_with(prefix))
