@@ -1844,8 +1844,9 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
 
 /// For an interrupted Anthropic `assistant` message that holds multiple `tool_use` blocks
 /// where an edited transcript already retains some of them, returns a clone carrying only
-/// the missing `tool_use` blocks so retained calls (and their results) are not duplicated.
-/// Every other item is returned unchanged.
+/// the missing `tool_use` blocks (plus any `thinking`/`redacted_thinking` blocks so legacy
+/// extended-thinking validation stays satisfied) so retained calls and their results are not
+/// duplicated. Every other item is returned unchanged.
 fn strip_known_tool_uses(
     item: &Value,
     item_calls: &[(&str, String)],
@@ -1858,22 +1859,31 @@ fn strip_known_tool_uses(
     let Some(blocks) = item.get("content").and_then(Value::as_array) else {
         return Some(item.clone());
     };
-    let missing: Vec<Value> = blocks
+    let mut has_missing_call = false;
+    let kept: Vec<Value> = blocks
         .iter()
-        .filter(|b| {
-            b.get("type").and_then(Value::as_str) == Some("tool_use")
-                && b.get("id")
+        .filter(|b| match b.get("type").and_then(Value::as_str) {
+            Some("thinking" | "redacted_thinking") => true,
+            Some("tool_use") => {
+                let missing = b
+                    .get("id")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| !known_calls.contains(id))
+                    .is_some_and(|id| !known_calls.contains(id));
+                if missing {
+                    has_missing_call = true;
+                }
+                missing
+            }
+            _ => false,
         })
         .cloned()
         .collect();
-    if missing.is_empty() {
+    if !has_missing_call {
         return None;
     }
     let mut restored = item.clone();
     if let Some(obj) = restored.as_object_mut() {
-        obj.insert("content".into(), Value::Array(missing));
+        obj.insert("content".into(), Value::Array(kept));
     }
     Some(restored)
 }

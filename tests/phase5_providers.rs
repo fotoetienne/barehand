@@ -1473,4 +1473,132 @@ mod anthropic {
         let ok = body_for(&c, &items, &one_hour_tool, &[]);
         assert_eq!(ok["cache_control"], json!({"type": "ephemeral"}));
     }
+
+    #[test]
+    fn consecutive_user_messages_satisfy_open_calls_and_pair_calls() {
+        let items = vec![
+            user("go"),
+            tool_use(&["a", "b"]),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "one"}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b", "content": "two"}]}),
+        ];
+        assert!(open_calls(&items).is_empty());
+        assert_eq!(AnthropicProvider::pair_calls(&items), items);
+    }
+
+    #[test]
+    fn request_extra_system_markers_count_toward_budget_and_ttl_order() {
+        let mut items = vec![user(&"a".repeat(8000))];
+        for i in 1..46 {
+            if i % 2 == 1 {
+                items.push(json!({"role": "assistant", "content": [{"type": "text", "text": format!("r{i}")}]}));
+            } else {
+                items.push(user(&format!("u{i}")));
+            }
+        }
+        let mut c = cfg("claude-sonnet-4-6");
+        c.request_extra.insert(
+            "system".into(),
+            json!([{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]),
+        );
+        let b = body_for(&c, &items, &[], &[30]);
+        let sys_markers = b["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|blk| blk.get("cache_control").is_some())
+            .count();
+        let msg_markers = b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|blk| blk.get("cache_control").is_some())
+            })
+            .count();
+        let top_markers = usize::from(b.get("cache_control").is_some());
+        assert!(
+            sys_markers + msg_markers + top_markers <= 4,
+            "total markers must never exceed 4: sys={sys_markers} msg={msg_markers} top={top_markers}"
+        );
+
+        // A 5m system marker in request_extra must suppress 1h message/top-level markers.
+        c.cache_ttl = CacheTtl::OneHour;
+        let b1h = body_for(&c, &items, &[], &[30]);
+        assert!(b1h.get("cache_control").is_none());
+        for msg in b1h["messages"].as_array().unwrap() {
+            for blk in msg["content"].as_array().unwrap() {
+                assert!(blk.get("cache_control").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_unstopped_or_non_object_tool_use_is_invalidated_even_on_tool_use_stop() {
+        let non_object_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_null\",\"name\":\"bash\",\"input\":null}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let unstopped_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_open\",\"name\":\"bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let server = MockServer::start(vec![
+            Reply::sse_bytes(non_object_sse.as_bytes()),
+            Reply::sse_bytes(unstopped_sse.as_bytes()),
+        ])
+        .await;
+        let provider =
+            AnthropicProvider::new(build_client(&server.root()).unwrap(), Some("k".into()));
+        let c = cfg_for(&server, "claude-sonnet-4-6");
+        let items = [user("run")];
+        let dir = TempDir::new().unwrap();
+        let images = dir.path().join("images");
+        let meta = meta_with(&[]);
+
+        for expected_id in ["tu_null", "tu_open"] {
+            let mut ctx = SendContext {
+                cfg: &c,
+                meta: &meta,
+                system_prompt: "sys",
+                tools: &[],
+                items: &items,
+                workdir: dir.path(),
+                images_dir: &images,
+                trace: None,
+                observer: None,
+                cancel: CancellationToken::new(),
+            };
+            let retried = provider.send(&mut ctx).await;
+            let resp = retried.result.expect("stream parsed");
+            let d = AnthropicProvider::digest(&resp, true);
+            assert_eq!(d.tool_calls.len(), 1);
+            assert_eq!(d.tool_calls[0].call_id, expected_id);
+            assert_eq!(
+                d.tool_calls[0].invalid_reason.as_deref(),
+                Some(CUT_OFF_REASON),
+                "{expected_id} must be invalidated"
+            );
+        }
+    }
 }

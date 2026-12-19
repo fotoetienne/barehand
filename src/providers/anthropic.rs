@@ -180,7 +180,6 @@ impl AnthropicProvider {
     pub fn digest(resp: &NormalizedResponse, keep_reasoning_items: bool) -> Digest {
         let empty = Vec::new();
         let output = resp.output.as_array().unwrap_or(&empty);
-        let incomplete = resp.status == ResponseStatus::Incomplete;
         let unfinished: HashSet<&str> = resp
             .incomplete_details
             .as_ref()
@@ -211,7 +210,7 @@ impl AnthropicProvider {
                 Some("tool_use") => {
                     let id = str_field(block, "id");
                     let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                    let truncated = incomplete && unfinished.contains(id.as_str());
+                    let truncated = unfinished.contains(id.as_str());
                     tool_calls.push(ToolCall {
                         arguments_json: serde_json::to_string(&input)
                             .unwrap_or_else(|_| "{}".into()),
@@ -253,7 +252,7 @@ impl AnthropicProvider {
                 continue;
             }
             let next = items.get(i);
-            let answered: HashSet<String> = next.map(result_ids).unwrap_or_default();
+            let answered = consecutive_user_result_ids(items, i);
             let missing: Vec<Value> = ids
                 .iter()
                 .filter(|id| !answered.contains(*id))
@@ -332,7 +331,8 @@ pub fn strip_reasoning(items: &mut Vec<Value>) -> usize {
     count
 }
 
-/// `tool_use` ids with no `tool_result` in the message right after, in transcript order.
+/// `tool_use` ids with no `tool_result` in the immediately following `user` turn
+/// (including consecutive `user` messages, which Anthropic combines), in transcript order.
 /// Empty after [`AnthropicProvider::pair_calls`].
 pub fn open_calls(items: &[Value]) -> Vec<String> {
     let mut open = Vec::new();
@@ -341,10 +341,23 @@ pub fn open_calls(items: &[Value]) -> Vec<String> {
         if ids.is_empty() {
             continue;
         }
-        let answered = items.get(i + 1).map(result_ids).unwrap_or_default();
+        let answered = consecutive_user_result_ids(items, i + 1);
         open.extend(ids.into_iter().filter(|id| !answered.contains(id)));
     }
     open
+}
+
+/// All `tool_result` ids across the contiguous run of `role: "user"` messages starting at
+/// `start`.
+fn consecutive_user_result_ids(items: &[Value], start: usize) -> HashSet<String> {
+    let mut answered = HashSet::new();
+    for msg in &items[start..] {
+        if msg.get("role").and_then(Value::as_str) != Some("user") {
+            break;
+        }
+        answered.extend(result_ids(msg));
+    }
+    answered
 }
 
 /// The transcript message that answers `call_id`.
@@ -539,26 +552,43 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     let tools: Vec<Value> = ctx.tools.iter().map(wire_tool).collect();
 
     let mut wire = wire_messages(ctx);
-    let tool_ttls = tool_cache_ttls(&tools);
+    let final_tools = cfg
+        .request_extra
+        .get("tools")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(tools));
+    let final_system = cfg
+        .request_extra
+        .get("system")
+        .cloned()
+        .unwrap_or_else(|| json!(ctx.system_prompt));
+    let mut prefix_ttls = tool_cache_ttls(&final_tools);
+    prefix_ttls.extend(system_cache_ttls(&final_system));
+    let explicit_top_ttl = cfg
+        .request_extra
+        .get("cache_control")
+        .and_then(parse_cache_ttl);
     let add_top_level = apply_cache_points(
         cfg,
         model,
-        ctx.system_prompt,
-        &tools,
+        &final_system,
+        &final_tools,
         &mut wire.messages,
         &wire.transcript_to_wire,
         &ctx.meta.cache_anchors,
-        &tool_ttls,
+        &prefix_ttls,
+        explicit_top_ttl,
     );
 
     let mut body = Map::new();
     body.insert("model".into(), json!(model));
     body.insert("max_tokens".into(), json!(max_tokens));
-    body.insert("system".into(), json!(ctx.system_prompt));
+    body.insert("system".into(), final_system);
     body.insert("messages".into(), Value::Array(wire.messages));
-    if !tools.is_empty() {
-        body.insert("tools".into(), Value::Array(tools));
-        if !cfg.parallel_tool_calls {
+    let has_tools = final_tools.as_array().is_some_and(|a| !a.is_empty());
+    if has_tools || cfg.request_extra.contains_key("tools") {
+        body.insert("tools".into(), final_tools);
+        if has_tools && !cfg.parallel_tool_calls {
             body.insert(
                 "tool_choice".into(),
                 json!({"type": "auto", "disable_parallel_tool_use": true}),
@@ -627,11 +657,29 @@ fn wire_tool(tool: &Value) -> Value {
 
 /// Top-level `cache_control` markers attached to tool definitions (in order), ignoring any
 /// schema properties inside `input_schema`.
-fn tool_cache_ttls(tools: &[Value]) -> Vec<CacheTtl> {
+fn tool_cache_ttls(tools: &Value) -> Vec<CacheTtl> {
     tools
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|tool| tool.get("cache_control").and_then(parse_cache_ttl))
         .collect()
+}
+
+/// Top-level `cache_control` markers attached to `system` blocks (in order).
+fn system_cache_ttls(system: &Value) -> Vec<CacheTtl> {
+    match system {
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("cache_control").and_then(parse_cache_ttl))
+            .collect(),
+        Value::Object(_) => system
+            .get("cache_control")
+            .and_then(parse_cache_ttl)
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn parse_cache_ttl(v: &Value) -> Option<CacheTtl> {
@@ -798,24 +846,29 @@ fn is_cacheable(msg: &Value) -> bool {
 }
 
 /// Choose and attach up to 3 explicit message breakpoints and report whether the caller
-/// should also attach the automatic top-level `cache_control` marker. `tool_ttls` holds the
-/// TTLs of markers already attached to `tools` in request order.
+/// should also attach the automatic top-level `cache_control` marker. `prefix_ttls` holds
+/// the TTLs of markers already attached to `tools` and `system` in request order.
 #[allow(clippy::too_many_arguments)]
 fn apply_cache_points(
     cfg: &Config,
     model: &str,
-    system: &str,
-    tools: &[Value],
+    system: &Value,
+    tools: &Value,
     messages: &mut [Value],
     transcript_to_wire: &[Option<usize>],
     anchors: &[usize],
-    tool_ttls: &[CacheTtl],
+    prefix_ttls: &[CacheTtl],
+    explicit_top_ttl: Option<CacheTtl>,
 ) -> bool {
-    let used = tool_ttls.len();
-    let want_top_level = used < 4;
+    let used = prefix_ttls.len();
+    let want_top_level = explicit_top_ttl.is_none() && used < 4;
     let cacheable: Vec<bool> = messages.iter().map(is_cacheable).collect();
     let sticky_eligible = messages.first().is_some_and(|first| {
-        let chars = system.len()
+        let system_len = system
+            .as_str()
+            .map(str::len)
+            .unwrap_or_else(|| serde_json::to_string(system).map_or(0, |s| s.len()));
+        let chars = system_len
             + serde_json::to_string(tools).map_or(0, |s| s.len())
             + serde_json::to_string(first).map_or(0, |s| s.len());
         (chars / CHARS_PER_TOKEN) as u64 >= min_cache_tokens(cfg, model)
@@ -829,9 +882,10 @@ fn apply_cache_points(
         anchors,
         transcript_to_wire,
     );
-    // Validate the complete breakpoint sequence (existing tool markers, selected message
-    // breakpoints, and the trailing top-level marker) against Anthropic's 1h-before-5m rule.
-    let mut slots: Vec<(WireIdx, CacheTtl)> = tool_ttls
+    // Validate the complete breakpoint sequence (existing tool/system markers, selected
+    // message breakpoints, and any trailing top-level marker) against Anthropic's
+    // 1h-before-5m rule.
+    let mut slots: Vec<(WireIdx, CacheTtl)> = prefix_ttls
         .iter()
         .enumerate()
         .map(|(i, ttl)| (WireIdx(i), *ttl))
@@ -839,8 +893,8 @@ fn apply_cache_points(
     for WireIdx(i) in &picked {
         slots.push((WireIdx(used + *i), cfg.cache_ttl));
     }
-    if want_top_level {
-        slots.push((WireIdx(used + messages.len()), cfg.cache_ttl));
+    if let Some(ttl) = explicit_top_ttl.or_else(|| want_top_level.then_some(cfg.cache_ttl)) {
+        slots.push((WireIdx(used + messages.len()), ttl));
     }
     if !validate_ttl_order(&slots) {
         return false;
@@ -1117,7 +1171,13 @@ fn finalize_block(state: BlockState) -> (Value, bool) {
     }
     let mut cut_off = !stopped;
     let input = if partial_json.trim().is_empty() {
-        block.get("input").cloned().unwrap_or_else(|| json!({}))
+        match block.get("input") {
+            Some(v) if v.is_object() => v.clone(),
+            _ => {
+                cut_off = true;
+                json!({})
+            }
+        }
     } else {
         match serde_json::from_str::<Value>(&partial_json) {
             Ok(v) if v.is_object() => v,
@@ -1254,7 +1314,7 @@ fn build_response(
         } else {
             ResponseStatus::Completed
         },
-        incomplete_details: incomplete
+        incomplete_details: (incomplete || !unfinished_tool_use.is_empty())
             .then(|| json!({"reason": stop_reason, "unfinished_tool_use": unfinished_tool_use})),
         refusal,
         stop_reason: Some(stop_reason),

@@ -861,18 +861,20 @@ async fn only_the_calls_missing_from_the_transcript_are_restored_from_inflight()
 #[tokio::test]
 async fn anthropic_only_missing_tool_uses_are_restored_from_inflight() {
     let env = Env::new(vec![]).await;
+    let thinking = json!({"type": "thinking", "thinking": "plan", "signature": "sig_1"});
     let call_a =
         json!({"type": "tool_use", "id": "tu_a", "name": "bash", "input": {"command": "echo one"}});
     let call_b = json!({"type": "tool_use", "id": "tu_b", "name": "bash", "input": {"command": "make deploy"}});
     let items = vec![
         json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
-        json!({"role": "assistant", "content": [{"type": "text", "text": "running"}, call_a.clone()]}),
+        json!({"role": "assistant", "content": [thinking.clone(), {"type": "text", "text": "running"}, call_a.clone()]}),
         json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_a", "content": "one"}]}),
     ];
     let dir = saved_session(&env, &items);
     let inflight = vec![json!({
         "role": "assistant",
         "content": [
+            thinking,
             {"type": "text", "text": "running"},
             call_a,
             call_b,
@@ -904,6 +906,22 @@ async fn anthropic_only_missing_tool_uses_are_restored_from_inflight() {
         text.matches("\"tool_use_id\":\"tu_b\"").count(),
         1,
         "missing tu_b gets one synthetic result"
+    );
+    let restored_b = agent
+        .items()
+        .iter()
+        .find(|i| {
+            i.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|c| c.iter().any(|b| b.get("id") == Some(&json!("tu_b"))))
+        })
+        .expect("restored assistant message for tu_b");
+    let restored_blocks = restored_b["content"].as_array().unwrap();
+    assert!(
+        restored_blocks.iter().any(|b| {
+            b.get("type") == Some(&json!("thinking")) && b.get("signature") == Some(&json!("sig_1"))
+        }),
+        "signed thinking must be preserved on partial inflight recovery"
     );
     assert!(text.contains("make deploy"));
     assert!(
