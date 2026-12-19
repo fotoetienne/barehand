@@ -272,6 +272,8 @@ pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), Ag
 enum Trust {
     /// Go on. A line that was not an answer is handed back as the first input.
     Go(Option<String>),
+    /// `Ctrl-C`: go on untrusted, but send nothing the user has not typed since.
+    Interrupted,
     /// `SIGTERM` arrived: exit `143`.
     Terminate,
 }
@@ -297,7 +299,7 @@ async fn ensure_trust(
         a = lines.recv() => a,
         _ = signals.int.recv() => {
             eprintln!();
-            return Trust::Go(None);
+            return Trust::Interrupted;
         }
         _ = signals.term.recv() => return Trust::Terminate,
     };
@@ -542,7 +544,12 @@ async fn run_async(opts: Options) -> i32 {
         },
     };
     let (mut agent, mut pending) = match switch(&ui, target, true, &mut lines, &mut signals).await {
-        Switch::Opened(a, line) => (*a, line),
+        Switch::Opened(a, line, interrupted) => {
+            if interrupted {
+                initial = None;
+            }
+            (*a, line)
+        }
         Switch::Failed => return 1,
         Switch::Terminate => return 143,
     };
@@ -558,7 +565,9 @@ async fn run_async(opts: Options) -> i32 {
                 }
             } => l,
             _ = signals.int.recv() => {
-                // Ctrl-C at an idle prompt only abandons the line being typed.
+                // Ctrl-C at an idle prompt only abandons the line being typed, or a first
+                // message not sent yet.
+                initial = None;
                 eprintln!();
                 continue;
             }
@@ -584,7 +593,7 @@ async fn run_async(opts: Options) -> i32 {
                 }
                 Command::Switch(target) => {
                     match switch(&ui, target, false, &mut lines, &mut signals).await {
-                        Switch::Opened(next, line) => {
+                        Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
                             let _ = agent.set_idle();
                             agent = *next;
@@ -621,8 +630,9 @@ enum Target {
 }
 
 enum Switch {
-    /// The agent, and a line typed at the trust prompt that was not an answer.
-    Opened(Box<Agent>, Option<String>),
+    /// The agent, a line typed at the trust prompt that was not an answer, and whether
+    /// `Ctrl-C` ended that prompt.
+    Opened(Box<Agent>, Option<String>, bool),
     /// The reason was printed.
     Failed,
     /// `SIGTERM` arrived at the trust prompt.
@@ -649,8 +659,9 @@ async fn switch(
             return Switch::Failed;
         }
     };
-    let line = match ensure_trust(&ui.home, &cfg, lines, signals).await {
-        Trust::Go(line) => line,
+    let (line, interrupted) = match ensure_trust(&ui.home, &cfg, lines, signals).await {
+        Trust::Go(line) => (line, false),
+        Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
     };
     // A decision just recorded must be in the configuration the agent runs with.
@@ -671,7 +682,7 @@ async fn switch(
     match opened {
         Ok(agent) => {
             banner(&agent);
-            Switch::Opened(Box::new(agent), line)
+            Switch::Opened(Box::new(agent), line, interrupted)
         }
         Err(e) => {
             eprintln!("barehand: {e}");

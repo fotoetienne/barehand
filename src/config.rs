@@ -1290,11 +1290,9 @@ pub(crate) fn append_to_prompt(mut prompt: String, text: &str) -> String {
     prompt
 }
 
-/// Undoes [`append_to_prompt`]. A prompt that does not end with `text` is returned as is.
-pub(crate) fn strip_appended<'a>(prompt: &'a str, text: &str) -> &'a str {
-    prompt
-        .strip_suffix(appended_paragraph(text).as_str())
-        .unwrap_or(prompt)
+/// Undoes [`append_to_prompt`]. `None` when `prompt` does not end with `text`.
+pub(crate) fn strip_appended<'a>(prompt: &'a str, text: &str) -> Option<&'a str> {
+    prompt.strip_suffix(appended_paragraph(text).as_str())
 }
 
 fn appended_paragraph(text: &str) -> String {
@@ -1395,9 +1393,9 @@ mod tests {
         );
         assert_eq!(
             strip_appended(&appended, "Keep {transcript_path} literal."),
-            base
+            Some(base.as_str())
         );
-        assert_eq!(strip_appended(&base, "something else"), base);
+        assert_eq!(strip_appended(&base, "something else"), None);
     }
 
     #[test]

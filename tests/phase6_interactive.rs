@@ -807,3 +807,49 @@ async fn resumed_and_forked_sessions_keep_their_system_prompt() {
     assert!(instructions(&env, 3).starts_with("You are a TPM.\n"));
     assert_ne!(env.server.requests()[3].json()["prompt_cache_key"], key);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_the_trust_prompt_drops_the_initial_prompt() {
+    let env = Env::new(vec![say("reply one")]).await;
+    env.write_home_config(false);
+    let mut p = env.spawn(&["--", "from the flag"]);
+    p.wait_for("trust ", 1).await;
+    p.signal(libc::SIGINT);
+    p.wait_for("> ", 1).await;
+    p.send("typed later");
+    p.wait_for("reply one", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    assert_eq!(env.server.request_count(), 1);
+    let first = first_request_text(&env);
+    assert!(first.contains("typed later"), "{first}");
+    assert!(!first.contains("from the flag"), "{first}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_resume_and_fork_keep_that_sessions_own_prompt() {
+    let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["--append-system-prompt", "FIRST-ROLE", "--", "a"]);
+    p.wait_for("one", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let dir = env.session_dirs().remove(0);
+    let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+
+    let mut p = env.spawn(&["--append-system-prompt", "OTHER-ROLE"]);
+    p.wait_for("barehand: session ", 1).await;
+    p.send(&format!("/resume {id}"));
+    p.wait_for("barehand: session ", 2).await;
+    p.send("b");
+    p.wait_for("two", 1).await;
+    p.send("/fork");
+    p.wait_for("barehand: session ", 3).await;
+    p.send("c");
+    p.wait_for("three", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    for i in 0..3 {
+        assert!(instructions(&env, i).ends_with("\n\nFIRST-ROLE\n"), "{i}");
+    }
+}

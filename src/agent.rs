@@ -272,6 +272,8 @@ impl AgentBuilder {
             }
             // Nothing to append.
             Some(PromptOverride::Append(t)) if t.trim().is_empty() => None,
+            // A trailing newline is not a change.
+            Some(PromptOverride::Append(t)) => Some(PromptOverride::Append(t.trim_end().into())),
             other => other,
         };
         // Validate the configuration and resolve the provider (API key included) before
@@ -455,26 +457,38 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
 }
 
 /// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the session
-/// already has it, so passing the same flags on every resume keeps the cached prefix.
+/// already has it, so passing the same flags on every resume keeps the cached prefix. Appended
+/// text must also still be in the file, which a container's caller may have written anew.
 fn apply_prompt_override(
     session: &mut Session,
     cfg: &Config,
     interactive: bool,
     change: PromptOverride,
 ) -> Result<(), AgentError> {
-    if session.meta.prompt_override.as_ref() == Some(&change) {
-        return Ok(());
-    }
     let prompt_path = session.dir.join("prompt.md");
+    if session.meta.prompt_override.as_ref() == Some(&change) {
+        let in_file = match &change {
+            PromptOverride::Append(text) => {
+                strip_appended(&std::fs::read_to_string(&prompt_path)?, text).is_some()
+            }
+            PromptOverride::Replace(_) => true,
+        };
+        if in_file {
+            return Ok(());
+        }
+    }
     let prompt = match (&change, &session.meta.prompt_override) {
-        // Append to the file as it is: it may be the caller's own. The text of an earlier
-        // append goes first; so does this one, in case a crash kept it out of `meta.json`.
+        // Append to the file as it is: it may be the caller's own. The recorded text is taken
+        // out first or, if a crash kept the last change out of `meta.json`, this one.
         (PromptOverride::Append(text), None | Some(PromptOverride::Append(_))) => {
             let current = std::fs::read_to_string(&prompt_path)?;
-            let mut kept = strip_appended(&current, text);
-            if let Some(PromptOverride::Append(old)) = &session.meta.prompt_override {
-                kept = strip_appended(kept, old);
-            }
+            let old = match &session.meta.prompt_override {
+                Some(PromptOverride::Append(old)) => strip_appended(&current, old),
+                _ => None,
+            };
+            let kept = old
+                .or_else(|| strip_appended(&current, text))
+                .unwrap_or(&current);
             append_to_prompt(kept.to_string(), text)
         }
         _ => {

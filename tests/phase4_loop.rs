@@ -2062,6 +2062,15 @@ async fn a_prompt_override_is_recorded_and_only_a_change_renews_the_cache_key() 
     assert_ne!(agent.meta().cache_key, key);
     drop(agent);
     assert_eq!(prompt_md(&dir), format!("{base}\nTWO\n"));
+    // Also when the earlier text ends with the new one. A trailing newline is no change.
+    drop(open_with(&env, &dir, PromptOverride::Append("A\nB".into())));
+    let agent = open_with(&env, &dir, PromptOverride::Append("B".into()));
+    let key = agent.meta().cache_key.clone();
+    drop(agent);
+    assert_eq!(prompt_md(&dir), format!("{base}\nB\n"));
+    let agent = open_with(&env, &dir, PromptOverride::Append("B\n".into()));
+    assert_eq!(agent.meta().cache_key, key);
+    drop(agent);
     drop(open_with(&env, &dir, PromptOverride::Replace("NEW".into())));
     assert_eq!(prompt_md(&dir), "NEW");
     drop(open_with(&env, &dir, one));
@@ -2084,6 +2093,14 @@ async fn appending_keeps_a_containers_own_prompt() {
         ));
         assert_eq!(prompt_md(&dir), "CUSTOM\n\nEXTRA\n");
     }
+    // The caller writes a new prompt and runs the same command again.
+    std::fs::write(dir.join("prompt.md"), "CUSTOM 2\n").unwrap();
+    drop(open_with(
+        &env,
+        &dir,
+        PromptOverride::Append("EXTRA\n".into()),
+    ));
+    assert_eq!(prompt_md(&dir), "CUSTOM 2\n\nEXTRA\n");
 }
 
 #[tokio::test]
