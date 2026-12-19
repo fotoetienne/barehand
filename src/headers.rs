@@ -3,13 +3,44 @@
 //! Values may be credentials, so no error here ever includes one.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING};
+
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, ConfigError, ProviderKind};
 
 /// Newline-separated `Name: Value` pairs, as read by Claude Code and the Anthropic SDK.
 pub const ANTHROPIC_CUSTOM_HEADERS_ENV: &str = "ANTHROPIC_CUSTOM_HEADERS";
+
+/// Header names and values from the configuration. `Debug` shows only the names.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExtraHeaders(pub BTreeMap<String, String>);
+
+impl fmt::Debug for ExtraHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|name| (name, "<redacted>")))
+            .finish()
+    }
+}
+
+impl Deref for ExtraHeaders {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ExtraHeaders {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Splits `Name: Value` at the first colon, trims both sides, and checks the name.
 pub fn parse_header(raw: &str) -> Result<(String, String), ConfigError> {
@@ -98,7 +129,13 @@ fn merge_env_headers(
         })?;
         set_header(&mut from_env, name, value);
     }
-    let mut map = to_header_map(&from_env)?;
+    // Name the variable, so a stale export is not mistaken for a `config.json` problem.
+    let mut map = to_header_map(&from_env).map_err(|e| match e {
+        ConfigError::Validation(msg) => {
+            ConfigError::Validation(format!("{ANTHROPIC_CUSTOM_HEADERS_ENV}: {msg}"))
+        }
+        other => other,
+    })?;
     // `HeaderMap::extend` replaces entries with the same name.
     map.extend(to_header_map(extra)?);
     Ok(map)
@@ -161,6 +198,12 @@ mod tests {
     fn values_are_hidden_from_debug_output() {
         let map = to_header_map(&headers(&[("x-a", "s3cret")])).unwrap();
         assert!(!format!("{map:?}").contains("s3cret"));
+
+        let mut cfg = Config::defaults(false);
+        cfg.extra_headers.insert("x-a".into(), "s3cret".into());
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("x-a"), "{debug}");
+        assert!(!debug.contains("s3cret"), "{debug}");
     }
 
     #[test]
@@ -184,5 +227,21 @@ mod tests {
         assert!(err.contains("ANTHROPIC_CUSTOM_HEADERS line 2"), "{err}");
         assert!(!err.contains("s3cret"), "{err}");
         assert!(merge_env_headers(Some("bad name: 1"), &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn rejected_env_headers_name_the_variable() {
+        for raw in ["x-a: s3cret\u{e9}", "Content-Length: s3cret"] {
+            let err = merge_env_headers(Some(raw), &BTreeMap::new())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(ANTHROPIC_CUSTOM_HEADERS_ENV), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        // A bad config header is not blamed on the variable.
+        let err = merge_env_headers(Some("x-a: 1"), &headers(&[("x-b", "\n")]))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(ANTHROPIC_CUSTOM_HEADERS_ENV), "{err}");
     }
 }

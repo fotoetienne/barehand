@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::headers::to_header_map;
+use crate::headers::{ExtraHeaders, to_header_map};
 
 pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
 
@@ -406,7 +406,7 @@ pub struct Config {
     pub request_extra: BTreeMap<String, Value>,
     /// HTTP headers added to every provider request, replacing generated ones with the same
     /// name. Values may be credentials: never log them or write them to a session.
-    pub extra_headers: BTreeMap<String, String>,
+    pub extra_headers: ExtraHeaders,
     pub hooks: HooksConfig,
     pub mcp_servers: BTreeMap<String, Value>,
     pub projects: BTreeMap<String, Value>,
@@ -458,7 +458,7 @@ impl Config {
             retry_budget_s: None,
             stream_idle_timeout_ms: 300_000,
             request_extra: BTreeMap::new(),
-            extra_headers: BTreeMap::new(),
+            extra_headers: ExtraHeaders::default(),
             hooks: HooksConfig::default(),
             mcp_servers: BTreeMap::new(),
             projects: BTreeMap::new(),
