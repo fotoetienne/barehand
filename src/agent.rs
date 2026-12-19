@@ -28,8 +28,8 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    BASE_PROMPT_TEMPLATE, Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus,
-    render_prompt,
+    Config, ConfigError, InterruptSignal, Meta, PromptOverride, ProviderKind, SessionStatus,
+    append_to_prompt, render_session_prompt, strip_appended,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
@@ -196,6 +196,7 @@ pub struct AgentBuilder {
     interactive: bool,
     task: Option<String>,
     config: Option<Config>,
+    prompt_override: Option<PromptOverride>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     provider: Option<AnyProvider>,
 }
@@ -208,6 +209,7 @@ impl AgentBuilder {
             interactive: false,
             task: None,
             config: None,
+            prompt_override: None,
             observer: None,
             provider: None,
         }
@@ -239,6 +241,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Changes the system prompt and records the change in the session, so later opens keep it
+    /// without asking again. On an existing session a change that differs from the recorded
+    /// one rewrites `prompt.md`; text is appended to the `prompt.md` already there, which may
+    /// be a container's own.
+    pub fn prompt_override(mut self, change: PromptOverride) -> Self {
+        self.prompt_override = Some(change);
+        self
+    }
+
     /// Receive streamed text and reasoning while a response arrives.
     pub fn on_stream(mut self, f: impl Fn(StreamEvent) + Send + Sync + 'static) -> Self {
         self.observer = Some(Arc::new(f));
@@ -255,6 +266,14 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
+        let prompt_override = match self.prompt_override {
+            Some(PromptOverride::Replace(t)) if t.trim().is_empty() => {
+                return Err(AgentError::Usage("the system prompt is empty".to_string()));
+            }
+            // Nothing to append.
+            Some(PromptOverride::Append(t)) if t.trim().is_empty() => None,
+            other => other,
+        };
         // Validate the configuration and resolve the provider (API key included) before
         // touching the disk, so a bad setup leaves no empty session behind.
         let (cfg, open_dir) = match self.source {
@@ -286,7 +305,7 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
-        let (session, lock) = match open_dir {
+        let (mut session, lock) = match open_dir {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
@@ -301,6 +320,9 @@ impl AgentBuilder {
             return Err(AgentError::Other(format!(
                 "invalid session_id {id:?} in meta.json: it must be a single path component"
             )));
+        }
+        if let Some(change) = prompt_override {
+            apply_prompt_override(&mut session, &cfg, self.interactive, change)?;
         }
         let system_prompt = std::fs::read_to_string(session.dir.join("prompt.md"))?;
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
@@ -375,10 +397,18 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     // The exact spelling baked into a prompt rendered here, recorded in the metadata so a
     // fork can retarget it.
     let mut rendered_path: Option<String> = None;
+    let saved_meta = if meta_path.exists() {
+        Some(
+            serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
+                .map_err(SessionError::from)?,
+        )
+    } else {
+        None
+    };
     if !dir.join("prompt.md").exists() {
         let path_str = transcript.to_string_lossy().into_owned();
-        let rendered = render_prompt(
-            BASE_PROMPT_TEMPLATE,
+        let rendered = render_session_prompt(
+            saved_meta.as_ref().and_then(|m| m.prompt_override.as_ref()),
             &path_str,
             cfg.provider,
             interactive,
@@ -387,9 +417,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
         rendered_path = Some(path_str);
     }
-    let meta = if meta_path.exists() {
-        let mut meta = serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
-            .map_err(SessionError::from)?;
+    let meta = if let Some(mut meta) = saved_meta {
         if rendered_path.is_some() && meta.prompt_transcript_path != rendered_path {
             meta.prompt_transcript_path = rendered_path;
             write_json_atomic(&meta_path, &meta)?;
@@ -424,6 +452,51 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         cache_key: CacheKey(meta.cache_key.clone()),
         meta,
     })
+}
+
+/// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the session
+/// already has it, so passing the same flags on every resume keeps the cached prefix.
+fn apply_prompt_override(
+    session: &mut Session,
+    cfg: &Config,
+    interactive: bool,
+    change: PromptOverride,
+) -> Result<(), AgentError> {
+    if session.meta.prompt_override.as_ref() == Some(&change) {
+        return Ok(());
+    }
+    let prompt_path = session.dir.join("prompt.md");
+    let prompt = match (&change, &session.meta.prompt_override) {
+        // Append to the file as it is: it may be the caller's own. The text of an earlier
+        // append goes first; so does this one, in case a crash kept it out of `meta.json`.
+        (PromptOverride::Append(text), None | Some(PromptOverride::Append(_))) => {
+            let current = std::fs::read_to_string(&prompt_path)?;
+            let mut kept = strip_appended(&current, text);
+            if let Some(PromptOverride::Append(old)) = &session.meta.prompt_override {
+                kept = strip_appended(kept, old);
+            }
+            append_to_prompt(kept.to_string(), text)
+        }
+        _ => {
+            let path_str = session.transcript_path().to_string_lossy().into_owned();
+            let rendered = render_session_prompt(
+                Some(&change),
+                &path_str,
+                cfg.provider,
+                interactive,
+                cfg.prompt_cache_hint,
+            );
+            session.meta.prompt_transcript_path = Some(path_str);
+            rendered
+        }
+    };
+    write_bytes_atomic(&prompt_path, prompt.as_bytes())?;
+    session.meta.prompt_override = Some(change);
+    // A new prompt shares no prefix with what the old key (perhaps a fork's parent) routes to.
+    session.cache_key = generate_cache_key();
+    session.meta.cache_key = session.cache_key.as_str().to_string();
+    write_json_atomic(&session.meta_path(), &session.meta)?;
+    Ok(())
 }
 
 /// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
@@ -527,8 +600,8 @@ impl Agent {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let rendered = render_prompt(
-                BASE_PROMPT_TEMPLATE,
+            let rendered = render_session_prompt(
+                self.session.meta.prompt_override.as_ref(),
                 &path_str,
                 dst,
                 self.interactive,

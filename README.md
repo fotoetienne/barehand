@@ -52,6 +52,12 @@ In interactive mode, use these slash commands:
 
 Pass `-c` to continue the most recent session in the current directory, or `--resume <prefix>` (optionally with `--fork`) to reopen a specific session.
 
+To give a session a role, pass `--append-system-prompt <text>` (adds to the built-in system prompt) or `--system-prompt <text>` (replaces it). Both work in interactive and headless runs, and resumed sessions keep them. Text after `--` is sent as the first message of an interactive session:
+
+```sh
+./target/release/barehand --append-system-prompt "You are a release manager." -- "What changed since the last tag?"
+```
+
 ## Configuration and gateways
 
 User-level defaults live in `$BAREHAND_HOME/config.json` (default `~/.barehand/config.json`). For example, to point `barehand` at a local proxy or custom gateway with an extra HTTP header:

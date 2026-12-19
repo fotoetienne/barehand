@@ -234,6 +234,10 @@ pub struct Meta {
     /// a relative path. `None` for sessions created before this field existed.
     #[serde(default)]
     pub prompt_transcript_path: Option<String>,
+    /// The caller's change to the built-in system prompt, kept so that rendering
+    /// `prompt.md` again (a provider switch, a missing file) reproduces it.
+    #[serde(default)]
+    pub prompt_override: Option<PromptOverride>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -276,6 +280,7 @@ impl Meta {
             cache_anchors: Vec::new(),
             prev_cache_anchors: Vec::new(),
             prompt_transcript_path: None,
+            prompt_override: None,
             session_id,
             cache_key,
             auth,
@@ -1238,6 +1243,64 @@ pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Opt
     ))
 }
 
+/// How a caller changes the built-in system prompt (`--append-system-prompt`,
+/// `--system-prompt`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptOverride {
+    /// Literal text added after the rendered prompt.
+    Append(String),
+    /// A template used instead of [`BASE_PROMPT_TEMPLATE`], with the same placeholders. The
+    /// interactive and prompt-cache notes still follow it.
+    Replace(String),
+}
+
+/// Renders a session's `prompt.md`: the base template with the caller's change applied.
+pub fn render_session_prompt(
+    change: Option<&PromptOverride>,
+    transcript_path: &str,
+    provider: ProviderKind,
+    interactive: bool,
+    prompt_cache_hint: bool,
+) -> String {
+    let template = match change {
+        Some(PromptOverride::Replace(template)) => template,
+        _ => BASE_PROMPT_TEMPLATE,
+    };
+    let rendered = render_prompt(
+        template,
+        transcript_path,
+        provider,
+        interactive,
+        prompt_cache_hint,
+    );
+    match change {
+        Some(PromptOverride::Append(text)) => append_to_prompt(rendered, text),
+        _ => rendered,
+    }
+}
+
+/// Adds `text` to `prompt` as its own paragraph. `text` is literal: placeholders in it are
+/// not substituted.
+pub(crate) fn append_to_prompt(mut prompt: String, text: &str) -> String {
+    if !prompt.ends_with('\n') {
+        prompt.push('\n');
+    }
+    prompt.push_str(&appended_paragraph(text));
+    prompt
+}
+
+/// Undoes [`append_to_prompt`]. A prompt that does not end with `text` is returned as is.
+pub(crate) fn strip_appended<'a>(prompt: &'a str, text: &str) -> &'a str {
+    prompt
+        .strip_suffix(appended_paragraph(text).as_str())
+        .unwrap_or(prompt)
+}
+
+fn appended_paragraph(text: &str) -> String {
+    format!("\n{}\n", text.trim_end())
+}
+
 /// Renders `prompt.md` in a single pass so literal `{image_part}` or `{transcript_path}`
 /// sequences inside `transcript_path` are never re-expanded.
 pub fn render_prompt(
@@ -1317,6 +1380,44 @@ fn single_pass_substitute(template: &str, transcript_path: &str, image_part: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appended_text_is_literal_and_follows_the_notes() {
+        let render = |change: Option<&PromptOverride>| {
+            render_session_prompt(change, "/s/t.json", ProviderKind::Anthropic, true, true)
+        };
+        let base = render(None);
+        let append = PromptOverride::Append("Keep {transcript_path} literal.\n".into());
+        let appended = render(Some(&append));
+        assert_eq!(
+            appended,
+            format!("{base}\nKeep {{transcript_path}} literal.\n")
+        );
+        assert_eq!(
+            strip_appended(&appended, "Keep {transcript_path} literal."),
+            base
+        );
+        assert_eq!(strip_appended(&base, "something else"), base);
+    }
+
+    #[test]
+    fn a_replacement_template_is_substituted_and_keeps_the_notes() {
+        let replace = PromptOverride::Replace("You are a PM. See {transcript_path}.".into());
+        let render = |interactive| {
+            render_session_prompt(
+                Some(&replace),
+                "/s/t.json",
+                ProviderKind::Anthropic,
+                interactive,
+                false,
+            )
+        };
+        assert_eq!(render(false), "You are a PM. See /s/t.json.");
+        assert_eq!(
+            render(true),
+            format!("You are a PM. See /s/t.json.\n\n{INTERACTIVE_NOTE}\n")
+        );
+    }
 
     #[test]
     fn every_pricing_row_has_an_explicit_premium_classification() {

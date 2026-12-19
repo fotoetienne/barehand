@@ -93,11 +93,12 @@ In headless mode, `finish()` writes `log/result.md` as:
 
 Expose a clean CLI surface usable by both humans and automated benchmark runners:
 
-- `barehand` (interactive session in cwd), `barehand -c` (continue most recent session in cwd), `barehand --resume <prefix> [--fork]`.
+- `barehand` (interactive session in cwd), `barehand -c` (continue most recent session in cwd), `barehand --resume <prefix> [--fork]`. Each takes an optional first message after `--` (`barehand -- "hello"`): it runs as the first turn, is never read as a slash command, and the prompt stays open afterwards. It conflicts with `-p` and `--session`.
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout).
 - `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`. An empty or whitespace-only prompt exits `1`).
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`).
 - Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`).
+- System prompt: `--append-system-prompt <text>` adds literal text after the rendered prompt (or after a container's own `prompt.md`); `--system-prompt <text>` replaces the base template, with the same placeholders and the interactive and cache notes still appended. The two are mutually exclusive. The change is written to `prompt.md` and recorded in `meta.json` (`prompt_override`), so resumes, forks, and provider switches keep it without the flag. Passing a different value on resume rewrites `prompt.md` and gives the session a new `cache_key`; passing the same value changes nothing. In a running REPL, `/new` uses the flags and `/resume` keeps the other session's own prompt.
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
 
 Process exit codes in headless mode:

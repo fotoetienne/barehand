@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::StreamEvent;
-use crate::agent::{Agent, AgentError, TurnOutcome, trust_decision};
-use crate::config::{Config, ProviderKind, SessionStatus};
+use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
+use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
 use crate::journal::status_name;
 use crate::session::{Session, write_json_atomic};
 
@@ -36,6 +36,11 @@ pub struct Options {
     pub home: PathBuf,
     pub load_config: ConfigLoader,
     pub start: Start,
+    /// System prompt change for the session started in and for new ones (`/new`). Sessions
+    /// switched to later keep their own prompt.
+    pub prompt_override: Option<PromptOverride>,
+    /// Sent as the first message, before anything is read from stdin. Never a slash command.
+    pub initial_prompt: Option<String>,
 }
 
 const HELP: &str = "\
@@ -401,6 +406,7 @@ struct Ui {
     home: PathBuf,
     root: PathBuf,
     load_config: ConfigLoader,
+    prompt_override: Option<PromptOverride>,
     printer: Arc<StreamPrinter>,
 }
 
@@ -411,18 +417,18 @@ impl Ui {
     }
 
     fn create(&self, cfg: Config) -> Result<Agent, String> {
-        Agent::create(&self.root, cfg)
-            .barehand_home(&self.home)
-            .interactive(true)
-            .on_stream(self.observer())
-            .build()
-            .map_err(|e| e.to_string())
+        self.build(Agent::create(&self.root, cfg), true)
     }
 
-    fn open(&self, dir: &Path, cfg: Config) -> Result<Agent, String> {
-        Agent::open(dir)
-            .barehand_home(&self.home)
-            .config(cfg)
+    fn open(&self, dir: &Path, cfg: Config, override_prompt: bool) -> Result<Agent, String> {
+        self.build(Agent::open(dir).config(cfg), override_prompt)
+    }
+
+    fn build(&self, mut b: AgentBuilder, override_prompt: bool) -> Result<Agent, String> {
+        if let Some(change) = self.prompt_override.as_ref().filter(|_| override_prompt) {
+            b = b.prompt_override(change.clone());
+        }
+        b.barehand_home(&self.home)
             .interactive(true)
             .on_stream(self.observer())
             .build()
@@ -483,6 +489,8 @@ async fn run_async(opts: Options) -> i32 {
         home,
         load_config,
         start,
+        prompt_override,
+        initial_prompt: mut initial,
     } = opts;
     let mut signals = match Signals::new() {
         Ok(s) => s,
@@ -500,6 +508,7 @@ async fn run_async(opts: Options) -> i32 {
         home: home.clone(),
         root: root.clone(),
         load_config,
+        prompt_override,
         printer,
     };
 
@@ -532,7 +541,7 @@ async fn run_async(opts: Options) -> i32 {
             }
         },
     };
-    let (mut agent, mut pending) = match switch(&ui, target, &mut lines, &mut signals).await {
+    let (mut agent, mut pending) = match switch(&ui, target, true, &mut lines, &mut signals).await {
         Switch::Opened(a, line) => (*a, line),
         Switch::Failed => return 1,
         Switch::Terminate => return 143,
@@ -540,9 +549,10 @@ async fn run_async(opts: Options) -> i32 {
     loop {
         eprint!("> ");
         let _ = std::io::stderr().flush();
+        let is_initial = initial.is_some();
         let line = tokio::select! {
             l = async {
-                match pending.take() {
+                match initial.take().or_else(|| pending.take()) {
                     Some(line) => Some(line),
                     None => lines.recv().await,
                 }
@@ -559,10 +569,13 @@ async fn run_async(opts: Options) -> i32 {
             return 0;
         };
         let line = line.trim();
+        if is_initial {
+            eprintln!("{line}");
+        }
         if line.is_empty() {
             continue;
         }
-        if let Some(cmd) = line.strip_prefix('/') {
+        if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_initial) {
             match command(&ui, &mut agent, cmd) {
                 Command::Continue => {}
                 Command::Exit => {
@@ -570,7 +583,7 @@ async fn run_async(opts: Options) -> i32 {
                     return 0;
                 }
                 Command::Switch(target) => {
-                    match switch(&ui, target, &mut lines, &mut signals).await {
+                    match switch(&ui, target, false, &mut lines, &mut signals).await {
                         Switch::Opened(next, line) => {
                             pending = line.or(pending);
                             let _ = agent.set_idle();
@@ -616,10 +629,12 @@ enum Switch {
     Terminate,
 }
 
-/// Opens `target` after the trust question for its working directory has been settled.
+/// Opens `target` after the trust question for its working directory has been settled. An
+/// existing session gets the command line's system prompt only with `override_prompt`.
 async fn switch(
     ui: &Ui,
     target: Target,
+    override_prompt: bool,
     lines: &mut UnboundedReceiver<String>,
     signals: &mut Signals,
 ) -> Switch {
@@ -648,10 +663,10 @@ async fn switch(
     };
     let opened = match target {
         Target::New => ui.create(cfg),
-        Target::Dir(dir) => ui.open(&dir, cfg),
+        Target::Dir(dir) => ui.open(&dir, cfg, override_prompt),
         Target::Fork(parent) => Session::fork(&parent, &ui.root)
             .map_err(|e| format!("cannot fork: {e}"))
-            .and_then(|child| ui.open(&child.dir, cfg)),
+            .and_then(|child| ui.open(&child.dir, cfg, override_prompt)),
     };
     match opened {
         Ok(agent) => {

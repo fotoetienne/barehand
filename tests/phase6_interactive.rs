@@ -719,3 +719,91 @@ async fn api_keys_never_reach_session_files_logs_or_traces() {
     }
     assert!(!p.stdout().contains(API_KEY) && !p.stderr().contains(API_KEY));
 }
+
+// ----- system prompt and first message -----
+
+fn instructions(env: &Env, request: usize) -> String {
+    env.server.requests()[request].json()["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_initial_prompt_runs_first_and_the_loop_goes_on() {
+    let env = Env::new(vec![say("reply one"), say("reply two"), say("reply three")]).await;
+    env.write_home_config(true);
+    // A leading slash does not make the first message a command.
+    let mut p = env.spawn(&["--append-system-prompt", "ROLE", "--", "/exit is a word"]);
+    p.wait_for("reply one", 1).await;
+    p.wait_for("> ", 2).await;
+    assert!(p.is_running());
+    p.send("second message");
+    p.wait_for("reply two", 1).await;
+    // A new session gets the flag's prompt, but not the first message again.
+    p.send("/new");
+    p.wait_for("barehand: session ", 2).await;
+    p.send("third message");
+    p.wait_for("reply three", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+
+    assert_eq!(env.server.request_count(), 3);
+    assert!(first_request_text(&env).contains("/exit is a word"));
+    for i in 0..3 {
+        assert!(instructions(&env, i).ends_with("\n\nROLE\n"), "{i}");
+    }
+    let third = env.server.requests()[2].json().to_string();
+    assert!(!third.contains("/exit is a word"), "{third}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_initial_prompt_goes_before_a_line_typed_at_the_trust_prompt() {
+    let env = Env::new(vec![say("reply one"), say("reply two")]).await;
+    env.write_home_config(false);
+    std::fs::write(env.work().join("AGENTS.md"), "PROJECT-MARKER-1234").unwrap();
+    let mut p = env.spawn(&["--", "from the flag"]);
+    p.wait_for("trust ", 1).await;
+    p.send("from stdin");
+    p.wait_for("reply two", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let first = first_request_text(&env);
+    assert!(first.contains("from the flag"), "{first}");
+    assert!(!first.contains("from stdin"), "{first}");
+    let second = env.server.requests()[1].json().to_string();
+    assert!(second.contains("from stdin"), "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_and_forked_sessions_keep_their_system_prompt() {
+    let env = Env::new(vec![say("one"), say("two"), say("three"), say("four")]).await;
+    env.write_home_config(true);
+    let run = async |args: &[&str], reply: &str| {
+        let mut p = env.spawn(args);
+        p.wait_for(reply, 1).await;
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+    };
+    run(&["--system-prompt", "You are a PM.", "--", "a"], "one").await;
+    let dir = env.session_dirs().remove(0);
+    let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let key = meta(&dir)["cache_key"].clone();
+    run(&["-c", "--", "b"], "two").await;
+    run(&["--resume", &id, "--fork", "--", "c"], "three").await;
+    for i in 0..3 {
+        assert!(instructions(&env, i).starts_with("You are a PM.\n"), "{i}");
+        assert_eq!(env.server.requests()[i].json()["prompt_cache_key"], key);
+    }
+    let args = [
+        "--resume",
+        &id,
+        "--system-prompt",
+        "You are a TPM.",
+        "--",
+        "d",
+    ];
+    run(&args, "four").await;
+    assert!(instructions(&env, 3).starts_with("You are a TPM.\n"));
+    assert_ne!(env.server.requests()[3].json()["prompt_cache_key"], key);
+}

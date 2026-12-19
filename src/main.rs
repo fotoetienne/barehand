@@ -5,7 +5,7 @@ use barehand::agent::default_home as barehand_home;
 use barehand::config::Config;
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, AgentBuilder};
+use barehand::{Agent, AgentBuilder, PromptOverride};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -121,6 +121,42 @@ struct Cli {
     /// Extra HTTP header for provider requests (repeatable).
     #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
     headers: Vec<String>,
+    /// Append this text to the system prompt.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    append_system_prompt: Option<String>,
+    /// Use this text instead of the built-in system prompt.
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        value_parser = non_blank,
+        conflicts_with = "append_system_prompt"
+    )]
+    system_prompt: Option<String>,
+    /// First message of an interactive session.
+    #[arg(last = true, value_name = "PROMPT", conflicts_with_all = ["prompt", "session"])]
+    initial_prompt: Option<String>,
+}
+
+fn non_blank(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("the text is empty".into());
+    }
+    Ok(raw.to_string())
+}
+
+impl Cli {
+    fn prompt_override(&self) -> Option<PromptOverride> {
+        // clap rejects the two flags together.
+        self.system_prompt
+            .clone()
+            .map(PromptOverride::Replace)
+            .or_else(|| {
+                self.append_system_prompt
+                    .clone()
+                    .map(PromptOverride::Append)
+            })
+    }
 }
 
 #[derive(Subcommand)]
@@ -183,6 +219,9 @@ fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
         if let Some(p) = &cli.prompt {
             b = b.task(p.clone());
         }
+        if let Some(change) = cli.prompt_override() {
+            b = b.prompt_override(change);
+        }
         return Ok(b);
     }
     let Some(prompt) = &cli.prompt else {
@@ -194,9 +233,13 @@ fn builder(cli: &Cli, home: &Path) -> Result<AgentBuilder, String> {
     }
     let mut cfg = loaded.config;
     apply_overrides(&mut cfg, cli)?;
-    Ok(Agent::create(home.join("sessions"), cfg)
+    let mut b = Agent::create(home.join("sessions"), cfg)
         .barehand_home(home)
-        .task(prompt.clone()))
+        .task(prompt.clone());
+    if let Some(change) = cli.prompt_override() {
+        b = b.prompt_override(change);
+    }
+    Ok(b)
 }
 
 /// Reads the whole task from `input` for `-p -`. The text is kept verbatim, like `task.md`.
@@ -384,6 +427,8 @@ fn run_interactive(cli: Cli) -> i32 {
     barehand::cli::run(barehand::cli::Options {
         home,
         start,
+        prompt_override: cli.prompt_override(),
+        initial_prompt: cli.initial_prompt.clone(),
         load_config: Box::new(move |dir| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
