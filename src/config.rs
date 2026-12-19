@@ -604,12 +604,17 @@ impl Config {
         Ok(())
     }
 
-    /// With `no_tools`, drops the `request_extra` keys that define or select tools.
-    pub(crate) fn enforce_no_tools(&mut self) {
-        if self.no_tools {
-            self.request_extra
-                .retain(|key, _| !TOOL_REQUEST_KEYS.contains(&key.as_str()));
+    /// With `no_tools`, drops the `request_extra` keys that define or select tools and
+    /// returns them, so the caller can warn. Building an `Agent` always does this.
+    pub fn enforce_no_tools(&mut self) -> Vec<&'static str> {
+        if !self.no_tools {
+            return Vec::new();
         }
+        TOOL_REQUEST_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.request_extra.remove(*key).is_some())
+            .collect()
     }
 
     pub fn effective_model(&self) -> &str {
@@ -1292,19 +1297,27 @@ pub(crate) fn rerender_for_tool_mode(
     interactive: bool,
 ) -> Option<String> {
     let stale = if cfg.no_tools {
-        // The session may have been created with other `interactive` and hint settings.
-        [(false, false), (false, true), (true, false), (true, true)]
-            .into_iter()
-            .any(|(interactive, hint)| {
-                prompt
-                    == render_prompt(
-                        BASE_PROMPT_TEMPLATE,
-                        transcript_path,
-                        cfg.provider,
-                        interactive,
-                        hint,
-                    )
-            })
+        // The session may have been created with another provider, `interactive`, or hint.
+        [
+            ProviderKind::OpenaiResponses,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenaiChat,
+        ]
+        .into_iter()
+        .any(|provider| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .any(|(interactive, hint)| {
+                    prompt
+                        == render_prompt(
+                            BASE_PROMPT_TEMPLATE,
+                            transcript_path,
+                            provider,
+                            interactive,
+                            hint,
+                        )
+                })
+        })
     } else {
         prompt == NO_TOOLS_PROMPT
     };

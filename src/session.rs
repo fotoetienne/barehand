@@ -538,6 +538,9 @@ pub fn build_context_block(
 /// [`build_context_block`] with trust limited to `trust_root`: project instructions and
 /// skills come only from `trust_root` and the directories below it, never from a Git root
 /// above it. `None` means untrusted.
+///
+/// With `cfg.no_tools` the block leaves out what only a shell can use: the `shell` line,
+/// `<skills>` (the model cannot open skill files), and `<mcp_servers>`.
 pub fn build_context_block_in(
     workdir: &Path,
     barehand_home: &Path,
@@ -579,9 +582,12 @@ pub fn build_context_block_in(
     let mut env_lines = vec![
         format!("cwd: {}", workdir.display()),
         format!("os: {os} ({arch})"),
-        format!("shell: {shell} (commands run in bash -lc)"),
-        format!("date: {today}"),
     ];
+    // With `no_tools` nothing here may suggest that commands can be run.
+    if !cfg.no_tools {
+        env_lines.push(format!("shell: {shell} (commands run in bash -lc)"));
+    }
+    env_lines.push(format!("date: {today}"));
     if let Some(root) = &git_root {
         env_lines.push(format!("git_root: {}", root.display()));
     }
@@ -638,7 +644,7 @@ pub fn build_context_block_in(
             }
         }
     }
-    if !skills.is_empty() {
+    if !skills.is_empty() && !cfg.no_tools {
         let lines: Vec<String> = skills
             .iter()
             .map(|(name, s)| {
@@ -653,7 +659,7 @@ pub fn build_context_block_in(
     }
 
     // <mcp_servers> (user-level config only)
-    if !cfg.mcp_servers.is_empty() {
+    if !cfg.mcp_servers.is_empty() && !cfg.no_tools {
         let names: Vec<String> = cfg.mcp_servers.keys().cloned().collect();
         sections.push(format!(
             "<mcp_servers>\nConfigured servers: {}\nInvoke via: `barehand mcp tools <server>`, `barehand mcp tools <server> <tool>`, `barehand mcp call <server> <tool> '<json>'`\n</mcp_servers>",

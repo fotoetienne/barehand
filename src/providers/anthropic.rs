@@ -753,12 +753,43 @@ fn wire_message(item: &Value, ctx: &SendContext<'_>, max_bytes: usize) -> Option
             b
         })
         .collect();
+    // The request has no `tools`, and some endpoints reject tool blocks without them.
+    let blocks = if ctx.cfg.no_tools {
+        blocks.into_iter().flat_map(flatten_tool_block).collect()
+    } else {
+        blocks
+    };
     if blocks.is_empty() {
         return None;
     }
     obj.insert("content".into(), Value::Array(blocks));
     strip_cache_control_keys(&mut msg);
     Some(canonicalize_json(&msg))
+}
+
+/// Rewrites a `tool_use` or `tool_result` block of an earlier turn as text, keeping any images
+/// of the result. Other blocks pass through.
+fn flatten_tool_block(block: Value) -> Vec<Value> {
+    let text = |s: String| json!({"type": "text", "text": s});
+    match block_type(&block) {
+        Some("tool_use") => {
+            let input = block
+                .get("input")
+                .map_or_else(String::new, Value::to_string);
+            vec![text(format!(
+                "[earlier tool call: {} {input}]",
+                str_field(&block, "name")
+            ))]
+        }
+        Some("tool_result") => match block.get("content") {
+            Some(Value::String(s)) => vec![text(format!("[earlier tool result]\n{s}"))],
+            Some(Value::Array(inner)) => std::iter::once(text("[earlier tool result]".into()))
+                .chain(inner.iter().filter(|b| keep_block(b)).cloned())
+                .collect(),
+            _ => vec![text("[earlier tool result]".into())],
+        },
+        _ => vec![block],
+    }
 }
 
 /// Whether a block may be sent: unsigned `thinking`, empty `redacted_thinking`, and blank

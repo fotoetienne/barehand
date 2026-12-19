@@ -174,6 +174,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if cli.no_tools {
         cfg.no_tools = true;
     }
+    for key in cfg.enforce_no_tools() {
+        eprintln!("barehand: warning: ignored request_extra.{key}: tools are disabled (no_tools)");
+    }
     cfg.validate().map_err(|e| e.to_string())
 }
 
