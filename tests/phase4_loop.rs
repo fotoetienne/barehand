@@ -153,8 +153,12 @@ fn journal(agent: &Agent) -> Vec<Value> {
         .collect()
 }
 
+/// `meta.json` without the `save_id` that differs in every save.
 fn disk_meta(dir: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap()
+    let mut meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap();
+    meta.as_object_mut().unwrap().remove("save_id");
+    meta
 }
 
 fn disk_items(path: &Path) -> Vec<Value> {
@@ -2810,6 +2814,8 @@ async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
     let dir = env.agent(env.cfg()).session().dir.clone();
     let mut agent = open_with(&env, &dir, PromptOverride::Append("OLD".into()));
     let before = disk_meta(&dir);
+    let raw_meta = || std::fs::read(dir.join(".state/meta.json")).unwrap();
+    let raw_before = raw_meta();
     let prompt_before = prompt_md(&dir);
 
     // The store cannot remove this, so the switch fails after `prompt.md` was written.
@@ -2822,6 +2828,8 @@ async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
     );
     assert_eq!(prompt_md(&dir), prompt_before);
     assert_eq!(disk_meta(&dir), before);
+    // A fork that reads the files meanwhile can tell that something happened.
+    assert_ne!(raw_meta(), raw_before);
     std::fs::remove_dir(&blocker).unwrap();
 
     // Nor can it promote `last_good` here, after it saved the new metadata.

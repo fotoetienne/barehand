@@ -44,7 +44,7 @@ use crate::providers::{
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
-    write_json_atomic,
+    write_meta,
 };
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
@@ -361,7 +361,7 @@ impl AgentBuilder {
                 cache_key: meta.cache_key.clone(),
             };
             write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
-            write_json_atomic(&meta_path, meta)?;
+            write_meta(&meta_path, meta)?;
         }
         // After the switch, so the text lands on the prompt for this mode.
         if let Some(change) = prompt_override {
@@ -462,7 +462,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     if let Some(meta) = &mut saved_meta
         && meta.settle_prompt(prompt.as_deref().unwrap_or_default())
     {
-        write_json_atomic(&meta_path, meta)?;
+        write_meta(&meta_path, meta)?;
     }
     if prompt.is_none() {
         let path_str = transcript.to_string_lossy().into_owned();
@@ -483,7 +483,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
                     cache_key: meta.cache_key.clone(),
                 };
                 write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
-                write_json_atomic(&meta_path, meta)?;
+                write_meta(&meta_path, meta)?;
             }
             None => {
                 write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
@@ -513,7 +513,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
             Ok(raw) => sha256_hex(&raw),
             Err(_) => String::new(),
         };
-        write_json_atomic(&meta_path, &meta)?;
+        write_meta(&meta_path, &meta)?;
         meta
     };
     Ok(Session {
@@ -535,7 +535,7 @@ fn write_prompt(
     pending: PendingPrompt,
 ) -> Result<(), AgentError> {
     meta.prompt_pending = Some(pending);
-    write_json_atomic(meta_path, meta)?;
+    write_meta(meta_path, meta)?;
     write_bytes_atomic(prompt_path, prompt.as_bytes())?;
     meta.settle_prompt(prompt.as_bytes());
     Ok(())
@@ -553,12 +553,12 @@ fn restore_prompt(
     failed: PendingPrompt,
 ) {
     meta.prompt_pending = Some(failed);
-    if write_json_atomic(meta_path, meta).is_ok()
+    if write_meta(meta_path, meta).is_ok()
         && write_bytes_atomic(prompt_path, prompt.as_bytes()).is_ok()
     {
         meta.prompt_pending = None;
         // If this fails, the next open drops the record: it does not match the file.
-        let _ = write_json_atomic(meta_path, meta);
+        let _ = write_meta(meta_path, meta);
     }
 }
 
@@ -592,7 +592,7 @@ fn apply_prompt_override(
             if recorded != Some(&change) {
                 meta.prompt_override = Some(change);
                 meta.prompt_sha = None;
-                write_json_atomic(&meta_path, meta)?;
+                write_meta(&meta_path, meta)?;
             }
             return Ok(());
         }
@@ -627,7 +627,7 @@ fn apply_prompt_override(
         cache_key: generate_cache_key().as_str().to_string(),
     };
     write_prompt(&prompt_path, &prompt, meta, &meta_path, pending)?;
-    write_json_atomic(&meta_path, meta)?;
+    write_meta(&meta_path, meta)?;
     session.cache_key = CacheKey(session.meta.cache_key.clone());
     Ok(())
 }
@@ -2336,6 +2336,35 @@ mod tests {
             }
         }
 
+        /// What must hold for a fork, whatever happened to this session while it was made.
+        fn check_fork(&self, child: &Session, case: &str) {
+            let read = || std::fs::read_to_string(child.dir.join("prompt.md")).unwrap();
+            let Some(PromptOverride::Append(text)) = &child.meta.prompt_override else {
+                panic!("{case}: {:?}", child.meta.prompt_override);
+            };
+            assert!(read().ends_with(&format!("\n{text}\n")), "{case}");
+            assert_eq!(
+                child.meta.prompt_sha,
+                Some(sha256_hex(read().as_bytes())),
+                "{case}"
+            );
+            assert_eq!(child.meta.prompt_pending, None, "{case}");
+
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            let agent = Agent::open(&child.dir)
+                .barehand_home(self.root.path().join("home"))
+                .config(cfg)
+                .prompt_override(PromptOverride::Append("THIRD".into()))
+                .build()
+                .expect(case);
+            drop(agent);
+            let prompt = read();
+            assert!(prompt.ends_with("\nTHIRD\n"), "{case}: {prompt}");
+            assert!(!prompt.contains("FIRST"), "{case}: {prompt}");
+            assert!(!prompt.contains("SECOND"), "{case}: {prompt}");
+        }
+
         /// Runs `op` with a crash before each of its writes. Returns the number of writes of a run without a crash.
         fn crash_everywhere(
             &self,
@@ -2437,31 +2466,68 @@ mod tests {
                         std::fs::read(path)
                     })
                     .expect(&case);
-                let read = || std::fs::read_to_string(child.dir.join("prompt.md")).unwrap();
-                let Some(PromptOverride::Append(text)) = &child.meta.prompt_override else {
-                    panic!("{case}: {:?}", child.meta.prompt_override);
-                };
-                assert!(read().ends_with(&format!("\n{text}\n")), "{case}");
-                assert_eq!(
-                    child.meta.prompt_sha,
-                    Some(sha256_hex(read().as_bytes())),
-                    "{case}"
-                );
-                assert_eq!(child.meta.prompt_pending, None, "{case}");
+                parent.check_fork(&child, &case);
+            }
+        }
+    }
 
-                let mut cfg = Config::defaults(false);
-                cfg.auth = "none".into();
-                let agent = Agent::open(&child.dir)
-                    .barehand_home(parent.root.path().join("home"))
-                    .config(cfg)
-                    .prompt_override(PromptOverride::Append("THIRD".into()))
-                    .build()
+    #[tokio::test]
+    async fn a_fork_during_a_failed_api_switch_is_consistent() {
+        let parent = Crashable::new(None, Some("FIRST"));
+        let forks = parent.root.path().join("forks");
+        let meta_path = parent.dir.join(".state").join("meta.json");
+        let prompt_path = parent.dir.join("prompt.md");
+        // An agent switches the API just before read `start`, and rolls back before read `end`.
+        for start in 0..5 {
+            for end in start..5 {
+                let case = format!("switched at read {start}, rolled back at read {end}");
+                parent.restore();
+                let agent = parent.open(false, None).expect(&case);
+                let old = agent.meta().clone();
+                let old_prompt = agent.system_prompt.clone();
+                let path_str = old.prompt_transcript_path.clone().unwrap();
+                let rendered = render_overridden_prompt(
+                    agent.config(),
+                    ProviderKind::Anthropic,
+                    old.prompt_override.as_ref(),
+                    &path_str,
+                    agent.interactive,
+                );
+                assert_ne!(rendered, old_prompt);
+                let pending = PendingPrompt {
+                    change: old.prompt_override.clone(),
+                    sha: sha256_hex(rendered.as_bytes()),
+                    no_tools: false,
+                    transcript_path: Some(path_str),
+                    cache_key: old.cache_key.clone(),
+                };
+                let mut reads = 0;
+                let child =
+                    Session::fork_with_reader(&parent.dir, &forks, generate_session_id, |path| {
+                        if reads == start {
+                            let mut meta = old.clone();
+                            let pending = pending.clone();
+                            write_prompt(&prompt_path, &rendered, &mut meta, &meta_path, pending)
+                                .unwrap();
+                        }
+                        if reads == end {
+                            let mut meta = old.clone();
+                            let failed = pending.clone();
+                            restore_prompt(
+                                &prompt_path,
+                                &old_prompt,
+                                &mut meta,
+                                &meta_path,
+                                failed,
+                            );
+                            assert_eq!(meta.prompt_pending, None);
+                        }
+                        reads += 1;
+                        std::fs::read(path)
+                    })
                     .expect(&case);
                 drop(agent);
-                let prompt = read();
-                assert!(prompt.ends_with("\nTHIRD\n"), "{case}: {prompt}");
-                assert!(!prompt.contains("FIRST"), "{case}: {prompt}");
-                assert!(!prompt.contains("SECOND"), "{case}: {prompt}");
+                parent.check_fork(&child, &case);
             }
         }
     }

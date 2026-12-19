@@ -111,6 +111,22 @@ pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// Writes `meta.json` with a `save_id` that no other save has. A rollback saves metadata it had
+/// saved before, and the id still tells the two files apart (see [`ParentSnapshot::take`]).
+/// Every write of `meta.json` goes through here. The id is not part of [`Meta`], so restoring
+/// an old `Meta` cannot bring an old id back.
+pub fn write_meta(target: &Path, meta: &Meta) -> Result<(), SessionError> {
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        #[serde(flatten)]
+        meta: &'a Meta,
+        save_id: String,
+    }
+    let save_id = Uuid::new_v4().simple().to_string();
+    write_json_atomic(target, &Saved { meta, save_id })?;
+    Ok(())
+}
+
 /// Computes lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -308,7 +324,7 @@ impl Session {
             initial_transcript,
         )?;
         meta.transcript_sha = sha256_hex(initial_transcript);
-        write_json_atomic(&dir.join(".state").join("meta.json"), &meta)?;
+        write_meta(&dir.join(".state").join("meta.json"), &meta)?;
 
         Ok((
             Self {
@@ -455,7 +471,7 @@ impl Session {
         }
 
         meta.session_id = new_session_id.as_str().to_string();
-        write_json_atomic(&new_dir.join(".state").join("meta.json"), &meta)?;
+        write_meta(&new_dir.join(".state").join("meta.json"), &meta)?;
 
         Ok(Self {
             dir: new_dir,
@@ -502,7 +518,9 @@ impl ParentSnapshot {
     /// Reads them without the parent's lock, which a running agent holds all its life. Writers
     /// save `meta.json` before and after they replace `prompt.md`, and after a transcript. So
     /// when `meta.json` is the same before and after the other reads, the files are what a
-    /// crash could have left, and opening the fork recovers from that.
+    /// crash could have left, and opening the fork recovers from that. The same bytes mean
+    /// that nothing was saved in between, not even a change and its rollback: [`write_meta`]
+    /// never writes the same file twice.
     fn take(
         dir: &Path,
         mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
