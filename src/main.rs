@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use barehand::agent::default_home as barehand_home;
@@ -414,7 +414,11 @@ fn main() {
     }
     // Before any session is created, so a bad prompt leaves nothing behind.
     if cli.prompt.as_deref() == Some(STDIN_PROMPT) {
-        match read_prompt(std::io::stdin().lock()) {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            eprintln!("barehand: reading the prompt from stdin; end it with EOF (Ctrl-D on Unix)");
+        }
+        match read_prompt(stdin.lock()) {
             Ok(text) => cli.prompt = Some(text),
             Err(e) => {
                 eprintln!("barehand: {e}");
