@@ -253,6 +253,9 @@ pub struct BashOutput {
     pub killed: bool,
     pub duration_s: f64,
     pub output_path: PathBuf,
+    /// Whether the command started. Otherwise `text` says why not, and no output file was
+    /// written.
+    pub ran: bool,
 }
 
 pub struct BashExecutor<'a> {
@@ -295,6 +298,7 @@ impl<'a> BashExecutor<'a> {
                     killed: false,
                     duration_s: 0.0,
                     output_path: outfile_path,
+                    ran: false,
                 });
             }
         };
@@ -324,6 +328,7 @@ impl<'a> BashExecutor<'a> {
                     killed: false,
                     duration_s: 0.0,
                     output_path: outfile_path,
+                    ran: false,
                 });
             }
         }
@@ -430,6 +435,7 @@ impl<'a> BashExecutor<'a> {
             killed,
             duration_s,
             output_path: outfile_path,
+            ran: true,
         })
     }
 }

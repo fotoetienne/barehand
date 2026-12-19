@@ -1153,7 +1153,7 @@ impl Agent {
                 );
             }
             if let Some((status, text)) = self.cost_stop() {
-                return self.stop(status, text);
+                return self.stop_reporting(status, text);
             }
             if self.cancel.is_cancelled() {
                 return self.interrupted();
@@ -1308,7 +1308,7 @@ impl Agent {
                     self.commit(false)?;
                     // Each empty reply was billed; the cap applies to the retries too.
                     if let Some((status, text)) = self.cost_stop() {
-                        return self.stop(status, text);
+                        return self.stop_reporting(status, text);
                     }
                     if empty_replies >= MAX_EMPTY_REPLIES {
                         return self.fail_turn(format!(
@@ -1336,7 +1336,7 @@ impl Agent {
                 {
                     self.sync_transcript("mid-turn")?;
                     self.commit(false)?;
-                    return self.stop(status, text);
+                    return self.stop_reporting(status, text);
                 }
                 break (resp, digest.items, digest.tool_calls, digest.reply_text);
             };
@@ -1354,7 +1354,7 @@ impl Agent {
                 && self.holding_unreadable_edit()
             {
                 self.commit(false)?;
-                return self.stop(
+                return self.stop_reporting(
                     SessionStatus::Error,
                     "transcript.json is unreadable, so the history cannot be saved; repair it before running more tool calls".to_string(),
                 );
@@ -1376,11 +1376,6 @@ impl Agent {
                     .incomplete_details
                     .as_ref()
                     .map_or_else(|| "no details".to_string(), Value::to_string);
-                self.event(AgentEvent::Recovery {
-                    turn,
-                    action: "continue_incomplete",
-                    message: format!("the model response was cut off: {details}"),
-                });
                 self.notes.push(format!(
                     "[harness] the model response was cut off: {details}"
                 ));
@@ -1401,6 +1396,7 @@ impl Agent {
                     command: command.clone(),
                     arguments: tc.arguments_json.clone(),
                 });
+                let started = Instant::now();
                 let failed = |error: &str| AgentEvent::ToolResult {
                     turn,
                     call_id: tc.call_id.clone(),
@@ -1408,7 +1404,7 @@ impl Agent {
                     command: command.clone(),
                     exit_code: None,
                     killed: false,
-                    duration_s: 0.0,
+                    duration_s: started.elapsed().as_secs_f64(),
                     output: summarize_output(error),
                     output_path: None,
                     error: Some(summarize_output(error)),
@@ -1429,7 +1425,10 @@ impl Agent {
                         }
                         Ok(args) => {
                             if !inflight_written {
-                                self.store.write_inflight(&new_items)?;
+                                if let Err(e) = self.store.write_inflight(&new_items) {
+                                    self.event(failed(&e.to_string()));
+                                    return Err(e.into());
+                                }
                                 inflight_written = true;
                             }
                             self.session.meta.bash_calls += 1;
@@ -1451,20 +1450,25 @@ impl Agent {
                                             "output": out.output_path,
                                         }),
                                     );
-                                    self.event(AgentEvent::ToolResult {
-                                        turn,
-                                        call_id: tc.call_id.clone(),
-                                        tool: tc.name.clone(),
-                                        command: command.clone(),
-                                        exit_code: out.exit_code,
-                                        killed: out.killed,
-                                        duration_s: out.duration_s,
-                                        output: summarize_output(&out.text),
-                                        output_path: Some(
-                                            out.output_path.to_string_lossy().into_owned(),
-                                        ),
-                                        error: None,
-                                    });
+                                    let event = if out.ran {
+                                        AgentEvent::ToolResult {
+                                            turn,
+                                            call_id: tc.call_id.clone(),
+                                            tool: tc.name.clone(),
+                                            command: command.clone(),
+                                            exit_code: out.exit_code,
+                                            killed: out.killed,
+                                            duration_s: out.duration_s,
+                                            output: summarize_output(&out.text),
+                                            output_path: Some(
+                                                out.output_path.to_string_lossy().into_owned(),
+                                            ),
+                                            error: None,
+                                        }
+                                    } else {
+                                        failed(&out.text)
+                                    };
+                                    self.event(event);
                                     out.text
                                 }
                                 Err(BashError::Cancelled) => {
@@ -1504,7 +1508,7 @@ impl Agent {
                         && !self.session.meta.cost_known
                         && let Some((status, text)) = self.cost_stop()
                     {
-                        return self.stop(status, text);
+                        return self.stop_reporting(status, text);
                     }
                     let status = if interactive {
                         SessionStatus::Replied
@@ -1530,6 +1534,13 @@ impl Agent {
                 }
             } else {
                 incomplete_continuations = 0;
+            }
+            if resp.status == ResponseStatus::Incomplete {
+                self.event(AgentEvent::Recovery {
+                    turn,
+                    action: "continue_incomplete",
+                    message: "the model response was cut off; asking it to go on".to_string(),
+                });
             }
         }
     }
@@ -1666,6 +1677,21 @@ impl Agent {
         self.push_item(item);
         self.commit(false)?;
         Ok(Recovery::Retry)
+    }
+
+    /// [`Agent::stop`] for a reason no event has reported yet.
+    fn stop_reporting(
+        &mut self,
+        status: SessionStatus,
+        text: String,
+    ) -> Result<TurnOutcome, AgentError> {
+        if status == SessionStatus::Error {
+            self.event(AgentEvent::Error {
+                turn: self.session.meta.turn,
+                message: text.clone(),
+            });
+        }
+        self.stop(status, text)
     }
 
     /// Saves state and ends the turn with `status = "error"`.

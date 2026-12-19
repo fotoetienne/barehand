@@ -113,6 +113,7 @@ pub enum AgentEvent {
         command: Option<String>,
         /// `None` when nothing ran, or a signal or the timeout ended the command.
         exit_code: Option<i32>,
+        /// The command hit its timeout.
         killed: bool,
         duration_s: f64,
         /// What the model sees, middle-truncated.

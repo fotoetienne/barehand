@@ -365,11 +365,8 @@ async fn empty_replies_retry_without_incrementing_the_turn_or_burning_max_turns(
     assert_eq!(item_types(agent.items()), vec!["message"; 3]);
 }
 
-#[tokio::test]
-async fn events_report_retries_and_recoveries() {
-    let env = Env::new(vec![http_error(503, "busy"), empty(), say("ok")]).await;
-    let mut cfg = env.cfg();
-    cfg.request_max_retries = 1;
+/// Runs a new session and returns its outcome and events.
+async fn run_events(env: &Env, cfg: Config) -> (HeadlessOutcome, Vec<Value>) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = events.clone();
     let mut agent = Agent::create(env.root.path().join("sessions"), cfg)
@@ -379,8 +376,71 @@ async fn events_report_retries_and_recoveries() {
         .build()
         .unwrap();
     let out = agent.run_headless().await.unwrap();
+    let events = events.lock().unwrap().clone();
+    (out, events)
+}
+
+fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    events.iter().filter(|e| e["type"] == kind).collect()
+}
+
+#[tokio::test]
+async fn events_mark_calls_that_never_ran() {
+    let no_command = completed(json!([{"type": "function_call", "status": "completed",
+        "call_id": "c1", "name": "bash", "arguments": "{}"}]));
+    let env = Env::new(vec![no_command, call("c2", "true"), say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.hooks.pre_bash.push(HookSpec {
+        command: "echo not-allowed >&2; exit 1".into(),
+        timeout_s: None,
+    });
+    let (_, events) = run_events(&env, cfg).await;
+    let results = of_type(&events, "tool_result");
+    assert_eq!(results.len(), 2);
+    for r in &results {
+        assert!(r["error"].is_string(), "{r}");
+        assert_eq!(r["exit_code"], Value::Null);
+        assert_eq!(r["output_path"], Value::Null);
+    }
+    assert!(
+        results[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not-allowed")
+    );
+}
+
+#[tokio::test]
+async fn events_report_an_unenforceable_cost_cap_once() {
+    let reply = json!({"id": "r", "status": "completed", "model": "gpt-5.4",
+        "output": [bash_item("c1", "true", "completed")]});
+    let env = Env::new(vec![sse("response.completed", reply)]).await;
+    let mut cfg = env.cfg();
+    cfg.max_cost_usd = Some(1.0);
+    let (out, events) = run_events(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    let errors = of_type(&events, "error");
+    assert_eq!(errors.len(), 1, "{events:?}");
+    assert_eq!(errors[0]["message"], out.summary);
+    assert_eq!(of_type(&events, "usage")[0]["cost_usd"], Value::Null);
+}
+
+#[tokio::test]
+async fn events_report_only_cutoffs_that_go_on() {
+    let env = Env::new(vec![incomplete(json!([message("part")]))]).await;
+    let (out, events) = run_events(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::StoppedIncomplete);
+    assert_eq!(of_type(&events, "usage").len(), 5);
+    assert_eq!(of_type(&events, "recovery").len(), 4);
+}
+
+#[tokio::test]
+async fn events_report_retries_and_recoveries() {
+    let env = Env::new(vec![http_error(503, "busy"), empty(), say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.request_max_retries = 1;
+    let (out, events) = run_events(&env, cfg).await;
     assert_eq!(out.status, SessionStatus::Done);
-    let events = events.lock().unwrap();
     let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,

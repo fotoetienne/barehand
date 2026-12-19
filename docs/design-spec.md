@@ -112,12 +112,12 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 - `usage` (one per model call): `model`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `latency_s`, and `total`.
 - `assistant_message`: `text`, the whole reply text of the turn (also when the response was not streamed).
 - `tool_call`: `call_id`, `tool`, `command` (or `null`), `arguments` (raw JSON string).
-- `tool_result`: `call_id`, `tool`, `command`, `exit_code` (`null` if nothing ran or a signal or the timeout ended the command), `killed`, `duration_s`, `output` (truncated to about 2,000 characters), `output_path` (or `null`), `error` (or `null`; why the harness could not run the call or lost its result).
+- `tool_result`: `call_id`, `tool`, `command`, `exit_code` (`null` if nothing ran or a signal or the timeout ended the command), `killed` (it hit the timeout), `duration_s`, `output` (truncated to about 2,000 characters), `output_path` (or `null`), `error` (or `null`; why the harness could not run the call or lost its result).
 - `error`: `message`. A model error may be followed by a `recovery`.
 - `recovery`: `action` (`resume`, `interrupted_tool_calls`, `retry_empty_reply`, `continue_incomplete`, `rollback_edit`, `repair_tool_pairs`, `strip_images`, `strip_reasoning`), `message`.
-- `session_end` (always last, also when startup fails): `session_id` (or `null`), `status` (`SessionStatus`), `summary`, `exit_code`, `turns`, `usage`.
+- `session_end` (always last, also when startup fails; a stream that ends without it means the process died or a second signal ended it): `session_id` (or `null`), `status` (`SessionStatus`), `summary`, `exit_code`, `turns`, `usage`.
 
-`total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown. Invalid command-line arguments exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events.
+`total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown. Arguments the parser rejects exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events.
 
 Process exit codes in headless mode:
 
