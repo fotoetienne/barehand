@@ -306,13 +306,18 @@ impl AgentBuilder {
         let prompt_path = session.dir.join("prompt.md");
         let mut system_prompt = std::fs::read_to_string(&prompt_path)?;
         // A session resumed with the other `no_tools` setting needs the other prompt.
-        let transcript_path = session
-            .meta
-            .prompt_transcript_path
-            .clone()
-            .unwrap_or_else(|| session.transcript_path().to_string_lossy().into_owned());
-        if let Some(rendered) =
-            rerender_for_tool_mode(&system_prompt, &cfg, &transcript_path, self.interactive)
+        // Sessions older than `prompt_transcript_path` do not say which spelling of the path
+        // the prompt holds, so a directory opened through a symlink tries the real one too.
+        let transcript_paths = match &session.meta.prompt_transcript_path {
+            Some(path) => vec![path.clone()],
+            None => std::iter::once(session.dir.clone())
+                .chain(std::fs::canonicalize(&session.dir).ok())
+                .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
+                .collect(),
+        };
+        if let Some(rendered) = transcript_paths
+            .iter()
+            .find_map(|path| rerender_for_tool_mode(&system_prompt, &cfg, path, self.interactive))
         {
             write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
             system_prompt = rendered;

@@ -2245,3 +2245,37 @@ async fn resuming_with_no_tools_drops_saved_tool_hints_from_the_request_only() {
     assert_eq!(agent.items()[0], first);
     assert_eq!(disk_items(&dir.join("transcript.json"))[0], first);
 }
+
+#[tokio::test]
+async fn a_legacy_prompt_is_recognised_when_the_session_is_opened_through_a_symlink() {
+    let env = Env::new(vec![]).await;
+    // The temporary directory may itself sit behind a symlink (macOS).
+    let root = std::fs::canonicalize(env.root.path()).unwrap();
+    let agent = Agent::create(root.join("sessions"), env.cfg())
+        .barehand_home(env.home())
+        .build()
+        .unwrap();
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut meta = disk_meta(&dir);
+    meta.as_object_mut()
+        .unwrap()
+        .remove("prompt_transcript_path")
+        .expect("a current session records the path");
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let mut cfg = env.cfg();
+    cfg.no_tools = true;
+
+    let path = dir.join("prompt.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let custom = format!("{original}\nMy own addition.");
+    std::fs::write(&path, &custom).unwrap();
+    drop(env.reopen(&link, cfg.clone()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+
+    std::fs::write(&path, &original).unwrap();
+    drop(env.reopen(&link, cfg));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("bash"));
+}
