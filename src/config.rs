@@ -55,7 +55,7 @@ impl ProviderKind {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "gpt-5.4",
-            Self::Anthropic => "claude-sonnet-4-6",
+            Self::Anthropic => "claude-sonnet-5-5",
             Self::OpenaiChat => "gpt-5.4",
         }
     }
