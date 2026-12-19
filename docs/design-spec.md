@@ -97,7 +97,7 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout).
 - `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`. An empty or whitespace-only prompt exits `1`).
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`).
-- Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`).
+- Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`), `--no-tools`.
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
 
 Process exit codes in headless mode:
@@ -132,6 +132,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 | `keep_reasoning_items` | `true` | Retain encrypted reasoning or signed thinking blocks in `transcript.json`. |
 | `send_reasoning` | `null` | Override Chat Completions interleaved reasoning forwarding (`true`, `false`, or `null` for host-based default). |
 | `parallel_tool_calls` | `true` | Allow multiple tool calls per assistant turn (executed sequentially in emitted order). |
+| `no_tools` | `false` | Offer the model no tools, for classification or judging over untrusted input. Requests carry no tool definitions (tool keys in `request_extra` are dropped), `prompt.md` uses a tool-free prompt, and a response that still contains a tool call ends the turn as `error` (exit `1`) with nothing appended or run. User-configured `post_turn` hooks still run. |
 | `max_output_tokens` | `null` | Per-call output token cap (`null` uses provider maximum, or a per-model default on Anthropic where `max_tokens` is required). |
 | `service_tier` | `null` | Optional OpenAI `service_tier` request field (`"auto"`, `"default"`, `"flex"`, or `"priority"`). |
 | `request_extra` | `{}` | Optional JSON object merged last into the outgoing provider request body (overriding generated fields). |
@@ -188,6 +189,8 @@ Prompt caching matches from the start of {transcript_path}: unchanged prefixes s
 ```
 
 Keep headless benchmark runs on the bare base prompt by default so `prompt_cache_hint` can be A/B tested cleanly against FreeHand.
+
+With `no_tools`, use `src/prompt_no_tools.md` instead, with none of the notes above. Resuming a session under the other `no_tools` setting swaps a generated `prompt.md`; one the user wrote is left alone.
 
 ### Single tool specification (`bash`)
 

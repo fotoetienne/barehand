@@ -424,9 +424,10 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     body.insert("instructions".into(), json!(ctx.system_prompt));
     body.insert("input".into(), Value::Array(wire_items(ctx)));
     body.insert("tools".into(), Value::Array(ctx.tools.to_vec()));
-    // TODO: the API may reject `parallel_tool_calls` when `tools` is empty;
-    // unverified, so it is sent unconditionally for now.
-    body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
+    // Meaningless without tools, and an API may reject it then.
+    if !ctx.tools.is_empty() {
+        body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
+    }
     let mut reasoning = Map::new();
     reasoning.insert(
         "effort".into(),

@@ -28,8 +28,8 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    BASE_PROMPT_TEMPLATE, Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus,
-    render_prompt,
+    Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus, render_session_prompt,
+    rerender_for_tool_mode,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
@@ -257,7 +257,7 @@ impl AgentBuilder {
         let mut notes: Vec<String> = Vec::new();
         // Validate the configuration and resolve the provider (API key included) before
         // touching the disk, so a bad setup leaves no empty session behind.
-        let (cfg, open_dir) = match self.source {
+        let (mut cfg, open_dir) = match self.source {
             Source::Create { root, cfg } => (*cfg, Err(std::path::absolute(&root)?)),
             Source::Open { dir } => {
                 let dir = std::path::absolute(&dir)?;
@@ -282,6 +282,7 @@ impl AgentBuilder {
         cfg.validate()?;
         // Also covers `ANTHROPIC_CUSTOM_HEADERS`, which `validate` does not read.
         custom_headers(&cfg, cfg.provider)?;
+        cfg.enforce_no_tools();
         let provider = match self.provider {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
@@ -302,9 +303,26 @@ impl AgentBuilder {
                 "invalid session_id {id:?} in meta.json: it must be a single path component"
             )));
         }
-        let system_prompt = std::fs::read_to_string(session.dir.join("prompt.md"))?;
-        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
-        let tools = vec![bash_tool_schema(&user, self.interactive)];
+        let prompt_path = session.dir.join("prompt.md");
+        let mut system_prompt = std::fs::read_to_string(&prompt_path)?;
+        // A session resumed with the other `no_tools` setting needs the other prompt.
+        let transcript_path = session
+            .meta
+            .prompt_transcript_path
+            .clone()
+            .unwrap_or_else(|| session.transcript_path().to_string_lossy().into_owned());
+        if let Some(rendered) =
+            rerender_for_tool_mode(&system_prompt, &cfg, &transcript_path, self.interactive)
+        {
+            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
+            system_prompt = rendered;
+        }
+        let tools = if cfg.no_tools {
+            Vec::new()
+        } else {
+            let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+            vec![bash_tool_schema(&user, self.interactive)]
+        };
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
         let store = TranscriptStore::new(&session.dir);
@@ -377,13 +395,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     let mut rendered_path: Option<String> = None;
     if !dir.join("prompt.md").exists() {
         let path_str = transcript.to_string_lossy().into_owned();
-        let rendered = render_prompt(
-            BASE_PROMPT_TEMPLATE,
-            &path_str,
-            cfg.provider,
-            interactive,
-            cfg.prompt_cache_hint,
-        );
+        let rendered = render_session_prompt(cfg, cfg.provider, &path_str, interactive);
         write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
         rendered_path = Some(path_str);
     }
@@ -527,13 +539,7 @@ impl Agent {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let rendered = render_prompt(
-                BASE_PROMPT_TEMPLATE,
-                &path_str,
-                dst,
-                self.interactive,
-                self.cfg.prompt_cache_hint,
-            );
+            let rendered = render_session_prompt(&self.cfg, dst, &path_str, self.interactive);
             let prompt_path = self.session.dir.join("prompt.md");
             write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
             let meta_path = self.session.meta_path();
@@ -1240,6 +1246,17 @@ impl Agent {
                 }
                 break (resp, digest.items, digest.tool_calls, digest.reply_text);
             };
+
+            // No tool was offered, so any call is unexpected: reject the whole response before
+            // anything is appended or run. Every `BashExecutor` use is below this check.
+            if self.cfg.no_tools
+                && let Some(tc) = tool_calls.first()
+            {
+                return self.fail_turn(format!(
+                    "the model returned a tool call ({:?}), but tools are disabled (no_tools); nothing was run",
+                    tc.name
+                ));
+            }
 
             // A call without an id cannot be answered or recovered: reject the response
             // before anything is appended or run.

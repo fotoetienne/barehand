@@ -369,6 +369,9 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert_eq!(overlaid.cache_ttl, CacheTtl::OneHour);
     assert_eq!(overlaid.cache_stride, 20);
     assert_eq!(overlaid.bash_timeout_s, 120);
+    assert!(!overlaid.no_tools);
+    let no_tools = Config::from_json_overlay(r#"{"no_tools":true}"#, false).expect("overlay");
+    assert!(no_tools.no_tools);
     assert!(Config::from_json_overlay(r#"{"cache_stride":0}"#, false).is_err());
     assert!(Config::from_json_overlay(r#"{"bash_timeout_s":0}"#, false).is_err());
 

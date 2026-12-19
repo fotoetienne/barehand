@@ -15,8 +15,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::{
-    BASE_PROMPT_TEMPLATE, Config, ConfigError, Meta, parse_config_slice, render_prompt,
-    strip_user_level_keys,
+    Config, ConfigError, Meta, parse_config_slice, render_session_prompt, strip_user_level_keys,
 };
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -247,13 +246,8 @@ impl Session {
 
         let transcript_path = dir.join("transcript.json");
         let transcript_path_str = transcript_path.to_string_lossy().into_owned();
-        let rendered_prompt = render_prompt(
-            BASE_PROMPT_TEMPLATE,
-            &transcript_path_str,
-            cfg.provider,
-            interactive,
-            cfg.prompt_cache_hint,
-        );
+        let rendered_prompt =
+            render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive);
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
         let session_config = cfg.to_session_json()?;

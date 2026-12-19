@@ -876,6 +876,47 @@ mod binary {
         assert!(!texts.iter().any(|t| t.contains("from stdin")));
     }
 
+    async fn no_tools_run(env: &Env) -> std::process::Output {
+        std::fs::create_dir_all(env.home()).unwrap();
+        let cfg = json!({
+            "api_base": env.server.api_base(),
+            "auth": "none",
+            "workdir": env.work(),
+            "request_max_retries": 0,
+            "stream_max_retries": 0,
+            "unbounded_connection_retries": false,
+        });
+        std::fs::write(env.home().join("config.json"), cfg.to_string()).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(["-p", "classify this", "--no-tools"])
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait(child).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_no_tools_flag_sends_no_tools_and_prints_the_reply() {
+        let env = Env::new(vec![say("benign")]).await;
+        let out = no_tools_run(&env).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "benign\n");
+        assert_eq!(env.server.requests()[0].json()["tools"], json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_no_tools_flag_rejects_a_tool_call_with_exit_one() {
+        let env = Env::new(vec![call("c1", "touch marker")]).await;
+        let out = no_tools_run(&env).await;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tools are disabled"));
+        assert!(!env.work().join("marker").exists());
+    }
+
     async fn interrupted_run(signal: i32, expected_exit: i32) {
         let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
         let dir = container(&env, "wait for the signal");
@@ -1946,4 +1987,100 @@ async fn contradictory_server_errors_stop_instead_of_spinning() {
     assert_eq!(out.status, SessionStatus::Error);
     // 1 edit call + stage 1 + stage 2 + strip images + strip reasoning + the final error.
     assert_eq!(env.server.request_count(), 6);
+}
+
+// ----- no_tools -----
+
+#[tokio::test]
+async fn no_tools_sends_no_tool_definitions_and_a_tool_free_prompt() {
+    let env = Env::new(vec![say("benign")]).await;
+    let mut cfg = env.cfg();
+    cfg.no_tools = true;
+    for key in ["tools", "tool_choice", "parallel_tool_calls", "mcp_servers"] {
+        cfg.request_extra.insert(key.into(), json!(["smuggled"]));
+    }
+    cfg.request_extra
+        .insert("metadata".into(), json!({"k": "v"}));
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.summary, "benign");
+    let body = env.server.requests()[0].json();
+    assert_eq!(body["tools"], json!([]));
+    for key in ["tool_choice", "parallel_tool_calls", "mcp_servers"] {
+        assert!(body.get(key).is_none(), "{key} was sent");
+    }
+    assert_eq!(body["metadata"], json!({"k": "v"}));
+    let prompt = body["instructions"].as_str().unwrap();
+    assert!(!prompt.contains("bash"), "{prompt}");
+    assert!(!prompt.contains("transcript.json"), "{prompt}");
+    // The setting is saved, so a resumed session stays tool-free.
+    let saved = std::fs::read(agent.session().dir.join("config.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["no_tools"], true);
+}
+
+#[tokio::test]
+async fn no_tools_omits_tools_for_anthropic() {
+    let env = Env::new(vec![Reply::status(400, "stop here")]).await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    cfg.no_tools = true;
+    cfg.request_extra
+        .insert("tools".into(), json!([{"name": "smuggled"}]));
+    run(&env, cfg).await;
+    let body = env.server.requests()[0].json();
+    assert!(body.get("tools").is_none(), "{body}");
+    assert!(body.get("tool_choice").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn no_tools_rejects_tool_calls_without_running_them() {
+    for reply in [
+        call("c1", "touch marker"),
+        completed(json!([
+            message("benign"),
+            bash_item("c1", "touch marker", "completed")
+        ])),
+        incomplete(json!([bash_item("c1", "touch marker", "incomplete")])),
+    ] {
+        let env = Env::new(vec![reply]).await;
+        let mut cfg = env.cfg();
+        cfg.no_tools = true;
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error);
+        assert_eq!(out.exit_code, 1);
+        assert!(out.summary.contains("tools are disabled"), "{out:?}");
+        assert_eq!(env.server.request_count(), 1);
+        assert!(!env.work().join("marker").exists(), "the command ran");
+        assert_eq!(agent.meta().bash_calls, 0);
+        assert!(!agent.session().dir.join(".state/inflight.json").exists());
+        // The rejected call is not left open in the saved history.
+        assert_eq!(item_types(agent.items()), vec!["message"]);
+    }
+}
+
+#[tokio::test]
+async fn resuming_under_the_other_tool_mode_swaps_only_a_generated_prompt() {
+    let env = Env::new(vec![say("ok")]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let path = dir.join("prompt.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(original.contains("Tool: bash."));
+    let mut no_tools = env.cfg();
+    no_tools.no_tools = true;
+
+    drop(env.reopen(&dir, no_tools.clone()));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("bash"));
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    std::fs::write(&path, "My own prompt about bash.").unwrap();
+    drop(env.reopen(&dir, no_tools));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "My own prompt about bash."
+    );
 }

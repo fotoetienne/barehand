@@ -14,6 +14,20 @@ use crate::headers::{ExtraHeaders, to_header_map};
 
 pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
 
+/// The whole system prompt of a `no_tools` session. It names no tool and no transcript path,
+/// since the model has no way to edit the file.
+pub const NO_TOOLS_PROMPT: &str = include_str!("prompt_no_tools.md");
+
+/// `request_extra` keys that would hand the model tools behind `no_tools`.
+const TOOL_REQUEST_KEYS: &[&str] = &[
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+    "mcp_servers",
+];
+
 const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
@@ -380,6 +394,8 @@ pub struct Config {
     pub keep_reasoning_items: bool,
     pub send_reasoning: Option<bool>,
     pub parallel_tool_calls: bool,
+    /// Offer the model no tools and never run one it asks for.
+    pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
     pub service_tier: Option<String>,
     pub workdir: PathBuf,
@@ -438,6 +454,7 @@ impl Config {
             keep_reasoning_items: true,
             send_reasoning: None,
             parallel_tool_calls: true,
+            no_tools: false,
             max_output_tokens: None,
             service_tier: None,
             workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/app")),
@@ -585,6 +602,14 @@ impl Config {
         }
         to_header_map(&self.extra_headers)?;
         Ok(())
+    }
+
+    /// With `no_tools`, drops the `request_extra` keys that define or select tools.
+    pub(crate) fn enforce_no_tools(&mut self) {
+        if self.no_tools {
+            self.request_extra
+                .retain(|key, _| !TOOL_REQUEST_KEYS.contains(&key.as_str()));
+        }
     }
 
     pub fn effective_model(&self) -> &str {
@@ -1236,6 +1261,54 @@ pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Opt
         &rate.to_core(),
         cfg.cache_ttl,
     ))
+}
+
+/// Renders the `prompt.md` of a session that talks to `provider`: [`NO_TOOLS_PROMPT`] with
+/// `no_tools`, else the base prompt.
+pub fn render_session_prompt(
+    cfg: &Config,
+    provider: ProviderKind,
+    transcript_path: &str,
+    interactive: bool,
+) -> String {
+    if cfg.no_tools {
+        return NO_TOOLS_PROMPT.to_string();
+    }
+    render_prompt(
+        BASE_PROMPT_TEMPLATE,
+        transcript_path,
+        provider,
+        interactive,
+        cfg.prompt_cache_hint,
+    )
+}
+
+/// The replacement for a `prompt.md` rendered under the other `no_tools` setting, or `None`
+/// when `prompt` already fits. A prompt the user wrote or changed is never replaced.
+pub(crate) fn rerender_for_tool_mode(
+    prompt: &str,
+    cfg: &Config,
+    transcript_path: &str,
+    interactive: bool,
+) -> Option<String> {
+    let stale = if cfg.no_tools {
+        // The session may have been created with other `interactive` and hint settings.
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .any(|(interactive, hint)| {
+                prompt
+                    == render_prompt(
+                        BASE_PROMPT_TEMPLATE,
+                        transcript_path,
+                        cfg.provider,
+                        interactive,
+                        hint,
+                    )
+            })
+    } else {
+        prompt == NO_TOOLS_PROMPT
+    };
+    stale.then(|| render_session_prompt(cfg, cfg.provider, transcript_path, interactive))
 }
 
 /// Renders `prompt.md` in a single pass so literal `{image_part}` or `{transcript_path}`

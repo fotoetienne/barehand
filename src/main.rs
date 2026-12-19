@@ -121,6 +121,9 @@ struct Cli {
     /// Extra HTTP header for provider requests (repeatable).
     #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
     headers: Vec<String>,
+    /// Offer the model no tools and never run shell commands it asks for.
+    #[arg(long)]
+    no_tools: bool,
 }
 
 #[derive(Subcommand)]
@@ -167,6 +170,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     for raw in &cli.headers {
         let (name, value) = parse_header(raw).map_err(|e| format!("--header: {e}"))?;
         set_header(&mut cfg.extra_headers, name, value);
+    }
+    if cli.no_tools {
+        cfg.no_tools = true;
     }
     cfg.validate().map_err(|e| e.to_string())
 }
