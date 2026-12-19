@@ -754,6 +754,7 @@ mod responses {
                 images_dir: &images,
                 trace,
                 observer: Some(&observer),
+                on_abandoned: None,
                 cancel,
             };
             provider.send(&mut ctx).await
@@ -1048,6 +1049,7 @@ mod responses {
             images_dir: dir,
             trace: None,
             observer: None,
+            on_abandoned: None,
             cancel: CancellationToken::new(),
         }
     }

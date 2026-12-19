@@ -33,7 +33,34 @@ pub struct SendContext<'a> {
     pub images_dir: &'a Path,
     pub trace: Option<&'a mut CallTrace>,
     pub observer: retry::Observer<'a>,
+    /// Called when a response the server accepted (HTTP 2xx) is given up without a result,
+    /// because it failed or was cancelled: it may be billed, and its usage is unknown.
+    pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
+}
+
+pub type Abandoned<'a> = Option<&'a (dyn Fn() + Send + Sync)>;
+
+/// Calls `on_abandoned` when dropped before [`AcceptedResponse::finish`], which also covers
+/// an attempt whose future is dropped by a cancellation.
+pub(crate) struct AcceptedResponse<'a>(Abandoned<'a>);
+
+impl<'a> AcceptedResponse<'a> {
+    pub(crate) fn new(on_abandoned: Abandoned<'a>) -> Self {
+        Self(on_abandoned)
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AcceptedResponse<'_> {
+    fn drop(&mut self) {
+        if let Some(report) = self.0 {
+            report();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

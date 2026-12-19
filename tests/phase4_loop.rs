@@ -404,8 +404,15 @@ async fn events_reset_partial_output_before_a_provider_retry() {
     .await;
     let mut cfg = env.cfg();
     cfg.stream_max_retries = 1;
+    // The unknown cost of the dropped attempt must not trip the cap.
+    cfg.max_cost_usd = Some(1_000.0);
     let (out, events) = run_events(&env, cfg).await;
-    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    let usage = of_type(&events, "usage")[0];
+    assert_eq!(usage["reported"], true);
+    assert!(usage["cost_usd"].is_f64());
+    assert_eq!(usage["total"]["complete"], false);
+    assert_eq!(usage["total"]["cost_usd"], Value::Null);
     let kinds = event_types(&events);
     let reset = kinds.iter().position(|k| *k == "stream_reset").unwrap();
     assert_eq!(kinds[reset - 1], "text_delta");
@@ -416,6 +423,102 @@ async fn events_reset_partial_output_before_a_provider_retry() {
         .map(|e| e["text"].as_str().unwrap())
         .collect();
     assert_eq!(text, out.summary);
+}
+
+#[tokio::test]
+async fn an_abandoned_response_is_saved_as_incomplete_usage() {
+    // Cancelled in the middle of the retried stream, and in the first one.
+    for replies in [
+        vec![
+            Reply::sse("responses_text.sse").eof_after_frames(5),
+            say("never arrives").delay(Duration::from_secs(120)),
+        ],
+        vec![Reply::sse("responses_text.sse").hang_after_frames(5)],
+    ] {
+        let retried = replies.len() == 2;
+        let env = Env::new(replies).await;
+        let mut cfg = env.cfg();
+        cfg.stream_max_retries = 1;
+        // Cancelled, as a signal, once the first text has arrived.
+        let streaming = tokio_util::sync::CancellationToken::new();
+        let seen = streaming.clone();
+        let mut agent = Agent::create(env.root.path().join("sessions"), cfg.clone())
+            .barehand_home(env.home())
+            .task("do the task")
+            .on_stream(move |_| seen.cancel())
+            .build()
+            .unwrap();
+        let dir = agent.session().dir.clone();
+        let cancel = agent.cancel_token();
+        let (server, at) = (&env.server, dir.clone());
+        let watch = async move {
+            if retried {
+                // Saved before the second attempt is over.
+                while server.request_count() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(disk_meta(&at)["usage_complete"], false);
+            } else {
+                streaming.cancelled().await;
+            }
+            cancel.cancel();
+        };
+        let (out, ()) = tokio::join!(agent.run_headless(), watch);
+        assert_eq!(out.unwrap().status, SessionStatus::Interrupted);
+        assert!(agent.meta().cost_known);
+        drop(agent);
+        assert_eq!(disk_meta(&dir)["usage_complete"], false);
+        // Still so after a resume.
+        assert!(!env.reopen(&dir, cfg).meta().usage_complete);
+    }
+}
+
+#[tokio::test]
+async fn events_do_not_announce_a_continuation_a_cap_prevents() {
+    let cut = || incomplete(json!([message("part")]));
+    for capped_by_turns in [true, false] {
+        let env = Env::new(vec![cut()]).await;
+        let mut cfg = env.cfg();
+        if capped_by_turns {
+            cfg.max_turns = Some(1);
+        } else {
+            cfg.max_cost_usd = Some(1e-9);
+        }
+        let (out, events) = run_events(&env, cfg).await;
+        let expected = if capped_by_turns {
+            SessionStatus::StoppedMaxTurns
+        } else {
+            SessionStatus::StoppedMaxCost
+        };
+        assert_eq!(out.status, expected);
+        assert!(recoveries(&events).is_empty(), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn usage_without_a_response_model_is_priced_as_the_requested_model() {
+    let reply = json!({"id": "r", "status": "completed", "output": [message("ok")],
+        "usage": usage()});
+    let env = Env::new(vec![sse("response.completed", reply)]).await;
+    let mut cfg = env.cfg();
+    cfg.request_extra.insert("model".into(), json!("my-model"));
+    let rate = |input| PricingRate {
+        input,
+        cached_input: 0.0,
+        cache_write: None,
+        cache_write_1h: None,
+        output: 0.0,
+        long: None,
+        long_above: None,
+    };
+    cfg.pricing_per_token.insert("my-model".into(), rate(1.0));
+    cfg.pricing_per_token.insert("*".into(), rate(5.0));
+    let (_, events) = run_events(&env, cfg).await;
+    assert_eq!(env.server.requests()[0].json()["model"], "my-model");
+    let usage = of_type(&events, "usage")[0];
+    assert_eq!(usage["model"], "my-model");
+    // 60 uncached input tokens.
+    assert_eq!(usage["cost_usd"], 60.0);
 }
 
 #[tokio::test]
@@ -1260,6 +1363,18 @@ mod binary {
 
     // ----- --json -----
 
+    /// The result of `task`, which reads from and reaps the child `pid`. After a minute the
+    /// child is killed, which lets `task` finish, and the test fails.
+    async fn or_kill<T>(pid: i32, mut task: tokio::task::JoinHandle<T>) -> T {
+        if let Ok(done) = tokio::time::timeout(Duration::from_secs(60), &mut task).await {
+            return done.unwrap();
+        }
+        // SAFETY: `task` has not reaped the child yet.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let _ = task.await;
+        panic!("the process stalled");
+    }
+
     fn json_command(env: &Env, dir: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
         cmd.arg("--session")
@@ -1303,14 +1418,17 @@ mod binary {
     #[tokio::test(flavor = "multi_thread")]
     async fn json_events_arrive_while_the_tool_runs() {
         use std::io::{BufRead, BufReader, Read};
-        // The command ends only once the test has read its `tool_call` line.
-        let cmd = "until [ -e gate ]; do sleep 0.05; done; echo opened; exit 3";
+        // The command ends only once the test has read its `tool_call` line (or gives up, so
+        // a failure leaves no endless loop behind).
+        let cmd =
+            "for i in $(seq 2000); do [ -e gate ] && break; sleep 0.05; done; echo opened; exit 3";
         let env = Env::new(vec![call("c1", cmd), Reply::sse("responses_text.sse")]).await;
         let dir = container(&env, "wait for the gate");
         let gate = env.work().join("gate");
         let mut child = json_command(&env, &dir).spawn().unwrap();
-        let (stdout, code) = tokio::time::timeout(
-            Duration::from_secs(60),
+        let pid = child.id() as i32;
+        let (stdout, code) = or_kill(
+            pid,
             tokio::task::spawn_blocking(move || {
                 let mut reader = BufReader::new(child.stdout.take().unwrap());
                 let mut all = String::new();
@@ -1326,9 +1444,7 @@ mod binary {
                 (all, child.wait().unwrap().code())
             }),
         )
-        .await
-        .expect("events are flushed while the command runs")
-        .unwrap();
+        .await;
         assert_eq!(code, Some(0), "{stdout}");
 
         let events = parse_events(stdout.as_bytes());
@@ -1401,10 +1517,15 @@ mod binary {
     async fn json_reports_model_errors() {
         let env = Env::new(vec![http_error(500, "boom")]).await;
         let dir = container(&env, "fail");
+        let path = dir.join("config.json");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cfg["request_extra"] = json!({"model": "my-model"});
+        std::fs::write(&path, cfg.to_string()).unwrap();
         let out = wait(json_command(&env, &dir).spawn().unwrap()).await;
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let events = parse_events(&out.stdout);
         assert_eq!(types(&events), ["session_start", "error", "session_end"]);
+        assert_eq!(events[0]["model"], "my-model");
         assert!(events[1]["message"].as_str().unwrap().contains("boom"));
         assert_eq!(events[2]["status"], "error");
     }
@@ -1415,23 +1536,22 @@ mod binary {
         let env = Env::new(vec![call("c1", "sleep 100")]).await;
         let dir = container(&env, "sleep");
         let mut child = json_command(&env, &dir).spawn().unwrap();
-        let (stdout, code) = tokio::time::timeout(
-            Duration::from_secs(60),
+        let pid = child.id() as i32;
+        let (stdout, code) = or_kill(
+            pid,
             tokio::task::spawn_blocking(move || {
                 let mut reader = BufReader::new(child.stdout.take().unwrap());
                 let mut all = String::new();
                 while !all.contains("\"tool_call\"") {
                     assert!(reader.read_line(&mut all).unwrap() > 0, "early EOF: {all}");
                 }
-                // SAFETY: the pid is our own live child.
-                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+                // SAFETY: `pid` is our own live child.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
                 reader.read_to_string(&mut all).unwrap();
                 (all, child.wait().unwrap().code())
             }),
         )
-        .await
-        .unwrap()
-        .unwrap();
+        .await;
         assert_eq!(code, Some(143), "{stdout}");
         let events = parse_events(stdout.as_bytes());
         let result = find(&events, "tool_result");
@@ -1441,16 +1561,10 @@ mod binary {
         assert_eq!(end["exit_code"], 143);
     }
 
-    /// Waits for `child` in the background; kills it and panics after a minute.
     async fn exit_code(mut child: std::process::Child) -> Option<i32> {
         let pid = child.id() as i32;
         let waiting = tokio::task::spawn_blocking(move || child.wait().unwrap().code());
-        let Ok(code) = tokio::time::timeout(Duration::from_secs(60), waiting).await else {
-            // SAFETY: the child was not reaped yet; this frees the blocked thread.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            panic!("the process did not exit");
-        };
-        code.unwrap()
+        or_kill(pid, waiting).await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1530,14 +1644,7 @@ mod binary {
             drop(stdout);
             status.code()
         });
-        match tokio::time::timeout(Duration::from_secs(60), run).await {
-            Ok(code) => assert_eq!(code.unwrap(), Some(143)),
-            Err(_) => {
-                // SAFETY: as above; frees the blocked thread so the test can fail.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-                panic!("SIGTERM was ignored during the final write");
-            }
-        }
+        assert_eq!(or_kill(pid, run).await, Some(143));
         assert_eq!(disk_meta(&dir)["status"], "done");
     }
 

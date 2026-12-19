@@ -27,9 +27,10 @@ pub struct UsageTotals {
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
-    /// Whether every call reported its usage. Otherwise the counts are too low.
+    /// Whether the usage of every response is known. `false` once a call did not report it, or
+    /// a response was cut short by a failure or a cancellation: the counts are then too low.
     pub complete: bool,
-    /// `None` when the price of any call is unknown.
+    /// `None` when `complete` is `false` or the price of any call is unknown.
     pub cost_usd: Option<f64>,
 }
 
@@ -59,7 +60,7 @@ impl From<&Meta> for UsageTotals {
             output_tokens: meta.output_tokens,
             reasoning_tokens: meta.reasoning_tokens,
             complete: meta.usage_complete,
-            cost_usd: meta.cost_known.then_some(meta.cost_usd),
+            cost_usd: (meta.cost_known && meta.usage_complete).then_some(meta.cost_usd),
         }
     }
 }
@@ -204,8 +205,10 @@ struct Line<'a> {
 
 /// Bytes of events that may wait for a reader that is behind.
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
-/// How much is written between progress updates.
-const WRITE_CHUNK: usize = 8 * 1024;
+/// How much is written between progress updates: the smallest `PIPE_BUF`, so a write to a full
+/// pipe ends as soon as the reader has made that little room. (`O_NONBLOCK` would do the same
+/// but is shared with every process that inherited this stdout.)
+const WRITE_CHUNK: usize = 512;
 
 /// Writes events as JSON lines on its own thread, flushing after each one, so a reader that
 /// stops draining never blocks the run.
@@ -333,13 +336,10 @@ impl JsonlWriter {
 
 /// Writes and flushes one line, reporting progress as the reader takes it.
 fn write_line(out: &mut impl Write, line: &[u8], shared: &Shared) -> std::io::Result<()> {
-    let mut left = line.len();
     for chunk in line.chunks(WRITE_CHUNK) {
         out.write_all(chunk)?;
-        left -= chunk.len();
-        if left == 0 {
-            out.flush()?;
-        }
+        // Each time: `Stdout` holds back a partial line.
+        out.flush()?;
         shared.lock().pending -= chunk.len();
         shared.progress.notify_all();
     }
@@ -463,6 +463,31 @@ mod tests {
             .collect();
         assert!(turns.len() > 1 && turns.len() < 100, "{turns:?}");
         assert_eq!(turns, (0..turns.len() as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_slow_reader_counts_as_progress_within_a_line() {
+        let (gate, opened) = mpsc::channel();
+        let w = JsonlWriter::new(Gated(opened, Sink::default()));
+        w.write(&AgentEvent::TextDelta {
+            turn: 1,
+            text: "x".repeat(4_096),
+        });
+        let total = w.shared.lock().pending;
+        for written in 1..=3 {
+            gate.send(()).unwrap();
+            let (st, waited) = w
+                .shared
+                .progress
+                .wait_timeout_while(w.shared.lock(), Duration::from_secs(30), |s| {
+                    s.pending > total - written * WRITE_CHUNK
+                })
+                .unwrap();
+            assert!(!waited.timed_out(), "{written}");
+            assert_eq!(st.pending, total - written * WRITE_CHUNK);
+        }
+        drop(gate);
+        assert!(w.drain(None));
     }
 
     #[test]

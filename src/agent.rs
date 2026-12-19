@@ -513,7 +513,7 @@ pub struct Agent {
     turn_had_recovery: bool,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
-    /// The task [`Agent::handle_signals`] started; it ends with the run or the agent.
+    /// The task [`Agent::handle_signals`] started; it ends with the agent.
     signal_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _lock: SessionLock,
 }
@@ -919,10 +919,10 @@ impl Agent {
     /// Cancels the running turn on `SIGINT` or `SIGTERM`, so `run_headless` ends as
     /// `interrupted` with exit code 130 or 143. Opt-in: installing process-wide handlers is
     /// the host's decision, so `run_headless` does not do it. Tokio keeps its handlers for
-    /// the life of the process; the watcher of this agent ends when `run_headless` returns
-    /// or the agent is dropped, so call it again before the next run (also on a reopened
-    /// agent). A second signal while the first is being handled ends the process with
-    /// `128 + signal`. Call inside the Tokio runtime.
+    /// the life of the process; the watcher of this agent ends when the agent is dropped, so
+    /// a signal is never ignored while a run is being wrapped up. Call it again after
+    /// [`Agent::rearm`] or on a reopened agent. A second signal after the first ends the
+    /// process with `128 + signal`. Call inside the Tokio runtime.
     pub fn handle_signals(&self) -> Result<(), AgentError> {
         let task = watch_signals(self.cancel.clone(), self.signal.clone())?;
         if let Some(old) = self
@@ -956,7 +956,6 @@ impl Agent {
         self.failure_recorded = false;
         self.result_error = None;
         let result = self.run_headless_inner().await;
-        self.stop_signal_task();
         let outcome = match result {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
@@ -1147,15 +1146,7 @@ impl Agent {
 
         loop {
             // Step 1: budget and cancellation.
-            if let Some(max) = self.cfg.max_turns
-                && self.session.meta.turn - start_turn >= max
-            {
-                return self.stop(
-                    SessionStatus::StoppedMaxTurns,
-                    format!("reached max_turns ({max})"),
-                );
-            }
-            if let Some((status, text)) = self.cost_stop() {
+            if let Some((status, text)) = self.budget_stop(start_turn) {
                 return self.stop_reporting(status, text);
             }
             if self.cancel.is_cancelled() {
@@ -1230,7 +1221,7 @@ impl Agent {
                 let model = resp
                     .model
                     .clone()
-                    .unwrap_or_else(|| self.cfg.effective_model().to_string());
+                    .unwrap_or_else(|| self.cfg.request_model().to_string());
                 let account = meter::account(
                     &mut self.session.meta,
                     &self.cfg,
@@ -1549,7 +1540,11 @@ impl Agent {
             } else {
                 incomplete_continuations = 0;
             }
-            if resp.status == ResponseStatus::Incomplete {
+            // Only when the next iteration will really call the model.
+            if resp.status == ResponseStatus::Incomplete
+                && self.budget_stop(start_turn).is_none()
+                && !self.cancel.is_cancelled()
+            {
                 self.event(AgentEvent::Recovery {
                     turn,
                     action: "continue_incomplete",
@@ -1797,6 +1792,17 @@ impl Agent {
         };
         self.partial_stream.store(false, Ordering::SeqCst);
         let observer = self.stream_observer();
+        // Saved at once, so a crash during the retries cannot lose the fact that the totals
+        // are too low. A failure to save shows up at the next save.
+        let abandoned = AtomicBool::new(false);
+        let mut incomplete = self.session.meta.clone();
+        incomplete.usage_complete = false;
+        let meta_path = self.session.meta_path();
+        let on_abandoned = || {
+            if !abandoned.swap(true, Ordering::SeqCst) {
+                let _ = write_json_atomic(&meta_path, &incomplete);
+            }
+        };
         let mut ctx = SendContext {
             cfg: &self.cfg,
             meta: &self.session.meta,
@@ -1807,9 +1813,27 @@ impl Agent {
             images_dir: &self.store.images_dir,
             trace: self.trace.as_mut(),
             observer: observer.as_ref().map(|f| f as _),
+            on_abandoned: Some(&on_abandoned),
             cancel: self.cancel.clone(),
         };
-        self.provider.send(&mut ctx).await
+        let retried = self.provider.send(&mut ctx).await;
+        if abandoned.load(Ordering::SeqCst) {
+            self.session.meta.usage_complete = false;
+        }
+        retried
+    }
+
+    /// The stop the turn or cost cap demands before another turn, if any.
+    fn budget_stop(&self, start_turn: u64) -> Option<(SessionStatus, String)> {
+        if let Some(max) = self.cfg.max_turns
+            && self.session.meta.turn - start_turn >= max
+        {
+            return Some((
+                SessionStatus::StoppedMaxTurns,
+                format!("reached max_turns ({max})"),
+            ));
+        }
+        self.cost_stop()
     }
 
     /// The stop the cost cap demands, if any. A cap on an unpriced model cannot be enforced,
@@ -2002,7 +2026,7 @@ impl Agent {
             json!({
                 "request": request,
                 "model": model,
-                "request_model": self.cfg.effective_model(),
+                "request_model": self.cfg.request_model(),
                 "status": match resp.status {
                     ResponseStatus::Completed => "completed",
                     ResponseStatus::Incomplete => "incomplete",
@@ -2252,5 +2276,30 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    /// A failed start ends in bookkeeping that may block; signals must work until the host
+    /// takes over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_signal_watcher_outlives_a_failed_run() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .task(" ")
+            .build()
+            .unwrap();
+        agent.handle_signals().unwrap();
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::Error);
+        assert!(!agent.cancel.is_cancelled());
+        // SAFETY: the handler is installed, so this only wakes the watcher.
+        unsafe { libc::raise(libc::SIGTERM) };
+        tokio::time::timeout(Duration::from_secs(30), agent.cancel.cancelled())
+            .await
+            .expect("the watcher still acts on signals");
     }
 }

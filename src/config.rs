@@ -226,7 +226,7 @@ pub struct Meta {
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
     pub cost_known: bool,
-    /// Every model call reported its usage, so the token counters are whole.
+    /// The usage of every response is known, so the token counters are whole.
     #[serde(default = "default_true")]
     pub usage_complete: bool,
     pub last_context_tokens: u64,
@@ -642,6 +642,14 @@ impl Config {
         self.model
             .as_deref()
             .unwrap_or_else(|| self.provider.default_model())
+    }
+
+    /// The model requests name: `request_extra.model` replaces the configured one in the body.
+    pub fn request_model(&self) -> &str {
+        self.request_extra
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| self.effective_model())
     }
 
     pub fn effective_api_base(&self) -> &str {

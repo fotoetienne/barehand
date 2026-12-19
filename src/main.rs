@@ -297,7 +297,7 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
 type Events = Option<Arc<JsonlWriter>>;
 
 /// How long an interrupted run waits for a reader that takes no more output.
-const INTERRUPTED_STALL: Duration = Duration::from_secs(5);
+const INTERRUPTED_STALL: Duration = Duration::from_secs(10);
 
 /// Writes the last event of a `--json` run and waits until stdout has taken everything.
 fn emit_end(
@@ -335,8 +335,8 @@ fn fail_headless(events: &Events, agent: Option<&Agent>, message: &str) -> i32 {
 }
 
 /// Makes `SIGINT` and `SIGTERM` end the process at once with `128 + signal`. Called when the
-/// run is over and saved: its signal task is gone, and writing the result may block on a
-/// reader that stopped draining stdout.
+/// run is over and saved: there is nothing left to cancel, and writing the result may block
+/// on a reader that stopped draining stdout.
 #[cfg(unix)]
 fn exit_on_signals() {
     extern "C" fn exit_now(sig: libc::c_int) {
@@ -381,10 +381,11 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
             session_id: agent.meta().session_id.clone(),
             session_dir: agent.session().dir.to_string_lossy().into_owned(),
             provider: agent.config().provider,
-            model: agent.config().effective_model().to_string(),
+            model: agent.config().request_model().to_string(),
         });
     }
     let result = rt.block_on(agent.run_headless());
+    // Takes over from the agent's signal watcher, which is still running.
     exit_on_signals();
     match result {
         Ok(outcome) => {
