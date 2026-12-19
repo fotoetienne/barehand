@@ -2434,3 +2434,51 @@ async fn forking_after_a_crash_returns_the_settled_cache_key() {
     assert_eq!(child.meta.cache_key, child.cache_key.as_str());
     assert_eq!(disk_meta(&child.dir)["cache_key"], after["cache_key"]);
 }
+
+#[tokio::test]
+async fn a_fork_retargets_every_placeholder_of_a_replaced_prompt() {
+    let env = Env::new(vec![]).await;
+    let sessions = env.root.path().join("sessions");
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let parent_path = dir.join("transcript.json").to_string_lossy().into_owned();
+    // Placeholders inside longer tokens, and the parent's path as literal text.
+    let flag = PromptOverride::Replace(format!(
+        "See file://{{transcript_path}} or {{transcript_path}}_old; image: {{image_part}}. \
+         Compare with {parent_path}."
+    ));
+    let open = |dir: &Path| {
+        Agent::open(dir)
+            .barehand_home(env.home())
+            .config(Config {
+                prompt_cache_hint: true,
+                ..env.cfg()
+            })
+            .interactive(true)
+            .prompt_override(flag.clone())
+            .build()
+            .unwrap()
+    };
+    drop(open(&dir));
+    let child = barehand::Session::fork(&dir, &sessions).unwrap();
+    let child_path = child.dir.join("transcript.json");
+    let child_path = child_path.to_str().unwrap();
+    let prompt = prompt_md(&child.dir);
+    assert!(
+        prompt.starts_with(&format!(
+            "See file://{child_path} or {child_path}_old; image: "
+        )),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("Compare with {parent_path}.")),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("from the start of {child_path}:")),
+        "{prompt}"
+    );
+    assert_eq!(prompt.matches(&parent_path).count(), 1, "{prompt}");
+    // The fork already has what the flag asks for.
+    assert_eq!(open(&child.dir).meta().cache_key, child.meta.cache_key);
+    assert_eq!(prompt_md(&child.dir), prompt);
+}

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::config::{
     BASE_PROMPT_TEMPLATE, Config, ConfigError, Meta, PromptOverride, append_to_prompt,
-    parse_config_slice, render_prompt, strip_appended, strip_user_level_keys,
+    parse_config_slice, render_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -354,17 +354,20 @@ impl Session {
                     &child_transcript,
                 )
             };
-            // Appended text is literal, even if it names the parent's transcript.
-            let appended = match &meta.prompt_override {
+            // The caller's text is recorded, so it is not searched for paths: appended text is
+            // literal, and a template says itself where the path goes (`file://{...}` too).
+            let retargeted = match &meta.prompt_override {
                 Some(PromptOverride::Append(text)) => {
-                    strip_appended(&prompt, text).map(|base| (base, text))
+                    strip_appended(&prompt, text).map(|base| append_to_prompt(retarget(base), text))
                 }
-                _ => None,
+                Some(PromptOverride::Replace(template)) => meta
+                    .prompt_transcript_path
+                    .as_deref()
+                    .and_then(|old| retarget_replacement(&prompt, template, old, &child_transcript))
+                    .map(|(text, notes)| text + &retarget(notes)),
+                None => None,
             };
-            let prompt = match appended {
-                Some((base, text)) => append_to_prompt(retarget(base), text),
-                None => retarget(&prompt),
-            };
+            let prompt = retargeted.unwrap_or_else(|| retarget(&prompt));
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
             if ours {
                 meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));

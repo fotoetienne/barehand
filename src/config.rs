@@ -1334,6 +1334,29 @@ pub(crate) fn strip_appended<'a>(prompt: &'a str, text: &str) -> Option<&'a str>
     prompt.strip_suffix(appended_paragraph(text).as_str())
 }
 
+/// Renders the replacement `template` at the start of `prompt` again with `new_path`, and
+/// returns it with the rest of `prompt` (the notes). `None` when `prompt` does not start with
+/// `template` rendered for `old_path`.
+pub(crate) fn retarget_replacement<'a>(
+    prompt: &'a str,
+    template: &str,
+    old_path: &str,
+    new_path: &str,
+) -> Option<(String, &'a str)> {
+    // The provider it was rendered for is not recorded with it.
+    [
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
+        ProviderKind::OpenaiChat,
+    ]
+    .into_iter()
+    .find_map(|provider| {
+        let image_part = provider.image_part_hint();
+        let rest = prompt.strip_prefix(&single_pass_substitute(template, old_path, image_part))?;
+        Some((single_pass_substitute(template, new_path, image_part), rest))
+    })
+}
+
 fn appended_paragraph(text: &str) -> String {
     format!("\n{}\n", text.trim_end())
 }
