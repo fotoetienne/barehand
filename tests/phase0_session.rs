@@ -1355,17 +1355,17 @@ fn extra_headers_overlay_ignores_name_case() {
 #[test]
 fn invalid_extra_headers_fail_config_load() {
     for raw in [
-        r#"{"extra_headers": {"bad name": "v"}}"#,
-        r#"{"extra_headers": {"x-a": "line\nbreak"}}"#,
-        r#"{"extra_headers": {"x-a": "1", "X-A": "2"}}"#,
+        r#"{"extra_headers": {"bad name": "987654"}}"#,
+        r#"{"extra_headers": {"x-a": "987654\nbreak"}}"#,
+        r#"{"extra_headers": {"x-a": "987654", "X-A": "2"}}"#,
+        r#"{"extra_headers": {"Authorization: Bearer 987654": ""}}"#,
+        r#"{"extra_headers": "Authorization: Bearer 987654"}"#,
+        r#"{"extra_headers": {"x-a": 987654}}"#,
+        r#"{"extra_headers": null}"#,
     ] {
-        assert!(
-            matches!(
-                Config::from_json_overlay(raw, false),
-                Err(ConfigError::Validation(_))
-            ),
-            "{raw}"
-        );
+        let err = Config::from_json_overlay(raw, false).expect_err(raw);
+        assert!(matches!(err, ConfigError::Validation(_)), "{raw}: {err}");
+        assert!(!err.to_string().contains("987654"), "{raw}: {err}");
     }
 }
 

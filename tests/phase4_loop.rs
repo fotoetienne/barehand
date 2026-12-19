@@ -743,6 +743,7 @@ mod binary {
         for (args, env_headers) in [
             (&["-H", "s3cret"][..], ""),
             (&["-H", "bad name: s3cret"][..], ""),
+            (&["-H", "Authorization Basic s3cret:pw"][..], ""),
             (&["-H", "x-a: s3cret\u{e9}"][..], ""),
             (&["--provider", "anthropic"][..], "s3cret"),
             (&["--provider", "anthropic"][..], "bad name: s3cret"),

@@ -536,6 +536,7 @@ impl Config {
 
     fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
+        check_header_types(&overlay)?;
         drop_overridden_headers(&mut base, &overlay);
         merge_json_value(&mut base, overlay);
         let cfg: Self = serde_json::from_value(base)?;
@@ -638,6 +639,18 @@ pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
         }
     }
     stripped
+}
+
+/// Rejects an `extra_headers` that is not an object of strings. Serde would too, but its
+/// message quotes the offending value, which may be a credential.
+fn check_header_types(overlay: &Value) -> Result<(), ConfigError> {
+    match overlay.get("extra_headers") {
+        None => Ok(()),
+        Some(Value::Object(map)) if map.values().all(Value::is_string) => Ok(()),
+        Some(_) => Err(ConfigError::Validation(
+            "extra_headers must be an object of header names to string values".to_string(),
+        )),
+    }
 }
 
 /// Removes from `base.extra_headers` every header that `overlay.extra_headers` sets under any

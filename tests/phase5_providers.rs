@@ -1377,6 +1377,18 @@ mod anthropic {
         assert_eq!(keys, ["custom"]);
     }
 
+    #[tokio::test]
+    async fn an_invalid_extra_header_fails_without_a_request() {
+        let server = MockServer::start(vec![Reply::sse("anthropic_text.sse")]).await;
+        let h = Harness::new();
+        let mut c = cfg_for(&server, "claude-sonnet-4-6");
+        c.extra_headers.insert("x-a".into(), "s3cret\n".into());
+        let err = h.send(&c, &[user("hi")], None).await.result.unwrap_err();
+        assert!(matches!(err.kind, ModelErrorKind::InvalidConfig { .. }));
+        assert!(!err.to_string().contains("s3cret"), "{err}");
+        assert_eq!(server.request_count(), 0);
+    }
+
     #[test]
     fn parallel_tool_calls_false_sets_disable_parallel_tool_use_and_request_extra_wins() {
         let items = [user("hi")];

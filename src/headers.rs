@@ -11,13 +11,18 @@ use crate::config::{Config, ConfigError, ProviderKind};
 /// Newline-separated `Name: Value` pairs, as read by Claude Code and the Anthropic SDK.
 pub const ANTHROPIC_CUSTOM_HEADERS_ENV: &str = "ANTHROPIC_CUSTOM_HEADERS";
 
-/// Splits `Name: Value` at the first colon and trims both sides.
+/// Splits `Name: Value` at the first colon, trims both sides, and checks the name.
 pub fn parse_header(raw: &str) -> Result<(String, String), ConfigError> {
-    // The input is not echoed: without a colon there is no telling the name from the value.
-    let (name, value) = raw
-        .split_once(':')
-        .ok_or_else(|| ConfigError::Validation("header must be \"Name: Value\"".to_string()))?;
-    Ok((name.trim().to_string(), value.trim().to_string()))
+    // The input is not echoed: with a missing or misplaced colon, part of the value may sit
+    // where the name belongs.
+    raw.split_once(':')
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .filter(|(name, _)| HeaderName::from_bytes(name.as_bytes()).is_ok())
+        .ok_or_else(|| {
+            ConfigError::Validation(
+                "header must be \"Name: Value\" with a valid HTTP header name".to_string(),
+            )
+        })
 }
 
 /// Sets `name` in `headers`, replacing any entry whose name differs only in case.
@@ -31,7 +36,10 @@ pub fn to_header_map(headers: &BTreeMap<String, String>) -> Result<HeaderMap, Co
     let mut map = HeaderMap::with_capacity(headers.len());
     for (raw_name, raw_value) in headers {
         let name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|_| {
-            ConfigError::Validation(format!("invalid HTTP header name {raw_name:?}"))
+            // Not echoed: `{"Authorization: Bearer ...": ""}` puts the value in the name.
+            ConfigError::Validation(
+                "extra_headers has an invalid HTTP header name (no spaces or colons)".to_string(),
+            )
         })?;
         if name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
             return Err(ConfigError::Validation(format!(
@@ -84,7 +92,7 @@ fn merge_env_headers(
         }
         let (name, value) = parse_header(line).map_err(|_| {
             ConfigError::Validation(format!(
-                "{ANTHROPIC_CUSTOM_HEADERS_ENV} line {} must be \"Name: Value\"",
+                "{ANTHROPIC_CUSTOM_HEADERS_ENV} line {} must be \"Name: Value\" with a valid HTTP header name",
                 i + 1
             ))
         })?;
@@ -117,8 +125,10 @@ mod tests {
             parse_header("X-Empty:").unwrap(),
             ("X-Empty".to_string(), String::new())
         );
-        let err = parse_header("s3cret").unwrap_err().to_string();
-        assert!(!err.contains("s3cret"), "{err}");
+        for raw in ["s3cret", "Authorization Basic s3cret:pw", ": s3cret"] {
+            let err = parse_header(raw).unwrap_err().to_string();
+            assert!(!err.contains("s3cret"), "{err}");
+        }
     }
 
     #[test]
@@ -133,6 +143,7 @@ mod tests {
         for (name, value) in [
             ("", "s3cret"),
             ("bad name", "s3cret"),
+            ("Authorization: Bearer s3cret", ""),
             ("x-a", "s3cret\r\nx-b: 1"),
             ("x-a", "s3cret\u{e9}"),
             ("Content-Length", "s3cret"),
