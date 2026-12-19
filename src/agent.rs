@@ -28,8 +28,8 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    Config, ConfigError, InterruptSignal, Meta, PromptOverride, ProviderKind, SessionStatus,
-    append_to_prompt, render_session_prompt, strip_appended,
+    Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
+    SessionStatus, append_to_prompt, render_session_prompt, strip_appended,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
@@ -407,6 +407,11 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     } else {
         None
     };
+    if let Some(meta) = &mut saved_meta
+        && meta.settle_prompt(&std::fs::read(dir.join("prompt.md")).unwrap_or_default())
+    {
+        write_json_atomic(&meta_path, meta)?;
+    }
     if !dir.join("prompt.md").exists() {
         let path_str = transcript.to_string_lossy().into_owned();
         let rendered = render_session_prompt(
@@ -459,10 +464,12 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     })
 }
 
-/// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the session
-/// already has it, so passing the same flags on every resume keeps the cached prefix. The file
-/// must have it too, since a container's caller may have written a new one: appended text must
-/// still end it, and a replaced prompt must be unchanged.
+/// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
+/// already has it, so passing the same flags on every resume keeps the cached prefix.
+///
+/// `prompt_sha` tells a prompt written here from one the caller wrote (a container's own, or a
+/// new one put there since). Text is appended to the caller's prompt as it is; only text
+/// appended here is ever taken out again.
 fn apply_prompt_override(
     session: &mut Session,
     cfg: &Config,
@@ -470,38 +477,42 @@ fn apply_prompt_override(
     change: PromptOverride,
 ) -> Result<(), AgentError> {
     let prompt_path = session.dir.join("prompt.md");
-    if session.meta.prompt_override.as_ref() == Some(&change) {
-        let current = std::fs::read(&prompt_path)?;
-        let in_file = match &change {
-            PromptOverride::Append(text) => {
-                strip_appended(&String::from_utf8_lossy(&current), text).is_some()
+    let meta_path = session.meta_path();
+    let current = std::fs::read_to_string(&prompt_path)?;
+    let meta = &mut session.meta;
+    // Not a comparison with a fresh render: the notes in it depend on how the session is
+    // opened, and a plain resume must not renew the cache key.
+    let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(current.as_bytes()).as_str());
+    let recorded = meta.prompt_override.as_ref();
+    if ours && recorded == Some(&change) {
+        return Ok(());
+    }
+    let mut transcript_path = meta.prompt_transcript_path.clone();
+    let prompt = match (&change, recorded) {
+        (PromptOverride::Append(text), _) if !ours && strip_appended(&current, text).is_some() => {
+            // The caller's prompt says it already. Without a hash it stays the caller's.
+            if recorded != Some(&change) {
+                meta.prompt_override = Some(change);
+                meta.prompt_sha = None;
+                write_json_atomic(&meta_path, meta)?;
             }
-            // Not compared with a fresh render: the notes in it depend on how the session is
-            // opened, and a plain resume must not renew the cache key.
-            PromptOverride::Replace(_) => {
-                session.meta.prompt_sha.as_deref() == Some(sha256_hex(&current).as_str())
-            }
-        };
-        if in_file {
             return Ok(());
         }
-    }
-    let prompt = match (&change, &session.meta.prompt_override) {
-        // Append to the file as it is: it may be the caller's own. The recorded text is taken
-        // out first or, if a crash kept the last change out of `meta.json`, this one.
-        (PromptOverride::Append(text), None | Some(PromptOverride::Append(_))) => {
-            let current = std::fs::read_to_string(&prompt_path)?;
-            let old = match &session.meta.prompt_override {
-                Some(PromptOverride::Append(old)) => strip_appended(&current, old),
-                _ => None,
-            };
-            let kept = old
-                .or_else(|| strip_appended(&current, text))
-                .unwrap_or(&current);
+        (PromptOverride::Append(text), Some(PromptOverride::Append(old))) if ours => {
+            let kept = strip_appended(&current, old).unwrap_or(&current);
             append_to_prompt(kept.to_string(), text)
         }
+        (PromptOverride::Append(text), recorded)
+            if !ours || !matches!(recorded, Some(PromptOverride::Replace(_))) =>
+        {
+            append_to_prompt(current, text)
+        }
         _ => {
-            let path_str = session.transcript_path().to_string_lossy().into_owned();
+            let path_str = session
+                .dir
+                .join("transcript.json")
+                .to_string_lossy()
+                .into_owned();
             let rendered = render_session_prompt(
                 Some(&change),
                 &path_str,
@@ -509,17 +520,23 @@ fn apply_prompt_override(
                 interactive,
                 cfg.prompt_cache_hint,
             );
-            session.meta.prompt_transcript_path = Some(path_str);
+            transcript_path = Some(path_str);
             rendered
         }
     };
+    meta.prompt_pending = Some(PendingPrompt {
+        change,
+        sha: sha256_hex(prompt.as_bytes()),
+        transcript_path,
+        // A new prompt shares no prefix with what the old key (perhaps a fork's parent)
+        // routes to.
+        cache_key: generate_cache_key().as_str().to_string(),
+    });
+    write_json_atomic(&meta_path, meta)?;
     write_bytes_atomic(&prompt_path, prompt.as_bytes())?;
-    session.meta.prompt_override = Some(change);
-    session.meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
-    // A new prompt shares no prefix with what the old key (perhaps a fork's parent) routes to.
-    session.cache_key = generate_cache_key();
-    session.meta.cache_key = session.cache_key.as_str().to_string();
-    write_json_atomic(&session.meta_path(), &session.meta)?;
+    meta.settle_prompt(prompt.as_bytes());
+    write_json_atomic(&meta_path, meta)?;
+    session.cache_key = CacheKey(session.meta.cache_key.clone());
     Ok(())
 }
 

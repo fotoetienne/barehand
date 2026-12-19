@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::session::sha256_hex;
+
 use crate::headers::{ExtraHeaders, to_header_map};
 
 pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
@@ -238,10 +240,15 @@ pub struct Meta {
     /// `prompt.md` again (a provider switch, a missing file) reproduces it.
     #[serde(default)]
     pub prompt_override: Option<PromptOverride>,
-    /// SHA-256 of `prompt.md` as last written with `prompt_override`. Another hash on disk
-    /// means someone else wrote the file since (or a crash came before this was saved).
+    /// SHA-256 of `prompt.md` as last written with `prompt_override`. With another hash on disk,
+    /// or `None`, the file is the caller's own text, which is never cut or thrown away for an
+    /// append.
     #[serde(default)]
     pub prompt_sha: Option<String>,
+    /// A change of `prompt.md` announced before the file is written, so that a crash between
+    /// the two files leaves no doubt about which prompt is on disk.
+    #[serde(default)]
+    pub prompt_pending: Option<PendingPrompt>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -286,11 +293,27 @@ impl Meta {
             prompt_transcript_path: None,
             prompt_override: None,
             prompt_sha: None,
+            prompt_pending: None,
             session_id,
             cache_key,
             auth,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// Resolves `prompt_pending` against the `prompt.md` on disk: adopts the change if the file
+    /// was written, forgets it otherwise. Returns whether there was one.
+    pub(crate) fn settle_prompt(&mut self, prompt_md: &[u8]) -> bool {
+        let Some(pending) = self.prompt_pending.take() else {
+            return false;
+        };
+        if pending.sha == sha256_hex(prompt_md) {
+            self.prompt_override = Some(pending.change);
+            self.prompt_sha = Some(pending.sha);
+            self.prompt_transcript_path = pending.transcript_path;
+            self.cache_key = pending.cache_key;
+        }
+        true
     }
 
     pub fn edit_state(&self) -> EditState {
@@ -1258,6 +1281,16 @@ pub enum PromptOverride {
     /// A template used instead of [`BASE_PROMPT_TEMPLATE`], with the same placeholders. The
     /// interactive and prompt-cache notes still follow it.
     Replace(String),
+}
+
+/// The metadata that goes with a `prompt.md` about to be written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPrompt {
+    pub change: PromptOverride,
+    /// SHA-256 of the new file.
+    pub sha: String,
+    pub transcript_path: Option<String>,
+    pub cache_key: String,
 }
 
 /// Renders a session's `prompt.md`: the base template with the caller's change applied.

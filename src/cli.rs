@@ -577,11 +577,14 @@ async fn run_async(opts: Options) -> i32 {
             let _ = agent.set_idle();
             return 0;
         };
-        let line = line.trim();
-        if is_initial {
+        // The first message goes out verbatim: its indentation may matter.
+        let line = if is_initial {
             eprintln!("{line}");
-        }
-        if line.is_empty() {
+            line.as_str()
+        } else {
+            line.trim()
+        };
+        if line.trim().is_empty() {
             continue;
         }
         if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_initial) {

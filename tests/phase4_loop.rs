@@ -2082,7 +2082,7 @@ async fn appending_keeps_a_containers_own_prompt() {
     let env = Env::new(vec![]).await;
     let dir = env.root.path().join("container");
     std::fs::create_dir_all(&dir).unwrap();
-    // As if a crash had come between writing `prompt.md` and `meta.json`.
+    // Text the prompt already ends with is not added twice.
     for start in ["CUSTOM", "CUSTOM\n\nEXTRA\n"] {
         let _ = std::fs::remove_dir_all(dir.join(".state"));
         std::fs::write(dir.join("prompt.md"), start).unwrap();
@@ -2204,4 +2204,111 @@ async fn a_repeated_replacement_keeps_the_cache_key_while_the_prompt_is_ours() {
     let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
     assert_ne!(open(&child, false).meta().cache_key, key);
     assert!(prompt_md(&child).starts_with("See "));
+}
+
+#[tokio::test]
+async fn appending_never_drops_text_the_caller_wrote() {
+    let env = Env::new(vec![]).await;
+    let append = |text: &str| PromptOverride::Append(text.into());
+    let container = |name: &str, prompt: &str| {
+        let dir = env.root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prompt.md"), prompt).unwrap();
+        dir
+    };
+
+    // The caller's own prompt ends with what is appended first.
+    let dir = container("a", "CUSTOM\n\nEXTRA\n");
+    drop(open_with(&env, &dir, append("EXTRA")));
+    drop(open_with(&env, &dir, append("OTHER")));
+    assert_eq!(prompt_md(&dir), "CUSTOM\n\nEXTRA\n\nOTHER\n");
+    drop(open_with(&env, &dir, append("LAST")));
+    assert_eq!(prompt_md(&dir), "CUSTOM\n\nEXTRA\n\nLAST\n");
+
+    // The caller writes a new prompt over a replaced one.
+    let dir = container("b", "CUSTOM 1\n");
+    drop(open_with(
+        &env,
+        &dir,
+        PromptOverride::Replace("ROLE".into()),
+    ));
+    std::fs::write(dir.join("prompt.md"), "CUSTOM 2\n").unwrap();
+    drop(open_with(&env, &dir, append("EXTRA")));
+    assert_eq!(prompt_md(&dir), "CUSTOM 2\n\nEXTRA\n");
+}
+
+#[tokio::test]
+async fn a_crash_while_the_prompt_changes_is_resolved_on_the_next_open() {
+    let env = Env::new(vec![]).await;
+    let one = PromptOverride::Append("ONE".into());
+    let two = PromptOverride::Append("TWO".into());
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let base = prompt_md(&dir);
+    drop(open_with(&env, &dir, one));
+    let before = disk_meta(&dir);
+    let prompt_before = prompt_md(&dir);
+    drop(open_with(&env, &dir, two.clone()));
+    let after = disk_meta(&dir);
+    let prompt_after = prompt_md(&dir);
+    let mut crashed = before.clone();
+    crashed["prompt_pending"] = json!({
+        "change": after["prompt_override"],
+        "sha": after["prompt_sha"],
+        "transcript_path": after["prompt_transcript_path"],
+        "cache_key": after["cache_key"],
+    });
+    let restore = |prompt: &str| {
+        std::fs::write(dir.join(".state/meta.json"), crashed.to_string()).unwrap();
+        std::fs::write(dir.join("prompt.md"), prompt).unwrap();
+    };
+
+    // After `prompt.md` was written: the change is adopted, with or without a flag.
+    restore(&prompt_after);
+    let agent = env.reopen(&dir, env.cfg());
+    assert_eq!(agent.session().cache_key.as_str(), after["cache_key"]);
+    drop(agent);
+    assert_eq!(disk_meta(&dir), after);
+    restore(&prompt_after);
+    drop(open_with(
+        &env,
+        &dir,
+        PromptOverride::Append("THREE".into()),
+    ));
+    assert_eq!(prompt_md(&dir), format!("{base}\nTHREE\n"));
+
+    // Before it was written: the session is as it was.
+    restore(&prompt_before);
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(disk_meta(&dir), before);
+    restore(&prompt_before);
+    drop(open_with(&env, &dir, two));
+    assert_eq!(prompt_md(&dir), prompt_after);
+}
+
+#[tokio::test]
+async fn a_fork_keeps_appended_text_that_names_the_parents_transcript() {
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let parent_path = dir.join("transcript.json").to_string_lossy().into_owned();
+    let text = format!("Compare with {parent_path}.");
+    let flag = PromptOverride::Append(text.clone());
+    drop(open_with(&env, &dir, flag.clone()));
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap();
+    let prompt = prompt_md(&child.dir);
+    let child_path = child.dir.join("transcript.json");
+    let base = prompt.strip_suffix(&format!("\n{text}\n")).unwrap();
+    assert!(base.contains(child_path.to_str().unwrap()), "{base}");
+    assert!(!base.contains(&parent_path), "{base}");
+
+    let agent = open_with(&env, &child.dir, flag);
+    assert_eq!(agent.meta().cache_key, child.meta.cache_key);
+    drop(agent);
+    assert_eq!(prompt_md(&child.dir), prompt);
+    drop(open_with(
+        &env,
+        &child.dir,
+        PromptOverride::Append("NEW".into()),
+    ));
+    assert_eq!(prompt_md(&child.dir), format!("{base}\nNEW\n"));
 }

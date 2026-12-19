@@ -15,8 +15,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::{
-    BASE_PROMPT_TEMPLATE, Config, ConfigError, Meta, parse_config_slice, render_prompt,
-    strip_user_level_keys,
+    BASE_PROMPT_TEMPLATE, Config, ConfigError, Meta, PromptOverride, append_to_prompt,
+    parse_config_slice, render_prompt, strip_appended, strip_user_level_keys,
 };
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -344,14 +344,28 @@ impl Session {
         let parent_prompt = parent_dir.join("prompt.md");
         if parent_prompt.exists() {
             let prompt = std::fs::read_to_string(&parent_prompt)?;
+            meta.settle_prompt(prompt.as_bytes());
             // A prompt changed behind the parent's back stays recognizable in the child.
             let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
-            let prompt = retarget_transcript_path(
-                &prompt,
-                meta.prompt_transcript_path.as_deref(),
-                parent_dir,
-                &child_transcript,
-            );
+            let retarget = |text: &str| {
+                retarget_transcript_path(
+                    text,
+                    meta.prompt_transcript_path.as_deref(),
+                    parent_dir,
+                    &child_transcript,
+                )
+            };
+            // Appended text is literal, even if it names the parent's transcript.
+            let appended = match &meta.prompt_override {
+                Some(PromptOverride::Append(text)) => {
+                    strip_appended(&prompt, text).map(|base| (base, text))
+                }
+                _ => None,
+            };
+            let prompt = match appended {
+                Some((base, text)) => append_to_prompt(retarget(base), text),
+                None => retarget(&prompt),
+            };
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
             if ours {
                 meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));

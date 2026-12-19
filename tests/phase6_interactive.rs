@@ -853,3 +853,23 @@ async fn slash_resume_and_fork_keep_that_sessions_own_prompt() {
         assert!(instructions(&env, i).ends_with("\n\nFIRST-ROLE\n"), "{i}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_initial_prompt_keeps_its_indentation() {
+    let env = Env::new(vec![say("reply one")]).await;
+    env.write_home_config(true);
+    let message = "    let x = 1;\n    let y = 2;\nexplain this\n";
+    let mut p = env.spawn(&["--", message]);
+    p.wait_for("reply one", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let body = env.server.requests()[0].json();
+    let sent = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .any(|part| part["text"] == message);
+    assert!(sent, "{body}");
+}
