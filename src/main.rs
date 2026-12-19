@@ -6,7 +6,7 @@ use barehand::cli::{Start, Target, resolve_start};
 use barehand::config::Config;
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, Session};
+use barehand::{Agent, Session, SessionLock};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -97,8 +97,8 @@ struct Cli {
     resume: Option<String>,
     /// With --resume, branch into a new session.
     // clap waives `requires` when the required flag conflicts with one that is present, so
-    // `-c --fork` needs its own conflict.
-    #[arg(long, requires = "resume", conflicts_with = "continue_session")]
+    // `-c --fork` and `--session <dir> --fork` need their own conflicts.
+    #[arg(long, requires = "resume", conflicts_with_all = ["continue_session", "session"])]
     fork: bool,
     /// openai-responses, anthropic, or openai-chat.
     #[arg(long)]
@@ -248,8 +248,11 @@ fn build_agent(cli: &Cli, home: &Path) -> Result<Agent, String> {
         builder = builder.task(p.clone());
     }
     builder.build().map_err(|e| {
-        // A bad setup (a missing API key, say) leaves no unused copy behind.
-        if let Some(dir) = forked {
+        // A bad setup (a missing API key, say) leaves no unused copy behind. The lock keeps
+        // a copy that another process has already opened.
+        if let Some(dir) = forked
+            && let Ok(_lock) = SessionLock::acquire(&dir)
+        {
             let _ = std::fs::remove_dir_all(dir);
         }
         e.to_string()
@@ -478,6 +481,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    // Likewise a blank `-p`, which would otherwise mark the resumed session as failed.
+    if cli.prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        eprintln!("barehand: the prompt is empty");
+        std::process::exit(1);
     }
     std::process::exit(run_headless(&cli));
 }

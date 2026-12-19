@@ -484,13 +484,15 @@ impl Env {
     ) -> (Option<i32>, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
         cmd.args(["--api-base", &self.server.api_base()])
-            .args(["--api-key-env", "BH_TEST_API_KEY"])
             .args(args)
             .current_dir(cwd)
             .env("BAREHAND_HOME", self.home())
             .env("BH_TEST_API_KEY", API_KEY)
             .env_remove("BAREHAND_SESSION")
             .stdin(stdin);
+        if !args.contains(&"--api-key-env") {
+            cmd.args(["--api-key-env", "BH_TEST_API_KEY"]);
+        }
         let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
             .await
             .unwrap();
@@ -559,13 +561,13 @@ async fn headless_fork_leaves_the_parent_unchanged() {
                 "--fork",
                 "-p",
                 "x",
-                "--provider",
-                "openai-chat",
+                "--api-key-env",
+                "BH_TEST_UNSET_KEY",
             ],
         )
         .await;
     assert_eq!(code, Some(1));
-    assert!(err.contains("not implemented"), "{err}");
+    assert!(err.contains("BH_TEST_UNSET_KEY"), "{err}");
     assert_eq!(env.session_dirs(), std::slice::from_ref(&parent));
 
     let (code, out, err) = env
@@ -643,7 +645,7 @@ async fn headless_resume_rejects_bad_prefixes_and_conflicting_flags() {
         .collect();
     let dir = a.to_string_lossy().into_owned();
 
-    let cases: [(&[&str], &str); 6] = [
+    let cases: [(&[&str], &str); 7] = [
         (&["--resume", "nope"], "no session starts with \"nope\""),
         (&["--resume", &common], "2 sessions start with"),
         (
@@ -653,6 +655,7 @@ async fn headless_resume_rejects_bad_prefixes_and_conflicting_flags() {
         (&["--session", &dir, "-c"], "cannot be used with"),
         (&["--resume", &id_a, "-c"], "cannot be used with"),
         (&["-c", "--fork"], "cannot be used with"),
+        (&["--session", &dir, "--fork"], "cannot be used with"),
     ];
     for (flags, expected) in cases {
         let args = [flags, &["-p", "x"]].concat();
@@ -663,6 +666,31 @@ async fn headless_resume_rejects_bad_prefixes_and_conflicting_flags() {
     }
     assert_eq!(env.server.request_count(), 2);
     assert_eq!(env.session_dirs().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_headless_prompt_leaves_the_session_alone() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first").await;
+    let id = id_of(&dir);
+    let before = meta(&dir);
+    let cases: [&[&str]; 3] = [
+        &["-c", "-p", ""],
+        &["--resume", &id, "-p", " \n"],
+        &["--resume", &id, "--fork", "-p", ""],
+    ];
+    for args in cases {
+        let (code, _, err) = env.run_to_exit(&env.work(), args).await;
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains("the prompt is empty"), "{args:?}: {err}");
+    }
+    assert_eq!(meta(&dir), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("log/result.md")).unwrap(),
+        "# done\n\none\n"
+    );
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
 }
 
 #[tokio::test(flavor = "multi_thread")]
