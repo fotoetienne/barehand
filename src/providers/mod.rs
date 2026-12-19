@@ -218,11 +218,17 @@ pub fn map_effort(provider: ProviderKind, effort: &str) -> String {
 /// harness would run, or any part of one the provider hosts (`server_tool_use`,
 /// `web_search_call`, `mcp_list_tools`, ...), which `digest` does not report as a tool call.
 pub fn first_tool_item(output: &Value) -> Option<&str> {
-    output.as_array()?.iter().find_map(|item| {
-        let kind = item.get("type").and_then(Value::as_str)?;
-        let is_tool = kind.contains("tool") || kind.contains("_call") || kind.starts_with("mcp_");
-        is_tool.then(|| item.get("name").and_then(Value::as_str).unwrap_or(kind))
-    })
+    let item = output.as_array()?.iter().find(|item| is_tool_item(item))?;
+    let field = |key: &str| item.get(key).and_then(Value::as_str);
+    field("name").or_else(|| field("type"))
+}
+
+fn is_tool_item(item: &Value) -> bool {
+    item.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            kind.contains("tool") || kind.contains("_call") || kind.starts_with("mcp_")
+        })
 }
 
 /// Recursively sort object keys. Arrays keep their order and every value,

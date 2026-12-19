@@ -767,40 +767,69 @@ fn wire_message(item: &Value, ctx: &SendContext<'_>, max_bytes: usize) -> Option
     Some(canonicalize_json(&msg))
 }
 
-/// Rewrites a `tool_use` or `tool_result` block of an earlier turn as text, keeping any images
-/// of the result. The call id stays in both labels, since parallel results may come in any
-/// order. Other blocks pass through.
-fn flatten_tool_block(block: Value) -> Vec<Value> {
+/// Rewrites a tool call or result of an earlier turn as text, provider-hosted ones
+/// (`server_tool_use`, `web_search_tool_result`, ...) included, and drops `citations`, which
+/// may point at such results. The call id stays in both labels, since parallel results may
+/// come in any order. Images of a `tool_result` are kept. Other blocks pass through.
+fn flatten_tool_block(mut block: Value) -> Vec<Value> {
     let text = |s: String| json!({"type": "text", "text": s});
-    match block_type(&block) {
-        Some("tool_use") => {
-            // Sorted here: `canonicalize_json` cannot reach inside the string later.
-            let input = block
-                .get("input")
-                .map_or_else(String::new, |i| canonicalize_json(i).to_string());
-            vec![text(format!(
-                "[earlier tool call {}: {} {input}]",
-                str_field(&block, "id"),
-                str_field(&block, "name")
-            ))]
-        }
-        Some("tool_result") => {
-            let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
-            let label = format!(
-                "[earlier tool {} for {}]",
-                if failed { "error" } else { "result" },
-                str_field(&block, "tool_use_id")
-            );
-            match block.get("content") {
-                Some(Value::String(s)) => vec![text(format!("{label}\n{s}"))],
-                Some(Value::Array(inner)) => std::iter::once(text(label))
-                    .chain(inner.iter().filter(|b| keep_block(b)).cloned())
-                    .collect(),
-                _ => vec![text(label)],
-            }
-        }
-        _ => vec![block],
+    let kind = block_type(&block).unwrap_or_default().to_string();
+    if matches!(
+        kind.as_str(),
+        "tool_use" | "server_tool_use" | "mcp_tool_use"
+    ) {
+        // Sorted here: `canonicalize_json` cannot reach inside the string later.
+        let input = block
+            .get("input")
+            .map_or_else(String::new, |i| canonicalize_json(i).to_string());
+        return vec![text(format!(
+            "[earlier tool call {}: {} {input}]",
+            str_field(&block, "id"),
+            str_field(&block, "name")
+        ))];
     }
+    if !kind.ends_with("tool_result") {
+        if kind == "text"
+            && let Some(obj) = block.as_object_mut()
+        {
+            obj.remove("citations");
+        }
+        return vec![block];
+    }
+    let content = block.get("content").unwrap_or(&Value::Null);
+    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true)
+        || block_type(content).is_some_and(|t| t.ends_with("_error"));
+    let label = format!(
+        "[earlier tool {} for {}]",
+        if failed { "error" } else { "result" },
+        str_field(&block, "tool_use_id")
+    );
+    match content {
+        Value::String(s) => vec![text(format!("{label}\n{s}"))],
+        // Hosted results sit in `assistant` messages, which take no images or documents.
+        Value::Array(parts) if kind != "tool_result" => {
+            let lines: Vec<String> = parts.iter().map(hosted_part_text).collect();
+            vec![text(format!("{label}\n{}", lines.join("\n")))]
+        }
+        Value::Array(parts) => std::iter::once(text(label))
+            .chain(parts.iter().filter(|b| keep_block(b)).cloned())
+            .collect(),
+        Value::Object(_) => vec![text(format!("{label}\n{}", hosted_part_text(content)))],
+        _ => vec![text(label)],
+    }
+}
+
+/// One part of a hosted result as text: its `text`, else its JSON without the encrypted
+/// fields only the provider can read.
+fn hosted_part_text(part: &Value) -> String {
+    if block_type(part) == Some("text") {
+        return str_field(part, "text");
+    }
+    let mut part = canonicalize_json(part);
+    if let Some(obj) = part.as_object_mut() {
+        obj.retain(|key, _| !key.starts_with("encrypted_"));
+    }
+    part.to_string()
 }
 
 /// Whether a block may be sent: unsigned `thinking`, empty `redacted_thinking`, and blank

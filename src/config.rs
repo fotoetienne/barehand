@@ -495,6 +495,8 @@ impl Config {
     /// Loads the effective configuration by layering defaults, then optional user-level
     /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
     /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    /// `no_tools` is the exception to the layering: either file can turn it on, and neither
+    /// can turn off the other's.
     ///
     /// Returns a warning for each user-level-only key found in the session JSON so the
     /// caller can queue it as a harness note.
@@ -508,7 +510,8 @@ impl Config {
             None => Self::defaults(interactive),
         };
         let mut warnings = Vec::new();
-        let config = match session_raw {
+        let user_no_tools = base.no_tools;
+        let mut config = match session_raw {
             Some(raw) => {
                 let mut overlay = parse_config_object(raw)?;
                 for key in strip_user_level_keys(&mut overlay) {
@@ -520,6 +523,8 @@ impl Config {
             }
             None => base,
         };
+        // A safety setting: every session saves a value, and it must not undo the user's.
+        config.no_tools |= user_no_tools;
         Ok(LoadedConfig { config, warnings })
     }
 
@@ -605,17 +610,24 @@ impl Config {
         Ok(())
     }
 
-    /// With `no_tools`, drops the `request_extra` keys that define or select tools and
-    /// returns them, so the caller can warn. Building an `Agent` always does this.
-    pub fn enforce_no_tools(&mut self) -> Vec<&'static str> {
+    /// The `request_extra` keys that define or select tools and that `no_tools` keeps out of
+    /// requests, so a frontend can warn about them.
+    pub fn ignored_tool_keys(&self) -> Vec<&'static str> {
         if !self.no_tools {
             return Vec::new();
         }
         TOOL_REQUEST_KEYS
             .iter()
             .copied()
-            .filter(|key| self.request_extra.remove(*key).is_some())
+            .filter(|key| self.request_extra.contains_key(*key))
             .collect()
+    }
+
+    /// Drops [`Self::ignored_tool_keys`] from the configuration requests are built with.
+    pub(crate) fn enforce_no_tools(&mut self) {
+        for key in self.ignored_tool_keys() {
+            self.request_extra.remove(key);
+        }
     }
 
     pub fn effective_model(&self) -> &str {

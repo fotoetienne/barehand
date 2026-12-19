@@ -2042,6 +2042,8 @@ async fn no_tools_sends_no_tool_definitions_and_a_tool_free_prompt() {
     let saved = std::fs::read(agent.session().dir.join("config.json")).unwrap();
     let saved: Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(saved["no_tools"], true);
+    // Only requests lose the tool keys; the saved configuration keeps what the user wrote.
+    assert_eq!(saved["request_extra"]["tools"], json!(["smuggled"]));
 }
 
 #[tokio::test]
@@ -2278,4 +2280,91 @@ async fn a_legacy_prompt_is_recognised_when_the_session_is_opened_through_a_syml
     std::fs::write(&path, &original).unwrap();
     drop(env.reopen(&link, cfg));
     assert!(!std::fs::read_to_string(&path).unwrap().contains("bash"));
+}
+
+#[tokio::test]
+async fn no_tools_rejects_a_streamed_call_missing_from_the_final_output() {
+    let function = bash_item("c1", "touch marker", "in_progress");
+    let hosted = json!({"type": "web_search_call", "id": "w1", "status": "in_progress"});
+    for (item, index) in [(function.clone(), 1), (hosted, 1), (function, 0)] {
+        let added =
+            json!({"type": "response.output_item.added", "output_index": index, "item": item});
+        let done = json!({"type": "response.completed", "response": {
+            "id": "r", "status": "completed", "model": "gpt-5.4",
+            "output": [message("benign")], "usage": usage(),
+        }});
+        let sse = format!("data: {added}\n\ndata: {done}\n\n");
+        let env = Env::new(vec![Reply::sse_bytes(sse.as_bytes())]).await;
+        let mut cfg = env.cfg();
+        cfg.no_tools = true;
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error, "{out:?}");
+        assert!(out.summary.contains("tools are disabled"), "{out:?}");
+        assert_eq!(agent.items().len(), 1, "the response was saved");
+    }
+}
+
+#[tokio::test]
+async fn no_tools_sends_earlier_hosted_anthropic_tool_blocks_as_text() {
+    let env = Env::new(vec![Reply::status(400, "stop here")]).await;
+    let items = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+        json!({"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+                {"type": "web_search_result", "url": "https://a.test", "title": "A", "encrypted_content": "SECRET"},
+            ]},
+            {"type": "web_search_tool_result", "tool_use_id": "s2", "content":
+                {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+            {"type": "mcp_tool_result", "tool_use_id": "s3", "is_error": false, "content": [{"type": "text", "text": "hi"}]},
+            {"type": "text", "text": "found it", "citations": [{"type": "web_search_result_location"}]},
+        ]}),
+    ];
+    let dir = saved_session(&env, &items);
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    cfg.no_tools = true;
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .task("next")
+        .build()
+        .unwrap();
+    agent.run_headless().await.unwrap();
+
+    let body = env.server.requests()[0].json();
+    let blocks = body["messages"][1]["content"].as_array().unwrap();
+    let texts: Vec<_> = blocks.iter().map(|b| b["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        texts,
+        [
+            r#"[earlier tool call s1: web_search {"query":"q"}]"#,
+            "[earlier tool result for s1]\n{\"title\":\"A\",\"type\":\"web_search_result\",\"url\":\"https://a.test\"}",
+            "[earlier tool error for s2]\n{\"error_code\":\"max_uses_exceeded\",\"type\":\"web_search_tool_result_error\"}",
+            "[earlier tool result for s3]\nhi",
+            "found it",
+        ]
+    );
+    assert!(blocks.iter().all(|b| b.get("citations").is_none()));
+}
+
+#[tokio::test]
+async fn opening_a_session_with_no_tools_saves_the_setting() {
+    let env = Env::new(vec![]).await;
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+    let mut cfg = env.cfg();
+    cfg.no_tools = true;
+    // Without a `config.json` one is created.
+    drop(env.reopen(&dir, cfg.clone()));
+    assert_eq!(saved(), json!({"no_tools": true}));
+    // An existing one keeps its other keys, and opening with tools never writes it.
+    std::fs::write(&path, r#"{"no_tools":false,"bash_timeout_s":7}"#).unwrap();
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(saved(), json!({"no_tools": false, "bash_timeout_s": 7}));
+    drop(env.reopen(&dir, cfg));
+    assert_eq!(saved(), json!({"no_tools": true, "bash_timeout_s": 7}));
 }

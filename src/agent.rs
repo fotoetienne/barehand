@@ -42,7 +42,8 @@ use crate::providers::{
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
-    generate_session_id, sha256_hex, without_tool_hints, write_bytes_atomic, write_json_atomic,
+    generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
+    write_json_atomic,
 };
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
@@ -282,7 +283,6 @@ impl AgentBuilder {
         cfg.validate()?;
         // Also covers `ANTHROPIC_CUSTOM_HEADERS`, which `validate` does not read.
         custom_headers(&cfg, cfg.provider)?;
-        cfg.enforce_no_tools();
         let provider = match self.provider {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
@@ -291,9 +291,15 @@ impl AgentBuilder {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
-                (open_session(&dir, &cfg, self.interactive)?, lock)
+                let session = open_session(&dir, &cfg, self.interactive)?;
+                if cfg.no_tools {
+                    record_no_tools(&dir)?;
+                }
+                (session, lock)
             }
         };
+        // After the session saved its configuration, which keeps what the user wrote.
+        cfg.enforce_no_tools();
         // `meta.json` is data on disk: its id becomes a path under `$BAREHAND_HOME/trace`.
         let id = session.session_id.as_str();
         let mut parts = Path::new(id).components();

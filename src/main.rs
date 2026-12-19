@@ -124,7 +124,8 @@ struct Cli {
     /// Extra HTTP header for provider requests (repeatable).
     #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
     headers: Vec<String>,
-    /// Offer the model no tools and never run shell commands it asks for.
+    /// Offer the model no tools and never run shell commands it asks for. Saved in the
+    /// session, so resuming it later stays tool-free.
     #[arg(long)]
     no_tools: bool,
 }
@@ -177,7 +178,7 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if cli.no_tools {
         cfg.no_tools = true;
     }
-    for key in cfg.enforce_no_tools() {
+    for key in cfg.ignored_tool_keys() {
         eprintln!("barehand: warning: ignored request_extra.{key}: tools are disabled (no_tools)");
     }
     cfg.validate().map_err(|e| e.to_string())

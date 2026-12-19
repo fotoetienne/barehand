@@ -520,6 +520,23 @@ struct SkillSummary {
     path: PathBuf,
 }
 
+/// Saves `no_tools: true` in the `config.json` of an existing session, leaving its other keys
+/// alone. What the session read without tools stays in its history, so a later resume must
+/// not bring the shell back just because the flag was left out.
+pub(crate) fn record_no_tools(session_dir: &Path) -> Result<(), SessionError> {
+    let path = session_dir.join("config.json");
+    let mut value = match std::fs::read(&path) {
+        Ok(bytes) => parse_config_slice(&bytes)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => return Err(SessionError::Io(err)),
+    };
+    if value["no_tools"] != true {
+        value["no_tools"] = serde_json::Value::Bool(true);
+        write_json_atomic(&path, &value)?;
+    }
+    Ok(())
+}
+
 /// A request copy of `items` for a `no_tools` session whose first message was saved with
 /// tools on: its generated `<context>` block loses what [`build_context_block_in`] leaves
 /// out under `no_tools`. `None` when there is nothing to remove.
