@@ -314,7 +314,6 @@ impl Session {
         };
 
         let (new_session_id, new_dir) = create_unique_session_dir(sessions_root, next_id)?;
-        let inherited_cache_key = CacheKey(meta.cache_key.clone());
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
@@ -408,7 +407,8 @@ impl Session {
         Ok(Self {
             dir: new_dir,
             session_id: new_session_id,
-            cache_key: inherited_cache_key,
+            // Read last: settling an interrupted prompt change may have renewed it.
+            cache_key: CacheKey(meta.cache_key.clone()),
             meta,
         })
     }

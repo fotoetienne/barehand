@@ -407,12 +407,19 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     } else {
         None
     };
+    let prompt_path = dir.join("prompt.md");
+    // Any other error says nothing about which prompt is there, so nothing is settled on it.
+    let prompt = match std::fs::read(&prompt_path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     if let Some(meta) = &mut saved_meta
-        && meta.settle_prompt(&std::fs::read(dir.join("prompt.md")).unwrap_or_default())
+        && meta.settle_prompt(prompt.as_deref().unwrap_or_default())
     {
         write_json_atomic(&meta_path, meta)?;
     }
-    if !dir.join("prompt.md").exists() {
+    if prompt.is_none() {
         let path_str = transcript.to_string_lossy().into_owned();
         let rendered = render_session_prompt(
             saved_meta.as_ref().and_then(|m| m.prompt_override.as_ref()),
@@ -421,17 +428,24 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
             interactive,
             cfg.prompt_cache_hint,
         );
-        write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
-        if let Some(meta) = &mut saved_meta {
-            meta.prompt_sha = Some(sha256_hex(rendered.as_bytes()));
+        match &mut saved_meta {
+            Some(meta) => {
+                let pending = PendingPrompt {
+                    change: meta.prompt_override.clone(),
+                    sha: sha256_hex(rendered.as_bytes()),
+                    transcript_path: Some(path_str),
+                    cache_key: meta.cache_key.clone(),
+                };
+                write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+                write_json_atomic(&meta_path, meta)?;
+            }
+            None => {
+                write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
+                rendered_path = Some(path_str);
+            }
         }
-        rendered_path = Some(path_str);
     }
-    let meta = if let Some(mut meta) = saved_meta {
-        if rendered_path.is_some() {
-            meta.prompt_transcript_path = rendered_path;
-            write_json_atomic(&meta_path, &meta)?;
-        }
+    let meta = if let Some(meta) = saved_meta {
         meta
     } else {
         // Never the directory name: `/jobs/a/session` and `/jobs/b/session` would share an
@@ -462,6 +476,23 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         cache_key: CacheKey(meta.cache_key.clone()),
         meta,
     })
+}
+
+/// Replaces `prompt.md` after announcing it in `meta.json`, so a crash in between is resolved
+/// by [`Meta::settle_prompt`] on the next open. On success `meta` describes the new file and
+/// is still to be saved by the caller.
+fn write_prompt(
+    prompt_path: &Path,
+    prompt: &str,
+    meta: &mut Meta,
+    meta_path: &Path,
+    pending: PendingPrompt,
+) -> Result<(), AgentError> {
+    meta.prompt_pending = Some(pending);
+    write_json_atomic(meta_path, meta)?;
+    write_bytes_atomic(prompt_path, prompt.as_bytes())?;
+    meta.settle_prompt(prompt.as_bytes());
+    Ok(())
 }
 
 /// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
@@ -524,17 +555,15 @@ fn apply_prompt_override(
             rendered
         }
     };
-    meta.prompt_pending = Some(PendingPrompt {
-        change,
+    let pending = PendingPrompt {
+        change: Some(change),
         sha: sha256_hex(prompt.as_bytes()),
         transcript_path,
         // A new prompt shares no prefix with what the old key (perhaps a fork's parent)
         // routes to.
         cache_key: generate_cache_key().as_str().to_string(),
-    });
-    write_json_atomic(&meta_path, meta)?;
-    write_bytes_atomic(&prompt_path, prompt.as_bytes())?;
-    meta.settle_prompt(prompt.as_bytes());
+    };
+    write_prompt(&prompt_path, &prompt, meta, &meta_path, pending)?;
     write_json_atomic(&meta_path, meta)?;
     session.cache_key = CacheKey(session.meta.cache_key.clone());
     Ok(())
@@ -629,7 +658,8 @@ impl Agent {
         let src = self.cfg.provider;
         if src != dst {
             // Everything fallible runs before any in-memory state moves. `prompt.md` goes
-            // first (restored if the store then fails), the store rolls itself back.
+            // first (restored with its metadata if a later step fails), the store rolls itself
+            // back.
             let path_str = self
                 .session
                 .meta
@@ -649,20 +679,22 @@ impl Agent {
                 self.cfg.prompt_cache_hint,
             );
             let prompt_path = self.session.dir.join("prompt.md");
-            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
             let meta_path = self.session.meta_path();
-            let old_sha = self
-                .session
-                .meta
-                .prompt_sha
-                .replace(sha256_hex(rendered.as_bytes()));
-            if let Err(e) = self
-                .store
-                .switch_api(src, dst, &mut self.session.meta, &meta_path)
-            {
-                self.session.meta.prompt_sha = old_sha;
+            let old_meta = self.session.meta.clone();
+            let meta = &mut self.session.meta;
+            let pending = PendingPrompt {
+                change: meta.prompt_override.clone(),
+                sha: sha256_hex(rendered.as_bytes()),
+                transcript_path: Some(path_str),
+                cache_key: meta.cache_key.clone(),
+            };
+            let switched = write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)
+                .and_then(|()| Ok(self.store.switch_api(src, dst, meta, &meta_path)?));
+            if let Err(e) = switched {
+                self.session.meta = old_meta;
                 let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
-                return Err(e.into());
+                let _ = write_json_atomic(&meta_path, &self.session.meta);
+                return Err(e);
             }
             self.cfg.provider = dst;
             self.system_prompt = rendered;

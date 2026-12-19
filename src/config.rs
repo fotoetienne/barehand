@@ -308,7 +308,7 @@ impl Meta {
             return false;
         };
         if pending.sha == sha256_hex(prompt_md) {
-            self.prompt_override = Some(pending.change);
+            self.prompt_override = pending.change;
             self.prompt_sha = Some(pending.sha);
             self.prompt_transcript_path = pending.transcript_path;
             self.cache_key = pending.cache_key;
@@ -1286,7 +1286,8 @@ pub enum PromptOverride {
 /// The metadata that goes with a `prompt.md` about to be written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPrompt {
-    pub change: PromptOverride,
+    /// The override rendered into the file, if any.
+    pub change: Option<PromptOverride>,
     /// SHA-256 of the new file.
     pub sha: String,
     pub transcript_path: Option<String>,
