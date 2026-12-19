@@ -16,6 +16,20 @@ use crate::headers::{ExtraHeaders, to_header_map};
 
 pub const BASE_PROMPT_TEMPLATE: &str = include_str!("prompt.md");
 
+/// The whole system prompt of a `no_tools` session. It names no tool and no transcript path,
+/// since the model has no way to edit the file.
+pub const NO_TOOLS_PROMPT: &str = include_str!("prompt_no_tools.md");
+
+/// `request_extra` keys that would hand the model tools behind `no_tools`.
+const TOOL_REQUEST_KEYS: &[&str] = &[
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+    "mcp_servers",
+];
+
 const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
@@ -413,6 +427,9 @@ pub struct Config {
     pub keep_reasoning_items: bool,
     pub send_reasoning: Option<bool>,
     pub parallel_tool_calls: bool,
+    /// Offer the model no tools and never run one it asks for.
+    #[serde(default)]
+    pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
     pub service_tier: Option<String>,
     pub workdir: PathBuf,
@@ -471,6 +488,7 @@ impl Config {
             keep_reasoning_items: true,
             send_reasoning: None,
             parallel_tool_calls: true,
+            no_tools: false,
             max_output_tokens: None,
             service_tier: None,
             workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/app")),
@@ -510,6 +528,8 @@ impl Config {
     /// Loads the effective configuration by layering defaults, then optional user-level
     /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
     /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    /// `no_tools` is the exception to the layering: either file can turn it on, and neither
+    /// can turn off the other's.
     ///
     /// Returns a warning for each user-level-only key found in the session JSON so the
     /// caller can queue it as a harness note.
@@ -523,7 +543,8 @@ impl Config {
             None => Self::defaults(interactive),
         };
         let mut warnings = Vec::new();
-        let config = match session_raw {
+        let user_no_tools = base.no_tools;
+        let mut config = match session_raw {
             Some(raw) => {
                 let mut overlay = parse_config_object(raw)?;
                 for key in strip_user_level_keys(&mut overlay) {
@@ -535,6 +556,8 @@ impl Config {
             }
             None => base,
         };
+        // A safety setting: every session saves a value, and it must not undo the user's.
+        config.no_tools |= user_no_tools;
         Ok(LoadedConfig { config, warnings })
     }
 
@@ -618,6 +641,26 @@ impl Config {
         }
         to_header_map(&self.extra_headers)?;
         Ok(())
+    }
+
+    /// The `request_extra` keys that define or select tools and that `no_tools` keeps out of
+    /// requests, so a frontend can warn about them.
+    pub fn ignored_tool_keys(&self) -> Vec<&'static str> {
+        if !self.no_tools {
+            return Vec::new();
+        }
+        TOOL_REQUEST_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.request_extra.contains_key(*key))
+            .collect()
+    }
+
+    /// Drops [`Self::ignored_tool_keys`] from the configuration requests are built with.
+    pub(crate) fn enforce_no_tools(&mut self) {
+        for key in self.ignored_tool_keys() {
+            self.request_extra.remove(key);
+        }
     }
 
     pub fn effective_model(&self) -> &str {
@@ -1294,29 +1337,84 @@ pub struct PendingPrompt {
     pub cache_key: String,
 }
 
-/// Renders a session's `prompt.md`: the base template with the caller's change applied.
+/// Renders the `prompt.md` of a session that talks to `provider`: [`NO_TOOLS_PROMPT`] with
+/// `no_tools`, else the base prompt, with the caller's change applied.
 pub fn render_session_prompt(
+    cfg: &Config,
+    provider: ProviderKind,
     change: Option<&PromptOverride>,
     transcript_path: &str,
-    provider: ProviderKind,
     interactive: bool,
-    prompt_cache_hint: bool,
 ) -> String {
-    let template = match change {
-        Some(PromptOverride::Replace(template)) => template,
-        _ => BASE_PROMPT_TEMPLATE,
+    // The notes speak of tool calls and of editing the transcript.
+    let tools = !cfg.no_tools;
+    let render = |template| {
+        render_prompt(
+            template,
+            transcript_path,
+            provider,
+            interactive && tools,
+            cfg.prompt_cache_hint && tools,
+        )
     };
-    let rendered = render_prompt(
-        template,
-        transcript_path,
-        provider,
-        interactive,
-        prompt_cache_hint,
-    );
+    let builtin = || {
+        if tools {
+            render(BASE_PROMPT_TEMPLATE)
+        } else {
+            NO_TOOLS_PROMPT.to_string()
+        }
+    };
     match change {
-        Some(PromptOverride::Append(text)) => append_to_prompt(rendered, text),
-        _ => rendered,
+        Some(PromptOverride::Replace(template)) => render(template),
+        Some(PromptOverride::Append(text)) => append_to_prompt(builtin(), text),
+        None => builtin(),
     }
+}
+
+/// The replacement for a `prompt.md` rendered under the other `no_tools` setting, or `None`
+/// when `prompt` already fits. `change` is the one recorded for the session. A prompt the user
+/// wrote or changed is never replaced.
+pub(crate) fn rerender_for_tool_mode(
+    prompt: &str,
+    cfg: &Config,
+    change: Option<&PromptOverride>,
+    transcript_path: &str,
+    interactive: bool,
+) -> Option<String> {
+    let mut other = cfg.clone();
+    other.no_tools = !cfg.no_tools;
+    let stale = if cfg.no_tools {
+        // The session may have been created with another provider, `interactive`, or hint.
+        [
+            ProviderKind::OpenaiResponses,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenaiChat,
+        ]
+        .into_iter()
+        .any(|provider| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .any(|(interactive, hint)| {
+                    other.prompt_cache_hint = hint;
+                    prompt
+                        == render_session_prompt(
+                            &other,
+                            provider,
+                            change,
+                            transcript_path,
+                            interactive,
+                        )
+                })
+        })
+    } else {
+        // A replaced prompt without notes is also what a headless run with tools writes.
+        !matches!(change, Some(PromptOverride::Replace(_)))
+            && prompt
+                == render_session_prompt(&other, cfg.provider, change, transcript_path, interactive)
+    };
+    stale
+        .then(|| render_session_prompt(cfg, cfg.provider, change, transcript_path, interactive))
+        .filter(|rendered| rendered != prompt)
 }
 
 /// Adds `text` to `prompt` as its own paragraph. `text` is literal: placeholders in it are
@@ -1443,8 +1541,9 @@ mod tests {
 
     #[test]
     fn appended_text_is_literal_and_follows_the_notes() {
+        let cfg = Config::defaults(true);
         let render = |change: Option<&PromptOverride>| {
-            render_session_prompt(change, "/s/t.json", ProviderKind::Anthropic, true, true)
+            render_session_prompt(&cfg, ProviderKind::Anthropic, change, "/s/t.json", true)
         };
         let base = render(None);
         let append = PromptOverride::Append("Keep {transcript_path} literal.\n".into());
@@ -1463,13 +1562,14 @@ mod tests {
     #[test]
     fn a_replacement_template_is_substituted_and_keeps_the_notes() {
         let replace = PromptOverride::Replace("You are a PM. See {transcript_path}.".into());
+        let cfg = Config::defaults(false);
         let render = |interactive| {
             render_session_prompt(
+                &cfg,
+                ProviderKind::Anthropic,
                 Some(&replace),
                 "/s/t.json",
-                ProviderKind::Anthropic,
                 interactive,
-                false,
             )
         };
         assert_eq!(render(false), "You are a PM. See /s/t.json.");

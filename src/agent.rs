@@ -29,7 +29,7 @@ use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
-    SessionStatus, append_to_prompt, render_session_prompt, strip_appended,
+    SessionStatus, append_to_prompt, render_session_prompt, rerender_for_tool_mode, strip_appended,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
@@ -38,11 +38,12 @@ use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ModelError, NormalizedResponse, ResponseStatus,
-    ResponsesProvider, SendContext, StreamEvent,
+    ResponsesProvider, SendContext, StreamEvent, first_tool_item,
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
-    generate_session_id, sha256_hex, write_bytes_atomic, write_json_atomic,
+    generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
+    write_json_atomic,
 };
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
@@ -278,7 +279,7 @@ impl AgentBuilder {
         };
         // Validate the configuration and resolve the provider (API key included) before
         // touching the disk, so a bad setup leaves no empty session behind.
-        let (cfg, open_dir) = match self.source {
+        let (mut cfg, open_dir) = match self.source {
             Source::Create { root, cfg } => (*cfg, Err(std::path::absolute(&root)?)),
             Source::Open { dir } => {
                 let dir = std::path::absolute(&dir)?;
@@ -311,9 +312,15 @@ impl AgentBuilder {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
-                (open_session(&dir, &cfg, self.interactive)?, lock)
+                let session = open_session(&dir, &cfg, self.interactive)?;
+                if cfg.no_tools {
+                    record_no_tools(&dir)?;
+                }
+                (session, lock)
             }
         };
+        // After the session saved its configuration, which keeps what the user wrote.
+        cfg.enforce_no_tools();
         // `meta.json` is data on disk: its id becomes a path under `$BAREHAND_HOME/trace`.
         let id = session.session_id.as_str();
         let mut parts = Path::new(id).components();
@@ -323,12 +330,44 @@ impl AgentBuilder {
                 "invalid session_id {id:?} in meta.json: it must be a single path component"
             )));
         }
+        let prompt_path = session.dir.join("prompt.md");
+        let current = std::fs::read_to_string(&prompt_path)?;
+        // A session resumed with the other `no_tools` setting needs the other prompt.
+        // Sessions older than `prompt_transcript_path` do not say which spelling of the path
+        // the prompt holds, so a directory opened through a symlink tries the real one too.
+        let transcript_paths = match &session.meta.prompt_transcript_path {
+            Some(path) => vec![path.clone()],
+            None => std::iter::once(session.dir.clone())
+                .chain(std::fs::canonicalize(&session.dir).ok())
+                .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
+                .collect(),
+        };
+        if let Some(rendered) = transcript_paths.iter().find_map(|path| {
+            let change = session.meta.prompt_override.as_ref();
+            rerender_for_tool_mode(&current, &cfg, change, path, self.interactive)
+        }) {
+            let meta_path = session.meta_path();
+            let meta = &mut session.meta;
+            let pending = PendingPrompt {
+                change: meta.prompt_override.clone(),
+                sha: sha256_hex(rendered.as_bytes()),
+                transcript_path: meta.prompt_transcript_path.clone(),
+                cache_key: meta.cache_key.clone(),
+            };
+            write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+            write_json_atomic(&meta_path, meta)?;
+        }
+        // After the switch, so the text lands on the prompt for this mode.
         if let Some(change) = prompt_override {
             apply_prompt_override(&mut session, &cfg, self.interactive, change)?;
         }
-        let system_prompt = std::fs::read_to_string(session.dir.join("prompt.md"))?;
-        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
-        let tools = vec![bash_tool_schema(&user, self.interactive)];
+        let system_prompt = std::fs::read_to_string(&prompt_path)?;
+        let tools = if cfg.no_tools {
+            Vec::new()
+        } else {
+            let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+            vec![bash_tool_schema(&user, self.interactive)]
+        };
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
         let store = TranscriptStore::new(&session.dir);
@@ -422,11 +461,11 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     if prompt.is_none() {
         let path_str = transcript.to_string_lossy().into_owned();
         let rendered = render_session_prompt(
+            cfg,
+            cfg.provider,
             saved_meta.as_ref().and_then(|m| m.prompt_override.as_ref()),
             &path_str,
-            cfg.provider,
             interactive,
-            cfg.prompt_cache_hint,
         );
         match &mut saved_meta {
             Some(meta) => {
@@ -544,13 +583,8 @@ fn apply_prompt_override(
                 .join("transcript.json")
                 .to_string_lossy()
                 .into_owned();
-            let rendered = render_session_prompt(
-                Some(&change),
-                &path_str,
-                cfg.provider,
-                interactive,
-                cfg.prompt_cache_hint,
-            );
+            let rendered =
+                render_session_prompt(cfg, cfg.provider, Some(&change), &path_str, interactive);
             transcript_path = Some(path_str);
             rendered
         }
@@ -672,11 +706,11 @@ impl Agent {
                         .into_owned()
                 });
             let rendered = render_session_prompt(
+                &self.cfg,
+                dst,
                 self.session.meta.prompt_override.as_ref(),
                 &path_str,
-                dst,
                 self.interactive,
-                self.cfg.prompt_cache_hint,
             );
             let prompt_path = self.session.dir.join("prompt.md");
             let meta_path = self.session.meta_path();
@@ -1351,6 +1385,17 @@ impl Agent {
                     );
                 }
 
+                // No tool was offered, so any call is unexpected, hosted ones included: reject
+                // the whole response before anything is retried, appended or run. Every
+                // `BashExecutor` use is below this check.
+                if self.cfg.no_tools
+                    && let Some(name) = first_tool_item(&resp.output)
+                {
+                    return self.fail_turn(format!(
+                        "the model returned a tool call ({name:?}), but tools are disabled (no_tools); no command was run"
+                    ));
+                }
+
                 // Step 7: digest.
                 let digest = self.provider.digest(&resp, self.cfg.keep_reasoning_items);
 
@@ -1705,12 +1750,18 @@ impl Agent {
     // ----- helpers -----
 
     async fn call_model(&mut self) -> crate::providers::retry::Retried<NormalizedResponse> {
+        // The saved history keeps its hints; only this request loses them.
+        let without_hints = if self.cfg.no_tools {
+            without_tool_hints(&self.store.items)
+        } else {
+            None
+        };
         let mut ctx = SendContext {
             cfg: &self.cfg,
             meta: &self.session.meta,
             system_prompt: &self.system_prompt,
             tools: &self.tools,
-            items: &self.store.items,
+            items: without_hints.as_deref().unwrap_or(&self.store.items),
             workdir: &self.cfg.workdir,
             images_dir: &self.store.images_dir,
             trace: self.trace.as_mut(),

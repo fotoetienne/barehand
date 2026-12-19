@@ -369,6 +369,25 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert_eq!(overlaid.cache_ttl, CacheTtl::OneHour);
     assert_eq!(overlaid.cache_stride, 20);
     assert_eq!(overlaid.bash_timeout_s, 120);
+    assert!(!overlaid.no_tools);
+    let no_tools = Config::from_json_overlay(r#"{"no_tools":true}"#, false).expect("overlay");
+    assert!(no_tools.no_tools);
+    // Either file turns it on, and neither can turn off the other's.
+    for (user, session, want) in [
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let raw = |on: bool| format!(r#"{{"no_tools":{on}}}"#);
+        let loaded =
+            Config::load_from_json(Some(&raw(user)), Some(&raw(session)), false).expect("layers");
+        assert_eq!(loaded.config.no_tools, want, "{user} {session}");
+    }
+    // A `Config` serialized before the field existed still deserializes directly.
+    let mut legacy = serde_json::to_value(&no_tools).expect("serialize");
+    legacy.as_object_mut().expect("object").remove("no_tools");
+    let legacy: Config = serde_json::from_value(legacy).expect("legacy config");
+    assert!(!legacy.no_tools);
     assert!(Config::from_json_overlay(r#"{"cache_stride":0}"#, false).is_err());
     assert!(Config::from_json_overlay(r#"{"bash_timeout_s":0}"#, false).is_err());
 

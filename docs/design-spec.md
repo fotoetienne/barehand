@@ -97,7 +97,7 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout). Combine with `-c` or `--resume <prefix> [--fork]` to append the prompt to an existing session; a missing or ambiguous prefix exits `1`. When the session's recorded `max_turns` is `null` (it was interactive), the user-level or default headless cap applies.
 - `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`, and with `-c` or `--resume`. An empty or whitespace-only prompt exits `1`).
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`). Cannot be combined with `-c` or `--resume`.
-- Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`).
+- Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`), `--no-tools`.
 - System prompt: `--append-system-prompt <text>` adds literal text after the rendered prompt (or after a container's own `prompt.md`); `--system-prompt <text>` replaces the base template, with the same placeholders and the interactive and cache notes still appended; with `--session` it overwrites the container's `prompt.md`. The two are mutually exclusive. The change is written to `prompt.md` and recorded in `meta.json` (`prompt_override`), so resumes, forks, and provider switches keep it without the flag. Passing a different value on resume rewrites `prompt.md` and gives the session a new `cache_key`; passing the same value changes nothing, unless someone else wrote `prompt.md` since (its hash is no longer `prompt_sha`). Then `--system-prompt` overwrites it again, and `--append-system-prompt` adds its text to the new file unless the file already ends with it. A prompt written by someone else is never cut or dropped by an append. In a running REPL, `/new` uses the flags, while `/resume` and `/fork` keep that session's own prompt.
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
 
@@ -133,6 +133,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 | `keep_reasoning_items` | `true` | Retain encrypted reasoning or signed thinking blocks in `transcript.json`. |
 | `send_reasoning` | `null` | Override Chat Completions interleaved reasoning forwarding (`true`, `false`, or `null` for host-based default). |
 | `parallel_tool_calls` | `true` | Allow multiple tool calls per assistant turn (executed sequentially in emitted order). |
+| `no_tools` | `false` | Offer the model no tools, for classification or judging over untrusted input. Requests carry no tool definitions (the known tool keys in `request_extra` are dropped, with a CLI warning; this is a denylist, so do not enable server-side tools through other provider-specific keys), `prompt.md` uses a tool-free prompt, the `<context>` block omits `shell`, `<skills>`, and `<mcp_servers>` (removed from the request copy when the session was created with tools), tool blocks in an Anthropic history, provider-hosted ones included, are sent as text, and a response that still contains a tool call, provider-hosted ones included, ends the turn as `error` (exit `1`) with nothing appended or run. User-configured `post_turn` hooks still run. The setting sticks: opening a session with it saves `no_tools: true` in that session's `config.json`, because what the session read stays in its history. Only editing that file turns tools back on. `true` in the user-level `config.json` covers every session, whatever the session's own file says. |
 | `max_output_tokens` | `null` | Per-call output token cap (`null` uses provider maximum, or a per-model default on Anthropic where `max_tokens` is required). |
 | `service_tier` | `null` | Optional OpenAI `service_tier` request field (`"auto"`, `"default"`, `"flex"`, or `"priority"`). |
 | `request_extra` | `{}` | Optional JSON object merged last into the outgoing provider request body (overriding generated fields). |
@@ -189,6 +190,8 @@ Prompt caching matches from the start of {transcript_path}: unchanged prefixes s
 ```
 
 Keep headless benchmark runs on the bare base prompt by default so `prompt_cache_hint` can be A/B tested cleanly against FreeHand.
+
+With `no_tools`, use `src/prompt_no_tools.md` instead, with none of the notes above. Resuming a session under the other `no_tools` setting swaps a generated `prompt.md`; one the user wrote is left alone. `--append-system-prompt` text follows this prompt too, and a `--system-prompt` template is used without the notes.
 
 ### Single tool specification (`bash`)
 

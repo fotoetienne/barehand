@@ -876,6 +876,50 @@ mod binary {
         assert!(!texts.iter().any(|t| t.contains("from stdin")));
     }
 
+    async fn no_tools_run(env: &Env) -> std::process::Output {
+        std::fs::create_dir_all(env.home()).unwrap();
+        let cfg = json!({
+            "api_base": env.server.api_base(),
+            "auth": "none",
+            "workdir": env.work(),
+            "request_max_retries": 0,
+            "stream_max_retries": 0,
+            "unbounded_connection_retries": false,
+            "request_extra": {"tools": [{"type": "web_search"}]},
+        });
+        std::fs::write(env.home().join("config.json"), cfg.to_string()).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(["-p", "classify this", "--no-tools"])
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait(child).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_no_tools_flag_sends_no_tools_and_prints_the_reply() {
+        let env = Env::new(vec![say("benign")]).await;
+        let out = no_tools_run(&env).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "benign\n");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("ignored request_extra.tools"), "{stderr}");
+        assert_eq!(env.server.requests()[0].json()["tools"], json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_no_tools_flag_rejects_a_tool_call_with_exit_one() {
+        let env = Env::new(vec![call("c1", "touch marker")]).await;
+        let out = no_tools_run(&env).await;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tools are disabled"));
+        assert!(!env.work().join("marker").exists());
+    }
+
     /// `barehand <args>` with the mock server and no stored configuration.
     fn headless(env: &Env, args: &[&str]) -> std::process::Child {
         Command::new(env!("CARGO_BIN_EXE_barehand"))
@@ -2013,6 +2057,383 @@ async fn contradictory_server_errors_stop_instead_of_spinning() {
     assert_eq!(env.server.request_count(), 6);
 }
 
+// ----- no_tools -----
+
+#[tokio::test]
+async fn no_tools_sends_no_tool_definitions_and_a_tool_free_prompt() {
+    let env = Env::new(vec![say("benign")]).await;
+    let mut cfg = env.cfg();
+    cfg.no_tools = true;
+    for key in ["tools", "tool_choice", "parallel_tool_calls", "mcp_servers"] {
+        cfg.request_extra.insert(key.into(), json!(["smuggled"]));
+    }
+    cfg.request_extra
+        .insert("metadata".into(), json!({"k": "v"}));
+    cfg.mcp_servers
+        .insert("srv".into(), json!({"command": "x"}));
+    let skill = env.home().join("skills/demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: a demo skill\n---\n",
+    )
+    .unwrap();
+    // The same setup does produce these hints when tools are on.
+    let mut with_tools = cfg.clone();
+    with_tools.no_tools = false;
+    let block =
+        barehand::session::build_context_block(&env.work(), &env.home(), false, &with_tools);
+    for hint in ["bash", "shell:", "<mcp_servers>", "<skills>"] {
+        assert!(block.contains(hint), "{hint} not in {block}");
+    }
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.summary, "benign");
+    let body = env.server.requests()[0].json();
+    assert_eq!(body["tools"], json!([]));
+    for key in ["tool_choice", "parallel_tool_calls", "mcp_servers"] {
+        assert!(body.get(key).is_none(), "{key} was sent");
+    }
+    assert_eq!(body["metadata"], json!({"k": "v"}));
+    let input = body["input"].to_string();
+    assert!(input.contains("<environment>"), "{input}");
+    for hint in ["bash", "shell:", "<mcp_servers>", "<skills>"] {
+        assert!(!input.contains(hint), "{hint} in {input}");
+    }
+    let prompt = body["instructions"].as_str().unwrap();
+    assert!(!prompt.contains("bash"), "{prompt}");
+    assert!(!prompt.contains("transcript.json"), "{prompt}");
+    // The setting is saved, so a resumed session stays tool-free.
+    let saved = std::fs::read(agent.session().dir.join("config.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["no_tools"], true);
+    // Only requests lose the tool keys; the saved configuration keeps what the user wrote.
+    assert_eq!(saved["request_extra"]["tools"], json!(["smuggled"]));
+}
+
+#[tokio::test]
+async fn no_tools_omits_tools_for_anthropic() {
+    let env = Env::new(vec![Reply::status(400, "stop here")]).await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    cfg.no_tools = true;
+    cfg.request_extra
+        .insert("tools".into(), json!([{"name": "smuggled"}]));
+    run(&env, cfg).await;
+    let body = env.server.requests()[0].json();
+    assert!(body.get("tools").is_none(), "{body}");
+    assert!(body.get("tool_choice").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn no_tools_rejects_tool_calls_without_running_them() {
+    for reply in [
+        call("c1", "touch marker"),
+        completed(json!([
+            message("benign"),
+            bash_item("c1", "touch marker", "completed")
+        ])),
+        incomplete(json!([bash_item("c1", "touch marker", "incomplete")])),
+    ] {
+        let env = Env::new(vec![reply]).await;
+        let mut cfg = env.cfg();
+        cfg.no_tools = true;
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error);
+        assert_eq!(out.exit_code, 1);
+        assert!(out.summary.contains("tools are disabled"), "{out:?}");
+        assert_eq!(env.server.request_count(), 1);
+        assert!(!env.work().join("marker").exists(), "the command ran");
+        assert_eq!(agent.meta().bash_calls, 0);
+        assert!(!agent.session().dir.join(".state/inflight.json").exists());
+        // The rejected call is not left open in the saved history.
+        assert_eq!(item_types(agent.items()), vec!["message"]);
+    }
+}
+
+#[tokio::test]
+async fn resuming_under_the_other_tool_mode_swaps_only_a_generated_prompt() {
+    let env = Env::new(vec![say("ok")]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let path = dir.join("prompt.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(original.contains("Tool: bash."));
+    let mut no_tools = env.cfg();
+    no_tools.no_tools = true;
+
+    // Also when the provider changes with it: the prompt text differs by provider.
+    for provider in [
+        barehand::config::ProviderKind::Anthropic,
+        barehand::config::ProviderKind::OpenaiResponses,
+    ] {
+        std::fs::write(&path, &original).unwrap();
+        no_tools.provider = provider;
+        drop(env.reopen(&dir, no_tools.clone()));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("bash"));
+    }
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    std::fs::write(&path, "My own prompt about bash.").unwrap();
+    drop(env.reopen(&dir, no_tools));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "My own prompt about bash."
+    );
+}
+
+#[tokio::test]
+async fn no_tools_rejects_an_anthropic_tool_use() {
+    let env = Env::new(vec![Reply::sse("anthropic_tool_use.sse")]).await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    cfg.no_tools = true;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert!(out.summary.contains("tools are disabled"), "{out:?}");
+    assert_eq!(env.server.request_count(), 1);
+    assert_eq!(agent.meta().bash_calls, 0);
+    assert!(!flat(agent.items()).contains("tool_use"));
+}
+
+#[tokio::test]
+async fn no_tools_sends_an_earlier_anthropic_tool_exchange_as_text() {
+    let env = Env::new(vec![Reply::status(400, "stop here")]).await;
+    let png = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    let items = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+        json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tu_a", "name": "bash", "input": {"timeout_s": 5, "command": "echo one"}},
+            {"type": "tool_use", "id": "tu_b", "name": "bash", "input": {"command": "shot"}},
+        ]}),
+        json!({"role": "user", "content": [
+            // Out of order: only the ids say which call each result answers.
+            {"type": "tool_result", "tool_use_id": "tu_b", "content": [{"type": "text", "text": "two"}, png]},
+            {"type": "tool_result", "tool_use_id": "tu_a", "content": "one", "is_error": true},
+        ]}),
+    ];
+    let dir = saved_session(&env, &items);
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    cfg.no_tools = true;
+    let mut agent = env.reopen(&dir, cfg);
+    agent.run_headless().await.unwrap();
+
+    let body = env.server.requests()[0].json();
+    assert!(body.get("tools").is_none());
+    let sent = body["messages"].to_string();
+    assert!(!sent.contains("tool_use"), "{sent}");
+    assert!(!sent.contains("\"tool_result\""), "{sent}");
+    let call = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        call,
+        r#"[earlier tool call tu_a: bash {"command":"echo one","timeout_s":5}]"#
+    );
+    let results = body["messages"][2]["content"].as_array().unwrap();
+    let kinds: Vec<_> = results
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["text", "text", "image", "text"]);
+    assert_eq!(results[0]["text"], "[earlier tool result for tu_b]");
+    assert_eq!(results[3]["text"], "[earlier tool error for tu_a]\none");
+    // Only the wire copy changes: the transcript can still be resumed with tools.
+    assert!(flat(agent.items()).contains("\"tool_use\""));
+}
+
+#[tokio::test]
+async fn no_tools_rejects_provider_hosted_calls() {
+    let anthropic = |content: Value| {
+        Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": content, "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        }))
+    };
+    let text = json!({"type": "text", "text": "benign"});
+    let search = json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}});
+    let mcp =
+        json!({"type": "mcp_tool_use", "id": "s2", "name": "x", "server_name": "y", "input": {}});
+    let web = json!({"type": "web_search_call", "id": "w1", "status": "completed"});
+    for (is_anthropic, reply) in [
+        (true, anthropic(json!([search, text]))),
+        (true, anthropic(json!([mcp, text]))),
+        // Without text it must not be retried as an empty reply.
+        (true, anthropic(json!([search]))),
+        (false, completed(json!([web, message("benign")]))),
+        (false, completed(json!([web]))),
+    ] {
+        let env = Env::new(vec![reply]).await;
+        let mut cfg = env.cfg();
+        cfg.no_tools = true;
+        if is_anthropic {
+            cfg.provider = barehand::config::ProviderKind::Anthropic;
+            cfg.api_base = Some(env.server.root());
+        }
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error, "{out:?}");
+        assert!(out.summary.contains("tools are disabled"), "{out:?}");
+        assert_eq!(env.server.request_count(), 1);
+        assert_eq!(agent.items().len(), 1, "the response was saved");
+    }
+}
+
+#[tokio::test]
+async fn resuming_with_no_tools_drops_saved_tool_hints_from_the_request_only() {
+    let env = Env::new(vec![say("ok")]).await;
+    let mut cfg = env.cfg();
+    cfg.mcp_servers
+        .insert("srv".into(), json!({"command": "x"}));
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    let first = agent.items()[0].clone();
+    assert!(first.to_string().contains("commands run in bash"));
+    assert!(first.to_string().contains("<mcp_servers>"));
+    drop(agent);
+
+    cfg.no_tools = true;
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .task("judge this")
+        .build()
+        .unwrap();
+    agent.run_headless().await.unwrap();
+    let requests = env.server.requests();
+    let sent = requests.last().unwrap().json()["input"].to_string();
+    assert!(sent.contains("do the task") && sent.contains("judge this"));
+    assert!(!sent.contains("commands run in bash"), "{sent}");
+    assert!(!sent.contains("<mcp_servers>"), "{sent}");
+    assert_eq!(agent.items()[0], first);
+    assert_eq!(disk_items(&dir.join("transcript.json"))[0], first);
+}
+
+#[tokio::test]
+async fn a_legacy_prompt_is_recognised_when_the_session_is_opened_through_a_symlink() {
+    let env = Env::new(vec![]).await;
+    // The temporary directory may itself sit behind a symlink (macOS).
+    let root = std::fs::canonicalize(env.root.path()).unwrap();
+    let agent = Agent::create(root.join("sessions"), env.cfg())
+        .barehand_home(env.home())
+        .build()
+        .unwrap();
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut meta = disk_meta(&dir);
+    meta.as_object_mut()
+        .unwrap()
+        .remove("prompt_transcript_path")
+        .expect("a current session records the path");
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let mut cfg = env.cfg();
+    cfg.no_tools = true;
+
+    let path = dir.join("prompt.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let custom = format!("{original}\nMy own addition.");
+    std::fs::write(&path, &custom).unwrap();
+    drop(env.reopen(&link, cfg.clone()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+
+    std::fs::write(&path, &original).unwrap();
+    drop(env.reopen(&link, cfg));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("bash"));
+}
+
+#[tokio::test]
+async fn no_tools_rejects_a_streamed_call_missing_from_the_final_output() {
+    let function = bash_item("c1", "touch marker", "in_progress");
+    let hosted = json!({"type": "web_search_call", "id": "w1", "status": "in_progress"});
+    for (item, index) in [(function.clone(), 1), (hosted, 1), (function, 0)] {
+        let added =
+            json!({"type": "response.output_item.added", "output_index": index, "item": item});
+        let done = json!({"type": "response.completed", "response": {
+            "id": "r", "status": "completed", "model": "gpt-5.4",
+            "output": [message("benign")], "usage": usage(),
+        }});
+        let sse = format!("data: {added}\n\ndata: {done}\n\n");
+        let env = Env::new(vec![Reply::sse_bytes(sse.as_bytes())]).await;
+        let mut cfg = env.cfg();
+        cfg.no_tools = true;
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error, "{out:?}");
+        assert!(out.summary.contains("tools are disabled"), "{out:?}");
+        assert_eq!(agent.items().len(), 1, "the response was saved");
+    }
+}
+
+#[tokio::test]
+async fn no_tools_sends_earlier_hosted_anthropic_tool_blocks_as_text() {
+    let env = Env::new(vec![Reply::status(400, "stop here")]).await;
+    let items = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+        json!({"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+                {"type": "web_search_result", "url": "https://a.test", "title": "A", "encrypted_content": "SECRET"},
+            ]},
+            {"type": "web_search_tool_result", "tool_use_id": "s2", "content":
+                {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+            {"type": "mcp_tool_result", "tool_use_id": "s3", "is_error": false, "content": [{"type": "text", "text": "hi"}]},
+            {"type": "text", "text": "found it", "citations": [{"type": "web_search_result_location"}]},
+        ]}),
+    ];
+    let dir = saved_session(&env, &items);
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    cfg.no_tools = true;
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .task("next")
+        .build()
+        .unwrap();
+    agent.run_headless().await.unwrap();
+
+    let body = env.server.requests()[0].json();
+    let blocks = body["messages"][1]["content"].as_array().unwrap();
+    let texts: Vec<_> = blocks.iter().map(|b| b["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        texts,
+        [
+            r#"[earlier tool call s1: web_search {"query":"q"}]"#,
+            "[earlier tool result for s1]\n{\"title\":\"A\",\"type\":\"web_search_result\",\"url\":\"https://a.test\"}",
+            "[earlier tool error for s2]\n{\"error_code\":\"max_uses_exceeded\",\"type\":\"web_search_tool_result_error\"}",
+            "[earlier tool result for s3]\nhi",
+            "found it",
+        ]
+    );
+    assert!(blocks.iter().all(|b| b.get("citations").is_none()));
+}
+
+#[tokio::test]
+async fn opening_a_session_with_no_tools_saves_the_setting() {
+    let env = Env::new(vec![]).await;
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+    let mut cfg = env.cfg();
+    cfg.no_tools = true;
+    // Without a `config.json` one is created.
+    drop(env.reopen(&dir, cfg.clone()));
+    assert_eq!(saved(), json!({"no_tools": true}));
+    // An existing one keeps its other keys, and opening with tools never writes it.
+    std::fs::write(&path, r#"{"no_tools":false,"bash_timeout_s":7}"#).unwrap();
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(saved(), json!({"no_tools": false, "bash_timeout_s": 7}));
+    drop(env.reopen(&dir, cfg));
+    assert_eq!(saved(), json!({"no_tools": true, "bash_timeout_s": 7}));
+}
+
 // ----- system prompt overrides -----
 
 fn open_with(env: &Env, dir: &Path, change: PromptOverride) -> Agent {
@@ -2481,4 +2902,64 @@ async fn a_fork_retargets_every_placeholder_of_a_replaced_prompt() {
     // The fork already has what the flag asks for.
     assert_eq!(open(&child.dir).meta().cache_key, child.meta.cache_key);
     assert_eq!(prompt_md(&child.dir), prompt);
+}
+
+#[tokio::test]
+async fn prompt_overrides_follow_the_tool_mode() {
+    use barehand::config::NO_TOOLS_PROMPT;
+    let env = Env::new(vec![]).await;
+    let open = |dir: &Path, no_tools, change: Option<PromptOverride>| {
+        let mut cfg = env.cfg();
+        cfg.no_tools = no_tools;
+        cfg.prompt_cache_hint = true;
+        let mut b = Agent::open(dir)
+            .barehand_home(env.home())
+            .config(cfg)
+            .interactive(true);
+        if let Some(change) = change {
+            b = b.prompt_override(change);
+        }
+        b.build().unwrap()
+    };
+    let append = |text: &str| Some(PromptOverride::Append(text.into()));
+
+    // Resuming without tools swaps the built-in part, keeps the text, and is still ours.
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    drop(open(&dir, false, append("ROLE")));
+    let with_tools = prompt_md(&dir);
+    let key = disk_meta(&dir)["cache_key"].clone();
+    drop(open(&dir, true, None));
+    let no_tools = format!("{NO_TOOLS_PROMPT}\nROLE\n");
+    assert_eq!(prompt_md(&dir), no_tools);
+    let meta = disk_meta(&dir);
+    assert_eq!(meta["prompt_sha"], sha256_hex(no_tools.as_bytes()));
+    assert_eq!(meta["prompt_pending"], Value::Null);
+    assert_eq!(open(&dir, true, append("ROLE")).meta().cache_key, key);
+    // And back, with the notes this run asks for.
+    drop(open(&dir, false, None));
+    assert!(prompt_md(&dir).starts_with("You are a coding agent."));
+    assert!(prompt_md(&dir).ends_with("\n\nROLE\n"));
+
+    // Both changes at once.
+    std::fs::write(dir.join("prompt.md"), &with_tools).unwrap();
+    drop(open(&dir, true, append("OTHER")));
+    assert!(!prompt_md(&dir).contains("coding agent"));
+    assert!(prompt_md(&dir).ends_with("\n\nOTHER\n"));
+
+    // A replaced prompt only loses the notes, which speak of tools.
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let replace = PromptOverride::Replace("You are a judge.".into());
+    drop(open(&dir, false, Some(replace.clone())));
+    assert!(prompt_md(&dir).contains("tool call"));
+    let key = disk_meta(&dir)["cache_key"].clone();
+    assert_eq!(open(&dir, true, Some(replace)).meta().cache_key, key);
+    assert_eq!(prompt_md(&dir), "You are a judge.");
+
+    // The caller's own prompt is not swapped.
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prompt.md"), "CUSTOM\n").unwrap();
+    drop(open(&dir, false, append("ROLE")));
+    drop(open(&dir, true, None));
+    assert_eq!(prompt_md(&dir), "CUSTOM\n\nROLE\n");
 }

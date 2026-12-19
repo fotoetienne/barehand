@@ -15,7 +15,7 @@ use super::retry::{
 use super::sse::{SseError, SseFrame, SseReader};
 use super::{
     Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus, SendContext,
-    StreamEvent, ToolCall, Usage, canonicalize_json, map_effort,
+    StreamEvent, ToolCall, Usage, canonicalize_json, is_tool_item, map_effort,
 };
 use crate::config::{Config, ProviderKind};
 use crate::headers::custom_headers;
@@ -424,9 +424,15 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     body.insert("instructions".into(), json!(ctx.system_prompt));
     body.insert("input".into(), Value::Array(wire_items(ctx)));
     body.insert("tools".into(), Value::Array(ctx.tools.to_vec()));
-    // TODO: the API may reject `parallel_tool_calls` when `tools` is empty;
-    // unverified, so it is sent unconditionally for now.
-    body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
+    // Meaningless without tools, and an API may reject it then. `request_extra` is merged
+    // last, so its `tools` are the ones sent.
+    let has_tools = match cfg.request_extra.get("tools") {
+        Some(tools) => tools.as_array().is_some_and(|t| !t.is_empty()),
+        None => !ctx.tools.is_empty(),
+    };
+    if has_tools {
+        body.insert("parallel_tool_calls".into(), json!(cfg.parallel_tool_calls));
+    }
     let mut reasoning = Map::new();
     reasoning.insert(
         "effort".into(),
@@ -532,7 +538,10 @@ async fn read_stream(
 ) -> Result<NormalizedResponse, ModelError> {
     let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
     let mut reader = SseReader::new(Box::pin(resp.bytes_stream()), idle, cancel.clone());
-    let mut state = StreamState::default();
+    let mut state = StreamState {
+        no_tools: cfg.no_tools,
+        ..StreamState::default()
+    };
     loop {
         let frame = match reader.next_frame().await {
             Ok(Some(frame)) => frame,
@@ -569,6 +578,7 @@ struct StreamState {
     done: BTreeMap<usize, Value>,
     added: BTreeMap<usize, Value>,
     arguments: BTreeMap<usize, String>,
+    no_tools: bool,
 }
 
 impl StreamState {
@@ -672,6 +682,17 @@ impl StreamState {
                     obj.insert("status".into(), json!("incomplete"));
                 }
                 items.insert(*i, item);
+            }
+        }
+        // With `no_tools` any tool item seen must reach the guard in the loop, even one that
+        // never finished or whose index another item took: the response is rejected whole.
+        if self.no_tools {
+            let output = response.get("output").and_then(Value::as_array);
+            let seen = output.into_iter().flatten().enumerate();
+            for (i, item) in seen.chain(self.added.iter().map(|(i, item)| (*i, item))) {
+                if is_tool_item(item) {
+                    items.insert(i, item.clone());
+                }
             }
         }
         build_response(

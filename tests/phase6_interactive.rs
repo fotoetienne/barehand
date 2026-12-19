@@ -631,6 +631,35 @@ async fn headless_continue_takes_the_prompt_from_stdin() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_tools_on_a_resume_sticks_to_the_session_but_not_to_a_fork_parent() {
+    let env = Env::new(vec![say("ok")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first").await;
+    let id = id_of(&dir);
+    let last_tools = || env.server.requests().last().unwrap().json()["tools"].clone();
+    assert_ne!(last_tools(), json!([]));
+
+    let fork = ["--resume", &id, "--fork", "-p", "x", "--no-tools"];
+    let (code, _, err) = env.run_to_exit(&env.work(), &fork).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(last_tools(), json!([]));
+    assert_eq!(read_json(&dir.join("config.json"))["no_tools"], false);
+
+    // The second run leaves the flag out: the untrusted text is still in the history.
+    for flags in [&["--no-tools"][..], &[]] {
+        let args = [&["--resume", &id, "-p", "untrusted"], flags].concat();
+        let (code, _, err) = env.run_to_exit(&env.work(), &args).await;
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(last_tools(), json!([]), "{flags:?}");
+    }
+    let (code, _, err) = env
+        .run_to_exit(&env.work(), &["-c", "-p", "x", "--no-tools"])
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(last_tools(), json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn headless_resume_rejects_bad_prefixes_and_conflicting_flags() {
     let env = Env::new(vec![say("one"), say("two")]).await;
     env.write_home_config(true);
