@@ -2137,3 +2137,71 @@ async fn a_blank_prompt_override_is_refused_or_ignored() {
     let agent = build(PromptOverride::Append(String::new())).unwrap();
     assert_eq!(agent.meta().prompt_override, None);
 }
+
+#[tokio::test]
+async fn a_repeated_replacement_overwrites_a_prompt_the_caller_rewrote() {
+    let env = Env::new(vec![]).await;
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    let flag = PromptOverride::Replace("FLAG PROMPT".into());
+    for own in ["CONTAINER 1", "CONTAINER 2"] {
+        std::fs::write(dir.join("prompt.md"), own).unwrap();
+        drop(open_with(&env, &dir, flag.clone()));
+        assert_eq!(prompt_md(&dir), "FLAG PROMPT");
+    }
+    // As if a crash while changing the flag had come between `prompt.md` and `meta.json`.
+    std::fs::write(dir.join("prompt.md"), "OTHER FLAG").unwrap();
+    drop(open_with(&env, &dir, flag));
+    assert_eq!(prompt_md(&dir), "FLAG PROMPT");
+}
+
+#[tokio::test]
+async fn a_repeated_replacement_keeps_the_cache_key_while_the_prompt_is_ours() {
+    let env = Env::new(vec![]).await;
+    let flag = PromptOverride::Replace("See {transcript_path}.".into());
+    let open = |dir: &Path, interactive| {
+        Agent::open(dir)
+            .barehand_home(env.home())
+            .config(env.cfg())
+            .interactive(interactive)
+            .prompt_override(flag.clone())
+            .build()
+            .unwrap()
+    };
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let agent = open(&dir, false);
+    let key = agent.meta().cache_key.clone();
+    drop(agent);
+    let written = prompt_md(&dir);
+    // Interactive runs render an extra note, which is no reason to write the prompt again.
+    assert_eq!(open(&dir, true).meta().cache_key, key);
+    assert_eq!(prompt_md(&dir), written);
+
+    // A fork's prompt names another transcript.
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    assert_ne!(prompt_md(&child), written);
+    assert_eq!(open(&child, false).meta().cache_key, key);
+
+    // A missing prompt is rendered again.
+    std::fs::remove_file(dir.join("prompt.md")).unwrap();
+    assert_eq!(open(&dir, true).meta().cache_key, key);
+    assert_eq!(open(&dir, false).meta().cache_key, key);
+
+    // A provider switch renders it too.
+    let mut agent = open(&dir, true);
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    agent
+        .switch_api(barehand::config::ProviderKind::Anthropic, provider)
+        .unwrap();
+    drop(agent);
+    assert_eq!(open(&dir, false).meta().cache_key, key);
+
+    // A fork of a session whose prompt was rewritten does not pass that prompt off as ours.
+    std::fs::write(dir.join("prompt.md"), "REWRITTEN").unwrap();
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    assert_ne!(open(&child, false).meta().cache_key, key);
+    assert!(prompt_md(&child).starts_with("See "));
+}

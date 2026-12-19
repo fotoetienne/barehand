@@ -344,6 +344,8 @@ impl Session {
         let parent_prompt = parent_dir.join("prompt.md");
         if parent_prompt.exists() {
             let prompt = std::fs::read_to_string(&parent_prompt)?;
+            // A prompt changed behind the parent's back stays recognizable in the child.
+            let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
             let prompt = retarget_transcript_path(
                 &prompt,
                 meta.prompt_transcript_path.as_deref(),
@@ -351,6 +353,9 @@ impl Session {
                 &child_transcript,
             );
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
+            if ours {
+                meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
+            }
         }
         meta.prompt_transcript_path = Some(child_transcript);
 

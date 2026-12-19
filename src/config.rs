@@ -238,6 +238,10 @@ pub struct Meta {
     /// `prompt.md` again (a provider switch, a missing file) reproduces it.
     #[serde(default)]
     pub prompt_override: Option<PromptOverride>,
+    /// SHA-256 of `prompt.md` as last written with `prompt_override`. Another hash on disk
+    /// means someone else wrote the file since (or a crash came before this was saved).
+    #[serde(default)]
+    pub prompt_sha: Option<String>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -281,6 +285,7 @@ impl Meta {
             prev_cache_anchors: Vec::new(),
             prompt_transcript_path: None,
             prompt_override: None,
+            prompt_sha: None,
             session_id,
             cache_key,
             auth,

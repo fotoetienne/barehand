@@ -399,7 +399,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     // The exact spelling baked into a prompt rendered here, recorded in the metadata so a
     // fork can retarget it.
     let mut rendered_path: Option<String> = None;
-    let saved_meta = if meta_path.exists() {
+    let mut saved_meta = if meta_path.exists() {
         Some(
             serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
                 .map_err(SessionError::from)?,
@@ -417,10 +417,13 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
             cfg.prompt_cache_hint,
         );
         write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
+        if let Some(meta) = &mut saved_meta {
+            meta.prompt_sha = Some(sha256_hex(rendered.as_bytes()));
+        }
         rendered_path = Some(path_str);
     }
     let meta = if let Some(mut meta) = saved_meta {
-        if rendered_path.is_some() && meta.prompt_transcript_path != rendered_path {
+        if rendered_path.is_some() {
             meta.prompt_transcript_path = rendered_path;
             write_json_atomic(&meta_path, &meta)?;
         }
@@ -457,8 +460,9 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
 }
 
 /// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the session
-/// already has it, so passing the same flags on every resume keeps the cached prefix. Appended
-/// text must also still be in the file, which a container's caller may have written anew.
+/// already has it, so passing the same flags on every resume keeps the cached prefix. The file
+/// must have it too, since a container's caller may have written a new one: appended text must
+/// still end it, and a replaced prompt must be unchanged.
 fn apply_prompt_override(
     session: &mut Session,
     cfg: &Config,
@@ -467,11 +471,16 @@ fn apply_prompt_override(
 ) -> Result<(), AgentError> {
     let prompt_path = session.dir.join("prompt.md");
     if session.meta.prompt_override.as_ref() == Some(&change) {
+        let current = std::fs::read(&prompt_path)?;
         let in_file = match &change {
             PromptOverride::Append(text) => {
-                strip_appended(&std::fs::read_to_string(&prompt_path)?, text).is_some()
+                strip_appended(&String::from_utf8_lossy(&current), text).is_some()
             }
-            PromptOverride::Replace(_) => true,
+            // Not compared with a fresh render: the notes in it depend on how the session is
+            // opened, and a plain resume must not renew the cache key.
+            PromptOverride::Replace(_) => {
+                session.meta.prompt_sha.as_deref() == Some(sha256_hex(&current).as_str())
+            }
         };
         if in_file {
             return Ok(());
@@ -506,6 +515,7 @@ fn apply_prompt_override(
     };
     write_bytes_atomic(&prompt_path, prompt.as_bytes())?;
     session.meta.prompt_override = Some(change);
+    session.meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
     // A new prompt shares no prefix with what the old key (perhaps a fork's parent) routes to.
     session.cache_key = generate_cache_key();
     session.meta.cache_key = session.cache_key.as_str().to_string();
@@ -624,10 +634,16 @@ impl Agent {
             let prompt_path = self.session.dir.join("prompt.md");
             write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
             let meta_path = self.session.meta_path();
+            let old_sha = self
+                .session
+                .meta
+                .prompt_sha
+                .replace(sha256_hex(rendered.as_bytes()));
             if let Err(e) = self
                 .store
                 .switch_api(src, dst, &mut self.session.meta, &meta_path)
             {
+                self.session.meta.prompt_sha = old_sha;
                 let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
                 return Err(e.into());
             }
