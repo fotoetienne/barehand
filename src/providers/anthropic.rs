@@ -23,6 +23,7 @@ use super::{
 use crate::config::{
     Config, ProviderKind, claude_version, default_max_output_tokens, min_cache_tokens,
 };
+use crate::headers::custom_headers;
 use crate::images::{materialize_path_image, wrap_bare_image_item};
 
 /// Anthropic's default cap for `path` images when `image_max_bytes` is unset.
@@ -64,6 +65,17 @@ impl AnthropicProvider {
                 retry_sleep: std::time::Duration::ZERO,
             };
         }
+        let headers = match custom_headers(ctx.cfg, ProviderKind::Anthropic) {
+            Ok(h) => h,
+            Err(e) => {
+                return Retried {
+                    result: Err(ModelError::new(ModelErrorKind::InvalidConfig {
+                        message: e.to_string(),
+                    })),
+                    retry_sleep: std::time::Duration::ZERO,
+                };
+            }
+        };
         let body = build_body(ctx);
         let bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,
@@ -116,6 +128,8 @@ impl AnthropicProvider {
             if let Some(key) = &self.api_key {
                 req = req.header("x-api-key", key);
             }
+            // Last, so a custom header replaces a generated one with the same name.
+            req = req.headers(headers.clone());
             let resp = tokio::time::timeout(first_byte_wait, req.send())
                 .await
                 .map_err(|_| {

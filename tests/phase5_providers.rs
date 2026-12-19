@@ -1363,6 +1363,20 @@ mod anthropic {
         assert_eq!(items.len(), 1);
     }
 
+    #[tokio::test]
+    async fn extra_headers_are_sent_and_replace_generated_ones() {
+        let server = MockServer::start(vec![Reply::sse("anthropic_text.sse")]).await;
+        let h = Harness::new();
+        let mut c = cfg_for(&server, "claude-sonnet-4-6");
+        c.extra_headers.insert("X-Project-Id".into(), "p-1".into());
+        c.extra_headers.insert("X-Api-Key".into(), "custom".into());
+        h.ok(&c).await;
+        let req = &server.requests()[0];
+        assert_eq!(req.header("x-project-id"), Some("p-1"));
+        let keys: Vec<_> = req.headers.get_all("x-api-key").iter().collect();
+        assert_eq!(keys, ["custom"]);
+    }
+
     #[test]
     fn parallel_tool_calls_false_sets_disable_parallel_tool_use_and_request_extra_wins() {
         let items = [user("hi")];

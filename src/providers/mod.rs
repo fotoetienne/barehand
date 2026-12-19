@@ -271,6 +271,10 @@ pub enum ModelErrorKind {
     AuthMissing {
         message: String,
     },
+    /// The request cannot be built from the configuration; nothing was sent.
+    InvalidConfig {
+        message: String,
+    },
     Cancelled,
 }
 
@@ -528,7 +532,9 @@ impl std::fmt::Display for ModelError {
             }
             ModelErrorKind::Connection { message, .. } => write!(f, "connection error: {message}"),
             ModelErrorKind::JsonDecode { message } => write!(f, "invalid JSON response: {message}"),
-            ModelErrorKind::AuthMissing { message } => write!(f, "{message}"),
+            ModelErrorKind::AuthMissing { message } | ModelErrorKind::InvalidConfig { message } => {
+                write!(f, "{message}")
+            }
             ModelErrorKind::Cancelled => write!(f, "cancelled"),
         }
     }

@@ -7,6 +7,7 @@ pub mod calltrace;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod config;
+pub mod headers;
 pub mod hooks;
 pub mod images;
 pub mod journal;

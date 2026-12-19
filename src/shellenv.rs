@@ -13,7 +13,7 @@ const CORE_ENV_KEYS: &[&str] = &[
     "TZ",
 ];
 
-const DEFAULT_SECRET_PATTERNS: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*"];
+const DEFAULT_SECRET_PATTERNS: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*", "*CUSTOM_HEADERS*"];
 
 /// Filters `base_env` (preserving non-UTF-8 `OsString` keys/values without panicking)
 /// according to `policy` and always sets `BAREHAND_SESSION` to `session_dir` afterward.

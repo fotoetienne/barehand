@@ -1326,3 +1326,56 @@ fn fork_strips_user_level_keys_from_legacy_parent_config() {
     let no_cfg_child = Session::fork(&grandchild.dir, &bad_root).expect("fork without config.json");
     assert!(!no_cfg_child.config_path().exists());
 }
+
+#[test]
+fn extra_headers_overlay_ignores_name_case() {
+    let loaded = Config::load_from_json(
+        Some(r#"{"extra_headers": {"X-Project": "user", "x-user": "u"}}"#),
+        Some(r#"{"extra_headers": {"x-project": "session", "x-session": "s"}}"#),
+        false,
+    )
+    .expect("load");
+    assert!(loaded.warnings.is_empty());
+    let got: Vec<(&str, &str)> = loaded
+        .config
+        .extra_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("x-project", "session"),
+            ("x-session", "s"),
+            ("x-user", "u")
+        ]
+    );
+}
+
+#[test]
+fn invalid_extra_headers_fail_config_load() {
+    for raw in [
+        r#"{"extra_headers": {"bad name": "v"}}"#,
+        r#"{"extra_headers": {"x-a": "line\nbreak"}}"#,
+        r#"{"extra_headers": {"x-a": "1", "X-A": "2"}}"#,
+    ] {
+        assert!(
+            matches!(
+                Config::from_json_overlay(raw, false),
+                Err(ConfigError::Validation(_))
+            ),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn created_sessions_never_store_extra_headers() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = Config::defaults(false);
+    cfg.extra_headers
+        .insert("x-auth".to_string(), "s3cret".to_string());
+    let session = Session::create(dir.path(), &cfg, false).expect("create session");
+    let raw = std::fs::read_to_string(session.config_path()).expect("read config");
+    assert!(!raw.contains("extra_headers") && !raw.contains("s3cret"));
+}

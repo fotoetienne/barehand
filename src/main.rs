@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use barehand::agent::default_home as barehand_home;
 use barehand::config::Config;
+use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::{Agent, AgentBuilder};
 use clap::{Parser, Subcommand};
@@ -113,6 +114,9 @@ struct Cli {
     /// Anthropic prompt-cache TTL: 5m or 1h.
     #[arg(long)]
     cache_ttl: Option<String>,
+    /// Extra HTTP header for provider requests (repeatable).
+    #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
+    headers: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -155,6 +159,10 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
             "1h" => barehand::config::CacheTtl::OneHour,
             _ => return Err(format!("invalid value for --cache-ttl: {t}")),
         };
+    }
+    for raw in &cli.headers {
+        let (name, value) = parse_header(raw).map_err(|e| format!("--header: {e}"))?;
+        set_header(&mut cfg.extra_headers, name, value);
     }
     cfg.validate().map_err(|e| e.to_string())
 }

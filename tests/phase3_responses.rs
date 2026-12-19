@@ -870,6 +870,38 @@ mod responses {
     }
 
     #[tokio::test]
+    async fn extra_headers_are_sent_and_replace_generated_ones() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        let mut cfg = cfg_for(&server);
+        cfg.extra_headers
+            .insert("X-Project-Id".into(), "p-1".into());
+        cfg.extra_headers
+            .insert("authorization".into(), "Custom abc".into());
+        h.ok(&cfg, &[user("hi")]).await;
+        let req = &server.requests()[0];
+        assert_eq!(req.header("x-project-id"), Some("p-1"));
+        let auth: Vec<_> = req.headers.get_all("authorization").iter().collect();
+        assert_eq!(auth, ["Custom abc"]);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_extra_header_fails_without_a_request() {
+        let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
+        let h = Harness::new();
+        let mut cfg = cfg_for(&server);
+        cfg.extra_headers.insert("x-a".into(), "s3cret\n".into());
+        let err = h
+            .send(&cfg, &[user("hi")], &[], CancellationToken::new(), None)
+            .await
+            .result
+            .unwrap_err();
+        assert!(matches!(err.kind, ModelErrorKind::InvalidConfig { .. }));
+        assert!(!err.to_string().contains("s3cret"), "{err}");
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[tokio::test]
     async fn cache_key_is_omitted_when_disabled_and_request_extra_wins() {
         let server = MockServer::start(vec![Reply::sse("responses_text.sse")]).await;
         let h = Harness::new();

@@ -749,6 +749,7 @@ proptest! {
             }
             let u = key.to_ascii_uppercase();
             prop_assert!(!u.contains("KEY") && !u.contains("SECRET") && !u.contains("TOKEN"));
+            prop_assert!(!u.contains("CUSTOM_HEADERS"));
         }
         prop_assert_eq!(
             filtered2.get("BAREHAND_SESSION").map(String::as_str),
