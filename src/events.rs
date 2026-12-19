@@ -3,7 +3,8 @@
 //! The schema is documented in `docs/design-spec.md` ("Headless JSONL events").
 
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::time::Duration;
 
 use barehand_core::truncate::middle_truncate_utf8;
 use serde::Serialize;
@@ -17,7 +18,7 @@ use crate::providers::StreamEvent;
 const OUTPUT_SUMMARY_CHARS: usize = 2_000;
 
 /// Token and cost counters accumulated over the whole session, earlier runs included.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageTotals {
     pub model_calls: u64,
     /// Includes cached and cache-write tokens.
@@ -26,8 +27,26 @@ pub struct UsageTotals {
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    /// Whether every call reported its usage. Otherwise the counts are too low.
+    pub complete: bool,
     /// `None` when the price of any call is unknown.
     pub cost_usd: Option<f64>,
+}
+
+/// No calls: nothing is missing and nothing was spent.
+impl Default for UsageTotals {
+    fn default() -> Self {
+        Self {
+            model_calls: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            complete: true,
+            cost_usd: Some(0.0),
+        }
+    }
 }
 
 impl From<&Meta> for UsageTotals {
@@ -39,6 +58,7 @@ impl From<&Meta> for UsageTotals {
             cache_write_tokens: meta.cache_write_tokens,
             output_tokens: meta.output_tokens,
             reasoning_tokens: meta.reasoning_tokens,
+            complete: meta.usage_complete,
             cost_usd: meta.cost_known.then_some(meta.cost_usd),
         }
     }
@@ -83,6 +103,8 @@ pub enum AgentEvent {
     Usage {
         turn: u64,
         model: String,
+        /// Whether the response carried its usage. Otherwise the counts below are 0.
+        reported: bool,
         input_tokens: u64,
         cached_tokens: u64,
         cache_write_tokens: u64,
@@ -180,56 +202,154 @@ struct Line<'a> {
     event: &'a AgentEvent,
 }
 
-/// Writes events as JSON lines, flushing after each one.
+/// Bytes of events that may wait for a reader that is behind.
+const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+/// How much is written between progress updates.
+const WRITE_CHUNK: usize = 8 * 1024;
+
+/// Writes events as JSON lines on its own thread, flushing after each one, so a reader that
+/// stops draining never blocks the run.
 ///
-/// A write failure never fails the run: it is reported once on stderr and later events are
-/// dropped, so a reader never sees a line after a torn one.
-pub struct JsonlWriter<W> {
-    /// `None` after a failed write.
-    out: Mutex<Option<W>>,
+/// Nothing here fails the run. When a write fails, or the reader falls too far behind, that
+/// is reported once on stderr and later events are dropped: a reader never sees a gap
+/// followed by more events.
+pub struct JsonlWriter {
+    lines: mpsc::Sender<Vec<u8>>,
+    shared: Arc<Shared>,
+    limit: usize,
 }
 
-impl<W: Write> JsonlWriter<W> {
-    pub fn new(out: W) -> Self {
+#[derive(Default)]
+struct Shared {
+    state: Mutex<QueueState>,
+    /// Signalled whenever bytes were written or the writer gave up.
+    progress: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    /// Bytes queued and not yet written and flushed.
+    pending: usize,
+    /// No further events are accepted.
+    closed: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn warn(message: &str) {
+    let _ = writeln!(std::io::stderr(), "barehand: warning: {message}");
+}
+
+impl JsonlWriter {
+    pub fn new(out: impl Write + Send + 'static) -> Self {
+        Self::with_limit(out, MAX_QUEUED_BYTES)
+    }
+
+    fn with_limit(mut out: impl Write + Send + 'static, limit: usize) -> Self {
+        let (lines, queue) = mpsc::channel::<Vec<u8>>();
+        let shared = Arc::new(Shared::default());
+        let state = shared.clone();
+        std::thread::spawn(move || {
+            for line in queue {
+                if let Err(e) = write_line(&mut out, &line, &state) {
+                    let mut st = state.lock();
+                    st.closed = true;
+                    st.pending = 0;
+                    drop(st);
+                    state.progress.notify_all();
+                    warn(&format!("cannot write events to stdout: {e}"));
+                    return;
+                }
+            }
+        });
         Self {
-            out: Mutex::new(Some(out)),
+            lines,
+            shared,
+            limit,
         }
     }
 
+    /// Queues `event`. Never waits for the reader.
     pub fn write(&self, event: &AgentEvent) {
-        let mut guard = self
-            .out
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(out) = guard.as_mut() else {
-            return;
-        };
         let line = Line {
             ts: now_ts(),
             event,
         };
-        let res = serde_json::to_vec(&line)
-            .map_err(std::io::Error::from)
-            .and_then(|mut bytes| {
-                bytes.push(b'\n');
-                out.write_all(&bytes)?;
-                out.flush()
-            });
-        if let Err(e) = res {
-            *guard = None;
-            let _ = writeln!(
-                std::io::stderr(),
-                "barehand: warning: cannot write events to stdout: {e}"
-            );
+        let Ok(mut bytes) = serde_json::to_vec(&line) else {
+            return;
+        };
+        bytes.push(b'\n');
+        let mut st = self.shared.lock();
+        if st.closed {
+            return;
         }
+        // A single event larger than the limit still goes out when nothing else waits.
+        if st.pending > 0 && st.pending + bytes.len() > self.limit {
+            st.closed = true;
+            drop(st);
+            warn("the reader of stdout is too far behind; no more events are written");
+            return;
+        }
+        st.pending += bytes.len();
+        // Sent under the lock, so the order is that of the accounting.
+        let _ = self.lines.send(bytes);
     }
+
+    /// Waits until everything queued is written. With `stall`, gives up once the reader has
+    /// taken nothing for that long. Returns whether the queue emptied.
+    pub fn drain(&self, stall: Option<Duration>) -> bool {
+        let mut st = self.shared.lock();
+        while st.pending > 0 {
+            let before = st.pending;
+            let unchanged = |s: &mut QueueState| s.pending == before;
+            st = match stall {
+                None => self
+                    .shared
+                    .progress
+                    .wait_while(st, unchanged)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Some(limit) => {
+                    let (st, waited) = self
+                        .shared
+                        .progress
+                        .wait_timeout_while(st, limit, unchanged)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if waited.timed_out() {
+                        return false;
+                    }
+                    st
+                }
+            };
+        }
+        true
+    }
+}
+
+/// Writes and flushes one line, reporting progress as the reader takes it.
+fn write_line(out: &mut impl Write, line: &[u8], shared: &Shared) -> std::io::Result<()> {
+    let mut left = line.len();
+    for chunk in line.chunks(WRITE_CHUNK) {
+        out.write_all(chunk)?;
+        left -= chunk.len();
+        if left == 0 {
+            out.flush()?;
+        }
+        shared.lock().pending -= chunk.len();
+        shared.progress.notify_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::sync::Arc;
 
     /// Records writes, what was flushed, and fails once `fail` is set.
     #[derive(Clone, Default)]
@@ -275,6 +395,7 @@ mod tests {
             turn: 1,
             text: "two\nlines \u{2028}".into(),
         });
+        assert!(w.drain(None));
         assert_eq!(lines(&sink).len(), 1, "flushed before the next event");
         w.write(&AgentEvent::SessionEnd {
             session_id: None,
@@ -284,6 +405,7 @@ mod tests {
             turns: 3,
             usage: UsageTotals::default(),
         });
+        assert!(w.drain(None));
         let got = lines(&sink);
         assert_eq!(got.len(), 2);
         assert!(got.iter().all(|l| l["ts"].as_f64().unwrap() > 0.0));
@@ -291,7 +413,7 @@ mod tests {
         assert_eq!(got[0]["text"], "two\nlines \u{2028}");
         assert_eq!(got[1]["type"], "session_end");
         assert_eq!(got[1]["status"], "stopped_max_turns");
-        assert_eq!(got[1]["usage"]["cost_usd"], Value::Null);
+        assert_eq!(got[1]["usage"]["cost_usd"], 0.0);
     }
 
     #[test]
@@ -300,9 +422,47 @@ mod tests {
         let w = JsonlWriter::new(sink.clone());
         sink.0.lock().unwrap().fail = true;
         w.write(&AgentEvent::ResponseCompleted { turn: 1 });
+        assert!(w.drain(None));
         sink.0.lock().unwrap().fail = false;
         w.write(&AgentEvent::ResponseCompleted { turn: 2 });
+        assert!(w.drain(None));
         assert!(lines(&sink).is_empty());
+    }
+
+    /// Blocks every write until the gate opens.
+    struct Gated(mpsc::Receiver<()>, Sink);
+
+    impl Write for Gated {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // An error means the gate was dropped, which opens it for good.
+            let _ = self.0.recv();
+            self.1.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.1.flush()
+        }
+    }
+
+    #[test]
+    fn a_stuck_reader_never_blocks_and_gets_whole_lines_without_a_gap() {
+        let sink = Sink::default();
+        let (gate, opened) = mpsc::channel();
+        let w = JsonlWriter::with_limit(Gated(opened, sink.clone()), 1_000);
+        for turn in 0..100 {
+            w.write(&AgentEvent::ResponseCompleted { turn });
+        }
+        assert!(!w.drain(Some(Duration::from_millis(20))), "nothing is read");
+        drop(gate);
+        assert!(w.drain(None));
+        // The queue has room again, but the stream already has missing events.
+        w.write(&AgentEvent::ResponseCompleted { turn: 100 });
+        assert!(w.drain(None));
+        let turns: Vec<u64> = lines(&sink)
+            .iter()
+            .map(|l| l["turn"].as_u64().unwrap())
+            .collect();
+        assert!(turns.len() > 1 && turns.len() < 100, "{turns:?}");
+        assert_eq!(turns, (0..turns.len() as u64).collect::<Vec<_>>());
     }
 
     #[test]

@@ -582,7 +582,7 @@ fn filter_env_os_handles_non_utf8_values_and_scrubs_non_utf8_secrets() {
 }
 
 #[tokio::test]
-async fn cancellation_during_post_bash_hook_returns_cancelled_and_skips_remaining_hooks() {
+async fn cancellation_during_post_bash_hook_keeps_the_output_and_skips_remaining_hooks() {
     let dir = TempDir::new().expect("tempdir");
     let session_dir = dir.path().join("sess");
     let workdir = dir.path().join("work");
@@ -622,10 +622,9 @@ async fn cancellation_during_post_bash_hook_returns_cancelled_and_skips_remainin
     let res = BashExecutor::new(&session_dir, &cfg)
         .run(&json!({"command": "echo done"}), 1, 1, &cancel)
         .await;
-    assert!(
-        matches!(res, Err(BashError::Cancelled)),
-        "cancellation during post_bash must return BashError::Cancelled, got {res:?}"
-    );
+    let out = res.expect("the command finished before the cancellation");
+    assert_eq!(out.exit_code, Some(0));
+    assert!(out.text.contains("done"), "{}", out.text);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(
         !second_marker.exists(),

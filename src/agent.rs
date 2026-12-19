@@ -1246,9 +1246,15 @@ impl Agent {
                     .filter(|t| t.len() > trace_before)
                     .map(|t| t.len() - 1);
                 self.journal_model_call(&resp, &model, request, &account);
+                self.store.context_est = Some(resp.usage.input_tokens);
+                // The call is paid for once the response arrived: persist its counters
+                // before the fallible acceptance writes and before any tool side effect, so
+                // neither a failed save nor a crash can lose them.
+                self.store.persist_meta(&self.session.meta, &meta_path)?;
                 self.event(AgentEvent::Usage {
                     turn: self.session.meta.turn,
                     model: model.clone(),
+                    reported: resp.usage.reported,
                     input_tokens: resp.usage.input_tokens,
                     cached_tokens: resp.usage.cached_tokens,
                     cache_write_tokens: resp.usage.cache_write_tokens,
@@ -1258,11 +1264,6 @@ impl Agent {
                     latency_s: account.latency_s,
                     total: UsageTotals::from(&self.session.meta),
                 });
-                self.store.context_est = Some(resp.usage.input_tokens);
-                // The call is paid for once the response arrived: persist its counters
-                // before the fallible acceptance writes and before any tool side effect, so
-                // neither a failed save nor a crash can lose them.
-                self.store.persist_meta(&self.session.meta, &meta_path)?;
                 // Acceptance rewrites `transcript.json` and `last_good`; an unreadable edit
                 // must not be replaced by that.
                 if !self.holding_unreadable_edit() {
@@ -1495,6 +1496,10 @@ impl Agent {
                 };
                 let result = self.provider.tool_result(&tc.call_id, &output);
                 self.insert_tool_result(&tc.call_id, result);
+                // Cancelled in a `post_bash` hook: the result above is kept.
+                if self.cancel.is_cancelled() {
+                    return self.interrupted();
+                }
             }
 
             // Step 10: mid-turn edit check, meter, save.
@@ -2201,4 +2206,51 @@ fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(Pat
 /// and below.
 fn trusted_root(cfg: &Config) -> Option<PathBuf> {
     trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ModelErrorKind;
+
+    /// The loop closes open calls before every request, so this cascade step is only a
+    /// safety net and cannot be reached through a session.
+    #[test]
+    fn repairing_tool_pairs_is_reported_after_the_error() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.api_base = Some("http://127.0.0.1:9/v1".into());
+        cfg.workdir = root.path().to_path_buf();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .on_event(move |e| sink.lock().unwrap().push(e))
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        agent
+            .store
+            .items
+            .push(json!({"type": "function_call", "call_id": "c1",
+            "name": "bash", "arguments": "{}"}));
+        let err = ModelError::new(ModelErrorKind::HttpStatus {
+            status: 400,
+            body: "No tool output found for function call c1.".into(),
+            retry_after: None,
+        });
+        assert_eq!(agent.recover_model_error(&err).unwrap(), Recovery::Retry);
+        let events = events.lock().unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AgentEvent::Error { message, .. },
+                    AgentEvent::Recovery { action: "repair_tool_pairs", message: note, .. },
+                ] if message.contains("No tool output") && note.contains("unpaired tool calls")
+            ),
+            "{events:?}"
+        );
+    }
 }

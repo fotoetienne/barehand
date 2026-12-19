@@ -273,7 +273,8 @@ impl<'a> BashExecutor<'a> {
         }
     }
 
-    /// Executes one `bash` tool call (turn `turn`, call index `call_idx`).
+    /// Executes one `bash` tool call (turn `turn`, call index `call_idx`). `Cancelled` means
+    /// the command did not finish; a cancellation during `post_bash` still returns its output.
     pub async fn run(
         &self,
         args: &Value,
@@ -424,11 +425,9 @@ impl<'a> BashExecutor<'a> {
             });
             HookRunner::run_observational(&self.hooks.post_bash, &event, &self.cfg.workdir, cancel)
                 .await;
-            if cancel.is_cancelled() {
-                return Err(BashError::Cancelled);
-            }
         }
 
+        // Also when a hook was cancelled: the command itself finished.
         Ok(BashOutput {
             text,
             exit_code,

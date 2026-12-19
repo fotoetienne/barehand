@@ -447,6 +447,187 @@ async fn events_reset_partial_output_before_a_recovery_retry() {
     }
 }
 
+/// The `recovery` events as `(action, message)`.
+fn recoveries(events: &[Value]) -> Vec<(&str, &str)> {
+    of_type(events, "recovery")
+        .iter()
+        .map(|e| {
+            (
+                e["action"].as_str().unwrap(),
+                e["message"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn events_report_what_a_resume_recovered() {
+    let batch = [bash_item("c1", "make deploy", "completed")];
+    let edited = TranscriptStore::serialize_items(&[user_text("edited")]).unwrap();
+    for (transcript, resumed) in [
+        (None, None),
+        (
+            Some(&edited[..]),
+            Some("an edit of transcript.json was adopted"),
+        ),
+        (Some(&b"not json"[..]), Some("transcript was restored")),
+    ] {
+        let env = Env::new(vec![say("ok")]).await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        write_inflight(&dir, &batch);
+        if let Some(bytes) = transcript {
+            write_bytes_atomic(&dir.join("transcript.json"), bytes).unwrap();
+        }
+        let (out, events) = collect_events(&env, Agent::open(&dir).config(env.cfg())).await;
+        assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+        let mut got = recoveries(&events).into_iter();
+        if let Some(expected) = resumed {
+            let (action, message) = got.next().unwrap();
+            assert_eq!(action, "resume");
+            assert!(message.contains(expected), "{message}");
+        }
+        let (action, message) = got.next().unwrap();
+        assert_eq!(action, "interrupted_tool_calls");
+        assert!(message.contains("make deploy"), "{message}");
+        assert_eq!(got.next(), None);
+    }
+}
+
+#[tokio::test]
+async fn events_report_cascade_recoveries_after_the_error() {
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    let cases = [
+        (
+            vec![user_text("task"), reasoning],
+            r#"{"error":{"message":"The encrypted content for item rs_1 could not be verified.","code":"invalid_encrypted_content"}}"#,
+            "strip_reasoning",
+            "rejected reasoning items",
+        ),
+        (
+            vec![image_message()],
+            r#"{"error":{"message":"could not process image","type":"invalid_request_error"}}"#,
+            "strip_images",
+            "rejected image data",
+        ),
+        (
+            vec![user_text("task")],
+            BAD_HISTORY,
+            "rollback_edit",
+            "rejected your transcript edit",
+        ),
+    ];
+    for (items, body, action, note) in cases {
+        let mut replies = vec![http_error(400, body), say("ok")];
+        if action == "rollback_edit" {
+            replies.insert(0, edit_call("c1"));
+        }
+        let env = Env::new(replies).await;
+        let dir = saved_session(&env, &items);
+        prepare_edit(&env, &dir, &[user_text("task"), bad_item()]);
+        let (out, events) = collect_events(&env, Agent::open(&dir).config(env.cfg())).await;
+        assert_eq!(out.status, SessionStatus::Done, "{action}: {}", out.summary);
+        let got = recoveries(&events);
+        assert_eq!(got.len(), 1, "{events:?}");
+        assert_eq!(got[0].0, action);
+        assert!(got[0].1.contains(note), "{}", got[0].1);
+        let at = events.iter().position(|e| e["type"] == "recovery").unwrap();
+        assert_eq!(events[at - 1]["type"], "error");
+        assert_eq!(events[at - 1]["turn"], events[at]["turn"]);
+        // The note quotes the error.
+        let error = events[at - 1]["message"].as_str().unwrap();
+        assert!(got[0].1.contains(error), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn events_report_a_cutoff_after_a_runnable_call() {
+    let cut = incomplete(json!([
+        bash_item("c1", "echo ran", "completed"),
+        bash_item("c2", "echo cut", "incomplete"),
+    ]));
+    let env = Env::new(vec![cut, say("ok")]).await;
+    let (out, events) = run_events(&env, env.cfg()).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(of_type(&events, "tool_result")[0]["exit_code"], 0);
+    let got = recoveries(&events);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "continue_incomplete");
+    assert!(got[0].1.contains("cut off"));
+    let kinds = event_types(&events);
+    let at = |kind| kinds.iter().position(|k| *k == kind).unwrap();
+    assert!(at("tool_result") < at("recovery"));
+}
+
+#[tokio::test]
+async fn events_mark_unreported_usage_across_resumes_and_after_saving_it() {
+    let unreported = json!({"id": "r", "status": "completed", "model": "gpt-5.4",
+        "output": [message("no usage")]});
+    let env = Env::new(vec![sse("response.completed", unreported), say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    for (calls, reported) in [(1, false), (2, true)] {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sink, at) = (events.clone(), dir.clone());
+        let mut agent = Agent::open(&dir)
+            .barehand_home(env.home())
+            .config(env.cfg())
+            .task("again")
+            .on_event(move |e| {
+                let e = serde_json::to_value(e).unwrap();
+                if e["type"] == "usage" {
+                    // A reader that sees the event can rely on the saved counters.
+                    let saved = disk_meta(&at)["model_calls"].clone();
+                    sink.lock().unwrap().push((e, saved));
+                }
+            })
+            .build()
+            .unwrap();
+        agent.run_headless().await.unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let (usage, saved) = &events[0];
+        assert_eq!(usage["reported"], reported);
+        assert_eq!(usage["total"]["complete"], false);
+        assert_eq!(usage["total"]["model_calls"], calls);
+        assert_eq!(*saved, calls);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_post_bash_hook_keeps_the_finished_result() {
+    let env = Env::new(vec![call("c1", "echo finished; exit 4")]).await;
+    let mut cfg = env.cfg();
+    cfg.hooks.post_bash.push(HookSpec {
+        command: "touch hook-started; sleep 60".into(),
+        timeout_s: Some(60),
+    });
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut agent = Agent::create(env.root.path().join("sessions"), cfg)
+        .barehand_home(env.home())
+        .task("do the task")
+        .on_event(move |e| sink.lock().unwrap().push(serde_json::to_value(e).unwrap()))
+        .build()
+        .unwrap();
+    let (cancel, started) = (agent.cancel_token(), env.work().join("hook-started"));
+    tokio::spawn(async move {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    });
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Interrupted);
+    let events = events.lock().unwrap();
+    let result = of_type(&events, "tool_result")[0];
+    assert_eq!(result["exit_code"], 4);
+    assert_eq!(result["error"], Value::Null);
+    assert!(result["output"].as_str().unwrap().contains("finished"));
+    assert!(Path::new(result["output_path"].as_str().unwrap()).exists());
+    // The model sees the result too when the session resumes.
+    assert!(outputs(agent.items())[0].contains("finished"));
+}
+
 #[tokio::test]
 async fn events_mark_calls_that_never_ran() {
     let no_command = completed(json!([{"type": "function_call", "status": "completed",
@@ -1258,6 +1439,68 @@ mod binary {
         let end = events.last().unwrap();
         assert_eq!(end["status"], "interrupted");
         assert_eq!(end["exit_code"], 143);
+    }
+
+    /// Waits for `child` in the background; kills it and panics after a minute.
+    async fn exit_code(mut child: std::process::Child) -> Option<i32> {
+        let pid = child.id() as i32;
+        let waiting = tokio::task::spawn_blocking(move || child.wait().unwrap().code());
+        let Ok(code) = tokio::time::timeout(Duration::from_secs(60), waiting).await else {
+            // SAFETY: the child was not reaped yet; this frees the blocked thread.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("the process did not exit");
+        };
+        code.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unread_stdout_stalls_neither_the_run_nor_the_first_signal() {
+        // The message alone overfills the pipe, yet the command after it must run.
+        let env = Env::new(vec![completed(json!([
+            message(&"x".repeat(1 << 20)),
+            bash_item("c1", "touch started; sleep 100", "completed"),
+        ]))])
+        .await;
+        let dir = container(&env, "say a lot, then sleep");
+        let mut child = json_command(&env, &dir).spawn().unwrap();
+        let _unread = child.stdout.take().unwrap();
+        let started = env.work().join("started");
+        for _ in 0..1200 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !started.exists() {
+            child.kill().unwrap();
+            panic!("the run stalled on stdout");
+        }
+        // SAFETY: the pid is our own live child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        assert_eq!(exit_code(child).await, Some(143));
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signal_right_after_session_start_still_ends_the_stream() {
+        use std::io::{BufRead, BufReader, Read};
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "task");
+        let mut child = json_command(&env, &dir).spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let reading = tokio::task::spawn_blocking(move || {
+            let mut all = String::new();
+            reader.read_line(&mut all).unwrap();
+            // SAFETY: `pid` is our own live child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            reader.read_to_string(&mut all).unwrap();
+            all
+        });
+        assert_eq!(exit_code(child).await, Some(143));
+        let events = parse_events(reading.await.unwrap().as_bytes());
+        assert_eq!(events[0]["type"], "session_start");
+        assert_eq!(events.last().unwrap()["status"], "interrupted");
     }
 
     #[tokio::test(flavor = "multi_thread")]

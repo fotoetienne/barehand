@@ -1,6 +1,7 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, resolve_start};
@@ -293,9 +294,12 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
 }
 
 /// The `--json` event stream on stdout.
-type Events = Option<Arc<JsonlWriter<std::io::Stdout>>>;
+type Events = Option<Arc<JsonlWriter>>;
 
-/// Writes the last event of a `--json` run.
+/// How long an interrupted run waits for a reader that takes no more output.
+const INTERRUPTED_STALL: Duration = Duration::from_secs(5);
+
+/// Writes the last event of a `--json` run and waits until stdout has taken everything.
 fn emit_end(
     events: &Events,
     agent: Option<&Agent>,
@@ -312,6 +316,8 @@ fn emit_end(
             turns: agent.map_or(0, |a| a.meta().turn),
             usage: agent.map_or_else(UsageTotals::default, |a| a.meta().into()),
         });
+        // One signal must be enough to end the process, also when nobody reads.
+        w.drain((status == SessionStatus::Interrupted).then_some(INTERRUPTED_STALL));
     }
 }
 
@@ -354,6 +360,22 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         Err(e) => return fail_headless(events, None, &e),
     };
     eprintln!("barehand: session {}", agent.session().dir.display());
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return fail_headless(events, Some(&agent), &format!("runtime error: {e}")),
+    };
+    // Before `session_start`, whose reader may send a signal right away.
+    let handlers = {
+        let _runtime = rt.enter();
+        agent.handle_signals()
+    };
+    if let Err(e) = handlers {
+        exit_on_signals();
+        return fail_headless(events, Some(&agent), &e.to_string());
+    }
     if let Some(w) = events {
         w.write(&AgentEvent::SessionStart {
             session_id: agent.meta().session_id.clone(),
@@ -362,17 +384,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
             model: agent.config().effective_model().to_string(),
         });
     }
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => return fail_headless(events, Some(&agent), &format!("runtime error: {e}")),
-    };
-    let result = rt.block_on(async {
-        agent.handle_signals()?;
-        agent.run_headless().await
-    });
+    let result = rt.block_on(agent.run_headless());
     exit_on_signals();
     match result {
         Ok(outcome) => {

@@ -36,6 +36,7 @@ pub fn account(
 ) -> CallAccount {
     let latency = (latency_s - retry_sleep_s).max(0.0);
     meta.model_calls += 1;
+    meta.usage_complete &= usage.reported;
     meta.input_tokens += usage.input_tokens;
     meta.cached_tokens += usage.cached_tokens;
     meta.cache_write_tokens += usage.cache_write_tokens;
