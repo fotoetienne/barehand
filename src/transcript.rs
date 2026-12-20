@@ -565,7 +565,9 @@ impl TranscriptStore {
     /// in between leaves the converted transcript as a pending edit that rolls back to the
     /// original one. The `meta.json` between them tells a concurrent fork that the
     /// `last_good` it read may be the converted one. If `last_good` cannot be put back, the
-    /// next save, rollback or switch does it first, and fails if it still cannot.
+    /// next save, rollback or switch does it first, and fails if it still cannot. Until then
+    /// the original is in memory only, so the error is [`SessionError::SwitchNotUndone`], as
+    /// it is when `transcript.json` cannot be put back.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -614,16 +616,27 @@ impl TranscriptStore {
             if !matches!(good, Ok(false)) {
                 let _ = self.persist_meta(&switched, meta_path);
             }
-            if good.is_err() {
+            let live = self.put_back(&self.path, old_live.as_deref(), CrashPoint::Transcript);
+            let mut not_undone = Vec::new();
+            if let Err(e) = good {
                 self.owed_last_good = Some(old_last_good);
+                not_undone.push(format!("transcript.last_good.json ({e})"));
             }
-            let _ = self.put_back(&self.path, old_live.as_deref(), CrashPoint::Transcript);
+            if let Err(e) = live {
+                not_undone.push(format!("transcript.json ({e})"));
+            }
             // A converted transcript that is still there is not an edit to adopt; the next
             // save replaces it.
             if let Ok(Some(raw)) = read_if_exists(&self.path)
                 && old_live.as_ref() != Some(&raw)
             {
                 self.transcript_sha = sha256_hex(&raw);
+            }
+            if !not_undone.is_empty() {
+                return Err(SessionError::SwitchNotUndone {
+                    cause: Box::new(e),
+                    files: not_undone.join(" and "),
+                });
             }
             return Err(e);
         }

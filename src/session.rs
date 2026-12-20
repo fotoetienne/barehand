@@ -32,10 +32,25 @@ pub enum SessionError {
     Json(#[from] serde_json::Error),
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
+    /// A provider switch failed and so did undoing it. The original `last_good` may now be in
+    /// this process's memory only, until the next save puts it back.
+    #[error(
+        "{cause}; undoing the provider switch is incomplete: {files} may still be in the new \
+         provider's format, and leaving before the next successful save can lose the original"
+    )]
+    SwitchNotUndone {
+        #[source]
+        cause: Box<SessionError>,
+        /// The files that could not be put back, with the reasons.
+        files: String,
+    },
 }
 
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
+///
+/// This crate's unit tests skip the syncs: they simulate crashes with `failpoint`, which acts
+/// before a write, and syncing is most of the time they would take.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
     #[cfg(test)]
     failpoint::before_write()?;
@@ -50,10 +65,11 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionErro
         .suffix(".tmp")
         .tempfile_in(parent)?;
     tmp.write_all(bytes)?;
+    #[cfg(not(test))]
     tmp.as_file().sync_all()?;
     tmp.persist(target).map_err(|e| e.error)?;
     // Make the rename itself durable; directories cannot be opened for sync on Windows.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(test)))]
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }

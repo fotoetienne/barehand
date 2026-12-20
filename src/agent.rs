@@ -3388,8 +3388,27 @@ mod tests {
                 let tail = agent.store.pending_tail().to_vec();
                 let before = Files::of(&session.dir);
                 failpoint::arm(Some(fail_at), crash_at);
-                assert!(switch_to_anthropic(&mut agent).is_err(), "{case}");
+                let error = switch_to_anthropic(&mut agent).unwrap_err();
                 failpoint::disarm();
+                // The error names each file that was replaced and not put back.
+                let converted = match fail_at {
+                    _ if crash_at == usize::MAX => [false, false],
+                    0..=2 => [false, false],
+                    3 | 4 => [true, false],
+                    _ => [true, true],
+                };
+                let text = error.to_string();
+                for (file, stays) in ["transcript.json", "last_good.json"].iter().zip(converted) {
+                    assert_eq!(text.contains(file), stays, "{case}: {text}");
+                }
+                assert_eq!(
+                    matches!(
+                        error,
+                        AgentError::Session(SessionError::SwitchNotUndone { .. })
+                    ),
+                    converted[0],
+                    "{case}: {text}"
+                );
                 assert_eq!(agent.store.pending_tail(), tail, "{case}");
                 if crash_at == usize::MAX {
                     let after = Files::of(&session.dir);
