@@ -10,11 +10,13 @@
 //! `BAREHAND_LIVE_RESPONSES_CONFIG`, `BAREHAND_LIVE_ANTHROPIC_CONFIG`, and
 //! `BAREHAND_LIVE_CHAT_CONFIG` each take a JSON object in the `config.json` format, to test
 //! another model or host. OpenAI never returns reasoning through Chat Completions, so the
-//! reasoning round trip of that provider is only tested on a host that does:
+//! reasoning round trip of that provider is only tested with `send_reasoning` on, against a host
+//! that returns it:
 //!
 //! ```sh
 //! BAREHAND_LIVE_CHAT_CONFIG='{"api_base": "https://openrouter.ai/api/v1",
-//!   "api_key_env": "OPENROUTER_API_KEY", "model": "<vendor>/<model>"}'
+//!   "api_key_env": "OPENROUTER_API_KEY", "model": "<vendor>/<model>",
+//!   "send_reasoning": true}'
 //! ```
 
 use std::path::Path;
@@ -22,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use barehand::calltrace::{TraceReader, default_trace_dir};
-use barehand::config::ProviderKind;
+use barehand::config::{ProviderKind, ShellEnvironmentPolicy};
 use barehand::{Agent, AgentEvent, Config, SessionStatus};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -32,7 +34,7 @@ use tempfile::TempDir;
 /// Only in a file, so a reply that holds it proves that the tool result came back.
 const MARKER: &str = "maple-4271-quartz";
 /// 128x128, left half pure blue, right half pure yellow.
-const SWATCH_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAA9ElEQVR42u3RAQkAMBADsfNvurOxh0AcpNppW6clQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQJ+8AB3YaWSrZyplAAAAABJRU5ErkJggg==";
+const SWATCH_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAA9ElEQVR42u3RAQkAMBADsfNvurOxh0AcpNppW6clQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQJ+8AB3YaWSrZyplAAAAABJRU5ErkJggg==";
 const MIN_PADDING_TOKENS: usize = 4_500;
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -80,6 +82,8 @@ fn live_config(provider: ProviderKind) -> Option<Config> {
     cfg.max_turns = Some(8);
     cfg.unbounded_connection_retries = false;
     cfg.retry_budget_s = Some(60.0);
+    // The default policy of a configured shell keeps the API keys out of it.
+    cfg.shell_environment_policy = Some(ShellEnvironmentPolicy::default());
     Some(cfg)
 }
 
@@ -205,9 +209,12 @@ async fn smoke(provider: ProviderKind) {
     )
     .unwrap();
     cfg.workdir = work;
-    // Chat Completions at OpenAI counts reasoning but does not return it.
-    let returns_reasoning = provider != ProviderKind::OpenaiChat
-        || !cfg.effective_api_base().contains("://api.openai.com");
+    // OpenAI counts reasoning in Chat Completions but does not return it.
+    let returns_reasoning =
+        provider != ProviderKind::OpenaiChat || cfg.send_reasoning == Some(true);
+    if !returns_reasoning {
+        eprintln!("CHAT: not checking the reasoning round trip: send_reasoning is not true");
+    }
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -308,4 +315,29 @@ fn padding_is_deterministic_and_long_enough() {
     assert_eq!(text, padding());
     let words = text.split_whitespace().count();
     assert!(words > MIN_PADDING_TOKENS, "{words} words");
+}
+
+/// Providers reject a damaged image, but neither the harness nor a mock server would notice.
+#[test]
+fn swatch_is_an_intact_png() {
+    let png = STANDARD.decode(SWATCH_PNG).unwrap();
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut kinds = Vec::new();
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        let (chunk, tail) = rest[4..].split_at(4 + len);
+        let crc = u32::from_be_bytes(tail[..4].try_into().unwrap());
+        assert_eq!(crc32(chunk), crc, "{}", chunk[..4].escape_ascii());
+        kinds.push(&chunk[..4]);
+        rest = &tail[4..];
+    }
+    assert_eq!(kinds, [b"IHDR", b"IDAT", b"IEND"]);
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |c, _| {
+            (c >> 1) ^ (0xEDB8_8320 * (c & 1))
+        })
+    })
 }

@@ -69,11 +69,7 @@ axum = "0.8"
 proptest = "1.6"
 tokio-stream = "0.1"
 
-# These run the `barehand` binary.
-[[test]]
-name = "phase4_loop"
-required-features = ["cli"]
-
+# Runs the `barehand` binary.
 [[test]]
 name = "phase6_interactive"
 required-features = ["cli"]
