@@ -1738,6 +1738,15 @@ mod chat {
             cfg: &Config,
             trace: Option<&mut CallTrace>,
         ) -> Retried<NormalizedResponse> {
+            self.send_items(cfg, &[user("hi")], trace).await
+        }
+
+        async fn send_items(
+            &self,
+            cfg: &Config,
+            items: &[Value],
+            trace: Option<&mut CallTrace>,
+        ) -> Retried<NormalizedResponse> {
             let events = self.events.clone();
             let observer = move |e: StreamEvent| events.lock().unwrap().push(e);
             let images = self.dir.path().join("images");
@@ -1746,7 +1755,7 @@ mod chat {
                 meta: &meta(),
                 system_prompt: "be brief",
                 tools: &[],
-                items: &[user("hi")],
+                items,
                 workdir: self.dir.path(),
                 images_dir: &images,
                 trace,
@@ -2062,6 +2071,30 @@ mod chat {
         assert_eq!(d.items[0]["tool_calls"][0]["id"], d.tool_calls[0].call_id);
     }
 
+    #[tokio::test]
+    async fn a_call_id_used_by_an_earlier_turn_is_renamed() {
+        let reply = json!({"choices": [{"finish_reason": "tool_calls", "message": {
+            "content": null, "tool_calls": [call("call_0", "{}"), call("call_1", "{}")]}}]});
+        let server = MockServer::start(vec![Reply::json(&reply)]).await;
+        let h = Harness::new();
+        let items = [user("hi"), assistant_calls(&["call_0"]), result("call_0")];
+        let resp = h.send_items(&cfg_for(&server), &items, None).await;
+        let d = ChatProvider::digest(&resp.result.unwrap(), true);
+        assert_ne!(d.tool_calls[0].call_id, "call_0");
+        assert_eq!(d.items[0]["tool_calls"][0]["id"], d.tool_calls[0].call_id);
+        assert_eq!(d.tool_calls[1].call_id, "call_1");
+    }
+
+    #[tokio::test]
+    async fn a_bad_chunk_after_finish_reason_does_not_lose_the_reply() {
+        let hi = delta(json!({"content": "hi"}));
+        let late = json!({"error": {"code": 502, "message": "usage unavailable"}});
+        let resp = replay_data(&[hi, finish("stop"), late], true)
+            .await
+            .unwrap();
+        assert_eq!(resp.output["content"], "hi");
+    }
+
     #[test]
     fn non_stream_replies_must_be_complete() {
         let parse = |v: Value| parse_non_stream(v.to_string().as_bytes(), CacheTtl::FiveMin);
@@ -2259,7 +2292,7 @@ mod chat {
                 {"type": "text", "text": "one"}, "two", {"type": "image", "path": "s.png"},
                 {"z": 1, "b": {"y": 1, "x": 2}},
             ]}),
-            json!({"role": "tool", "tool_call_id": "c2", "content": {"z": 1, "a": 2}}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": {"text": "x", "exit": 1}}),
             json!({"role": "tool", "tool_call_id": "c3", "content": null}),
             json!({"role": "developer", "content": "note"}),
         ];
@@ -2280,7 +2313,7 @@ mod chat {
             flat.ends_with("\n{\"b\":{\"x\":2,\"y\":1},\"z\":1}"),
             "{flat}"
         );
-        assert_eq!(sent[3]["content"], "{\"a\":2,\"z\":1}");
+        assert_eq!(sent[3]["content"], "{\"exit\":1,\"text\":\"x\"}");
         assert_eq!(sent[4]["content"], "");
     }
 

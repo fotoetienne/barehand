@@ -120,7 +120,7 @@ impl ChatProvider {
             on_abandoned: ctx.on_abandoned,
         };
 
-        run_with_retry(cfg, call.observer, &call.cancel, async |started| {
+        let mut retried = run_with_retry(cfg, call.observer, &call.cancel, async |started| {
             let err = match self.attempt(&call, &bytes, &started).await {
                 Ok(resp) => return Ok(resp),
                 Err(err) => err,
@@ -145,7 +145,14 @@ impl ChatProvider {
             }
             self.attempt(&call, &bytes, &started).await
         })
-        .await
+        .await;
+        if let Ok(resp) = &mut retried.result
+            && let Some(Value::Array(new)) = resp.output.get_mut("tool_calls")
+        {
+            let used = ctx.items.iter().flat_map(calls);
+            rename_repeated_ids(new, used.map(|tc| str_field(tc, "id")).collect());
+        }
+        retried
     }
 
     /// One HTTP request and its parsed reply.
@@ -913,7 +920,13 @@ fn flatten_tool_content(content: &Value) -> String {
 }
 
 fn tool_part_text(part: &Value) -> String {
-    if let Some(text) = part.as_str().or_else(|| part.get("text")?.as_str()) {
+    let is_text = matches!(kind(part), Some("text" | "input_text" | "output_text"));
+    let text = if is_text {
+        part.get("text")
+    } else {
+        Some(part)
+    };
+    if let Some(text) = text.and_then(Value::as_str) {
         return text.to_string();
     }
     if is_image(part) {
@@ -1180,7 +1193,11 @@ async fn read_stream(
         if frame.data.trim() == "[DONE]" {
             break;
         }
-        state.on_frame(&frame, call.observer)?;
+        match state.on_frame(&frame, call.observer) {
+            Ok(()) => {}
+            Err(_) if finished => break,
+            Err(e) => return Err(e),
+        }
     }
     Ok(state.finish(call.cfg.cache_ttl, call.observer))
 }
@@ -1599,18 +1616,25 @@ fn build_response(
     }
 }
 
-/// Give every call a usable shape: no streaming `index`, string arguments, and an id that is
-/// unique in the message (some servers send none, or the same one twice).
-fn normalize_calls(calls: &mut [Value]) {
-    let mut seen: HashSet<String> = HashSet::new();
+/// Give every call an id that is neither empty, in `used`, nor taken by an earlier call. Some
+/// servers send none, or start again at `call_0` every turn; crash recovery looks calls up by
+/// id in the whole transcript, so a reused one would hide an interrupted command.
+fn rename_repeated_ids(calls: &mut [Value], mut used: HashSet<String>) {
     for call in calls.iter_mut().filter_map(Value::as_object_mut) {
-        call.shift_remove("index");
-        call.entry("type").or_insert_with(|| json!("function"));
         let id = call.get("id").and_then(Value::as_str).unwrap_or("").trim();
-        if id.is_empty() || !seen.insert(id.to_string()) {
+        if id.is_empty() || !used.insert(id.to_string()) {
             let id = format!("call_{}", uuid::Uuid::new_v4().simple());
             call.insert("id".into(), json!(id));
         }
+    }
+}
+
+/// Give every call a usable shape: no streaming `index`, string arguments, and its own id.
+fn normalize_calls(calls: &mut [Value]) {
+    rename_repeated_ids(calls, HashSet::new());
+    for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+        call.shift_remove("index");
+        call.entry("type").or_insert_with(|| json!("function"));
         if let Some(Value::Object(function)) = call.get_mut("function") {
             let arguments = match function.get("arguments") {
                 Some(Value::String(s)) => s.clone(),
