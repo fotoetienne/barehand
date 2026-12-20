@@ -2455,6 +2455,7 @@ fn trusted_root(cfg: &Config) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::providers::ModelErrorKind;
+    use crate::providers::convert::convert;
     use crate::session::{ParentSnapshot, failpoint};
     use crate::switch_undo::SwitchUndo;
 
@@ -2945,7 +2946,9 @@ mod tests {
     }
 
     fn is_responses_format(items: &[Value]) -> bool {
-        items[0]["content"][0]["type"] == "input_text"
+        let typed = items.iter().filter(|i| i["type"] == "message").count();
+        assert!(typed == 0 || typed == items.len(), "{items:?}");
+        typed > 0
     }
 
     /// Forks a session at every point of what its agent does to the transcript.
@@ -3296,16 +3299,25 @@ mod tests {
                         assert!(after.prompt == before.prompt, "{case}");
                         assert!(after.undo.is_none(), "{case}");
                     }
-                    let forks = session.root.path().join("forks");
-                    let fork = Session::fork(&session.dir, &forks).expect(&case).dir;
                     let mut live = items_of(&after.transcript);
                     live[1]["content"][0]["text"] = json!("edited offline");
                     if edited {
                         let bytes = TranscriptStore::serialize_items(&live).unwrap();
                         std::fs::write(session.dir.join("transcript.json"), bytes).unwrap();
                     }
+                    // An edit of the converted transcript comes back in the old format.
+                    if !is_responses_format(&live) {
+                        live = convert(
+                            &live,
+                            ProviderKind::Anthropic,
+                            ProviderKind::OpenaiResponses,
+                        );
+                        assert!(is_responses_format(&live), "{case}");
+                    }
+                    let forks = session.root.path().join("forks");
+                    let fork = Session::fork(&session.dir, &forks).expect(&case).dir;
 
-                    for (dir, edited) in [(&fork, false), (&session.dir, edited)] {
+                    for dir in [&fork, &session.dir] {
                         let mut cfg = Config::defaults(false);
                         cfg.auth = "none".into();
                         cfg.workdir = session.root.path().to_path_buf();

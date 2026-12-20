@@ -59,7 +59,7 @@ use crate::config::{Meta, PendingPrompt, ProviderKind};
 use crate::images::{snapshot_file, snapshot_path_images};
 use crate::providers::convert::convert;
 use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_meta};
-use crate::switch_undo::{self, FileUndo, SwitchUndo};
+use crate::switch_undo::{self, FileUndo, SwitchUndo, SwitchedFormat};
 
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
@@ -605,6 +605,7 @@ impl TranscriptStore {
         let converted = convert(&self.items, src, dst);
         let bytes = Self::serialize_items(&converted)?;
         let undo = SwitchUndo::new(
+            SwitchedFormat::new(src, dst, &self.items, &converted),
             FileUndo::new(&self.path, &bytes)?,
             FileUndo::new(&self.last_good_path, &bytes)?,
             prompt
@@ -827,7 +828,7 @@ impl TranscriptStore {
 }
 
 /// Parses `{"items": [...]}` or a bare array, requiring every element to be an object.
-fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
+pub(crate) fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
     let value: Value = serde_json::from_slice(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     let items = match value {
         Value::Array(items) => items,

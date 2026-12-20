@@ -53,15 +53,16 @@ pub enum SessionError {
 /// This crate's unit tests skip the syncs: they simulate crashes with `failpoint`, which acts
 /// before a write, and syncing is most of the time they would take.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
-    write_bytes_atomic_if(target, bytes, || Ok(true))
+    write_bytes_atomic_if(target, bytes, || Ok(true)).map(drop)
 }
 
-/// [`write_bytes_atomic`], unless `replace` says otherwise right before the rename.
+/// [`write_bytes_atomic`], unless `replace` says otherwise right before the rename. Returns
+/// whether the file was replaced.
 pub(crate) fn write_bytes_atomic_if(
     target: &Path,
     bytes: &[u8],
     replace: impl FnOnce() -> Result<bool, SessionError>,
-) -> Result<(), SessionError> {
+) -> Result<bool, SessionError> {
     #[cfg(test)]
     failpoint::before_write()?;
     // A bare relative target has an empty parent, which is the current directory.
@@ -78,7 +79,7 @@ pub(crate) fn write_bytes_atomic_if(
     #[cfg(not(test))]
     tmp.as_file().sync_all()?;
     if !replace()? {
-        return Ok(());
+        return Ok(false);
     }
     tmp.persist(target).map_err(|e| e.error)?;
     // Make the rename itself durable; directories cannot be opened for sync on Windows.
@@ -86,7 +87,7 @@ pub(crate) fn write_bytes_atomic_if(
     std::fs::File::open(parent)?.sync_all()?;
     #[cfg(test)]
     failpoint::after_write()?;
-    Ok(())
+    Ok(true)
 }
 
 /// Makes the renames and removals in `dir` durable. Unit tests count it as a write that can
@@ -651,7 +652,7 @@ impl ParentSnapshot {
         let mut meta: Meta = serde_json::from_slice(&self.meta)?;
         undo.restore_meta(&mut meta);
         self.meta = serde_json::to_vec(&meta)?;
-        self.transcript = undo.transcript.undone(self.transcript.take());
+        self.transcript = undo.undone_transcript(self.transcript.take());
         self.last_good = undo.last_good.undone(self.last_good.take());
         if let Some(prompt) = &undo.prompt {
             self.prompt = prompt.undone(self.prompt.take());
