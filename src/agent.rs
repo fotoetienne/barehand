@@ -3377,6 +3377,7 @@ mod tests {
             for pending in [false, true] {
                 let case = format!("failed write {fail_at}, crash at {crash_at}, edit {pending}");
                 let mut agent = reopen(&session);
+                let original = agent.items().to_vec();
                 if pending {
                     ForkRace::edit(&mut agent);
                     ForkRace::say(&mut agent, "user", "saved");
@@ -3405,9 +3406,21 @@ mod tests {
                     .unwrap();
                 assert_eq!(seen, EditOutcome::Unchanged, "{case}");
                 assert_eq!(agent.items(), items, "{case}");
+                // A rejected edit goes back to the original history, even without a save first.
+                let items = if pending {
+                    let meta = &mut agent.session.meta;
+                    assert!(agent.store.rollback_pending(meta).expect(&case), "{case}");
+                    assert_eq!(agent.meta().cache_anchors, [1, 3], "{case}");
+                    [original, tail.clone()].concat()
+                } else {
+                    items
+                };
+                assert_eq!(agent.items(), items, "{case}");
                 agent.commit(false).expect(&case);
                 let saved = std::fs::read(&agent.store.path).unwrap();
                 assert_eq!(items_of(&saved), items, "{case}");
+                let last_good = std::fs::read(&agent.store.last_good_path).unwrap();
+                assert!(last_good == before.last_good, "{case}");
                 if pending {
                     assert_eq!(agent.store.pending_tail(), tail, "{case}");
                 }

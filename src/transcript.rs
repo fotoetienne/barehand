@@ -163,6 +163,9 @@ pub struct TranscriptStore {
     pins_unsaved: bool,
     /// Token estimate of the accepted transcript while an edit is pending.
     baseline_tokens: Option<u64>,
+    /// What `last_good` held before a failed [`Self::switch_api`] that could not put it back
+    /// (`Some(None)`: no file). Written before the file is next relied on.
+    owed_last_good: Option<Option<Vec<u8>>>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -184,6 +187,7 @@ impl TranscriptStore {
             tail_recorded: 0,
             pins_unsaved: false,
             baseline_tokens: None,
+            owed_last_good: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -272,6 +276,7 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        self.settle_last_good()?;
         if meta.transcript_edit_pending {
             self.record_tail();
             let bytes = Self::serialize_items(&self.items)?;
@@ -313,6 +318,7 @@ impl TranscriptStore {
                 self.persist_meta(meta, meta_path)?;
             }
             write_bytes_atomic(&self.last_good_path, &bytes)?;
+            self.owed_last_good = None;
             self.checkpoint(CrashPoint::LastGood)?;
         }
         meta.transcript_sha = sha256_hex(&bytes);
@@ -336,6 +342,7 @@ impl TranscriptStore {
         self.pins_unsaved = false;
         self.baseline_tokens = None;
         self.context_est = None;
+        self.owed_last_good = None;
         Ok(())
     }
 
@@ -517,6 +524,7 @@ impl TranscriptStore {
         if !meta.transcript_edit_pending {
             return Ok(false);
         }
+        self.settle_last_good()?;
         let good = read_item_file(&self.last_good_path)?.ok_or_else(|| {
             SessionError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
@@ -556,7 +564,8 @@ impl TranscriptStore {
     /// caller has to save the old `meta` after that. `last_good` goes first so that a crash
     /// in between leaves the converted transcript as a pending edit that rolls back to the
     /// original one. The `meta.json` between them tells a concurrent fork that the
-    /// `last_good` it read may be the converted one.
+    /// `last_good` it read may be the converted one. If `last_good` cannot be put back, the
+    /// next save, rollback or switch does it first, and fails if it still cannot.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -568,6 +577,7 @@ impl TranscriptStore {
         if let Some(dir) = self.last_good_path.parent() {
             remove_if_exists(&dir.join("pending_tail.json"))?;
         }
+        self.settle_last_good()?;
         let old_last_good = read_if_exists(&self.last_good_path)?;
         let old_live = read_if_exists(&self.path)?;
         let converted = convert(&self.items, src, dst);
@@ -600,8 +610,12 @@ impl TranscriptStore {
                 old_last_good.as_deref(),
                 CrashPoint::LastGood,
             );
-            if matches!(good, Ok(true)) {
+            // After an error the file may have been replaced all the same.
+            if !matches!(good, Ok(false)) {
                 let _ = self.persist_meta(&switched, meta_path);
+            }
+            if good.is_err() {
+                self.owed_last_good = Some(old_last_good);
             }
             let _ = self.put_back(&self.path, old_live.as_deref(), CrashPoint::Transcript);
             // A converted transcript that is still there is not an edit to adopt; the next
@@ -612,6 +626,19 @@ impl TranscriptStore {
                 self.transcript_sha = sha256_hex(&raw);
             }
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Puts `last_good` back if a failed switch could not.
+    fn settle_last_good(&mut self) -> Result<(), SessionError> {
+        if let Some(original) = &self.owed_last_good {
+            self.put_back(
+                &self.last_good_path,
+                original.as_deref(),
+                CrashPoint::LastGood,
+            )?;
+            self.owed_last_good = None;
         }
         Ok(())
     }
