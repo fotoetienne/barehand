@@ -615,6 +615,45 @@ async fn headless_continue_picks_the_latest_session_of_the_cwd() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn json_on_a_resumed_session_counts_the_earlier_run() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first prompt").await;
+    let first = meta(&dir)["input_tokens"].as_u64().unwrap();
+    assert!(first > 0);
+
+    let (code, out, err) = env
+        .run_to_exit(&env.work(), &["-c", "-p", "follow-up", "--json"])
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    let events: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events[0]["type"], "session_start");
+    assert_eq!(events[0]["session_id"], id_of(&dir));
+    let end = events.last().unwrap();
+    assert_eq!(end["type"], "session_end");
+    assert_eq!(end["summary"], "two");
+    assert_eq!(end["usage"]["model_calls"], 2);
+    assert_eq!(end["usage"]["input_tokens"], 2 * first);
+
+    // Failures before the session opens still end the stream.
+    for args in [
+        ["--resume", "nope", "-p", "x"],
+        ["--resume", "x", "-p", " "],
+    ] {
+        let (code, out, _) = env
+            .run_to_exit(&env.work(), &[&args[..], &["--json"]].concat())
+            .await;
+        assert_eq!(code, Some(1));
+        let last: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], "session_end");
+        assert_eq!(last["status"], "error");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn headless_continue_takes_the_prompt_from_stdin() {
     let env = Env::new(vec![say("one"), say("two")]).await;
     env.write_home_config(true);

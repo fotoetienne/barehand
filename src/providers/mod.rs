@@ -33,7 +33,44 @@ pub struct SendContext<'a> {
     pub images_dir: &'a Path,
     pub trace: Option<&'a mut CallTrace>,
     pub observer: retry::Observer<'a>,
+    /// Called when an attempt that may be billed ends without its usage being known: a response
+    /// the server accepted (HTTP 2xx) failed or was cancelled, or a request that may have
+    /// reached the server got no response headers.
+    pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
+}
+
+pub type Abandoned<'a> = Option<&'a (dyn Fn() + Send + Sync)>;
+
+/// Calls `on_abandoned` when dropped before [`AcceptedResponse::finish`], which also covers
+/// an attempt whose future is dropped by a cancellation.
+pub(crate) struct AcceptedResponse<'a>(Abandoned<'a>);
+
+impl<'a> AcceptedResponse<'a> {
+    pub(crate) fn new(on_abandoned: Abandoned<'a>) -> Self {
+        Self(on_abandoned)
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AcceptedResponse<'_> {
+    fn drop(&mut self) {
+        if let Some(report) = self.0 {
+            report();
+        }
+    }
+}
+
+/// Reports a request that failed before any response headers. `err` is `None` after a timeout.
+/// Without a connection nothing was sent, so nothing can be billed.
+pub(crate) fn report_unanswered(on_abandoned: Abandoned<'_>, err: Option<&reqwest::Error>) {
+    let unsent = err.is_some_and(|e| e.is_connect() || e.is_builder());
+    if !unsent && let Some(report) = on_abandoned {
+        report();
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -258,6 +295,11 @@ pub enum StreamEvent {
     ReasoningPartDone,
     /// Emitted before retrying a mid-stream failure so UIs clear partial output.
     Reset,
+    /// The request failed and is sent again after `delay_ms` (after any `Reset`).
+    Retrying {
+        error: String,
+        delay_ms: u64,
+    },
     Completed,
 }
 

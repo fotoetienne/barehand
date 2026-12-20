@@ -253,6 +253,9 @@ pub struct BashOutput {
     pub killed: bool,
     pub duration_s: f64,
     pub output_path: PathBuf,
+    /// Whether the command started. Otherwise `text` says why not, and no output file was
+    /// written.
+    pub ran: bool,
 }
 
 pub struct BashExecutor<'a> {
@@ -270,7 +273,8 @@ impl<'a> BashExecutor<'a> {
         }
     }
 
-    /// Executes one `bash` tool call (turn `turn`, call index `call_idx`).
+    /// Executes one `bash` tool call (turn `turn`, call index `call_idx`). `Cancelled` means
+    /// the command did not finish; a cancellation during `post_bash` still returns its output.
     pub async fn run(
         &self,
         args: &Value,
@@ -295,6 +299,7 @@ impl<'a> BashExecutor<'a> {
                     killed: false,
                     duration_s: 0.0,
                     output_path: outfile_path,
+                    ran: false,
                 });
             }
         };
@@ -324,6 +329,7 @@ impl<'a> BashExecutor<'a> {
                     killed: false,
                     duration_s: 0.0,
                     output_path: outfile_path,
+                    ran: false,
                 });
             }
         }
@@ -419,17 +425,16 @@ impl<'a> BashExecutor<'a> {
             });
             HookRunner::run_observational(&self.hooks.post_bash, &event, &self.cfg.workdir, cancel)
                 .await;
-            if cancel.is_cancelled() {
-                return Err(BashError::Cancelled);
-            }
         }
 
+        // Also when a hook was cancelled: the command itself finished.
         Ok(BashOutput {
             text,
             exit_code,
             killed,
             duration_s,
             output_path: outfile_path,
+            ran: true,
         })
     }
 }

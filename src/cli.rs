@@ -196,7 +196,9 @@ impl StreamPrinter {
                     st.cursor = Cursor::default();
                 }
             }
-            StreamEvent::ReasoningDelta(_) | StreamEvent::ReasoningPartDone => {}
+            StreamEvent::ReasoningDelta(_)
+            | StreamEvent::ReasoningPartDone
+            | StreamEvent::Retrying { .. } => {}
         }
     }
 }

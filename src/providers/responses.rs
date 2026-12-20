@@ -14,8 +14,9 @@ use super::retry::{
 };
 use super::sse::{SseError, SseFrame, SseReader};
 use super::{
-    Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus, SendContext,
-    StreamEvent, ToolCall, Usage, canonicalize_json, is_tool_item, map_effort,
+    AcceptedResponse, Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus,
+    SendContext, StreamEvent, ToolCall, Usage, canonicalize_json, is_tool_item, map_effort,
+    report_unanswered,
 };
 use crate::config::{Config, ProviderKind};
 use crate::headers::custom_headers;
@@ -89,6 +90,7 @@ impl ResponsesProvider {
             .then(|| hyphenate_uuid(&ctx.meta.cache_key));
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
+        let on_abandoned = ctx.on_abandoned;
         // `request_extra` may override `stream`, so read the final body.
         let stream = body
             .get("stream")
@@ -127,6 +129,7 @@ impl ResponsesProvider {
             let resp = tokio::time::timeout(first_byte_wait, req.send())
                 .await
                 .map_err(|_| {
+                    report_unanswered(on_abandoned, None);
                     ModelError::new(ModelErrorKind::Connection {
                         message: format!("no response headers received for {first_byte_wait:?}"),
                         is_local_refused: false,
@@ -134,7 +137,10 @@ impl ResponsesProvider {
                         is_network_down: false,
                     })
                 })?
-                .map_err(|e| connection_error(&e, loopback))?;
+                .map_err(|e| {
+                    report_unanswered(on_abandoned, Some(&e));
+                    connection_error(&e, loopback)
+                })?;
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = resp
@@ -156,12 +162,13 @@ impl ResponsesProvider {
                     retry_after,
                 }));
             }
+            let accepted = AcceptedResponse::new(on_abandoned);
             let is_sse = match content_kind(resp.headers().get(CONTENT_TYPE)) {
                 Some(kind) => kind == ContentKind::Sse,
                 None => stream,
             };
-            if is_sse {
-                read_stream(resp, cfg, &cancel, observer, &started).await
+            let parsed = if is_sse {
+                read_stream(resp, cfg, &cancel, observer, &started).await?
             } else {
                 let bytes = within(first_byte_wait, "response body", resp.bytes())
                     .await?
@@ -174,8 +181,10 @@ impl ResponsesProvider {
                 if let Some(obs) = observer {
                     obs(StreamEvent::Completed);
                 }
-                Ok(parsed)
-            }
+                parsed
+            };
+            accepted.finish();
+            Ok(parsed)
         })
         .await
     }
