@@ -1143,8 +1143,9 @@ impl Agent {
     /// Ends the watcher [`Agent::handle_signals`] started; does nothing without one. Every live
     /// watcher sees every signal, so a host that keeps a finished agent calls this before it
     /// runs another: otherwise the signal meant to cancel the new run may be the second one
-    /// for the old agent, and end the process. Once this returns, the old watcher acts on no
-    /// signal, whichever thread it runs on. The default action of `SIGINT` and `SIGTERM`
+    /// for the old agent, and end the process. Once this returns, the old watcher takes no
+    /// further signal and cannot end the process, whichever thread it runs on; a signal it had
+    /// already taken may still cancel this agent, and only this one. The default action of `SIGINT` and `SIGTERM`
     /// does not come back: while no agent handles them, they are lost, not deferred, unless the
     /// host handles them itself. To keep that gap short, build the next agent first, then call
     /// this right before its [`Agent::handle_signals`].
@@ -2425,8 +2426,9 @@ struct SignalWatcher {
 
 impl SignalWatcher {
     /// `abort` alone does not wait for a poll already running on another thread, which could
-    /// still take a later signal. The watcher checks `stopped` and acts under the same lock, so
-    /// it does nothing more once this returns.
+    /// still take a later signal. The watcher checks `stopped` and records the signal (or exits)
+    /// under the same lock, so it takes no signal once this returns. It cancels after releasing
+    /// the lock, since cancelling wakes other code, which may call this.
     fn stop(self) {
         *self
             .stopped

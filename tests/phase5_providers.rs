@@ -2937,10 +2937,11 @@ mod abandoned {
 
     #[tokio::test]
     async fn a_request_that_was_never_sent_is_not_reported() {
-        // Bound but not listening: connections are refused, and the port stays reserved.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let base = format!("http://{}", socket.local_addr().unwrap());
+        // The local port of a connected client: it stays reserved, and connections to it are
+        // refused. (macOS ignores them, rather than refuse, if a socket is only bound to it.)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let base = format!("http://{}", client.local_addr().unwrap());
         for (kind, _) in PROVIDERS {
             for stop in [Stop::No, Stop::CancelFirst] {
                 let (result, calls) = run(kind, &base, |_| (), None, stop).await;
