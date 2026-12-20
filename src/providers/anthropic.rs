@@ -12,13 +12,12 @@ use serde_json::{Map, Value, json};
 use super::client::is_loopback_api_base;
 use super::responses::{ContentKind, content_kind, within};
 use super::retry::{
-    Observer, ResponseStarted, Retried, connection_error, parse_retry_after,
-    retry_after_ms_from_body, run_with_retry,
+    Observer, ResponseStarted, Retried, parse_retry_after, retry_after_ms_from_body, run_with_retry,
 };
 use super::sse::{SseError, SseFrame, SseReader};
 use super::{
-    AcceptedResponse, Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus,
-    SendContext, StreamEvent, ToolCall, Usage, canonicalize_json, report_unanswered,
+    Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus, SendContext,
+    StreamEvent, ToolCall, Usage, canonicalize_json, send_billable,
 };
 use crate::config::{
     Config, ProviderKind, claude_version, default_max_output_tokens, min_cache_tokens,
@@ -131,23 +130,11 @@ impl AnthropicProvider {
             }
             // Last, so a custom header replaces a generated one with the same name.
             req = req.headers(headers.clone());
-            let resp = tokio::time::timeout(first_byte_wait, req.send())
-                .await
-                .map_err(|_| {
-                    report_unanswered(on_abandoned, None);
-                    ModelError::new(ModelErrorKind::Connection {
-                        message: format!("no response headers received for {first_byte_wait:?}"),
-                        is_local_refused: false,
-                        is_tls_cert: false,
-                        is_network_down: false,
-                    })
-                })?
-                .map_err(|e| {
-                    report_unanswered(on_abandoned, Some(&e));
-                    connection_error(&e, loopback)
-                })?;
+            let (resp, billable) =
+                send_billable(req, first_byte_wait, loopback, on_abandoned).await?;
             let status = resp.status();
             if !status.is_success() {
+                billable.settle();
                 let retry_after = resp
                     .headers()
                     .get(RETRY_AFTER)
@@ -165,7 +152,6 @@ impl AnthropicProvider {
                     retry_after,
                 }));
             }
-            let accepted = AcceptedResponse::new(on_abandoned);
             let is_sse = match content_kind(resp.headers().get(CONTENT_TYPE)) {
                 Some(kind) => kind == ContentKind::Sse,
                 None => stream,
@@ -186,7 +172,7 @@ impl AnthropicProvider {
                 }
                 parsed
             };
-            accepted.finish();
+            billable.settle();
             Ok(parsed)
         })
         .await

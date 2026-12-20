@@ -698,14 +698,14 @@ pub struct Agent {
     turn_had_recovery: bool,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
-    /// The task [`Agent::handle_signals`] started; it ends with the agent.
+    /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
     signal_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _lock: SessionLock,
 }
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        self.stop_signal_task();
+        self.stop_handling_signals();
     }
 }
 
@@ -1122,10 +1122,11 @@ impl Agent {
     /// Cancels the running turn on `SIGINT` or `SIGTERM`, so `run_headless` ends as
     /// `interrupted` with exit code 130 or 143. Opt-in: installing process-wide handlers is
     /// the host's decision, so `run_headless` does not do it. Tokio keeps its handlers for
-    /// the life of the process; the watcher of this agent ends when the agent is dropped, so
-    /// a signal is never ignored while a run is being wrapped up. Call it again after
-    /// [`Agent::rearm`] or on a reopened agent. A second signal after the first ends the
-    /// process with `128 + signal`. Call inside the Tokio runtime.
+    /// the life of the process; the watcher of this agent ends only when the agent is dropped
+    /// or [`Agent::stop_handling_signals`] is called, so a signal is never ignored while a run
+    /// is being wrapped up. Call it again after [`Agent::rearm`] or on a reopened agent. A
+    /// second signal after the first ends the process with `128 + signal`. Call inside the
+    /// Tokio runtime.
     pub fn handle_signals(&self) -> Result<(), AgentError> {
         let task = watch_signals(self.cancel.clone(), self.signal.clone())?;
         if let Some(old) = self
@@ -1139,7 +1140,13 @@ impl Agent {
         Ok(())
     }
 
-    fn stop_signal_task(&self) {
+    /// Ends the watcher [`Agent::handle_signals`] started; does nothing without one. Every live
+    /// watcher sees every signal, so a host that keeps a finished agent calls this before it
+    /// runs another: otherwise the signal meant to cancel the new run may be the second one
+    /// for the old agent, and end the process. The default action of `SIGINT` and `SIGTERM`
+    /// does not come back: while no agent handles them, they are ignored unless the host
+    /// handles them itself.
+    pub fn stop_handling_signals(&self) {
         if let Some(task) = self
             .signal_task
             .lock()
@@ -2579,6 +2586,45 @@ mod tests {
         })
         .await
         .expect("the signal is recorded and the process lives on");
+    }
+
+    /// A host may keep an interrupted agent and start another: once the old watcher is
+    /// stopped, the next signal is the first one again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_watcher_leaves_the_next_signal_to_the_next_agent() {
+        async fn interrupt(agent: &mut Agent, sig: libc::c_int) {
+            agent.handle_signals().unwrap();
+            // SAFETY: the handler is installed, so this only wakes the watchers.
+            unsafe { libc::raise(sig) };
+            tokio::time::timeout(Duration::from_secs(30), agent.cancel.cancelled())
+                .await
+                .expect("the signal cancels the run");
+            let out = agent.run_headless().await.unwrap();
+            assert_eq!(out.status, SessionStatus::Interrupted);
+            assert_eq!(out.exit_code, 128 + sig);
+        }
+        let _serial = SIGNAL_TESTS.lock().await;
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        let build = || {
+            Agent::create(root.path().join("sessions"), cfg.clone())
+                .barehand_home(root.path())
+                .task("task")
+                .build()
+                .unwrap()
+        };
+        let mut old = build();
+        old.stop_handling_signals();
+        interrupt(&mut old, libc::SIGTERM).await;
+        old.stop_handling_signals();
+
+        // With the old watcher still running, this signal would end the process.
+        let mut new = build();
+        interrupt(&mut new, libc::SIGINT).await;
+        assert_eq!(old.signal.load(Ordering::SeqCst), libc::SIGTERM);
     }
 
     /// Crash right after the save that marks a model call as pending, with a clean
