@@ -699,7 +699,7 @@ pub struct Agent {
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
-    signal_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    signal_task: std::sync::Mutex<Option<SignalWatcher>>,
     _lock: SessionLock,
 }
 
@@ -1135,7 +1135,7 @@ impl Agent {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(task)
         {
-            old.abort();
+            old.stop();
         }
         Ok(())
     }
@@ -1143,7 +1143,8 @@ impl Agent {
     /// Ends the watcher [`Agent::handle_signals`] started; does nothing without one. Every live
     /// watcher sees every signal, so a host that keeps a finished agent calls this before it
     /// runs another: otherwise the signal meant to cancel the new run may be the second one
-    /// for the old agent, and end the process. The default action of `SIGINT` and `SIGTERM`
+    /// for the old agent, and end the process. Once this returns, the old watcher acts on no
+    /// signal, whichever thread it runs on. The default action of `SIGINT` and `SIGTERM`
     /// does not come back: while no agent handles them, they are lost, not deferred, unless the
     /// host handles them itself. To keep that gap short, build the next agent first, then call
     /// this right before its [`Agent::handle_signals`].
@@ -1154,7 +1155,7 @@ impl Agent {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            task.abort();
+            task.stop();
         }
     }
 
@@ -2416,6 +2417,25 @@ fn strip_known_tool_uses(
     Some(restored)
 }
 
+/// A running [`watch_signals`] task.
+struct SignalWatcher {
+    task: tokio::task::JoinHandle<()>,
+    stopped: Arc<std::sync::Mutex<bool>>,
+}
+
+impl SignalWatcher {
+    /// `abort` alone does not wait for a poll already running on another thread, which could
+    /// still take a later signal. The watcher checks `stopped` and acts under the same lock, so
+    /// it does nothing more once this returns.
+    fn stop(self) {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.task.abort();
+    }
+}
+
 /// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
 /// are installed before this returns, so a signal sent right after cannot kill the process.
 /// Tokio's handlers are never reset (it installs each only once per process); a second
@@ -2424,24 +2444,35 @@ fn strip_known_tool_uses(
 fn watch_signals(
     cancel: CancellationToken,
     signal: Arc<AtomicI32>,
-) -> Result<tokio::task::JoinHandle<()>, AgentError> {
+) -> Result<SignalWatcher, AgentError> {
     use tokio::signal::unix::{SignalKind, signal as unix_signal};
     let mut sigint = unix_signal(SignalKind::interrupt())?;
     let mut sigterm = unix_signal(SignalKind::terminate())?;
-    Ok(tokio::spawn(async move {
+    let stopped = Arc::new(std::sync::Mutex::new(false));
+    let gate = stopped.clone();
+    let task = tokio::spawn(async move {
         loop {
             let got = tokio::select! {
                 _ = sigint.recv() => libc::SIGINT,
                 _ = sigterm.recv() => libc::SIGTERM,
             };
-            // Only an earlier signal counts: the host may have cancelled the token itself.
-            if signal.swap(got, Ordering::SeqCst) != 0 {
-                // A second signal: the cancellation path is taking too long.
-                std::process::exit(128 + got);
+            {
+                let stopped = gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *stopped {
+                    return;
+                }
+                // Only an earlier signal counts: the host may have cancelled the token itself.
+                if signal.swap(got, Ordering::SeqCst) != 0 {
+                    // A second signal: the cancellation path is taking too long.
+                    std::process::exit(128 + got);
+                }
             }
             cancel.cancel();
         }
-    }))
+    });
+    Ok(SignalWatcher { task, stopped })
 }
 
 /// Signals are only handled on Unix; elsewhere the host cancels through `cancel_token`.
@@ -2449,8 +2480,11 @@ fn watch_signals(
 fn watch_signals(
     _cancel: CancellationToken,
     _signal: Arc<AtomicI32>,
-) -> Result<tokio::task::JoinHandle<()>, AgentError> {
-    Ok(tokio::spawn(async {}))
+) -> Result<SignalWatcher, AgentError> {
+    Ok(SignalWatcher {
+        task: tokio::spawn(async {}),
+        stopped: Arc::default(),
+    })
 }
 
 /// What the `projects` registry says about `workdir`: `Some(true)` trusted, `Some(false)`
@@ -2592,7 +2626,7 @@ mod tests {
     /// A host may keep an interrupted agent and start another: once the old watcher is
     /// stopped, the next signal is the first one again.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stopped_watcher_leaves_the_next_signal_to_the_next_agent() {
         async fn interrupt(agent: &mut Agent, sig: libc::c_int) {
             agent.handle_signals().unwrap();
@@ -2626,6 +2660,31 @@ mod tests {
         let mut new = build();
         interrupt(&mut new, libc::SIGINT).await;
         assert_eq!(old.signal.load(Ordering::SeqCst), libc::SIGTERM);
+    }
+
+    /// The watcher is stopped while its poll, on another thread, already holds a signal that
+    /// would be the second one. The abort is left out: it cannot end a running poll.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watcher_stopped_in_the_middle_of_a_poll_does_not_act() {
+        let _serial = SIGNAL_TESTS.lock().await;
+        let cancel = CancellationToken::new();
+        let signal = Arc::new(AtomicI32::new(libc::SIGTERM));
+        let watcher = watch_signals(cancel.clone(), signal.clone()).unwrap();
+        {
+            let mut stopped = watcher.stopped.lock().unwrap();
+            // SAFETY: the handler is installed, so this only wakes the watcher.
+            unsafe { libc::raise(libc::SIGINT) };
+            // Time for the watcher to take the signal and wait for the lock.
+            std::thread::sleep(Duration::from_millis(200));
+            *stopped = true;
+        }
+        tokio::time::timeout(Duration::from_secs(30), watcher.task)
+            .await
+            .expect("the watcher ends on its own")
+            .unwrap();
+        assert_eq!(signal.load(Ordering::SeqCst), libc::SIGTERM);
+        assert!(!cancel.is_cancelled());
     }
 
     /// Crash right after the save that marks a model call as pending, with a clean

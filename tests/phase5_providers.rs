@@ -2937,12 +2937,22 @@ mod abandoned {
 
     #[tokio::test]
     async fn a_request_that_was_never_sent_is_not_reported() {
-        // Nothing listens here, and the port is never handed out to another test's server.
-        let base = "http://127.0.0.1:9";
+        // Bound but not listening: connections are refused, and the port stays reserved.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
         for (kind, _) in PROVIDERS {
             for stop in [Stop::No, Stop::CancelFirst] {
-                let (result, calls) = run(kind, base, |_| (), None, stop).await;
+                let (result, calls) = run(kind, &base, |_| (), None, stop).await;
                 let err = result.unwrap().unwrap_err();
+                let refused = matches!(
+                    err.kind,
+                    ModelErrorKind::Connection {
+                        is_local_refused: true,
+                        ..
+                    }
+                );
+                assert_eq!(refused, stop == Stop::No, "{kind:?} {err}");
                 assert_eq!(err.is_cancelled(), stop == Stop::CancelFirst, "{err}");
                 assert_eq!(calls, 0, "{kind:?} {stop:?}");
             }
