@@ -62,10 +62,17 @@ webpki-roots = "1"
 
 [dev-dependencies]
 tokio = { version = "1.44", features = ["test-util"] }
-barehand = { path = ".", features = ["crash-injection"] }
+# Without `default-features = false` this would turn `cli` (and `clap`) back on for
+# `cargo test --no-default-features`.
+barehand = { path = ".", default-features = false, features = ["crash-injection"] }
 axum = "0.8"
 proptest = "1.6"
 tokio-stream = "0.1"
+
+# Runs the `barehand` binary.
+[[test]]
+name = "phase6_interactive"
+required-features = ["cli"]
 
 [profile.release]
 lto = "thin"
