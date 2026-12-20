@@ -2484,15 +2484,16 @@ mod chat {
 
     #[test]
     fn results_pair_with_their_own_turn() {
-        // The id repeats: only the first turn is answered.
+        // The id `c` repeats, and a later turn's answer must not close the first one.
         let items = [
             assistant_calls(&["c", "d"]),
             result("d"),
             user("x"),
             assistant_calls(&["c"]),
+            result("c"),
             user("y"),
         ];
-        assert_eq!(open_calls(&items), ["c", "c"]);
+        assert_eq!(open_calls(&items), ["c"]);
         let paired = ChatProvider::pair_calls(&items);
         assert!(open_calls(&paired).is_empty());
         let roles: Vec<_> = paired.iter().map(|m| m["role"].as_str().unwrap()).collect();
