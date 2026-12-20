@@ -417,8 +417,11 @@ impl TranscriptStore {
     /// back what was repaired. The edit stays pending, and `last_good` and
     /// `prev_cache_anchors` are untouched. The caller still calls `commit`.
     ///
-    /// `rewrite` must give the same result for turn output alone as inside the whole history,
-    /// which holds for repairs of single items and of calls that a turn made itself.
+    /// The tail and the boundary come from running `rewrite` on the turn output alone, so it
+    /// must repair items one by one, or pair calls with results. If the saved part ends in an
+    /// open call and the turn output starts with another call, the result added for the first
+    /// may land after the second: the boundary is then off until `commit` resets it, so commit
+    /// before anything else reads the file.
     pub fn rewrite_items(&mut self, meta: &mut Meta, rewrite: impl Fn(&mut Vec<Value>)) -> bool {
         let mut rewritten = self.items.clone();
         rewrite(&mut rewritten);

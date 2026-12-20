@@ -1802,6 +1802,9 @@ impl Agent {
                         "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state."
                     )
                 };
+                // Saved without the note first: after a crash, a file equal to `last_good` is
+                // recognised as clean.
+                self.commit(false)?;
                 self.finish_recovery(step, &note)
             }
             CascadeStep::RepairToolPairs => {
@@ -1867,8 +1870,8 @@ impl Agent {
         }
     }
 
-    /// Ends a retrying cascade step: adds the `role: "user"` note to the repaired history and
-    /// saves both together.
+    /// Ends a retrying cascade step: closes tool calls left open by an edit adopted since the
+    /// request, adds the `role: "user"` note, and saves.
     fn finish_recovery(&mut self, step: CascadeStep, note: &str) -> Result<Recovery, AgentError> {
         self.turn_had_recovery = true;
         let turn = self.session.meta.turn;
@@ -1879,6 +1882,7 @@ impl Agent {
             action: step.name(),
             message: note.to_string(),
         });
+        self.repair_tool_pairs();
         let item = self.provider.user_message(&[note]);
         self.push_item(item);
         self.commit(false)?;

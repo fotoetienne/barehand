@@ -698,10 +698,12 @@ impl StreamState {
 }
 
 fn stream_failure(err: Option<&Value>, body: &str) -> ModelError {
-    let code = err
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let text = |key: &str| {
+        err.and_then(|e| e.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let code = text("code").or_else(|| text("type"));
     ModelError::new(ModelErrorKind::StreamFailure {
         code,
         body: body.to_string(),

@@ -3021,6 +3021,13 @@ async fn a_content_schema_422_or_an_unpaired_stream_failure_rolls_back_the_edit(
             "invalid_request_error",
             "No tool output found for function call call_1.",
         ),
+        sse(
+            "response.failed",
+            json!({"id": "r", "status": "failed", "error": {
+                "type": "invalid_request_error", "code": null,
+                "message": "No tool output found for function call call_1.",
+            }}),
+        ),
     ];
     for reply in cases {
         let (env, out, agent) = edited_run(
@@ -3086,6 +3093,59 @@ async fn a_pending_edit_without_last_good_is_repaired_in_place() {
     assert!(!agent.meta().transcript_edit_pending);
     let good = flat(&disk_items(&dir.join(".state/transcript.last_good.json")));
     assert!(good.contains("EDITED"), "{good}");
+}
+
+/// An edit made during the rejected request is adopted by the cascade itself, after the check
+/// for open calls that precedes each turn.
+#[tokio::test]
+async fn a_strip_closes_a_call_left_open_by_an_edit_made_during_the_request() {
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    for (status, message, keep_last_good) in [
+        (422, "Model does not support vision input", true),
+        (400, "this model does not support image input", false),
+        (400, "Invalid signature in thinking block", false),
+    ] {
+        let env = Env::new(vec![
+            http_error(status, &json!({"error": {"message": message}}).to_string()),
+            say("recovered"),
+        ])
+        .await;
+        let dir = saved_session(&env, &[user_text("task"), image_message()]);
+        let edited = [
+            user_text("EDITED"),
+            reasoning.clone(),
+            image_message(),
+            bash_item("open1", "true", "completed"),
+        ];
+        let edit_dir = dir.clone();
+        let mut agent = Agent::open(&dir)
+            .barehand_home(env.home())
+            .config(env.cfg())
+            .on_event(move |ev| {
+                if matches!(ev, barehand::events::AgentEvent::Error { .. }) {
+                    let doc = json!({"items": edited}).to_string();
+                    std::fs::write(edit_dir.join("transcript.json"), doc).unwrap();
+                    if !keep_last_good {
+                        let good = edit_dir.join(".state/transcript.last_good.json");
+                        std::fs::remove_file(good).unwrap();
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(
+            out.status,
+            SessionStatus::Done,
+            "{message}: {}",
+            out.summary
+        );
+        assert_eq!(env.server.request_count(), 2, "{message}");
+        let sent = body_json(&env, 1);
+        assert!(sent.contains("EDITED"), "{sent}");
+        assert_eq!(sent.matches("function_call_output").count(), 1, "{sent}");
+    }
 }
 
 #[tokio::test]
