@@ -103,8 +103,10 @@ def apply_meta(context: AgentContext, meta: dict[str, Any], **extra: Any) -> Non
     context.n_input_tokens = int(meta.get("input_tokens") or 0)
     context.n_cache_tokens = int(meta.get("cached_tokens") or 0)
     context.n_output_tokens = int(meta.get("output_tokens") or 0)
-    # With an unpriced call the running total is only a partial sum.
-    context.cost_usd = meta.get("cost_usd") if meta.get("cost_known", True) else None
+    # With an unpriced or unfinished call the running total is only a partial sum (the rule of
+    # `UsageTotals` in src/events.rs).
+    whole = meta.get("cost_known", True) and meta.get("usage_complete", True) and not meta.get("usage_pending")
+    context.cost_usd = meta.get("cost_usd") if whole else None
     context.metadata = {"harness": "barehand", **meta, "cost_usd": context.cost_usd, **extra}
 
 
@@ -174,6 +176,10 @@ class BarehandAgent(BaseAgent):
         return env
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
+        # Records of an earlier step must not pass for this one's if a download fails.
+        saved = Path(self.logs_dir) / "barehand"
+        for name in ARTIFACTS:
+            (saved / name).unlink(missing_ok=True)
         env = self._env()
         # A later step of a trial may run as another user, who needs a directory of their own.
         if (await environment.exec(f"cd {shlex.quote(self.root)} && test -w . && test -w .stage")).return_code != 0:

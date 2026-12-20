@@ -130,10 +130,13 @@ class MetaTest(unittest.TestCase):
         self.assertEqual((ctx.metadata["turn"], ctx.metadata["mode"]), (4, "parity"))
 
     def test_a_partial_cost_is_not_reported(self):
-        ctx = SimpleNamespace()
-        ba.apply_meta(ctx, {**self.META, "cost_known": False})
-        self.assertIsNone(ctx.cost_usd)
-        self.assertIsNone(ctx.metadata["cost_usd"])
+        for partial in ({"cost_known": False}, {"usage_complete": False}, {"usage_pending": True}):
+            with self.subTest(partial):
+                ctx = SimpleNamespace()
+                ba.apply_meta(ctx, {**self.META, "usage_complete": True, "usage_pending": False, **partial})
+                self.assertIsNone(ctx.cost_usd)
+                self.assertIsNone(ctx.metadata["cost_usd"])
+                self.assertEqual(ctx.n_input_tokens, 900)
 
 
 class ContainerTest(unittest.TestCase):
@@ -199,6 +202,20 @@ class ContainerTest(unittest.TestCase):
                 else:
                     asyncio.run(agent.run("x", self.env, SimpleNamespace()))
 
+    def test_a_run_without_records_does_not_keep_the_last_ones(self):
+        record = ('mkdir -p "$2/.state" "$2/log" && echo "{}" > "$2/.state/meta.json" && '
+                  'touch "$2/log/result.md" "$2/log/journal.jsonl" "$2/transcript.json"')
+        agent = self.agent(binary=self.fake_binary(
+            '[ "$1" = --version ] && echo barehand 1 && exit; '
+            f'[ -e "$HOME/ran" ] && exit 0; touch "$HOME/ran"; {record}'))
+        asyncio.run(agent.setup(self.env))
+        saved = [self.logs / "barehand" / name for name in ba.ARTIFACTS]
+        asyncio.run(agent.run("x", self.env, SimpleNamespace()))
+        self.assertTrue(all(p.is_file() for p in saved))
+        with self.assertLogs("test", "WARNING"):
+            asyncio.run(agent.run("y", self.env, SimpleNamespace()))
+        self.assertFalse([p for p in saved if p.exists()])
+
     def test_a_run_moves_when_its_directory_is_not_writable(self):
         agent = self.agent(binary=self.fake_binary())
         asyncio.run(agent.setup(self.env))
@@ -255,10 +272,12 @@ class ContainerTest(unittest.TestCase):
         def script(n):
             return harness.Reply(text="All done.") if n % 2 else harness.Reply(commands=["pwd; env"])
 
-        for mode, model in (("default", "anthropic/claude-sonnet-4-6"), ("parity", "openai/gpt-5.4")):
-            with self.subTest(mode=mode), harness.MockProvider(script) as server:
-                provider = ba.PROVIDERS[model.split("/")[0]]
-                agent = self.agent(model, mode=mode, api_base=server.api_base(provider))
+        # The mock answers a request with `stream: false` in plain JSON, so parity covers that parser.
+        for mode, provider in (("default", "anthropic"), ("default", "openai-responses"), ("parity", "anthropic"),
+                               ("parity", "openai-responses"), ("parity", "openai-chat")):
+            with self.subTest(mode=mode, provider=provider), harness.MockProvider(script) as server:
+                agent = self.agent(f"x/{harness.MODELS[provider]}", mode=mode, provider=provider,
+                                   api_base=server.api_base(provider))
                 asyncio.run(agent.setup(self.env))
                 for step in (1, 2):  # the second run in the same container starts over
                     ctx = SimpleNamespace()
@@ -269,8 +288,10 @@ class ContainerTest(unittest.TestCase):
                     self.assertNotIn(f"Do step {3 - step}.", json.dumps(last.body))
                     self.assertIn(str(self.env.work), json.dumps(last.body))
                     self.assertEqual(first.body["stream"], mode == "default")
-                    self.assertNotIn("prompt_cache_key", first.body)
+                    self.assertEqual("prompt_cache_key" in first.body,
+                                     mode == "default" and provider == "openai-responses")
                     schema = first.body["tools"][0]
+                    schema = schema.get("function", schema)  # Chat Completions nests it
                     schema = schema.get("parameters") or schema["input_schema"]
                     self.assertNotIn("description", schema["properties"])
                     self.assertEqual(ctx.n_input_tokens, first.tokens + last.tokens)

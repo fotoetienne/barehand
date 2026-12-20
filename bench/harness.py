@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import statistics
 import struct
 import subprocess
@@ -245,10 +246,23 @@ def _sse(events: list[tuple[str | None, Any]]) -> bytes:
     return "".join(out).encode()
 
 
-def render_reply(req: Request, n: int, reply: Reply) -> bytes:
-    """The reply to request number `n` as that provider's event stream."""
-    calls = [(f"call_{n}_{i}", json.dumps({"command": c})) for i, c in enumerate(reply.commands)]
+def _anthropic_deltas(block: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """A content block as the stream sends it: the empty block, then its deltas."""
+    if block["type"] == "thinking":
+        return {**block, "thinking": "", "signature": ""}, [
+            {"type": "thinking_delta", "thinking": block["thinking"]},
+            {"type": "signature_delta", "signature": block["signature"]}]
+    if block["type"] == "text":
+        return {**block, "text": ""}, [{"type": "text_delta", "text": block["text"]}]
+    return {**block, "input": {}}, [{"type": "input_json_delta", "partial_json": json.dumps(block["input"])}]
+
+
+def render_reply(req: Request, n: int, reply: Reply) -> tuple[str, bytes]:
+    """Content type and body of the reply to request number `n`: that provider's event stream,
+    or one JSON object when the request did not ask to stream."""
+    calls = [(f"call_{n}_{i}", {"command": c}) for i, c in enumerate(reply.commands)]
     model, usage = req.body.get("model"), _usage(req)
+    whole: dict[str, Any]
     if req.provider == "openai-responses":
         output: list[dict[str, Any]] = [{"id": f"rs_{n}", "type": "reasoning", "summary": [],
                                          "encrypted_content": f"opaque-{n}"}]
@@ -256,45 +270,54 @@ def render_reply(req: Request, n: int, reply: Reply) -> bytes:
             output.append({"id": f"msg_{n}", "type": "message", "role": "assistant", "status": "completed",
                            "content": [{"type": "output_text", "text": reply.text, "annotations": []}]})
         output += [{"id": f"fc_{cid}", "type": "function_call", "status": "completed", "call_id": cid,
-                    "name": "bash", "arguments": args} for cid, args in calls]
-        response = {"id": f"resp_{n}", "object": "response", "status": "completed", "model": model,
-                    "output": output, "usage": usage}
-        return _sse([("response.completed", {"type": "response.completed", "response": response})])
-    if req.provider == "openai-chat":
-        delta: dict[str, Any] = {"role": "assistant", "content": reply.text or None}
+                    "name": "bash", "arguments": json.dumps(args)} for cid, args in calls]
+        whole = {"id": f"resp_{n}", "object": "response", "status": "completed", "model": model,
+                 "output": output, "usage": usage}
+        events = [("response.completed", {"type": "response.completed", "response": whole})]
+    elif req.provider == "openai-chat":
+        message: dict[str, Any] = {"role": "assistant", "content": reply.text or None}
         if calls:
-            delta["tool_calls"] = [{"index": i, "id": cid, "type": "function",
-                                    "function": {"name": "bash", "arguments": args}}
-                                   for i, (cid, args) in enumerate(calls)]
-        base = {"id": f"chatcmpl-{n}", "object": "chat.completion.chunk", "created": 0, "model": model}
+            message["tool_calls"] = [{"id": cid, "type": "function",
+                                      "function": {"name": "bash", "arguments": json.dumps(args)}}
+                                     for cid, args in calls]
         finish = "tool_calls" if calls else "stop"
-        return _sse([
+        base = {"id": f"chatcmpl-{n}", "created": 0, "model": model}
+        whole = {**base, "object": "chat.completion", "usage": usage,
+                 "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
+        delta = dict(message)
+        if calls:
+            delta["tool_calls"] = [{"index": i, **call} for i, call in enumerate(message["tool_calls"])]
+        base["object"] = "chat.completion.chunk"
+        events = [
             (None, {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}),
             (None, {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
             (None, {**base, "choices": [], "usage": usage}),
             (None, "[DONE]"),
-        ])
-    blocks = [({"type": "thinking", "thinking": "", "signature": ""},
-               [{"type": "thinking_delta", "thinking": f"step {n}"},
-                {"type": "signature_delta", "signature": f"sig-{n}"}])]
-    if reply.text:
-        blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": reply.text}]))
-    for cid, args in calls:
-        if reply.interleaved:
-            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": f"Next: {cid}."}]))
-        blocks.append(({"type": "tool_use", "id": cid, "name": "bash", "input": {}},
-                       [{"type": "input_json_delta", "partial_json": args}]))
-    events = [("message_start", {"type": "message_start", "message": {
-        "id": f"msg_{n}", "type": "message", "role": "assistant", "model": model, "content": [],
-        "stop_reason": None, "usage": usage}})]
-    for i, (start, deltas) in enumerate(blocks):
-        events.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": start}))
-        events += [("content_block_delta", {"type": "content_block_delta", "index": i, "delta": d}) for d in deltas]
-        events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
-    events.append(("message_delta", {"type": "message_delta", "usage": {"output_tokens": 20}, "delta": {
-        "stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}}))
-    events.append(("message_stop", {"type": "message_stop"}))
-    return _sse(events)
+        ]
+    else:
+        blocks: list[dict[str, Any]] = [{"type": "thinking", "thinking": f"step {n}", "signature": f"sig-{n}"}]
+        if reply.text:
+            blocks.append({"type": "text", "text": reply.text})
+        for cid, args in calls:
+            if reply.interleaved:
+                blocks.append({"type": "text", "text": f"Next: {cid}."})
+            blocks.append({"type": "tool_use", "id": cid, "name": "bash", "input": args})
+        stop = {"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}
+        whole = {"id": f"msg_{n}", "type": "message", "role": "assistant", "model": model, "content": blocks,
+                 "usage": usage, **stop}
+        events = [("message_start", {"type": "message_start",
+                                     "message": {**whole, "content": [], "stop_reason": None}})]
+        for i, block in enumerate(blocks):
+            start, deltas = _anthropic_deltas(block)
+            events.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": start}))
+            events += [("content_block_delta", {"type": "content_block_delta", "index": i, "delta": d})
+                       for d in deltas]
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
+        events.append(("message_delta", {"type": "message_delta", "usage": {"output_tokens": 20}, "delta": stop}))
+        events.append(("message_stop", {"type": "message_stop"}))
+    if req.body.get("stream"):
+        return "text/event-stream", _sse(events)
+    return "application/json", json.dumps(whole).encode()
 
 
 class MockProvider:
@@ -313,7 +336,7 @@ class MockProvider:
             def do_POST(self) -> None:
                 raw = self.rfile.read(int(self.headers.get("content-length", 0)))
                 try:
-                    status, kind, out = 200, "text/event-stream", mock._answer(self.path, raw)
+                    status, (kind, out) = 200, mock._answer(self.path, raw)
                 except Exception as e:  # noqa: BLE001 - reported by the caller as a failed check
                     mock.errors.append(f"{self.path}: {type(e).__name__}: {e}")
                     # 400 is not retried, so the run ends at once.
@@ -332,7 +355,7 @@ class MockProvider:
         self._server.daemon_threads = True
         self.port = self._server.server_address[1]
 
-    def _answer(self, path: str, raw: bytes) -> bytes:
+    def _answer(self, path: str, raw: bytes) -> tuple[str, bytes]:
         provider, body = PATHS[path], json.loads(raw)
         with self._lock:
             units, images = split_units(provider, body)
@@ -377,16 +400,18 @@ class Session:
         (self.dir / "config.json").write_text(json.dumps(config))
         (self.dir / "task.md").write_text(task)
 
-    def start(self, *args: str, stdout: Any = subprocess.PIPE, stderr: Any = subprocess.PIPE) -> subprocess.Popen[str]:
+    def command(self, *args: str) -> list[str]:
+        return [str(self.binary), "--session", str(self.dir), *args]
+
+    def start(self, command: list[str], **options: Any) -> subprocess.Popen[str]:
         # Nothing is inherited but PATH: no user config, credentials, proxies, or custom headers.
         env = {"PATH": os.environ["PATH"], "HOME": str(self.root / "home"), "USER": "bench",
                "BAREHAND_HOME": str(self.root / "home/.barehand"),
                "OPENAI_API_KEY": "bench", "ANTHROPIC_API_KEY": "bench"}
-        return subprocess.Popen([str(self.binary), "--session", str(self.dir), *args], cwd=self.work, env=env,
-                                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, text=True)
+        return subprocess.Popen(command, cwd=self.work, env=env, stdin=subprocess.DEVNULL, text=True, **options)
 
     def run(self, *args: str, expect: int = 0) -> None:
-        proc = self.start(*args)
+        proc = self.start(self.command(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             out, err = proc.communicate(timeout=180)
         except subprocess.TimeoutExpired:
@@ -433,49 +458,55 @@ def time_command(command: list[str], runs: int) -> dict[str, float]:
     return {"median_ms": statistics.median(samples), "min_ms": min(samples), "max_ms": max(samples)}
 
 
-def _high_water_kb(pid: int) -> int | None:
-    """`VmHWM` of a running Linux process."""
-    try:
-        status = Path(f"/proc/{pid}/status").read_text()
-    except OSError:
-        return None
-    return next((int(line.split()[1]) for line in status.splitlines() if line.startswith("VmHWM:")), None)
+# Runs a command and writes its exit code and `ru_maxrss` to a file. On Linux a process starts
+# with the peak of the one that spawned it, so this has to be a small interpreter of its own:
+# spawned from the benchmark, a command could never measure less than the benchmark itself.
+LAUNCHER = """
+import os, sys
+pid = os.posix_spawn(sys.argv[2], sys.argv[2:], os.environ)
+_, status, usage = os.wait4(pid, 0)
+with open(sys.argv[1], "w") as f:
+    f.write(f"{os.waitstatus_to_exitcode(status)} {usage.ru_maxrss}")
+"""
+
+
+def launcher(report: Path) -> list[str]:
+    """The prefix that makes a command (an absolute path and arguments) write `report` at its end."""
+    return [sys.executable, "-I", "-S", "-c", LAUNCHER, str(report)]
+
+
+def read_report(report: Path) -> tuple[int, float]:
+    """Exit code and lifetime peak memory in MB. The peak is that of the largest process among
+    the command and the children it waited for; `barehand` is larger than its shells."""
+    code, peak = map(int, report.read_text().split())
+    return code, peak / (1024 * 1024 if sys.platform == "darwin" else 1024)  # bytes on macOS, else KB
 
 
 def measure_rss(binary: Path, provider: str, turns: int) -> dict[str, Any]:
-    """Peak resident memory of `barehand` over a run of `turns` turns."""
-    started: list[subprocess.Popen[str]] = []
-    marks: list[int] = []
+    """Peak resident memory of `barehand` over a run of `turns` turns, from start to exit."""
 
     def script(n: int) -> Reply:
-        # On Linux `ru_maxrss` starts at the size of the forking process, which is this
-        # interpreter, so read the process's own high-water mark on every request instead.
-        if started and (mark := _high_water_kb(started[0].pid)):
-            marks.append(mark)
         return Reply(text="Done.") if n + 1 >= turns else Reply(commands=[f"echo step {n + 1}; seq 1 2000"])
 
     with tempfile.TemporaryDirectory(prefix="barehand-bench-") as tmp, MockProvider(script) as mock:
         session = Session(binary, Path(tmp).resolve(), mock, provider, padded_task("Work through the steps."))
-        with open(Path(tmp) / "stderr", "w+") as err:
-            started.append(session.start(stdout=subprocess.DEVNULL, stderr=err))
-            proc = started[0]
-            watchdog = threading.Timer(300, proc.kill)
-            watchdog.start()
-            _, status, usage = os.wait4(proc.pid, 0)
-            watchdog.cancel()
-            proc.returncode = os.waitstatus_to_exitcode(status)
-            err.seek(0)
-            if proc.returncode != 0 or len(mock.requests) != turns:
-                raise RuntimeError(f"run exited {proc.returncode} after {len(mock.requests)} of {turns} requests: "
-                                   f"{mock.errors} {err.read()[-600:]}")
-        if sys.platform == "linux":
-            if not marks:
-                raise RuntimeError("cannot read VmHWM from /proc")
-            peak_kb = max(marks)
-        else:
-            # Bytes on macOS. Counts the largest of barehand and its shells, which are smaller.
-            peak_kb = usage.ru_maxrss // (1024 if sys.platform == "darwin" else 1)
-    return {"provider": provider, "turns": turns, "peak_rss_mb": round(peak_kb / 1024, 1)}
+        report = Path(tmp) / "report"
+        # A group of its own, so a timeout ends the launcher and barehand together.
+        proc = session.start(launcher(report) + session.command(), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            _, err = proc.communicate(timeout=300)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise RuntimeError("barehand did not finish within 300 s") from None
+        if proc.returncode != 0:
+            raise RuntimeError(f"the launcher failed: {err[-600:]}")
+        code, peak = read_report(report)
+        if code != 0 or len(mock.requests) != turns:
+            raise RuntimeError(f"run exited {code} after {len(mock.requests)} of {turns} requests: "
+                               f"{mock.errors} {err[-600:]}")
+    return {"provider": provider, "turns": turns, "peak_rss_mb": round(peak, 1)}
 
 
 def main() -> int:

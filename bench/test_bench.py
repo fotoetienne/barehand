@@ -7,6 +7,7 @@ feed it a deliberate mistake.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -145,6 +146,39 @@ class OpenAITest(unittest.TestCase):
             self.send(replay, text(BIG), before)
             self.send(replay, text(BIG), after, text("more"))
             self.assertIn("changed item 2", cache_replay.check_prefix(replay.requests)[0])
+
+
+class MeasureTest(unittest.TestCase):
+    def peak(self, *command):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report"
+            subprocess.run(harness.launcher(report) + list(command), check=True, stdout=subprocess.DEVNULL)
+            return harness.read_report(report)
+
+    def test_the_peak_is_the_commands_own(self):
+        ballast = bytearray(b"x" * (100 << 20))  # this process must not count
+        code, peak = self.peak("/bin/echo")
+        self.assertEqual(code, 0)
+        self.assertLess(peak, 40)
+        del ballast
+
+    def test_a_late_peak_and_the_exit_code_are_reported(self):
+        code, peak = self.peak(sys.executable, "-c", "import sys; b = b'x' * (90 << 20); sys.exit(3)")
+        self.assertEqual(code, 3)
+        self.assertGreater(peak, 90)
+
+
+class ReplyTest(unittest.TestCase):
+    def test_a_request_that_does_not_stream_gets_one_json_object(self):
+        for provider in harness.MODELS:
+            for body, kind in (({"stream": True}, "text/event-stream"), ({"stream": False}, "application/json"),
+                               ({}, "application/json")):
+                with self.subTest(provider=provider, body=body):
+                    req = harness.Request(provider, body, [], [], 0, 0)
+                    got, out = harness.render_reply(req, 0, harness.Reply(commands=["true"]))
+                    self.assertEqual(got, kind)
+                    if kind == "application/json":
+                        self.assertIn("usage", json.loads(out))
 
 
 BINARY = Path(os.environ.get("BAREHAND_BIN") or harness.REPO / "target/release/barehand").resolve()
