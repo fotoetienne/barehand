@@ -103,7 +103,7 @@ def split_units(provider: str, body: dict[str, Any]) -> tuple[list[Unit], list[s
         units += [make_unit(b, images, label="system:") for b in blocks]
         # Changing these keeps the tools and system cached but not the messages.
         params = {k: body.get(k) for k in ("thinking", "output_config", "tool_choice")}
-        settings = Unit("params:" + json.dumps(params, sort_keys=True), 0)
+        settings = Unit("params:" + json.dumps(params, sort_keys=True), 0, kind="params")
         units.append(settings)
         for message in body["messages"]:
             content = message["content"]
@@ -187,6 +187,8 @@ class AnthropicCache:
         positions, run = 0, None
         for i in range(at, -1, -1):
             kind = units[i].kind
+            if kind == "params":
+                continue  # part of the hash, but not a block
             if kind not in ANTHROPIC_RUNS or kind != run:
                 positions += 1
             run = kind

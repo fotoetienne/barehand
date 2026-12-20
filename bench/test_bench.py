@@ -76,6 +76,16 @@ class AnthropicTest(unittest.TestCase):
                 self.assertEqual(second.cached, first.tokens if hits else 0)
                 self.assertEqual(not cache_replay.check_prefix(replay.requests), hits)
 
+    def test_request_settings_take_no_lookback_position(self):
+        for new, hits in ((19, True), (20, False)):  # the system block is one position itself
+            with self.subTest(new=new):
+                replay = Replay("anthropic")
+                first = replay.send(messages_request(("user", [text("hi")]), system=[text(BIG, **MARK)]))
+                blocks = [text(str(i)) for i in range(new)]
+                second = replay.send(messages_request(("user", blocks), system=[text(BIG)], **MARK))
+                self.assertGreater(first.written, 0)
+                self.assertEqual(second.cached, first.written if hits else 0)
+
     def test_a_run_of_tool_calls_is_one_lookback_position(self):
         first = self.replay.send(messages_request(("user", [text(BIG)]), **MARK))
         calls = [{"type": "tool_use", "id": str(i), "name": "bash", "input": {}} for i in range(30)]

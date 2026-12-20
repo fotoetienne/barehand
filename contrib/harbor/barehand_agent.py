@@ -242,7 +242,10 @@ class BarehandAgent(BaseAgent):
         try:
             await self._refresh(environment, context, started)
         except Exception:
-            self.logger.warning("barehand: no usage for this run", exc_info=True)
+            self.logger.warning("barehand: no final usage for this run", exc_info=True)
+            # What the last poll read stays as a lower bound, but its cost is not the total.
+            context.cost_usd = None
+            context.metadata = {**(getattr(context, "metadata", None) or {}), "cost_usd": None, "usage_complete": False}
         for name in ARTIFACTS:
             target = Path(self.logs_dir) / "barehand" / name
             target.parent.mkdir(parents=True, exist_ok=True)

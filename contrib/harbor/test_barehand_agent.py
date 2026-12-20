@@ -216,6 +216,30 @@ class ContainerTest(unittest.TestCase):
             asyncio.run(agent.run("y", self.env, SimpleNamespace()))
         self.assertFalse([p for p in saved if p.exists()])
 
+    def test_a_failed_final_read_drops_the_polled_cost(self):
+        # Usage is readable while the run lasts, and gone at its end.
+        meta = json.dumps({**MetaTest.META, "usage_complete": True, "usage_pending": False})
+        agent = self.agent(binary=self.fake_binary(
+            '[ "$1" = --version ] && echo barehand 1 && exit; mkdir -p "$2/.state"; '
+            f"echo '{meta}' > \"$2/.state/meta.json\"; while [ ! -e polled ]; do sleep 0.05; done; "
+            'rm "$2/.state/meta.json"'))
+        ctx, seen = SimpleNamespace(), []
+        refresh = agent._refresh
+
+        async def noting_refresh(*args):
+            await refresh(*args)
+            seen.append(ctx.cost_usd)
+            (self.env.work / "polled").touch()
+
+        agent._refresh = noting_refresh
+        asyncio.run(agent.setup(self.env))
+        with mock.patch.object(ba, "POLL_S", 0.05), self.assertLogs("test", "WARNING"):
+            asyncio.run(agent.run("x", self.env, ctx))
+        self.assertEqual(seen[0], 0.25)
+        self.assertIsNone(ctx.cost_usd)
+        self.assertEqual((ctx.metadata["cost_usd"], ctx.metadata["usage_complete"]), (None, False))
+        self.assertEqual(ctx.n_input_tokens, 900)
+
     def test_a_run_moves_when_its_directory_is_not_writable(self):
         agent = self.agent(binary=self.fake_binary())
         asyncio.run(agent.setup(self.env))
