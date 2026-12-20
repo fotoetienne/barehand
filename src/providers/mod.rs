@@ -37,28 +37,27 @@ pub struct SendContext<'a> {
     pub observer: retry::Observer<'a>,
     /// Called when an attempt that may be billed ends without its usage being known: a response
     /// the server accepted (HTTP 2xx) failed or was cancelled, or a request that may have
-    /// reached the server got no response headers.
+    /// reached the server got no response headers, also because `send` was cancelled or
+    /// dropped while waiting for them (even if it was still connecting: that is not known).
     pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
 }
 
 pub type Abandoned<'a> = Option<&'a (dyn Fn() + Send + Sync)>;
 
-/// Calls `on_abandoned` when dropped before [`AcceptedResponse::finish`], which also covers
-/// an attempt whose future is dropped by a cancellation.
-pub(crate) struct AcceptedResponse<'a>(Abandoned<'a>);
+/// A request that may be billed. Calls `on_abandoned` when dropped before
+/// [`BillableRequest::settle`], which also covers an attempt whose future is dropped by a
+/// cancellation.
+pub(crate) struct BillableRequest<'a>(Abandoned<'a>);
 
-impl<'a> AcceptedResponse<'a> {
-    pub(crate) fn new(on_abandoned: Abandoned<'a>) -> Self {
-        Self(on_abandoned)
-    }
-
-    pub(crate) fn finish(mut self) {
+impl BillableRequest<'_> {
+    /// The usage is known, or the request cannot be billed.
+    pub(crate) fn settle(mut self) {
         self.0 = None;
     }
 }
 
-impl Drop for AcceptedResponse<'_> {
+impl Drop for BillableRequest<'_> {
     fn drop(&mut self) {
         if let Some(report) = self.0 {
             report();
@@ -66,12 +65,30 @@ impl Drop for AcceptedResponse<'_> {
     }
 }
 
-/// Reports a request that failed before any response headers. `err` is `None` after a timeout.
-/// Without a connection nothing was sent, so nothing can be billed.
-pub(crate) fn report_unanswered(on_abandoned: Abandoned<'_>, err: Option<&reqwest::Error>) {
-    let unsent = err.is_some_and(|e| e.is_connect() || e.is_builder());
-    if !unsent && let Some(report) = on_abandoned {
-        report();
+/// Sends `req` and waits up to `wait` for the response headers. The guard covers the wait too:
+/// the server may be working on a request that is cancelled before it answers.
+pub(crate) async fn send_billable<'a>(
+    req: reqwest::RequestBuilder,
+    wait: Duration,
+    loopback: bool,
+    on_abandoned: Abandoned<'a>,
+) -> Result<(reqwest::Response, BillableRequest<'a>), ModelError> {
+    let billable = BillableRequest(on_abandoned);
+    match tokio::time::timeout(wait, req.send()).await {
+        Ok(Ok(resp)) => Ok((resp, billable)),
+        Ok(Err(e)) => {
+            // Without a connection nothing was sent, so nothing can be billed.
+            if e.is_connect() || e.is_builder() {
+                billable.settle();
+            }
+            Err(retry::connection_error(&e, loopback))
+        }
+        Err(_) => Err(ModelError::new(ModelErrorKind::Connection {
+            message: format!("no response headers received for {wait:?}"),
+            is_local_refused: false,
+            is_tls_cert: false,
+            is_network_down: false,
+        })),
     }
 }
 

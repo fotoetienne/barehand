@@ -2720,3 +2720,243 @@ mod chat {
         }
     }
 }
+
+/// When `send` calls `SendContext::on_abandoned`, for every provider.
+mod abandoned {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use barehand::config::{Config, Meta, ProviderKind};
+    use barehand::providers::client::build_client;
+    use barehand::providers::{
+        AnthropicProvider, AnyProvider, ChatProvider, ModelError, ModelErrorKind,
+        ResponsesProvider, SendContext, StreamEvent,
+    };
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    use super::mock_server::{MockServer, Reply};
+    use super::{Anthropic, OpenaiChat, OpenaiResponses};
+
+    const PROVIDERS: [(ProviderKind, &str); 3] = [
+        (Anthropic, "anthropic_text.sse"),
+        (OpenaiResponses, "responses_text.sse"),
+        (OpenaiChat, "chat_text.sse"),
+    ];
+    const NEVER: Duration = Duration::from_secs(120);
+
+    /// What the test does to a running `send`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        No,
+        /// Cancel the token before `send` is called.
+        CancelFirst,
+        /// Cancel the token, or drop the future, once the server has the request.
+        CancelWaiting,
+        DropWaiting,
+        /// The same once the first event has been streamed.
+        CancelStreaming,
+        DropStreaming,
+    }
+
+    /// The result of `send` (`None` if it was dropped) and how often it called `on_abandoned`.
+    async fn run(
+        kind: ProviderKind,
+        api_base: &str,
+        adjust: impl Fn(&mut Config),
+        server: Option<&MockServer>,
+        stop: Stop,
+    ) -> (Option<Result<(), ModelError>>, usize) {
+        let mut cfg = Config {
+            provider: kind,
+            model: Some("test-model".into()),
+            api_base: Some(api_base.into()),
+            request_max_retries: 0,
+            stream_max_retries: 0,
+            unbounded_connection_retries: false,
+            ..Config::default()
+        };
+        adjust(&mut cfg);
+        let client = build_client(api_base).unwrap();
+        let key = Some("key".to_string());
+        let provider = match kind {
+            Anthropic => AnyProvider::Anthropic(AnthropicProvider::new(client, key)),
+            OpenaiResponses => AnyProvider::Responses(ResponsesProvider::new(client, key)),
+            OpenaiChat => AnyProvider::Chat(ChatProvider::new(client, key)),
+        };
+        let dir = TempDir::new().unwrap();
+        let meta = Meta::new("sid".into(), "0".repeat(32), 0.0, None);
+        let items = [provider.user_message(&["hi"])];
+        let calls = AtomicUsize::new(0);
+        let on_abandoned = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        };
+        let streaming = Notify::new();
+        let observer = |_: StreamEvent| streaming.notify_one();
+        let cancel = CancellationToken::new();
+        if stop == Stop::CancelFirst {
+            cancel.cancel();
+        }
+        let mut ctx = SendContext {
+            cfg: &cfg,
+            meta: &meta,
+            system_prompt: "be brief",
+            tools: &[],
+            items: &items,
+            workdir: dir.path(),
+            images_dir: dir.path(),
+            trace: None,
+            observer: Some(&observer),
+            on_abandoned: Some(&on_abandoned),
+            cancel: cancel.clone(),
+        };
+        let stopper = async {
+            match stop {
+                Stop::No | Stop::CancelFirst => std::future::pending().await,
+                Stop::CancelWaiting | Stop::DropWaiting => {
+                    while server.unwrap().request_count() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                Stop::CancelStreaming | Stop::DropStreaming => streaming.notified().await,
+            }
+            if matches!(stop, Stop::CancelWaiting | Stop::CancelStreaming) {
+                cancel.cancel();
+                std::future::pending::<()>().await;
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            // The unfinished future is dropped when this block ends.
+            tokio::select! {
+                retried = provider.send(&mut ctx) => Some(retried.result.map(|_| ())),
+                () = stopper => None,
+            }
+        })
+        .await
+        .expect("send never ended");
+        (result, calls.load(Ordering::SeqCst))
+    }
+
+    async fn serve(
+        kind: ProviderKind,
+        reply: Reply,
+        adjust: impl Fn(&mut Config),
+        stop: Stop,
+    ) -> (Option<Result<(), ModelError>>, usize) {
+        let server = MockServer::start(vec![reply]).await;
+        let base = match kind {
+            Anthropic => server.root(),
+            _ => server.api_base(),
+        };
+        run(kind, &base, adjust, Some(&server), stop).await
+    }
+
+    #[tokio::test]
+    async fn a_response_that_fails_midway_is_reported() {
+        for (kind, text) in PROVIDERS {
+            for reply in [
+                Reply::sse(text).eof_after_frames(3),
+                Reply::sse(text).abort_after_frames(3),
+                Reply::json(&json!({"unexpected": true})),
+            ] {
+                let (result, calls) = serve(kind, reply.clone(), |_| (), Stop::No).await;
+                assert!(result.unwrap().is_err(), "{kind:?} {reply:?}");
+                assert_eq!(calls, 1, "{kind:?} {reply:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_stopped_midway_is_reported() {
+        for (kind, text) in PROVIDERS {
+            for stop in [Stop::CancelStreaming, Stop::DropStreaming] {
+                let reply = Reply::sse(text).hang_after_frames(4);
+                let (result, calls) = serve(kind, reply, |_| (), stop).await;
+                check_stopped(result, stop);
+                assert_eq!(calls, 1, "{kind:?} {stop:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_stopped_before_the_headers_is_reported() {
+        for (kind, text) in PROVIDERS {
+            for stop in [Stop::CancelWaiting, Stop::DropWaiting] {
+                let (result, calls) =
+                    serve(kind, Reply::sse(text).delay(NEVER), |_| (), stop).await;
+                check_stopped(result, stop);
+                assert_eq!(calls, 1, "{kind:?} {stop:?}");
+            }
+        }
+    }
+
+    fn check_stopped(result: Option<Result<(), ModelError>>, stop: Stop) {
+        match stop {
+            Stop::DropWaiting | Stop::DropStreaming => assert!(result.is_none()),
+            _ => assert!(result.unwrap().unwrap_err().is_cancelled()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_timeout_is_reported_once() {
+        for (kind, text) in PROVIDERS {
+            let reply = Reply::sse(text).delay(NEVER);
+            let quick = |cfg: &mut Config| cfg.stream_idle_timeout_ms = 100;
+            let (result, calls) = serve(kind, reply, quick, Stop::No).await;
+            assert!(result.unwrap().is_err(), "{kind:?}");
+            assert_eq!(calls, 1, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_and_rejected_requests_are_not_reported() {
+        for (kind, text) in PROVIDERS {
+            let (result, calls) = serve(kind, Reply::sse(text), |_| (), Stop::No).await;
+            result.unwrap().unwrap();
+            assert_eq!(calls, 0, "{kind:?}");
+            for code in [302, 400, 429, 500] {
+                let reply = Reply::status(code, "no");
+                let (result, calls) = serve(kind, reply, |_| (), Stop::No).await;
+                assert!(result.unwrap().is_err(), "{kind:?} {code}");
+                assert_eq!(calls, 0, "{kind:?} {code}");
+            }
+            // The status is known, even if its body never ends.
+            let reply = Reply::status(500, "no\n\n").hang_after_frames(1);
+            let quick = |cfg: &mut Config| cfg.stream_idle_timeout_ms = 2000;
+            let (result, calls) = serve(kind, reply, quick, Stop::No).await;
+            let err = result.unwrap().unwrap_err();
+            assert!(
+                matches!(err.kind, ModelErrorKind::HttpStatus { status: 500, .. }),
+                "{kind:?} {err}"
+            );
+            assert_eq!(calls, 0, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_was_never_sent_is_not_reported() {
+        // The local port of a connected client: it stays reserved, and connections to it are
+        // refused. (macOS ignores them, rather than refuse, if a socket is only bound to it.)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let base = format!("http://{}", client.local_addr().unwrap());
+        for (kind, _) in PROVIDERS {
+            for stop in [Stop::No, Stop::CancelFirst] {
+                let (result, calls) = run(kind, &base, |_| (), None, stop).await;
+                let err = result.unwrap().unwrap_err();
+                let refused = matches!(
+                    err.kind,
+                    ModelErrorKind::Connection {
+                        is_local_refused: true,
+                        ..
+                    }
+                );
+                assert_eq!(refused, stop == Stop::No, "{kind:?} {err}");
+                assert_eq!(err.is_cancelled(), stop == Stop::CancelFirst, "{err}");
+                assert_eq!(calls, 0, "{kind:?} {stop:?}");
+            }
+        }
+    }
+}
