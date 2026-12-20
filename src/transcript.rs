@@ -382,11 +382,18 @@ impl TranscriptStore {
         remove_if_exists(&self.inflight_path)
     }
 
-    /// Reads `last_good`; `None` when it is absent or holds no transcript, since neither can be
-    /// rolled back to. The next acceptance replaces it.
+    /// Reads `last_good`; `None` when it is absent, may not be read, or holds no transcript,
+    /// since none of these can be rolled back to. The next acceptance replaces it.
     fn read_last_good(&self) -> Result<Option<Vec<Value>>, SessionError> {
         match read_item_file(&self.last_good_path) {
-            Err(SessionError::Io(e)) if e.kind() == ErrorKind::InvalidData => Ok(None),
+            Err(SessionError::Io(e))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::InvalidData | ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
             other => other,
         }
     }

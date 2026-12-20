@@ -3035,6 +3035,7 @@ async fn recovery_retries_are_capped_when_every_attempt_is_repairable() {
     };
     let dir = saved_session(&env, &[user_text("task")]);
     let path = dir.join("transcript.json");
+    let saved = path.clone();
     let edits = std::sync::atomic::AtomicUsize::new(0);
     // Something else edits the transcript during every request, so each rejection finds a new
     // edit to send. The error event comes right before the cascade looks for edits.
@@ -3060,6 +3061,10 @@ async fn recovery_retries_are_capped_when_every_attempt_is_repairable() {
         .filter(|e| e["kind"] == "recovery" && e["step"] == 3)
         .count();
     assert_eq!(steps, 6, "the 7th error repairs nothing");
+    // The last edit was made when the turn gave up: the 8th error event.
+    let last = flat(&disk_items(&saved));
+    assert!(last.contains("edit 7"), "{last}");
+    assert_eq!(disk_items(&saved), agent.items());
 }
 
 #[tokio::test]
@@ -3157,17 +3162,20 @@ async fn a_pending_edit_without_a_usable_last_good_is_repaired_in_place() {
     }
 }
 
-/// An edit made during the rejected request is adopted by the cascade itself, after the check
-/// for open calls that precedes each turn.
+/// The server has not seen an edit made during the rejected request, so nothing is stripped
+/// from it and an overflow does not end the turn. The cascade adopts it after the check for
+/// open calls that precedes each turn, so its open call is closed too.
 #[tokio::test]
-async fn a_repair_closes_a_call_left_open_by_an_edit_made_during_the_request() {
+async fn an_edit_made_during_a_rejected_request_is_sent_whole_and_paired() {
     let reasoning =
         json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
     for (status, message, keep_last_good) in [
         (422, "Model does not support vision input", true),
         (400, "this model does not support image input", false),
         (400, "Invalid signature in thinking block", false),
-        // A stream failure, not an HTTP status: step 4, as there is no rollback target.
+        (400, "maximum context length exceeded", true),
+        (400, "maximum context length exceeded", false),
+        // A stream failure, not an HTTP status.
         (0, "No tool output found for function call open1.", false),
     ] {
         let failure = if status == 0 {
@@ -3216,7 +3224,66 @@ async fn a_repair_closes_a_call_left_open_by_an_edit_made_during_the_request() {
         let sent = body_json(&env, 1);
         assert!(sent.contains("EDITED"), "{sent}");
         assert_eq!(sent.matches("function_call_output").count(), 1, "{sent}");
+        for kept in ["base64,AAAA", r#""encrypted_content":"abc""#] {
+            assert!(
+                sent.contains(kept),
+                "{message}: {kept} was stripped: {sent}"
+            );
+        }
     }
+}
+
+/// A configuration error would meet the edited transcript again, so the turn ends.
+#[tokio::test]
+async fn an_unsent_edit_is_kept_but_not_sent_after_a_configuration_error() {
+    let env = Env::new(vec![http_error(400, "max_tokens: 9 > 5")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let path = dir.join("transcript.json");
+    let edited = path.clone();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |ev| {
+            if matches!(ev, barehand::events::AgentEvent::Error { .. }) {
+                let doc = json!({"items": [user_text("EDITED")]}).to_string();
+                std::fs::write(&edited, doc).unwrap();
+            }
+        })
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(env.server.request_count(), 1);
+    assert!(flat(&disk_items(&path)).contains("EDITED"));
+}
+
+/// The repaired history is saved before the event goes out.
+#[tokio::test]
+async fn an_edit_made_by_a_recovery_event_handler_is_not_overwritten() {
+    let env = Env::new(vec![
+        http_error(422, "Model does not support vision input"),
+        say("recovered"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[user_text("task"), image_message()]);
+    let path = dir.join("transcript.json");
+    let edited = path.clone();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |ev| {
+            if matches!(ev, barehand::events::AgentEvent::Recovery { .. }) {
+                let doc = json!({"items": [user_text("EDITED")]}).to_string();
+                std::fs::write(&edited, doc).unwrap();
+            }
+        })
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    let saved = flat(&disk_items(&path));
+    assert!(saved.contains("EDITED"), "{saved}");
+    assert!(saved.contains("recovered"), "{saved}");
 }
 
 /// The server rejected the first edit. A second one, made during that request, was never sent,

@@ -1486,6 +1486,58 @@
     "has_open_calls": true
    },
    "expected_step": 4
+  },
+  {
+   "name": "chat choice error with a specific code on an unpaired call with an edit pending",
+   "provider": "openrouter",
+   "source": "synthetic: the error inside the choice, as src/providers/chat.rs reads it",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_value",
+    "body": {
+     "choices": [
+      {
+       "index": 0,
+       "error": {
+        "type": "invalid_request_error",
+        "code": "invalid_value",
+        "message": "No tool output found for function call call_abc123."
+       }
+      }
+     ]
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "chat choice error about a tool schema that mentions an image field is not a strip",
+   "provider": "openrouter",
+   "source": "synthetic: the error inside the choice, as src/providers/chat.rs reads it",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_value",
+    "body": {
+     "choices": [
+      {
+       "index": 0,
+       "error": {
+        "type": "invalid_request_error",
+        "code": "invalid_value",
+        "param": "tools[0].function.parameters",
+        "message": "unknown field `image`"
+       }
+      }
+     ]
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_images": true
+   },
+   "expected_step": 8
   }
  ]
 }

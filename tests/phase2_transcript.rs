@@ -1956,12 +1956,29 @@ fn pairing_calls_across_the_saved_boundary_keeps_the_tail_for_every_provider() {
 /// Nothing can be rolled back to an unreadable `last_good`, but the live transcript is fine.
 #[test]
 fn an_unreadable_last_good_blocks_neither_another_edit_nor_a_restart() {
+    unusable_last_good(|good| fs::write(good, "broken").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_last_good_without_read_permission_blocks_neither_another_edit_nor_a_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    unusable_last_good(|good| {
+        fs::set_permissions(good, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(good).is_ok() {
+            // Root reads it anyway.
+            fs::write(good, "broken").unwrap();
+        }
+    });
+}
+
+fn unusable_last_good(spoil: impl Fn(&Path)) {
     let mut env = Env::standard();
     env.external_write(&[user("first edit")]);
     adopted(env.load("between turns"));
     env.commit(false).unwrap();
     let good = env.store.last_good_path.clone();
-    fs::write(&good, "broken").unwrap();
+    spoil(&good);
 
     // No token estimate, so growth would be judged against `last_good`.
     assert_eq!(env.store.context_est, None);
@@ -1982,7 +1999,13 @@ fn an_unreadable_last_good_blocks_neither_another_edit_nor_a_restart() {
     let branch = recover(&mut store, &mut meta, env.dir());
     assert_eq!(branch, StartRecovery::PendingEdit);
     assert_eq!(store.items, [user("third edit")]);
-    assert_eq!(fs::read(&good).unwrap(), b"broken", "nothing is promoted");
+    let usable = |good: &Path| fs::read(good).is_ok_and(|raw| raw != b"broken");
+    assert!(!usable(&good), "nothing is promoted");
+
+    // Acceptance replaces it.
+    store.confirm_accepted(&mut meta, &env.meta_path()).unwrap();
+    assert_eq!(read_items(&good), [user("third edit")]);
+    spoil(&good);
 
     // Without either file there is nothing to start from.
     fs::write(&env.store.path, "broken").unwrap();

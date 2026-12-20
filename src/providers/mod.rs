@@ -562,6 +562,19 @@ impl ModelError {
         }
     }
 
+    /// Whether the error is about the history that was sent, so that another history may pass:
+    /// anything steps 2 to 6 handle, whatever the session holds now.
+    pub fn blames_history(&self) -> bool {
+        !self.is_non_history_config_error()
+            && !self.is_quota_exhausted()
+            && !self.names_request_parameter()
+            && (self.is_context_overflow()
+                || self.rejects_transcript_edit(true)
+                || self.reports_unpaired_tool_calls()
+                || self.rejects_image()
+                || self.rejects_reasoning())
+    }
+
     /// Step 4: an HTTP 400 or a stream validation failure that reports a tool call without a
     /// result (or a result without a call).
     pub fn reports_unpaired_tool_calls(&self) -> bool {
@@ -646,15 +659,28 @@ fn is_rate_limit_text(text: &str) -> bool {
 }
 
 /// A string field of the error object in an error body: an HTTP body, a stream `error` event,
-/// or a `response.failed` event.
+/// a `response.failed` event, or the choice that the Chat provider reads (its `error`, or the
+/// choice itself when the fields are flat).
 fn error_field(body: &str, key: &str) -> Option<String> {
     let v = serde_json::from_str::<Value>(body).ok()?;
-    [v.pointer("/error"), v.pointer("/response/error"), Some(&v)]
-        .into_iter()
-        .flatten()
-        .find_map(|err| err.get(key).and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let choices = v.get("choices").and_then(Value::as_array);
+    let choice = choices.and_then(|all| {
+        all.iter()
+            .find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
+            .or(all.first())
+    });
+    [
+        v.get("error"),
+        v.pointer("/response/error"),
+        choice.and_then(|c| c.get("error")),
+        choice,
+        Some(&v),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|err| err.get(key).and_then(Value::as_str))
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
 }
 
 /// Whether a stream failure says that the request itself is invalid. The error `type` counts
@@ -1072,12 +1098,59 @@ mod classifier_tests {
         assert!(specific.rejects_transcript_edit(false));
         assert!(specific.reports_unpaired_tool_calls());
         assert_eq!(retry::classify(&specific.kind), RetryErrorClass::Fatal);
+        // Chat Completions hosts may put the error into the choice, nested or flat.
+        let error = json!({"type": "invalid_request_error", "code": "invalid_value",
+            "param": "tools[0].function", "message": unpaired});
+        let mut flat = error.clone();
+        flat["index"] = json!(0);
+        flat["finish_reason"] = json!("error");
+        for choice in [json!({"index": 0, "error": error}), flat] {
+            let other = json!({"index": 1, "error": {"type": "server_error", "param": "input"}});
+            let body = json!({"choices": [other, choice]}).to_string();
+            let err = stream(Some("invalid_value"), &body);
+            assert_eq!(retry::classify(&err.kind), RetryErrorClass::Fatal, "{body}");
+            assert!(err.reports_unpaired_tool_calls(), "{body}");
+            assert!(err.names_request_parameter(), "{body}");
+        }
         for code in ["rate_limit_exceeded", "server_error", "503"] {
             let transient = typed(code);
             assert!(!transient.rejects_transcript_edit(false), "{code}");
             assert_ne!(retry::classify(&transient.kind), RetryErrorClass::Fatal);
         }
         assert!(!stream(None, unpaired).rejects_transcript_edit(true));
+    }
+
+    #[test]
+    fn only_errors_about_the_sent_history_give_an_unsent_edit_its_own_request() {
+        for e in [
+            http(400, "bad request"),
+            http(400, "context_length_exceeded"),
+            http(413, "too large"),
+            http(422, "Model does not support vision input"),
+            http(422, "messages[1].content: invalid type: map"),
+            http(
+                400,
+                r#"{"error":{"message":"cannot load image","param":"url"}}"#,
+            ),
+        ] {
+            assert!(e.blames_history(), "{e}");
+        }
+        for e in [
+            http(400, "max_tokens: 9 > 5"),
+            http(
+                400,
+                "Your credit balance is too low to process image requests",
+            ),
+            http(
+                422,
+                r#"{"error":{"message":"unknown field `image`","param":"tools[0]"}}"#,
+            ),
+            http(422, "unprocessable"),
+            http(429, "rate_limit_exceeded"),
+            http(500, "image"),
+        ] {
+            assert!(!e.blames_history(), "{e}");
+        }
     }
 
     #[test]

@@ -1777,7 +1777,8 @@ impl Agent {
     /// that would retry ends the turn instead, without touching the history.
     ///
     /// An edit made while the rejected request was in flight was never sent, so the rejection
-    /// says nothing about it: instead of a rollback it gets a request of its own.
+    /// says nothing about it: instead of a repair, a rollback or a stop for an overflow, it gets
+    /// a request of its own.
     ///
     /// Step 2 has no compaction to run yet, so an overflow that is not a growth-edit
     /// rollback ends the turn as `context_full`.
@@ -1795,15 +1796,16 @@ impl Agent {
         let text = err.to_string();
         let mut facts = self.cascade_facts();
         let mut step = cascade_step(err, &facts);
-        let send_edit = edited_in_flight
-            && matches!(step, CascadeStep::RollbackEdit | CascadeStep::Other)
-            && err.rejects_transcript_edit(facts.edit_grew_context);
+        // Whatever step the error calls for, it was about the history without this edit.
+        let send_edit = edited_in_flight && err.blames_history();
         if (send_edit || step.retries()) && self.recoveries >= MAX_INNER_ITERATIONS {
             let text = format!("gave up after {MAX_INNER_ITERATIONS} recovery retries in one turn");
             self.event(AgentEvent::Error {
                 turn,
                 message: text.clone(),
             });
+            // An event handler may have edited the transcript again.
+            self.sync_transcript("mid-turn")?;
             return self.give_up(text);
         }
         if send_edit {
@@ -1957,15 +1959,16 @@ impl Agent {
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "recovery", json!({"step": step as u8}));
+        self.repair_tool_pairs();
+        let item = self.provider.user_message(&[note]);
+        self.push_item(item);
+        self.commit(false)?;
+        // After the save, which would overwrite an edit that an event handler makes.
         self.event(AgentEvent::Recovery {
             turn,
             action,
             message: note.to_string(),
         });
-        self.repair_tool_pairs();
-        let item = self.provider.user_message(&[note]);
-        self.push_item(item);
-        self.commit(false)?;
         Ok(Recovery::Retry)
     }
 
