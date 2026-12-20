@@ -1,0 +1,311 @@
+//! Phase 6: smoke tests against the real provider APIs. They cost money, so they are ignored
+//! and also need `BAREHAND_LIVE_TESTS=1`:
+//!
+//! ```sh
+//! BAREHAND_LIVE_TESTS=1 cargo test --test live_smoke -- --ignored --nocapture
+//! ```
+//!
+//! A provider whose API key variable is unset is skipped with a message.
+//!
+//! `BAREHAND_LIVE_RESPONSES_CONFIG`, `BAREHAND_LIVE_ANTHROPIC_CONFIG`, and
+//! `BAREHAND_LIVE_CHAT_CONFIG` each take a JSON object in the `config.json` format, to test
+//! another model or host. OpenAI never returns reasoning through Chat Completions, so the
+//! reasoning round trip of that provider is only tested on a host that does:
+//!
+//! ```sh
+//! BAREHAND_LIVE_CHAT_CONFIG='{"api_base": "https://openrouter.ai/api/v1",
+//!   "api_key_env": "OPENROUTER_API_KEY", "model": "<vendor>/<model>"}'
+//! ```
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use barehand::calltrace::{TraceReader, default_trace_dir};
+use barehand::config::ProviderKind;
+use barehand::{Agent, AgentEvent, Config, SessionStatus};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Only in a file, so a reply that holds it proves that the tool result came back.
+const MARKER: &str = "maple-4271-quartz";
+/// 128x128, left half pure blue, right half pure yellow.
+const SWATCH_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAA9ElEQVR42u3RAQkAMBADsfNvurOxh0AcpNppW6clQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQJ+8AB3YaWSrZyplAAAAABJRU5ErkJggg==";
+const MIN_PADDING_TOKENS: usize = 4_500;
+const TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The same text on every run, above every provider's minimum cacheable prefix. A word is at
+/// least one token, so it has more tokens than words.
+fn padding() -> String {
+    let mut out = String::from("<reference>\n");
+    for n in 0..400 {
+        out.push_str(&format!(
+            "Entry {n}: shelf {} holds {} boxes of archived survey maps for later review.\n",
+            n % 17,
+            n * 7 % 101,
+        ));
+    }
+    out.push_str("</reference>");
+    out
+}
+
+fn provider_name(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::OpenaiResponses => "RESPONSES",
+        ProviderKind::Anthropic => "ANTHROPIC",
+        ProviderKind::OpenaiChat => "CHAT",
+    }
+}
+
+/// The configuration to test `provider` with, or `None` (with a message) to skip it.
+fn live_config(provider: ProviderKind) -> Option<Config> {
+    let name = provider_name(provider);
+    if std::env::var("BAREHAND_LIVE_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping {name}: BAREHAND_LIVE_TESTS is not 1");
+        return None;
+    }
+    let var = format!("BAREHAND_LIVE_{name}_CONFIG");
+    let overlay = std::env::var(&var).unwrap_or_else(|_| "{}".into());
+    let mut cfg =
+        Config::from_json_overlay(&overlay, true).unwrap_or_else(|e| panic!("{var}: {e}"));
+    cfg.provider = provider;
+    let key = cfg.effective_api_key_env();
+    if std::env::var(key).map_or(true, |v| v.trim().is_empty()) {
+        eprintln!("skipping {name}: {key} is not set");
+        return None;
+    }
+    // Fail instead of running on.
+    cfg.max_turns = Some(8);
+    cfg.unbounded_connection_retries = false;
+    cfg.retry_budget_s = Some(60.0);
+    Some(cfg)
+}
+
+/// The opaque or literal reasoning payloads in `items`, as the provider must get them back.
+fn reasoning_payloads(provider: ProviderKind, items: &[Value]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut add = |v: &Value| {
+        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+            found.push(s.to_string());
+        }
+    };
+    for item in items {
+        match provider {
+            ProviderKind::OpenaiResponses if item["type"] == "reasoning" => {
+                add(&item["encrypted_content"]);
+            }
+            ProviderKind::OpenaiResponses => {}
+            ProviderKind::Anthropic => {
+                for block in item["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("thinking") => add(&block["signature"]),
+                        Some("redacted_thinking") => add(&block["data"]),
+                        _ => {}
+                    }
+                }
+            }
+            ProviderKind::OpenaiChat => {
+                add(&item["reasoning_content"]);
+                add(&item["reasoning"]);
+                for detail in item["reasoning_details"].as_array().into_iter().flatten() {
+                    for key in ["text", "summary", "data", "signature"] {
+                        add(&detail[key]);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether any string inside `value` satisfies `test`.
+fn any_string(value: &Value, test: &dyn Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(s) => test(s),
+        Value::Array(a) => a.iter().any(|v| any_string(v, test)),
+        Value::Object(o) => o.values().any(|v| any_string(v, test)),
+        _ => false,
+    }
+}
+
+/// Adds a `path` image to `transcript.json`, the way the system prompt tells the model to.
+fn append_image(transcript: &Path, image: &str) {
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(transcript).unwrap()).unwrap();
+    doc["items"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": [{"type": "image", "path": image}],
+    }));
+    std::fs::write(transcript, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+}
+
+struct Live {
+    agent: Agent,
+    events: Arc<Mutex<Vec<AgentEvent>>>,
+}
+
+impl Live {
+    /// Runs one user turn, checks that its reply was streamed, and returns it with the events.
+    async fn say(&mut self, text: &str) -> (String, Vec<AgentEvent>) {
+        self.agent.submit_user_message(text).unwrap();
+        let outcome = tokio::time::timeout(TURN_TIMEOUT, self.agent.run_turn(true))
+            .await
+            .expect("the turn timed out")
+            .unwrap();
+        assert_eq!(outcome.status, SessionStatus::Replied, "{}", outcome.text);
+        let events = std::mem::take(&mut *self.events.lock().unwrap());
+        let last_turn = self.agent.meta().turn;
+        let mut streamed = String::new();
+        let mut completed = false;
+        for event in &events {
+            match event {
+                AgentEvent::TextDelta { turn, text } if *turn == last_turn => {
+                    streamed.push_str(text);
+                }
+                AgentEvent::StreamReset { turn } if *turn == last_turn => streamed.clear(),
+                AgentEvent::ResponseCompleted { turn } if *turn == last_turn => completed = true,
+                _ => {}
+            }
+        }
+        assert!(!streamed.trim().is_empty(), "no text was streamed");
+        assert!(completed, "the stream did not complete");
+        (streamed, events)
+    }
+}
+
+/// `(input_tokens, cached_tokens)` of the model call of `turn`.
+fn usage_of(events: &[AgentEvent], turn: u64) -> (u64, u64) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Usage {
+                turn: t,
+                reported: true,
+                input_tokens,
+                cached_tokens,
+                ..
+            } if *t == turn => Some((*input_tokens, *cached_tokens)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no usage was reported for turn {turn}"))
+}
+
+async fn smoke(provider: ProviderKind) {
+    let Some(mut cfg) = live_config(provider) else {
+        return;
+    };
+    let root = TempDir::new().unwrap();
+    let (home, work) = (root.path().join("home"), root.path().join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("marker.txt"), MARKER).unwrap();
+    std::fs::write(
+        work.join("swatch.png"),
+        STANDARD.decode(SWATCH_PNG).unwrap(),
+    )
+    .unwrap();
+    cfg.workdir = work;
+    // Chat Completions at OpenAI counts reasoning but does not return it.
+    let returns_reasoning = provider != ProviderKind::OpenaiChat
+        || !cfg.effective_api_base().contains("://api.openai.com");
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let agent = Agent::create(root.path().join("sessions"), cfg)
+        .barehand_home(&home)
+        .interactive(true)
+        .on_event(move |event| sink.lock().unwrap().push(event))
+        .build()
+        .unwrap();
+    let mut live = Live { agent, events };
+
+    // A tool call (turn 1) and the answer to its result (turn 2).
+    let (reply, seen) = live
+        .say(&format!(
+            "{}\n\nThe reference above is only background. Exactly one of 8051, 8053 and 8059 is \
+             not prime: work out which by careful reasoning, without a tool. Then run \
+             `cat marker.txt` with the bash tool. After you have seen its output, reply with the \
+             number and the exact content of the file.",
+            padding()
+        ))
+        .await;
+    assert!(reply.contains(MARKER), "{reply}");
+    assert!(live.agent.meta().bash_calls >= 1);
+    let (input, _) = usage_of(&seen, 1);
+    assert!(input > MIN_PADDING_TOKENS as u64, "only {input} tokens");
+    let (input, cached) = usage_of(&seen, 2);
+    assert!(
+        cached > 0,
+        "turn 2 read none of its {input} tokens from cache"
+    );
+
+    let reasoning = reasoning_payloads(provider, live.agent.items());
+    if returns_reasoning {
+        assert!(!reasoning.is_empty(), "the model returned no reasoning");
+    }
+
+    // An image the API accepts and the model sees, behind the same history.
+    append_image(&live.agent.session().transcript_path(), "swatch.png");
+    let (reply, _) = live
+        .say("What are the two colors in the image? Answer with the left one, then the right one.")
+        .await;
+    let reply = reply.to_lowercase();
+    let (blue, yellow) = (reply.find("blue"), reply.find("yellow"));
+    assert!(
+        blue.is_some() && yellow.is_some() && blue < yellow,
+        "{reply}"
+    );
+    let meta = live.agent.meta();
+    assert_eq!(meta.transcript_edits, 1);
+    assert!(!meta.transcript_edit_pending, "the edit was not accepted");
+
+    // What the provider accepted last: the image bytes and all the earlier reasoning.
+    let trace_dir = default_trace_dir(&home, live.agent.session().session_id.as_str());
+    let trace = TraceReader::open(trace_dir).unwrap();
+    let body = trace.body_value(trace.len() - 1).unwrap();
+    assert!(
+        any_string(&body, &|s| s.ends_with(SWATCH_PNG)),
+        "the image was not sent"
+    );
+    if returns_reasoning {
+        assert!(
+            reasoning.iter().all(|r| any_string(&body, &|s| s == r)),
+            "reasoning was not sent back"
+        );
+    }
+    eprintln!(
+        "{}: {} calls, {} input tokens ({} cached), {} output tokens ({} reasoning)",
+        provider_name(provider),
+        meta.model_calls,
+        meta.input_tokens,
+        meta.cached_tokens,
+        meta.output_tokens,
+        meta.reasoning_tokens,
+    );
+}
+
+#[tokio::test]
+#[ignore = "calls the real OpenAI Responses API; needs BAREHAND_LIVE_TESTS=1"]
+async fn live_openai_responses() {
+    smoke(ProviderKind::OpenaiResponses).await;
+}
+
+#[tokio::test]
+#[ignore = "calls the real Anthropic Messages API; needs BAREHAND_LIVE_TESTS=1"]
+async fn live_anthropic() {
+    smoke(ProviderKind::Anthropic).await;
+}
+
+#[tokio::test]
+#[ignore = "calls a real Chat Completions API; needs BAREHAND_LIVE_TESTS=1"]
+async fn live_openai_chat() {
+    smoke(ProviderKind::OpenaiChat).await;
+}
+
+#[test]
+fn padding_is_deterministic_and_long_enough() {
+    let text = padding();
+    assert_eq!(text, padding());
+    let words = text.split_whitespace().count();
+    assert!(words > MIN_PADDING_TOKENS, "{words} words");
+}
