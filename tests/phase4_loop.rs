@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use barehand::agent::{Agent, HeadlessOutcome};
-use barehand::config::{Config, HookSpec, PricingRate, SessionStatus};
+use barehand::config::{Config, HookSpec, PricingRate, PromptOverride, SessionStatus};
 use barehand::session::{sha256_hex, write_bytes_atomic};
 use barehand::transcript::TranscriptStore;
 use mock_server::{MockServer, Reply};
@@ -153,8 +153,12 @@ fn journal(agent: &Agent) -> Vec<Value> {
         .collect()
 }
 
+/// `meta.json` without the `save_id` that differs in every save.
 fn disk_meta(dir: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap()
+    let mut meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap();
+    meta.as_object_mut().unwrap().remove("save_id");
+    meta
 }
 
 fn disk_items(path: &Path) -> Vec<Value> {
@@ -1767,6 +1771,71 @@ mod binary {
         assert!(String::from_utf8_lossy(&alone.stderr).contains("--json needs"));
     }
 
+    /// `barehand <args>` with the mock server and no stored configuration.
+    fn headless(env: &Env, args: &[&str]) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(["--api-base", &env.server.api_base()])
+            .args(["--api-key-env", "BH_TEST_API_KEY"])
+            .args(args)
+            .current_dir(env.work())
+            .env("BAREHAND_HOME", env.home())
+            .env("BH_TEST_API_KEY", "sk-test")
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn system_prompt_flags_reach_the_model_in_headless_runs() {
+        let env = Env::new(vec![say("ok"), say("ok")]).await;
+        // A leading hyphen is a Markdown list, not a flag.
+        let out = wait(headless(
+            &env,
+            &["--append-system-prompt", "- ROLE-MARKER", "-p", "go"],
+        ))
+        .await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let out = wait(headless(
+            &env,
+            &["--system-prompt", "You are a TPM.", "-p", "go"],
+        ))
+        .await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let appended = env.server.requests()[0].json()["instructions"].clone();
+        let appended = appended.as_str().unwrap();
+        assert!(
+            appended.starts_with("You are a coding agent."),
+            "{appended}"
+        );
+        assert!(appended.ends_with("\n\n- ROLE-MARKER\n"), "{appended}");
+        assert_eq!(
+            env.server.requests()[1].json()["instructions"],
+            "You are a TPM."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conflicting_prompt_flags_are_usage_errors() {
+        let env = Env::new(vec![]).await;
+        for (args, want) in [
+            (
+                &["--system-prompt", "a", "--append-system-prompt", "b"][..],
+                "cannot be used with",
+            ),
+            (&["-p", "a", "--", "b"], "cannot be used with"),
+            (&["--session", "a", "--", "b"], "cannot be used with"),
+            (&["--system-prompt", " ", "-p", "a"], "the text is empty"),
+        ] {
+            let out = wait(headless(&env, args)).await;
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(err.contains(want), "{args:?}: {err}");
+        }
+        assert!(!env.home().join("sessions").exists());
+    }
+
     async fn interrupted_run(signal: i32, expected_exit: i32) {
         let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
         let dir = container(&env, "wait for the signal");
@@ -3214,4 +3283,592 @@ async fn opening_a_session_with_no_tools_saves_the_setting() {
     assert_eq!(saved(), json!({"no_tools": false, "bash_timeout_s": 7}));
     drop(env.reopen(&dir, cfg));
     assert_eq!(saved(), json!({"no_tools": true, "bash_timeout_s": 7}));
+}
+
+// ----- system prompt overrides -----
+
+fn open_with(env: &Env, dir: &Path, change: PromptOverride) -> Agent {
+    Agent::open(dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .prompt_override(change)
+        .build()
+        .unwrap()
+}
+
+fn prompt_md(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("prompt.md")).unwrap()
+}
+
+#[tokio::test]
+async fn a_prompt_override_is_recorded_and_only_a_change_renews_the_cache_key() {
+    let env = Env::new(vec![]).await;
+    let agent = env.agent(env.cfg());
+    let dir = agent.session().dir.clone();
+    let base = prompt_md(&dir);
+    let base_key = agent.meta().cache_key.clone();
+    drop(agent);
+
+    let one = PromptOverride::Append("ONE".into());
+    let agent = open_with(&env, &dir, one.clone());
+    let key = agent.meta().cache_key.clone();
+    assert_ne!(key, base_key);
+    assert_eq!(agent.session().cache_key.as_str(), key);
+    drop(agent);
+    assert_eq!(prompt_md(&dir), format!("{base}\nONE\n"));
+    assert_eq!(disk_meta(&dir)["prompt_override"], json!({"append": "ONE"}));
+    assert_eq!(disk_meta(&dir)["cache_key"], key.as_str());
+
+    // The same text again, or none, changes nothing.
+    assert_eq!(open_with(&env, &dir, one.clone()).meta().cache_key, key);
+    assert_eq!(env.reopen(&dir, env.cfg()).meta().cache_key, key);
+    assert_eq!(prompt_md(&dir), format!("{base}\nONE\n"));
+
+    // A missing prompt is rendered again with the recorded text.
+    std::fs::remove_file(dir.join("prompt.md")).unwrap();
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(prompt_md(&dir), format!("{base}\nONE\n"));
+
+    // Other text replaces the earlier text.
+    let agent = open_with(&env, &dir, PromptOverride::Append("TWO".into()));
+    assert_ne!(agent.meta().cache_key, key);
+    drop(agent);
+    assert_eq!(prompt_md(&dir), format!("{base}\nTWO\n"));
+    // Also when the earlier text ends with the new one. A trailing newline is no change.
+    drop(open_with(&env, &dir, PromptOverride::Append("A\nB".into())));
+    let agent = open_with(&env, &dir, PromptOverride::Append("B".into()));
+    let key = agent.meta().cache_key.clone();
+    drop(agent);
+    assert_eq!(prompt_md(&dir), format!("{base}\nB\n"));
+    let agent = open_with(&env, &dir, PromptOverride::Append("B\n".into()));
+    assert_eq!(agent.meta().cache_key, key);
+    drop(agent);
+    drop(open_with(&env, &dir, PromptOverride::Replace("NEW".into())));
+    assert_eq!(prompt_md(&dir), "NEW");
+    drop(open_with(&env, &dir, one));
+    assert_eq!(prompt_md(&dir), format!("{base}\nONE\n"));
+}
+
+#[tokio::test]
+async fn appending_keeps_a_containers_own_prompt() {
+    let env = Env::new(vec![]).await;
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Text the prompt already ends with is not added twice.
+    for start in ["CUSTOM", "CUSTOM\n\nEXTRA\n"] {
+        let _ = std::fs::remove_dir_all(dir.join(".state"));
+        std::fs::write(dir.join("prompt.md"), start).unwrap();
+        drop(open_with(
+            &env,
+            &dir,
+            PromptOverride::Append("EXTRA\n".into()),
+        ));
+        assert_eq!(prompt_md(&dir), "CUSTOM\n\nEXTRA\n");
+    }
+    // The caller writes a new prompt and runs the same command again.
+    std::fs::write(dir.join("prompt.md"), "CUSTOM 2\n").unwrap();
+    drop(open_with(
+        &env,
+        &dir,
+        PromptOverride::Append("EXTRA\n".into()),
+    ));
+    assert_eq!(prompt_md(&dir), "CUSTOM 2\n\nEXTRA\n");
+}
+
+#[tokio::test]
+async fn switching_the_api_keeps_the_appended_prompt() {
+    let env = Env::new(vec![]).await;
+    let mut agent = Agent::create(env.root.path().join("sessions"), env.cfg())
+        .barehand_home(env.home())
+        .prompt_override(PromptOverride::Append("ROLE".into()))
+        .build()
+        .unwrap();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    agent
+        .switch_api(barehand::config::ProviderKind::Anthropic, provider)
+        .unwrap();
+    let prompt = prompt_md(&agent.session().dir);
+    assert!(prompt.contains("native image blocks"), "{prompt}");
+    assert!(prompt.ends_with("\n\nROLE\n"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_blank_prompt_override_is_refused_or_ignored() {
+    let env = Env::new(vec![]).await;
+    let sessions = env.root.path().join("sessions");
+    let build = |change| {
+        Agent::create(&sessions, env.cfg())
+            .barehand_home(env.home())
+            .prompt_override(change)
+            .build()
+    };
+    assert!(build(PromptOverride::Replace(" \n".into())).is_err());
+    assert!(!sessions.exists());
+    let agent = build(PromptOverride::Append(String::new())).unwrap();
+    assert_eq!(agent.meta().prompt_override, None);
+}
+
+#[tokio::test]
+async fn a_repeated_replacement_overwrites_a_prompt_the_caller_rewrote() {
+    let env = Env::new(vec![]).await;
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    let flag = PromptOverride::Replace("FLAG PROMPT".into());
+    for own in ["CONTAINER 1", "CONTAINER 2"] {
+        std::fs::write(dir.join("prompt.md"), own).unwrap();
+        drop(open_with(&env, &dir, flag.clone()));
+        assert_eq!(prompt_md(&dir), "FLAG PROMPT");
+    }
+    // As if a crash while changing the flag had come between `prompt.md` and `meta.json`.
+    std::fs::write(dir.join("prompt.md"), "OTHER FLAG").unwrap();
+    drop(open_with(&env, &dir, flag));
+    assert_eq!(prompt_md(&dir), "FLAG PROMPT");
+}
+
+#[tokio::test]
+async fn a_repeated_replacement_keeps_the_cache_key_while_the_prompt_is_ours() {
+    let env = Env::new(vec![]).await;
+    let flag = PromptOverride::Replace("See {transcript_path}.".into());
+    let open = |dir: &Path, interactive| {
+        Agent::open(dir)
+            .barehand_home(env.home())
+            .config(env.cfg())
+            .interactive(interactive)
+            .prompt_override(flag.clone())
+            .build()
+            .unwrap()
+    };
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let agent = open(&dir, false);
+    let key = agent.meta().cache_key.clone();
+    drop(agent);
+    let written = prompt_md(&dir);
+    // Interactive runs render an extra note, which is no reason to write the prompt again.
+    assert_eq!(open(&dir, true).meta().cache_key, key);
+    assert_eq!(prompt_md(&dir), written);
+
+    // A fork's prompt names another transcript.
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    assert_ne!(prompt_md(&child), written);
+    assert_eq!(open(&child, false).meta().cache_key, key);
+
+    // A missing prompt is rendered again.
+    std::fs::remove_file(dir.join("prompt.md")).unwrap();
+    assert_eq!(open(&dir, true).meta().cache_key, key);
+    assert_eq!(open(&dir, false).meta().cache_key, key);
+
+    // A provider switch renders it too.
+    let mut agent = open(&dir, true);
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    agent
+        .switch_api(barehand::config::ProviderKind::Anthropic, provider)
+        .unwrap();
+    drop(agent);
+    assert_eq!(open(&dir, false).meta().cache_key, key);
+
+    // A fork of a session whose prompt was rewritten does not pass that prompt off as ours.
+    std::fs::write(dir.join("prompt.md"), "REWRITTEN").unwrap();
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    assert_ne!(open(&child, false).meta().cache_key, key);
+    assert!(prompt_md(&child).starts_with("See "));
+}
+
+#[tokio::test]
+async fn appending_never_drops_text_the_caller_wrote() {
+    let env = Env::new(vec![]).await;
+    let append = |text: &str| PromptOverride::Append(text.into());
+    let container = |name: &str, prompt: &str| {
+        let dir = env.root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prompt.md"), prompt).unwrap();
+        dir
+    };
+
+    // The caller's own prompt ends with what is appended first.
+    let dir = container("a", "CUSTOM\n\nEXTRA\n");
+    drop(open_with(&env, &dir, append("EXTRA")));
+    drop(open_with(&env, &dir, append("OTHER")));
+    assert_eq!(prompt_md(&dir), "CUSTOM\n\nEXTRA\n\nOTHER\n");
+    drop(open_with(&env, &dir, append("LAST")));
+    assert_eq!(prompt_md(&dir), "CUSTOM\n\nEXTRA\n\nLAST\n");
+
+    // The caller writes a new prompt over a replaced one.
+    let dir = container("b", "CUSTOM 1\n");
+    drop(open_with(
+        &env,
+        &dir,
+        PromptOverride::Replace("ROLE".into()),
+    ));
+    std::fs::write(dir.join("prompt.md"), "CUSTOM 2\n").unwrap();
+    drop(open_with(&env, &dir, append("EXTRA")));
+    assert_eq!(prompt_md(&dir), "CUSTOM 2\n\nEXTRA\n");
+}
+
+#[tokio::test]
+async fn a_crash_while_the_prompt_changes_is_resolved_on_the_next_open() {
+    let env = Env::new(vec![]).await;
+    let one = PromptOverride::Append("ONE".into());
+    let two = PromptOverride::Append("TWO".into());
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let base = prompt_md(&dir);
+    drop(open_with(&env, &dir, one));
+    let before = disk_meta(&dir);
+    let prompt_before = prompt_md(&dir);
+    drop(open_with(&env, &dir, two.clone()));
+    let after = disk_meta(&dir);
+    let prompt_after = prompt_md(&dir);
+    let crashed = with_pending(&before, &after);
+    let restore = |prompt: &str| {
+        std::fs::write(dir.join(".state/meta.json"), crashed.to_string()).unwrap();
+        std::fs::write(dir.join("prompt.md"), prompt).unwrap();
+    };
+
+    // After `prompt.md` was written: the change is adopted, with or without a flag.
+    restore(&prompt_after);
+    let agent = env.reopen(&dir, env.cfg());
+    assert_eq!(agent.session().cache_key.as_str(), after["cache_key"]);
+    drop(agent);
+    assert_eq!(disk_meta(&dir), after);
+    restore(&prompt_after);
+    drop(open_with(
+        &env,
+        &dir,
+        PromptOverride::Append("THREE".into()),
+    ));
+    assert_eq!(prompt_md(&dir), format!("{base}\nTHREE\n"));
+
+    // Before it was written: the session is as it was.
+    restore(&prompt_before);
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(disk_meta(&dir), before);
+    restore(&prompt_before);
+    drop(open_with(&env, &dir, two));
+    assert_eq!(prompt_md(&dir), prompt_after);
+}
+
+#[tokio::test]
+async fn a_fork_keeps_appended_text_that_names_the_parents_transcript() {
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let parent_path = dir.join("transcript.json").to_string_lossy().into_owned();
+    let text = format!("Compare with {parent_path}.");
+    let flag = PromptOverride::Append(text.clone());
+    drop(open_with(&env, &dir, flag.clone()));
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap();
+    let prompt = prompt_md(&child.dir);
+    let child_path = child.dir.join("transcript.json");
+    let base = prompt.strip_suffix(&format!("\n{text}\n")).unwrap();
+    assert!(base.contains(child_path.to_str().unwrap()), "{base}");
+    assert!(!base.contains(&parent_path), "{base}");
+
+    let agent = open_with(&env, &child.dir, flag);
+    assert_eq!(agent.meta().cache_key, child.meta.cache_key);
+    drop(agent);
+    assert_eq!(prompt_md(&child.dir), prompt);
+    drop(open_with(
+        &env,
+        &child.dir,
+        PromptOverride::Append("NEW".into()),
+    ));
+    assert_eq!(prompt_md(&child.dir), format!("{base}\nNEW\n"));
+}
+
+/// `meta` with the prompt change that led to `after` announced but not settled.
+fn with_pending(meta: &Value, after: &Value) -> Value {
+    let mut crashed = meta.clone();
+    crashed["prompt_pending"] = json!({
+        "change": after["prompt_override"],
+        "sha": after["prompt_sha"],
+        "no_tools": after["prompt_no_tools"],
+        "transcript_path": after["prompt_transcript_path"],
+        "cache_key": after["cache_key"],
+    });
+    crashed
+}
+
+#[tokio::test]
+async fn an_unreadable_prompt_does_not_settle_a_pending_change() {
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let before = disk_meta(&dir);
+    drop(open_with(&env, &dir, PromptOverride::Append("ONE".into())));
+    let after = disk_meta(&dir);
+    let crashed = with_pending(&before, &after);
+    std::fs::write(dir.join(".state/meta.json"), crashed.to_string()).unwrap();
+
+    // A directory in its place fails to read, but not with `NotFound`.
+    let aside = dir.join("prompt.aside");
+    std::fs::rename(dir.join("prompt.md"), &aside).unwrap();
+    std::fs::create_dir(dir.join("prompt.md")).unwrap();
+    let opened = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .build();
+    assert!(opened.is_err());
+    assert_eq!(disk_meta(&dir), crashed);
+
+    std::fs::remove_dir(dir.join("prompt.md")).unwrap();
+    std::fs::rename(&aside, dir.join("prompt.md")).unwrap();
+    drop(env.reopen(&dir, env.cfg()));
+    assert_eq!(disk_meta(&dir), after);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn regenerating_a_missing_prompt_is_announced_first() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let base = prompt_md(&dir);
+    drop(open_with(&env, &dir, PromptOverride::Append("ONE".into())));
+    let with_one = prompt_md(&dir);
+    let key = disk_meta(&dir)["cache_key"].clone();
+    std::fs::remove_file(dir.join("prompt.md")).unwrap();
+
+    // `.state/` stays writable, so only the write of `prompt.md` fails.
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let opened = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .build();
+    mode(0o755);
+    assert!(opened.is_err());
+    let pending = disk_meta(&dir)["prompt_pending"].clone();
+    assert_eq!(pending["sha"], sha256_hex(with_one.as_bytes()));
+    assert_eq!(pending["cache_key"], key);
+
+    // As if the crash had come after the write instead.
+    std::fs::write(dir.join("prompt.md"), &with_one).unwrap();
+    drop(open_with(&env, &dir, PromptOverride::Append("TWO".into())));
+    assert_eq!(prompt_md(&dir), format!("{base}\nTWO\n"));
+}
+
+#[tokio::test]
+async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
+    use barehand::config::ProviderKind;
+    let env = Env::new(vec![]).await;
+    let provider = || {
+        let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None))
+    };
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let mut agent = open_with(&env, &dir, PromptOverride::Append("OLD".into()));
+    let before = disk_meta(&dir);
+    let raw_meta = || std::fs::read(dir.join(".state/meta.json")).unwrap();
+    let raw_before = raw_meta();
+    let prompt_before = prompt_md(&dir);
+
+    // The store cannot remove this, so the switch fails after `prompt.md` was written.
+    let blocker = dir.join(".state/pending_tail.json");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(
+        agent
+            .switch_api(ProviderKind::Anthropic, provider())
+            .is_err()
+    );
+    assert_eq!(prompt_md(&dir), prompt_before);
+    assert_eq!(disk_meta(&dir), before);
+    // A fork that reads the files meanwhile can tell that something happened.
+    assert_ne!(raw_meta(), raw_before);
+    std::fs::remove_dir(&blocker).unwrap();
+
+    // Nor can it promote `last_good` here, after it saved the new metadata.
+    let last_good = dir.join(".state/transcript.last_good.json");
+    let saved = std::fs::read(&last_good).unwrap();
+    std::fs::remove_file(&last_good).unwrap();
+    std::fs::create_dir(&last_good).unwrap();
+    assert!(
+        agent
+            .switch_api(ProviderKind::Anthropic, provider())
+            .is_err()
+    );
+    assert_eq!(prompt_md(&dir), prompt_before);
+    assert_eq!(disk_meta(&dir), before);
+    std::fs::remove_dir(&last_good).unwrap();
+    std::fs::write(&last_good, saved).unwrap();
+
+    agent
+        .switch_api(ProviderKind::Anthropic, provider())
+        .unwrap();
+    drop(agent);
+    let after = disk_meta(&dir);
+    assert_eq!(after["prompt_pending"], Value::Null);
+    assert_eq!(after["cache_key"], before["cache_key"]);
+
+    // As if a crash had come before the store saved its metadata.
+    let crashed = with_pending(&before, &after);
+    std::fs::write(dir.join(".state/meta.json"), crashed.to_string()).unwrap();
+    drop(open_with(&env, &dir, PromptOverride::Append("NEW".into())));
+    let prompt = prompt_md(&dir);
+    assert!(prompt.contains("native image blocks"), "{prompt}");
+    assert!(prompt.ends_with("\n\nNEW\n"), "{prompt}");
+    assert!(!prompt.contains("OLD"), "{prompt}");
+}
+
+#[tokio::test]
+async fn forking_after_a_crash_returns_the_settled_cache_key() {
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let before = disk_meta(&dir);
+    drop(open_with(&env, &dir, PromptOverride::Append("ONE".into())));
+    let after = disk_meta(&dir);
+    let crashed = with_pending(&before, &after);
+    std::fs::write(dir.join(".state/meta.json"), crashed.to_string()).unwrap();
+    let child = barehand::Session::fork(&dir, &env.root.path().join("sessions")).unwrap();
+    assert_eq!(child.cache_key.as_str(), after["cache_key"]);
+    assert_eq!(child.meta.cache_key, child.cache_key.as_str());
+    assert_eq!(disk_meta(&child.dir)["cache_key"], after["cache_key"]);
+}
+
+#[tokio::test]
+async fn a_fork_retargets_every_placeholder_of_a_replaced_prompt() {
+    let env = Env::new(vec![]).await;
+    let sessions = env.root.path().join("sessions");
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let parent_path = dir.join("transcript.json").to_string_lossy().into_owned();
+    // Placeholders inside longer tokens, and the parent's path as literal text.
+    let flag = PromptOverride::Replace(format!(
+        "See file://{{transcript_path}} or {{transcript_path}}_old; image: {{image_part}}. \
+         Compare with {parent_path}."
+    ));
+    let open = |dir: &Path| {
+        Agent::open(dir)
+            .barehand_home(env.home())
+            .config(Config {
+                prompt_cache_hint: true,
+                ..env.cfg()
+            })
+            .interactive(true)
+            .prompt_override(flag.clone())
+            .build()
+            .unwrap()
+    };
+    drop(open(&dir));
+    let child = barehand::Session::fork(&dir, &sessions).unwrap();
+    let child_path = child.dir.join("transcript.json");
+    let child_path = child_path.to_str().unwrap();
+    let prompt = prompt_md(&child.dir);
+    assert!(
+        prompt.starts_with(&format!(
+            "See file://{child_path} or {child_path}_old; image: "
+        )),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("Compare with {parent_path}.")),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("from the start of {child_path}:")),
+        "{prompt}"
+    );
+    assert_eq!(prompt.matches(&parent_path).count(), 1, "{prompt}");
+    // The fork already has what the flag asks for.
+    assert_eq!(open(&child.dir).meta().cache_key, child.meta.cache_key);
+    assert_eq!(prompt_md(&child.dir), prompt);
+}
+
+#[tokio::test]
+async fn prompt_overrides_follow_the_tool_mode() {
+    use barehand::config::NO_TOOLS_PROMPT;
+    let env = Env::new(vec![]).await;
+    let open = |dir: &Path, no_tools, change: Option<PromptOverride>| {
+        let mut cfg = env.cfg();
+        cfg.no_tools = no_tools;
+        cfg.prompt_cache_hint = true;
+        let mut b = Agent::open(dir)
+            .barehand_home(env.home())
+            .config(cfg)
+            .interactive(true);
+        if let Some(change) = change {
+            b = b.prompt_override(change);
+        }
+        b.build().unwrap()
+    };
+    let append = |text: &str| Some(PromptOverride::Append(text.into()));
+
+    // Resuming without tools swaps the built-in part, keeps the text, and is still ours.
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    drop(open(&dir, false, append("ROLE")));
+    let key = disk_meta(&dir)["cache_key"].clone();
+    drop(open(&dir, true, None));
+    let no_tools = format!("{NO_TOOLS_PROMPT}\nROLE\n");
+    assert_eq!(prompt_md(&dir), no_tools);
+    let meta = disk_meta(&dir);
+    assert_eq!(meta["prompt_sha"], sha256_hex(no_tools.as_bytes()));
+    assert_eq!(meta["prompt_pending"], Value::Null);
+    assert_eq!(open(&dir, true, append("ROLE")).meta().cache_key, key);
+    // And back, with the notes this run asks for.
+    drop(open(&dir, false, None));
+    assert!(prompt_md(&dir).starts_with("You are a coding agent."));
+    assert!(prompt_md(&dir).ends_with("\n\nROLE\n"));
+
+    // Both changes at once.
+    drop(open(&dir, true, append("OTHER")));
+    assert!(!prompt_md(&dir).contains("coding agent"));
+    assert!(prompt_md(&dir).ends_with("\n\nOTHER\n"));
+
+    // A replaced prompt only loses the notes, which speak of tools.
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let replace = PromptOverride::Replace("You are a judge.".into());
+    drop(open(&dir, false, Some(replace.clone())));
+    assert!(prompt_md(&dir).contains("tool call"));
+    let key = disk_meta(&dir)["cache_key"].clone();
+    assert_eq!(open(&dir, true, Some(replace)).meta().cache_key, key);
+    assert_eq!(prompt_md(&dir), "You are a judge.");
+
+    // The notes come back with the tools, though nothing in the text tells the modes apart.
+    drop(open(&dir, false, None));
+    let prompt = prompt_md(&dir);
+    assert!(prompt.starts_with("You are a judge.\n"), "{prompt}");
+    assert!(prompt.contains("tool call"), "{prompt}");
+    assert!(prompt.contains("Prompt caching matches"), "{prompt}");
+    assert_eq!(disk_meta(&dir)["cache_key"], key);
+    // A prompt someone else wrote over it stays.
+    std::fs::write(dir.join("prompt.md"), "MINE").unwrap();
+    drop(open(&dir, true, None));
+    assert_eq!(prompt_md(&dir), "MINE");
+
+    // A container's prompt that reads like a generated one is still the container's.
+    let dir = env.root.path().join("lookalike");
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = format!("{NO_TOOLS_PROMPT}\nEXTRA\n");
+    std::fs::write(dir.join("prompt.md"), &own).unwrap();
+    drop(open(&dir, true, append("EXTRA")));
+    drop(open(&dir, false, None));
+    assert_eq!(prompt_md(&dir), own);
+    drop(open(&dir, false, append("OTHER")));
+    assert_eq!(prompt_md(&dir), format!("{own}\nOTHER\n"));
+
+    // The caller's own prompt is not swapped.
+    let dir = env.root.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prompt.md"), "CUSTOM\n").unwrap();
+    drop(open(&dir, false, append("ROLE")));
+    drop(open(&dir, true, None));
+    assert_eq!(prompt_md(&dir), "CUSTOM\n\nROLE\n");
+}
+
+#[tokio::test]
+async fn appended_text_keeps_its_trailing_whitespace() {
+    let env = Env::new(vec![]).await;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    let base = prompt_md(&dir);
+    for text in ["hard break  ", "code:\n\n    \n", "blank lines\n\n\n"] {
+        let flag = PromptOverride::Append(text.into());
+        let key = open_with(&env, &dir, flag.clone()).meta().cache_key.clone();
+        let end = if text.ends_with('\n') { "" } else { "\n" };
+        assert_eq!(prompt_md(&dir), format!("{base}\n{text}{end}"));
+        // The same text again is recognized, and the next one replaces it whole.
+        assert_eq!(open_with(&env, &dir, flag).meta().cache_key, key);
+    }
+    drop(open_with(&env, &dir, PromptOverride::Append("END".into())));
+    assert_eq!(prompt_md(&dir), format!("{base}\nEND\n"));
 }

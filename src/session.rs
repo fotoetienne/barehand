@@ -15,7 +15,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::{
-    Config, ConfigError, Meta, parse_config_slice, render_session_prompt, strip_user_level_keys,
+    Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
+    render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -36,6 +37,8 @@ pub enum SessionError {
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
+    #[cfg(test)]
+    failpoint::before_write()?;
     // A bare relative target has an empty parent, which is the current directory.
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -55,12 +58,84 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionErro
     Ok(())
 }
 
+/// Makes atomic writes of the current thread fail, for crash tests: a rename happens wholly or
+/// not at all, so a process that dies is one whose writes all fail from some point on.
+#[cfg(test)]
+pub(crate) mod failpoint {
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy)]
+    struct Plan {
+        seen: usize,
+        fail_at: Option<usize>,
+        crash_at: usize,
+    }
+
+    thread_local! {
+        static PLAN: Cell<Option<Plan>> = const { Cell::new(None) };
+        static WATCH: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// Calls `f` before every atomic write of the current thread, until `None` is passed.
+    pub(crate) fn watch(f: Option<Box<dyn FnMut()>>) {
+        WATCH.set(f);
+    }
+
+    /// Counts writes from 0. Write `fail_at` fails alone; `crash_at` and all later ones fail.
+    pub(crate) fn arm(fail_at: Option<usize>, crash_at: usize) {
+        PLAN.set(Some(Plan {
+            seen: 0,
+            fail_at,
+            crash_at,
+        }));
+    }
+
+    /// Lets writes through again and returns how many were attempted.
+    pub(crate) fn disarm() -> usize {
+        PLAN.take().map_or(0, |p| p.seen)
+    }
+
+    pub(super) fn before_write() -> std::io::Result<()> {
+        WATCH.with_borrow_mut(|w| {
+            if let Some(f) = w {
+                f();
+            }
+        });
+        let Some(mut plan) = PLAN.get() else {
+            return Ok(());
+        };
+        let n = plan.seen;
+        plan.seen += 1;
+        PLAN.set(Some(plan));
+        if n >= plan.crash_at || plan.fail_at == Some(n) {
+            return Err(std::io::Error::other("failpoint"));
+        }
+        Ok(())
+    }
+}
+
 /// Serializes `value` as pretty JSON with trailing newline and writes it atomically.
 pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<Vec<u8>, SessionError> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     write_bytes_atomic(target, &bytes)?;
     Ok(bytes)
+}
+
+/// Writes `meta.json` with a `save_id` that no other save has. A rollback saves metadata it had
+/// saved before, and the id still tells the two files apart (see [`ParentSnapshot::take`]).
+/// Every write of `meta.json` goes through here. The id is not part of [`Meta`], so restoring
+/// an old `Meta` cannot bring an old id back.
+pub fn write_meta(target: &Path, meta: &Meta) -> Result<(), SessionError> {
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        #[serde(flatten)]
+        meta: &'a Meta,
+        save_id: String,
+    }
+    let save_id = Uuid::new_v4().simple().to_string();
+    write_json_atomic(target, &Saved { meta, save_id })?;
+    Ok(())
 }
 
 /// Computes lowercase hex SHA-256 of `bytes`.
@@ -260,7 +335,7 @@ impl Session {
             initial_transcript,
         )?;
         meta.transcript_sha = sha256_hex(initial_transcript);
-        write_json_atomic(&dir.join(".state").join("meta.json"), &meta)?;
+        write_meta(&dir.join(".state").join("meta.json"), &meta)?;
 
         Ok((
             Self {
@@ -275,6 +350,8 @@ impl Session {
 
     /// Forks an existing session into a fresh `session_id` directory while inheriting
     /// the parent's `cache_key` and copying `.state/images/` for immediate cache warmth.
+    ///
+    /// Takes no lock, so a session that is open, here or in another process, can be forked.
     pub fn fork(parent_dir: &Path, sessions_root: &Path) -> Result<Self, SessionError> {
         Self::fork_with_id_source(parent_dir, sessions_root, generate_session_id)
     }
@@ -284,8 +361,20 @@ impl Session {
         sessions_root: &Path,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<Self, SessionError> {
-        let parent_meta_raw = std::fs::read_to_string(parent_dir.join(".state").join("meta.json"))?;
-        let mut meta: Meta = serde_json::from_str(&parent_meta_raw)?;
+        Self::fork_with_reader(parent_dir, sessions_root, next_id, |path| {
+            std::fs::read(path)
+        })
+    }
+
+    /// [`Self::fork`], reading the parent's state through `read`.
+    pub(crate) fn fork_with_reader(
+        parent_dir: &Path,
+        sessions_root: &Path,
+        next_id: impl FnMut() -> SessionId,
+        read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, SessionError> {
+        let parent = ParentSnapshot::take(parent_dir, read)?;
+        let mut meta: Meta = serde_json::from_slice(&parent.meta)?;
 
         // Sessions created before user-level keys were excluded from session `config.json`
         // may still carry `hooks`, `mcp_servers`, or `projects`. Parse and strip before
@@ -308,7 +397,6 @@ impl Session {
         };
 
         let (new_session_id, new_dir) = create_unique_session_dir(sessions_root, next_id)?;
-        let inherited_cache_key = CacheKey(meta.cache_key.clone());
         std::fs::create_dir_all(new_dir.join("log").join("outputs"))?;
         std::fs::create_dir_all(new_dir.join(".state").join("images"))?;
 
@@ -322,9 +410,7 @@ impl Session {
             None => {}
         }
 
-        let parent_transcript = parent_dir.join("transcript.json");
-        if parent_transcript.exists() {
-            let bytes = std::fs::read(&parent_transcript)?;
+        if let Some(bytes) = parent.transcript {
             write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
         }
 
@@ -335,25 +421,43 @@ impl Session {
             .join("transcript.json")
             .to_string_lossy()
             .into_owned();
-        let parent_prompt = parent_dir.join("prompt.md");
-        if parent_prompt.exists() {
-            let prompt = std::fs::read_to_string(&parent_prompt)?;
-            let prompt = retarget_transcript_path(
-                &prompt,
-                meta.prompt_transcript_path.as_deref(),
-                parent_dir,
-                &child_transcript,
-            );
+        if let Some(prompt) = parent.prompt {
+            meta.settle_prompt(prompt.as_bytes());
+            // A prompt changed behind the parent's back stays recognizable in the child.
+            let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
+            let retarget = |text: &str| {
+                retarget_transcript_path(
+                    text,
+                    meta.prompt_transcript_path.as_deref(),
+                    parent_dir,
+                    &child_transcript,
+                )
+            };
+            // The caller's text is recorded, so it is not searched for paths: appended text is
+            // literal, and a template says itself where the path goes (`file://{...}` too).
+            let retargeted = match &meta.prompt_override {
+                Some(PromptOverride::Append(text)) => {
+                    strip_appended(&prompt, text).map(|base| append_to_prompt(retarget(base), text))
+                }
+                Some(PromptOverride::Replace(template)) => meta
+                    .prompt_transcript_path
+                    .as_deref()
+                    .and_then(|old| retarget_replacement(&prompt, template, old, &child_transcript))
+                    .map(|(text, notes)| text + &retarget(notes)),
+                None => None,
+            };
+            let prompt = retargeted.unwrap_or_else(|| retarget(&prompt));
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
+            if ours {
+                meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
+            }
         }
         meta.prompt_transcript_path = Some(child_transcript);
 
         // The child inherits the parent's `meta.json`, including `transcript_edit_pending`,
         // so it needs the rollback target those flags refer to. (A pending edit's tail lives
         // only in the parent's memory; the child rolls back to bare `last_good`.)
-        let last_good = parent_dir.join(".state").join("transcript.last_good.json");
-        if last_good.exists() {
-            let bytes = std::fs::read(&last_good)?;
+        if let Some(bytes) = parent.last_good {
             write_bytes_atomic(
                 &new_dir.join(".state").join("transcript.last_good.json"),
                 &bytes,
@@ -378,12 +482,13 @@ impl Session {
         }
 
         meta.session_id = new_session_id.as_str().to_string();
-        write_json_atomic(&new_dir.join(".state").join("meta.json"), &meta)?;
+        write_meta(&new_dir.join(".state").join("meta.json"), &meta)?;
 
         Ok(Self {
             dir: new_dir,
             session_id: new_session_id,
-            cache_key: inherited_cache_key,
+            // Read last: settling an interrupted prompt change may have renewed it.
+            cache_key: CacheKey(meta.cache_key.clone()),
             meta,
         })
     }
@@ -409,6 +514,60 @@ impl Session {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+/// The files of a fork's parent that have to fit together.
+pub(crate) struct ParentSnapshot {
+    pub(crate) meta: Vec<u8>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) transcript: Option<Vec<u8>>,
+    pub(crate) last_good: Option<Vec<u8>>,
+}
+
+impl ParentSnapshot {
+    /// Reads them without the parent's lock, which a running agent holds all its life. Writers
+    /// save `meta.json` before and after they replace `prompt.md`, and after a transcript. So
+    /// when `meta.json` is the same before and after the other reads, the files are what a
+    /// crash could have left, and opening the fork recovers from that. The same bytes mean
+    /// that nothing was saved in between, not even a change and its rollback: [`write_meta`]
+    /// never writes the same file twice.
+    pub(crate) fn take(
+        dir: &Path,
+        mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, SessionError> {
+        const ATTEMPTS: usize = 20;
+        let meta_path = dir.join(".state").join("meta.json");
+        let mut meta = read(&meta_path)?;
+        for _ in 0..ATTEMPTS {
+            let mut optional = |path: PathBuf| match read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+            // The reverse of the order they are written in: `last_good` is never the newer one.
+            let last_good = optional(dir.join(".state").join("transcript.last_good.json"))?;
+            let transcript = optional(dir.join("transcript.json"))?;
+            let prompt = optional(dir.join("prompt.md"))?;
+            let meta_after = read(&meta_path)?;
+            if meta_after == meta {
+                let prompt = prompt
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                return Ok(Self {
+                    meta,
+                    prompt,
+                    transcript,
+                    last_good,
+                });
+            }
+            meta = meta_after;
+        }
+        Err(SessionError::Io(std::io::Error::other(format!(
+            "session {} keeps changing; try again",
+            dir.display()
+        ))))
     }
 }
 

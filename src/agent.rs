@@ -28,8 +28,9 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    Config, ConfigError, InterruptSignal, Meta, ProviderKind, SessionStatus, render_session_prompt,
-    rerender_for_tool_mode,
+    Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
+    SessionStatus, append_to_prompt, render_overridden_prompt, rerender_for_tool_mode,
+    strip_appended,
 };
 use crate::events::{AgentEvent, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
@@ -44,7 +45,7 @@ use crate::providers::{
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
-    write_json_atomic,
+    write_meta,
 };
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
@@ -216,6 +217,7 @@ pub struct AgentBuilder {
     interactive: bool,
     task: Option<String>,
     config: Option<Config>,
+    prompt_override: Option<PromptOverride>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     provider: Option<AnyProvider>,
@@ -229,6 +231,7 @@ impl AgentBuilder {
             interactive: false,
             task: None,
             config: None,
+            prompt_override: None,
             observer: None,
             events: None,
             provider: None,
@@ -261,6 +264,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Changes the system prompt and records the change in the session, so later opens keep it
+    /// without asking again. On an existing session a change that differs from the recorded
+    /// one rewrites `prompt.md`; text is appended to the `prompt.md` already there, which may
+    /// be a container's own.
+    pub fn prompt_override(mut self, change: PromptOverride) -> Self {
+        self.prompt_override = Some(change);
+        self
+    }
+
     /// Receive streamed text and reasoning while a response arrives.
     pub fn on_stream(mut self, f: impl Fn(StreamEvent) + Send + Sync + 'static) -> Self {
         self.observer = Some(Arc::new(f));
@@ -285,6 +297,21 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
+        let prompt_override = match self.prompt_override {
+            Some(PromptOverride::Replace(t)) if t.trim().is_empty() => {
+                return Err(AgentError::Usage("the system prompt is empty".to_string()));
+            }
+            // Nothing to append.
+            Some(PromptOverride::Append(t)) if t.trim().is_empty() => None,
+            // `a` and `a\n` give the same prompt, so they are not a change.
+            Some(PromptOverride::Append(t)) => {
+                Some(PromptOverride::Append(match t.strip_suffix('\n') {
+                    Some(line) if !line.ends_with('\n') => line.to_string(),
+                    _ => t,
+                }))
+            }
+            other => other,
+        };
         // Validate the configuration and resolve the provider (API key included) before
         // touching the disk, so a bad setup leaves no empty session behind.
         let (mut cfg, open_dir) = match self.source {
@@ -316,7 +343,7 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
-        let (session, lock) = match open_dir {
+        let (mut session, lock) = match open_dir {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
@@ -339,7 +366,7 @@ impl AgentBuilder {
             )));
         }
         let prompt_path = session.dir.join("prompt.md");
-        let mut system_prompt = std::fs::read_to_string(&prompt_path)?;
+        let current = std::fs::read_to_string(&prompt_path)?;
         // A session resumed with the other `no_tools` setting needs the other prompt.
         // Sessions older than `prompt_transcript_path` do not say which spelling of the path
         // the prompt holds, so a directory opened through a symlink tries the real one too.
@@ -350,13 +377,26 @@ impl AgentBuilder {
                 .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
                 .collect(),
         };
-        if let Some(rendered) = transcript_paths
-            .iter()
-            .find_map(|path| rerender_for_tool_mode(&system_prompt, &cfg, path, self.interactive))
-        {
-            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
-            system_prompt = rendered;
+        if let Some(rendered) = transcript_paths.iter().find_map(|path| {
+            rerender_for_tool_mode(&current, &cfg, &session.meta, path, self.interactive)
+        }) {
+            let meta_path = session.meta_path();
+            let meta = &mut session.meta;
+            let pending = PendingPrompt {
+                change: meta.prompt_override.clone(),
+                sha: sha256_hex(rendered.as_bytes()),
+                no_tools: cfg.no_tools,
+                transcript_path: meta.prompt_transcript_path.clone(),
+                cache_key: meta.cache_key.clone(),
+            };
+            write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+            write_meta(&meta_path, meta)?;
         }
+        // After the switch, so the text lands on the prompt for this mode.
+        if let Some(change) = prompt_override {
+            apply_prompt_override(&mut session, &cfg, self.interactive, change)?;
+        }
+        let system_prompt = std::fs::read_to_string(&prompt_path)?;
         let tools = if cfg.no_tools {
             Vec::new()
         } else {
@@ -435,19 +475,54 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     // The exact spelling baked into a prompt rendered here, recorded in the metadata so a
     // fork can retarget it.
     let mut rendered_path: Option<String> = None;
-    if !dir.join("prompt.md").exists() {
-        let path_str = transcript.to_string_lossy().into_owned();
-        let rendered = render_session_prompt(cfg, cfg.provider, &path_str, interactive);
-        write_bytes_atomic(&dir.join("prompt.md"), rendered.as_bytes())?;
-        rendered_path = Some(path_str);
+    let mut saved_meta = if meta_path.exists() {
+        Some(
+            serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
+                .map_err(SessionError::from)?,
+        )
+    } else {
+        None
+    };
+    let prompt_path = dir.join("prompt.md");
+    // Any other error says nothing about which prompt is there, so nothing is settled on it.
+    let prompt = match std::fs::read(&prompt_path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(meta) = &mut saved_meta
+        && meta.settle_prompt(prompt.as_deref().unwrap_or_default())
+    {
+        write_meta(&meta_path, meta)?;
     }
-    let meta = if meta_path.exists() {
-        let mut meta = serde_json::from_str::<Meta>(&std::fs::read_to_string(&meta_path)?)
-            .map_err(SessionError::from)?;
-        if rendered_path.is_some() && meta.prompt_transcript_path != rendered_path {
-            meta.prompt_transcript_path = rendered_path;
-            write_json_atomic(&meta_path, &meta)?;
+    if prompt.is_none() {
+        let path_str = transcript.to_string_lossy().into_owned();
+        let rendered = render_overridden_prompt(
+            cfg,
+            cfg.provider,
+            saved_meta.as_ref().and_then(|m| m.prompt_override.as_ref()),
+            &path_str,
+            interactive,
+        );
+        match &mut saved_meta {
+            Some(meta) => {
+                let pending = PendingPrompt {
+                    change: meta.prompt_override.clone(),
+                    sha: sha256_hex(rendered.as_bytes()),
+                    no_tools: cfg.no_tools,
+                    transcript_path: Some(path_str),
+                    cache_key: meta.cache_key.clone(),
+                };
+                write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+                write_meta(&meta_path, meta)?;
+            }
+            None => {
+                write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
+                rendered_path = Some(path_str);
+            }
         }
+    }
+    let meta = if let Some(meta) = saved_meta {
         meta
     } else {
         // Never the directory name: `/jobs/a/session` and `/jobs/b/session` would share an
@@ -469,7 +544,7 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
             Ok(raw) => sha256_hex(&raw),
             Err(_) => String::new(),
         };
-        write_json_atomic(&meta_path, &meta)?;
+        write_meta(&meta_path, &meta)?;
         meta
     };
     Ok(Session {
@@ -478,6 +553,114 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         cache_key: CacheKey(meta.cache_key.clone()),
         meta,
     })
+}
+
+/// Replaces `prompt.md` after announcing it in `meta.json`, so a crash in between is resolved
+/// by [`Meta::settle_prompt`] on the next open. On success `meta` describes the new file and
+/// is still to be saved by the caller.
+fn write_prompt(
+    prompt_path: &Path,
+    prompt: &str,
+    meta: &mut Meta,
+    meta_path: &Path,
+    pending: PendingPrompt,
+) -> Result<(), AgentError> {
+    meta.prompt_pending = Some(pending);
+    write_meta(meta_path, meta)?;
+    write_bytes_atomic(prompt_path, prompt.as_bytes())?;
+    meta.settle_prompt(prompt.as_bytes());
+    Ok(())
+}
+
+/// Puts `prompt` back after the write announced by `failed` was followed by an error. `meta`
+/// is the metadata from before that write, whatever is on disk now. `failed` stays announced
+/// until the old file is back, so either file is recognized if this stops halfway; when the
+/// file cannot be restored, it stays in `meta` as well, and later saves keep it.
+fn restore_prompt(
+    prompt_path: &Path,
+    prompt: &str,
+    meta: &mut Meta,
+    meta_path: &Path,
+    failed: PendingPrompt,
+) {
+    meta.prompt_pending = Some(failed);
+    if write_meta(meta_path, meta).is_ok()
+        && write_bytes_atomic(prompt_path, prompt.as_bytes()).is_ok()
+    {
+        meta.prompt_pending = None;
+        // If this fails, the next open drops the record: it does not match the file.
+        let _ = write_meta(meta_path, meta);
+    }
+}
+
+/// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
+/// already has it, so passing the same flags on every resume keeps the cached prefix.
+///
+/// `prompt_sha` tells a prompt written here from one the caller wrote (a container's own, or a
+/// new one put there since). Text is appended to the caller's prompt as it is; only text
+/// appended here is ever taken out again.
+fn apply_prompt_override(
+    session: &mut Session,
+    cfg: &Config,
+    interactive: bool,
+    change: PromptOverride,
+) -> Result<(), AgentError> {
+    let prompt_path = session.dir.join("prompt.md");
+    let meta_path = session.meta_path();
+    let current = std::fs::read_to_string(&prompt_path)?;
+    let meta = &mut session.meta;
+    // Not a comparison with a fresh render: the notes in it depend on how the session is
+    // opened, and a plain resume must not renew the cache key.
+    let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(current.as_bytes()).as_str());
+    let recorded = meta.prompt_override.as_ref();
+    if ours && recorded == Some(&change) {
+        return Ok(());
+    }
+    let mut transcript_path = meta.prompt_transcript_path.clone();
+    let prompt = match (&change, recorded) {
+        (PromptOverride::Append(text), _) if !ours && strip_appended(&current, text).is_some() => {
+            // The caller's prompt says it already. Without a hash it stays the caller's.
+            if recorded != Some(&change) {
+                meta.prompt_override = Some(change);
+                meta.prompt_sha = None;
+                write_meta(&meta_path, meta)?;
+            }
+            return Ok(());
+        }
+        (PromptOverride::Append(text), Some(PromptOverride::Append(old))) if ours => {
+            let kept = strip_appended(&current, old).unwrap_or(&current);
+            append_to_prompt(kept.to_string(), text)
+        }
+        (PromptOverride::Append(text), recorded)
+            if !ours || !matches!(recorded, Some(PromptOverride::Replace(_))) =>
+        {
+            append_to_prompt(current, text)
+        }
+        _ => {
+            let path_str = session
+                .dir
+                .join("transcript.json")
+                .to_string_lossy()
+                .into_owned();
+            let rendered =
+                render_overridden_prompt(cfg, cfg.provider, Some(&change), &path_str, interactive);
+            transcript_path = Some(path_str);
+            rendered
+        }
+    };
+    let pending = PendingPrompt {
+        change: Some(change),
+        sha: sha256_hex(prompt.as_bytes()),
+        no_tools: cfg.no_tools,
+        transcript_path,
+        // A new prompt shares no prefix with what the old key (perhaps a fork's parent)
+        // routes to.
+        cache_key: generate_cache_key().as_str().to_string(),
+    };
+    write_prompt(&prompt_path, &prompt, meta, &meta_path, pending)?;
+    write_meta(&meta_path, meta)?;
+    session.cache_key = CacheKey(session.meta.cache_key.clone());
+    Ok(())
 }
 
 /// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
@@ -572,7 +755,8 @@ impl Agent {
         let src = self.cfg.provider;
         if src != dst {
             // Everything fallible runs before any in-memory state moves. `prompt.md` goes
-            // first (restored if the store then fails), the store rolls itself back.
+            // first (restored with its metadata if a later step fails), the store rolls itself
+            // back.
             let path_str = self
                 .session
                 .meta
@@ -584,16 +768,31 @@ impl Agent {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let rendered = render_session_prompt(&self.cfg, dst, &path_str, self.interactive);
+            let rendered = render_overridden_prompt(
+                &self.cfg,
+                dst,
+                self.session.meta.prompt_override.as_ref(),
+                &path_str,
+                self.interactive,
+            );
             let prompt_path = self.session.dir.join("prompt.md");
-            write_bytes_atomic(&prompt_path, rendered.as_bytes())?;
             let meta_path = self.session.meta_path();
-            if let Err(e) = self
-                .store
-                .switch_api(src, dst, &mut self.session.meta, &meta_path)
-            {
-                let _ = write_bytes_atomic(&prompt_path, self.system_prompt.as_bytes());
-                return Err(e.into());
+            let old_meta = self.session.meta.clone();
+            let meta = &mut self.session.meta;
+            let pending = PendingPrompt {
+                change: meta.prompt_override.clone(),
+                sha: sha256_hex(rendered.as_bytes()),
+                no_tools: self.cfg.no_tools,
+                transcript_path: Some(path_str),
+                cache_key: meta.cache_key.clone(),
+            };
+            let switched = write_prompt(&prompt_path, &rendered, meta, &meta_path, pending.clone())
+                .and_then(|()| Ok(self.store.switch_api(src, dst, meta, &meta_path)?));
+            if let Err(e) = switched {
+                self.session.meta = old_meta;
+                let meta = &mut self.session.meta;
+                restore_prompt(&prompt_path, &self.system_prompt, meta, &meta_path, pending);
+                return Err(e);
             }
             self.cfg.provider = dst;
             self.system_prompt = rendered;
@@ -2241,6 +2440,7 @@ fn trusted_root(cfg: &Config) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::providers::ModelErrorKind;
+    use crate::session::{ParentSnapshot, failpoint};
 
     /// Held by tests that raise a signal. `cargo test` runs tests as threads of one process,
     /// so every live watcher sees the signal, and a second one ends the process. Take it
@@ -2400,5 +2600,635 @@ mod tests {
                 last_good
             );
         }
+    }
+
+    #[test]
+    fn an_unfinished_prompt_rollback_stays_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("meta.json");
+        let prompt_path = dir.path().join("prompt.md");
+        let mut old = Meta::new("id".into(), "key".into(), 0.0, None);
+        old.prompt_override = Some(PromptOverride::Append("OLD".into()));
+        old.prompt_sha = Some(sha256_hex(b"old prompt"));
+        let failed = PendingPrompt {
+            change: old.prompt_override.clone(),
+            sha: sha256_hex(b"new prompt"),
+            no_tools: false,
+            transcript_path: None,
+            cache_key: "key".into(),
+        };
+        let load =
+            || -> Meta { serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap() };
+
+        // Nothing can be renamed onto a directory, so the old prompt cannot be put back.
+        std::fs::create_dir(&prompt_path).unwrap();
+        let mut meta = old.clone();
+        restore_prompt(
+            &prompt_path,
+            "old prompt",
+            &mut meta,
+            &meta_path,
+            failed.clone(),
+        );
+        assert_eq!(meta.prompt_pending, Some(failed.clone()));
+        // Whichever prompt is there on the next open, its hash is the recorded one.
+        for prompt in ["old prompt", "new prompt"] {
+            let mut disk = load();
+            assert!(disk.settle_prompt(prompt.as_bytes()));
+            assert_eq!(disk.prompt_sha, Some(sha256_hex(prompt.as_bytes())));
+        }
+
+        std::fs::remove_dir(&prompt_path).unwrap();
+        restore_prompt(&prompt_path, "old prompt", &mut meta, &meta_path, failed);
+        assert_eq!(std::fs::read(&prompt_path).unwrap(), b"old prompt");
+        assert_eq!(meta.prompt_pending, None);
+        assert_eq!(load().prompt_pending, None);
+        assert_eq!(load().prompt_sha, old.prompt_sha);
+    }
+
+    /// An operation to crash. It calls its second argument once its setup is done.
+    type Op<'a> = dyn Fn(&Crashable, &dyn Fn()) -> Result<(), AgentError> + 'a;
+
+    /// A session on disk that crash tests put back before every run.
+    struct Crashable {
+        root: tempfile::TempDir,
+        dir: PathBuf,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    }
+
+    impl Crashable {
+        /// A session with a message, after `change` was applied to its prompt (the caller's own
+        /// with `own_prompt`).
+        fn new(own_prompt: Option<&str>, change: Option<&str>) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("session");
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(own) = own_prompt {
+                std::fs::write(dir.join("prompt.md"), own).unwrap();
+            }
+            let mut this = Self {
+                root,
+                dir,
+                files: Vec::new(),
+            };
+            let mut agent = this.open(false, change).unwrap();
+            agent.submit_user_message("hello").unwrap();
+            drop(agent);
+            for dir in [this.dir.clone(), this.dir.join(".state")] {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() && !path.ends_with("session.lock") {
+                        this.files
+                            .push((path.clone(), std::fs::read(path).unwrap()));
+                    }
+                }
+            }
+            this
+        }
+
+        fn open(&self, no_tools: bool, append: Option<&str>) -> Result<Agent, AgentError> {
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = self.root.path().to_path_buf();
+            cfg.no_tools = no_tools;
+            let mut b = Agent::open(&self.dir)
+                .barehand_home(self.root.path().join("home"))
+                .config(cfg);
+            if let Some(text) = append {
+                b = b.prompt_override(PromptOverride::Append(text.into()));
+            }
+            b.build()
+        }
+
+        fn restore(&self) {
+            for dir in [&self.dir, &self.dir.join(".state")] {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() && !path.ends_with("session.lock") {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+            }
+            for (path, bytes) in &self.files {
+                std::fs::write(path, bytes).unwrap();
+            }
+        }
+
+        /// What must hold on the next opens, wherever the last process died.
+        fn check(&self, own_prompt: Option<&str>, at: &str) {
+            let read = || std::fs::read_to_string(self.dir.join("prompt.md")).unwrap();
+            let mut agent = self.open(false, None).expect(at);
+            let prompt = read();
+            let meta = agent.meta().clone();
+            assert_eq!(meta.prompt_pending, None, "{at}");
+            if let Some(PromptOverride::Append(text)) = &meta.prompt_override {
+                // The recorded override is the one in the file, and the file is known as ours.
+                assert!(prompt.ends_with(&format!("\n{text}\n")), "{at}: {prompt}");
+                assert_eq!(meta.prompt_sha, Some(sha256_hex(prompt.as_bytes())), "{at}");
+            }
+            agent.start().expect(at);
+            let items = serde_json::to_string(agent.items()).unwrap();
+            assert!(items.contains("hello"), "{at}: {items}");
+            drop(agent);
+
+            drop(self.open(false, Some("LAST")).expect(at));
+            let prompt = read();
+            assert!(prompt.ends_with("\nLAST\n"), "{at}: {prompt}");
+            for gone in ["FIRST", "SECOND"] {
+                assert!(!prompt.contains(gone), "{at}: {prompt}");
+            }
+            if let Some(own) = own_prompt {
+                assert_eq!(prompt, format!("{own}\nLAST\n"), "{at}");
+            }
+        }
+
+        /// What must hold for a fork, whatever happened to this session while it was made.
+        fn check_fork(&self, child: &Session, case: &str) {
+            let read = || std::fs::read_to_string(child.dir.join("prompt.md")).unwrap();
+            let Some(PromptOverride::Append(text)) = &child.meta.prompt_override else {
+                panic!("{case}: {:?}", child.meta.prompt_override);
+            };
+            assert!(read().ends_with(&format!("\n{text}\n")), "{case}");
+            assert_eq!(
+                child.meta.prompt_sha,
+                Some(sha256_hex(read().as_bytes())),
+                "{case}"
+            );
+            assert_eq!(child.meta.prompt_pending, None, "{case}");
+
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            let agent = Agent::open(&child.dir)
+                .barehand_home(self.root.path().join("home"))
+                .config(cfg)
+                .prompt_override(PromptOverride::Append("THIRD".into()))
+                .build()
+                .expect(case);
+            drop(agent);
+            let prompt = read();
+            assert!(prompt.ends_with("\nTHIRD\n"), "{case}: {prompt}");
+            assert!(!prompt.contains("FIRST"), "{case}: {prompt}");
+            assert!(!prompt.contains("SECOND"), "{case}: {prompt}");
+        }
+
+        /// Runs `op` with a crash before each of its writes. Returns the number of writes of a run without a crash.
+        fn crash_everywhere(
+            &self,
+            name: &str,
+            fail_at: Option<usize>,
+            own_prompt: Option<&str>,
+            op: &Op,
+        ) -> usize {
+            for crash_at in fail_at.map_or(0, |f| f + 1).. {
+                self.restore();
+                let result = op(self, &|| failpoint::arm(fail_at, crash_at));
+                let writes = failpoint::disarm();
+                self.check(
+                    own_prompt,
+                    &format!("{name}, failed write {fail_at:?}, crash at {crash_at}"),
+                );
+                if writes <= crash_at {
+                    assert_eq!(result.is_ok(), fail_at.is_none(), "{name}: {fail_at:?}");
+                    return writes;
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_any_write_of_a_prompt_change_is_recovered() {
+        let generated = Crashable::new(None, Some("FIRST"));
+        let reopen = |no_tools, append: Option<&'static str>| {
+            move |s: &Crashable, arm: &dyn Fn()| {
+                arm();
+                s.open(no_tools, append).map(drop)
+            }
+        };
+        let writes =
+            generated.crash_everywhere("append", None, None, &reopen(false, Some("SECOND")));
+        assert!(writes >= 3, "{writes}");
+        generated.crash_everywhere("no tools", None, None, &reopen(true, None));
+        generated.crash_everywhere("both", None, None, &reopen(true, Some("SECOND")));
+        let writes = generated.crash_everywhere("missing prompt", None, None, &|s, arm| {
+            std::fs::remove_file(s.dir.join("prompt.md"))?;
+            arm();
+            s.open(false, None).map(drop)
+        });
+        assert!(writes >= 3, "{writes}");
+
+        let own = Some("CUSTOM\n");
+        let container = Crashable::new(own, None);
+        container.crash_everywhere("own prompt", None, own, &reopen(false, Some("SECOND")));
+        let container = Crashable::new(own, Some("FIRST"));
+        container.crash_everywhere(
+            "own prompt again",
+            None,
+            own,
+            &reopen(false, Some("SECOND")),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_any_write_of_an_api_switch_or_its_rollback_is_recovered() {
+        let session = Crashable::new(None, Some("FIRST"));
+        let switch = |s: &Crashable, arm: &dyn Fn()| {
+            let mut agent = s.open(false, None)?;
+            agent.start()?;
+            let client = build_client("http://127.0.0.1:1")?;
+            let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+            arm();
+            agent.switch_api(ProviderKind::Anthropic, provider)
+        };
+        // pending record, prompt.md, transcript.json, clean meta.json, last_good, meta.json
+        let writes = session.crash_everywhere("switch", None, None, &switch);
+        assert!(writes >= 6, "{writes}");
+        // One write fails, the switch rolls back, and the process dies during that.
+        for fail_at in 0..writes {
+            let total = session.crash_everywhere("switch", Some(fail_at), None, &switch);
+            assert_eq!(total, fail_at + 1 + 3, "the rollback makes three writes");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_during_a_prompt_change_is_consistent() {
+        let parent = Crashable::new(None, Some("FIRST"));
+        let forks = parent.root.path().join("forks");
+        // Another process changes the prompt just before read `at`, and is done with it or
+        // stopped before one of its writes when the fork reads on.
+        for at in 0..5 {
+            for stop in [0, 1, 2, usize::MAX] {
+                let case = format!("read {at}, stopped at write {stop}");
+                parent.restore();
+                let mut reads = 0;
+                let child =
+                    Session::fork_with_reader(&parent.dir, &forks, generate_session_id, |path| {
+                        if reads == at {
+                            failpoint::arm(None, stop);
+                            let _ = parent.open(false, Some("SECOND"));
+                            failpoint::disarm();
+                        }
+                        reads += 1;
+                        std::fs::read(path)
+                    })
+                    .expect(&case);
+                parent.check_fork(&child, &case);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_during_a_failed_api_switch_is_consistent() {
+        let parent = Crashable::new(None, Some("FIRST"));
+        let forks = parent.root.path().join("forks");
+        let meta_path = parent.dir.join(".state").join("meta.json");
+        let prompt_path = parent.dir.join("prompt.md");
+        // An agent switches the API just before read `start`, and rolls back before read `end`.
+        for start in 0..5 {
+            for end in start..5 {
+                let case = format!("switched at read {start}, rolled back at read {end}");
+                parent.restore();
+                let agent = parent.open(false, None).expect(&case);
+                let old = agent.meta().clone();
+                let old_prompt = agent.system_prompt.clone();
+                let path_str = old.prompt_transcript_path.clone().unwrap();
+                let rendered = render_overridden_prompt(
+                    agent.config(),
+                    ProviderKind::Anthropic,
+                    old.prompt_override.as_ref(),
+                    &path_str,
+                    agent.interactive,
+                );
+                assert_ne!(rendered, old_prompt);
+                let pending = PendingPrompt {
+                    change: old.prompt_override.clone(),
+                    sha: sha256_hex(rendered.as_bytes()),
+                    no_tools: false,
+                    transcript_path: Some(path_str),
+                    cache_key: old.cache_key.clone(),
+                };
+                let mut reads = 0;
+                let child =
+                    Session::fork_with_reader(&parent.dir, &forks, generate_session_id, |path| {
+                        if reads == start {
+                            let mut meta = old.clone();
+                            let pending = pending.clone();
+                            write_prompt(&prompt_path, &rendered, &mut meta, &meta_path, pending)
+                                .unwrap();
+                        }
+                        if reads == end {
+                            let mut meta = old.clone();
+                            let failed = pending.clone();
+                            restore_prompt(
+                                &prompt_path,
+                                &old_prompt,
+                                &mut meta,
+                                &meta_path,
+                                failed,
+                            );
+                            assert_eq!(meta.prompt_pending, None);
+                        }
+                        reads += 1;
+                        std::fs::read(path)
+                    })
+                    .expect(&case);
+                drop(agent);
+                parent.check_fork(&child, &case);
+            }
+        }
+    }
+
+    /// The files a fork reads, as they were at one moment.
+    #[derive(Clone, PartialEq)]
+    struct Files {
+        meta: Vec<u8>,
+        prompt: Vec<u8>,
+        transcript: Vec<u8>,
+        last_good: Vec<u8>,
+    }
+
+    impl Files {
+        fn of(dir: &Path) -> Self {
+            let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            Self {
+                meta: read(".state/meta.json"),
+                prompt: read("prompt.md"),
+                transcript: read("transcript.json"),
+                last_good: read(".state/transcript.last_good.json"),
+            }
+        }
+
+        fn get(&self, path: &Path) -> Vec<u8> {
+            match path.file_name().unwrap().to_str().unwrap() {
+                "meta.json" => &self.meta,
+                "prompt.md" => &self.prompt,
+                "transcript.json" => &self.transcript,
+                "transcript.last_good.json" => &self.last_good,
+                other => panic!("{other}"),
+            }
+            .clone()
+        }
+    }
+
+    /// Every way to spread `reads` reads over `states` successive states of the files.
+    fn schedules(reads: usize, states: usize) -> Vec<Vec<usize>> {
+        let mut all = vec![vec![]];
+        for _ in 0..reads {
+            all = all
+                .into_iter()
+                .flat_map(|s: Vec<usize>| {
+                    (s.last().copied().unwrap_or(0)..states).map(move |next| {
+                        let mut s = s.clone();
+                        s.push(next);
+                        s
+                    })
+                })
+                .collect();
+        }
+        all
+    }
+
+    fn items_of(raw: &[u8]) -> Vec<Value> {
+        let doc: Value = serde_json::from_slice(raw).unwrap();
+        doc["items"].as_array().unwrap().clone()
+    }
+
+    /// Forks a session at every point of what its agent does to the transcript.
+    struct ForkRace {
+        parent: Crashable,
+        /// The transcripts the API accepted. A cache anchor is the length of one, and holds
+        /// only for a transcript that starts with it.
+        accepted: Vec<Vec<Value>>,
+        /// States already forked from, without the `save_id`.
+        forked: Vec<(Value, Files)>,
+    }
+
+    impl ForkRace {
+        fn new() -> Self {
+            Self {
+                parent: Crashable::new(None, Some("FIRST")),
+                accepted: Vec::new(),
+                forked: Vec::new(),
+            }
+        }
+
+        fn say(agent: &mut Agent, role: &str, text: &str) {
+            let item = match role {
+                "user" => agent.provider.user_message(&[text]),
+                _ => json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }),
+            };
+            agent.push_item(item);
+        }
+
+        /// What the loop does when the API accepts a request and answers it.
+        fn accept(&mut self, agent: &mut Agent, answer: &str) {
+            let meta_path = agent.session.meta_path();
+            let sent = agent.store.items.clone();
+            agent
+                .store
+                .confirm_accepted(&mut agent.session.meta, &meta_path)
+                .unwrap();
+            agent.session.meta.cache_anchors.push(sent.len());
+            self.accepted.push(sent);
+            Self::say(agent, "assistant", answer);
+            agent.commit(false).unwrap();
+        }
+
+        /// Another program shortens the second item, and the agent adopts that.
+        fn edit(agent: &mut Agent) {
+            let mut items = agent.store.items.clone();
+            items[1]["content"][0]["text"] = json!("x");
+            let bytes = TranscriptStore::serialize_items(&items).unwrap();
+            std::fs::write(&agent.store.path, bytes).unwrap();
+            let workdir = agent.cfg.workdir.clone();
+            let meta = &mut agent.session.meta;
+            agent
+                .store
+                .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+                .unwrap();
+            assert!(meta.transcript_edit_pending);
+            assert_eq!(meta.prev_cache_anchors, [1, 3]);
+        }
+
+        /// Runs `op` on an agent with two accepted turns, and forks between its writes.
+        fn run(&mut self, name: &str, op: impl FnOnce(&mut Self, &mut Agent)) {
+            self.parent.restore();
+            self.accepted.clear();
+            let mut agent = self.parent.open(false, None).unwrap();
+            agent.start().unwrap();
+            self.accept(&mut agent, "a long first answer");
+            Self::say(&mut agent, "user", "more");
+            self.accept(&mut agent, "a second answer");
+            agent.commit(true).unwrap();
+            assert_eq!(agent.meta().cache_anchors, [1, 3]);
+
+            let states = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Files>::new()));
+            let record = {
+                let (states, dir) = (states.clone(), self.parent.dir.clone());
+                move || {
+                    let now = Files::of(&dir);
+                    let mut states = states.borrow_mut();
+                    if states.last() != Some(&now) {
+                        states.push(now);
+                    }
+                }
+            };
+            failpoint::watch(Some(Box::new(record.clone())));
+            op(self, &mut agent);
+            failpoint::watch(None);
+            record();
+            drop(agent);
+            let states = states.take();
+            assert!(states.len() > 2, "{name}: {}", states.len());
+
+            // After five reads the snapshot is taken or starts over from its last read, which
+            // is one of the other schedules. So later reads can all see the last state.
+            for schedule in schedules(5, states.len()) {
+                let mut reads = schedule.iter();
+                let mut at = 0;
+                let got = ParentSnapshot::take(&self.parent.dir, |path| {
+                    at = reads.next().copied().unwrap_or(at);
+                    Ok(states[at].get(path))
+                })
+                .unwrap();
+                let got = Files {
+                    meta: got.meta,
+                    prompt: got.prompt.unwrap().into_bytes(),
+                    transcript: got.transcript.unwrap(),
+                    last_good: got.last_good.unwrap(),
+                };
+                // Exactly what a crash at some point would have left.
+                assert!(states.contains(&got), "{name}: mixed files at {schedule:?}");
+            }
+            for (i, files) in states.iter().enumerate() {
+                let mut meta: Value = serde_json::from_slice(&files.meta).unwrap();
+                for varies in ["save_id", "elapsed_s"] {
+                    meta.as_object_mut().unwrap().remove(varies);
+                }
+                let rest = Files {
+                    meta: Vec::new(),
+                    ..files.clone()
+                };
+                let state = (meta, rest);
+                if !self.forked.contains(&state) {
+                    self.forked.push(state);
+                    self.fork_from(files, &format!("{name}, state {i}"));
+                }
+            }
+        }
+
+        /// A fork of `files` recovers, with anchors that fit what it has or rolls back to.
+        fn fork_from(&self, files: &Files, case: &str) {
+            let forks = self.parent.root.path().join("forks");
+            let child =
+                Session::fork_with_reader(&self.parent.dir, &forks, generate_session_id, |path| {
+                    Ok(files.get(path))
+                })
+                .expect(case);
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = self.parent.root.path().to_path_buf();
+            let mut agent = Agent::open(&child.dir)
+                .barehand_home(self.parent.root.path().join("home"))
+                .config(cfg)
+                .build()
+                .expect(case);
+            agent.start().expect(case);
+
+            let fits = |anchors: &[usize], items: &[Value]| {
+                for &a in anchors {
+                    assert!(
+                        self.accepted
+                            .iter()
+                            .any(|sent| sent.len() == a && items.starts_with(sent)),
+                        "{case}: anchor {a} of {anchors:?} does not fit {items:?}"
+                    );
+                }
+            };
+            let last_good = items_of(&files.last_good);
+            assert_eq!(agent.items(), items_of(&files.transcript), "{case}");
+            let meta = agent.meta().clone();
+            fits(&meta.cache_anchors, agent.items());
+            if meta.transcript_edit_pending {
+                fits(&meta.prev_cache_anchors, &last_good);
+                let meta = &mut agent.session.meta;
+                agent.store.rollback_pending(meta).expect(case);
+                agent.commit(false).expect(case);
+                assert_eq!(agent.items(), last_good, "{case}");
+                assert!(!agent.meta().transcript_edit_pending, "{case}");
+                fits(&agent.meta().cache_anchors, &last_good);
+            } else {
+                // A later edit that is rejected puts these anchors onto `last_good`.
+                fits(&meta.cache_anchors, &last_good);
+            }
+            drop(agent);
+            self.parent.check_fork(&child, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_during_transcript_commits_is_consistent() {
+        let mut race = ForkRace::new();
+        race.run("turn", |race, agent| {
+            ForkRace::say(agent, "user", "next");
+            agent.commit(false).unwrap();
+            race.accept(agent, "a third answer");
+            agent.commit(true).unwrap();
+        });
+        // Without a save before the request, `transcript.json` and `last_good` both change
+        // between two saves of `meta.json`.
+        race.run("unsaved turn", |race, agent| {
+            ForkRace::say(agent, "user", "next");
+            race.accept(agent, "a third answer");
+        });
+        race.run("accepted edit", |race, agent| {
+            ForkRace::edit(agent);
+            agent.commit(false).unwrap();
+            race.accept(agent, "an answer to the edit");
+        });
+        race.run("rejected edit", |_, agent| {
+            ForkRace::edit(agent);
+            ForkRace::say(agent, "user", "next");
+            agent.commit(false).unwrap();
+            // First `last_good` with the new message, then without.
+            for kept_tail in [true, false] {
+                let meta = &mut agent.session.meta;
+                assert_eq!(agent.store.rollback_pending(meta).unwrap(), kept_tail);
+                agent.commit(false).unwrap();
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_fork_during_an_api_switch_is_consistent() {
+        let mut race = ForkRace::new();
+        let mut writes = 0;
+        // A switch that works, then one rolled back after each write that can fail.
+        for fail_at in std::iter::once(None).chain((0..6).map(Some)) {
+            race.run(&format!("switch, failed write {fail_at:?}"), |_, agent| {
+                let client = build_client("http://127.0.0.1:1").unwrap();
+                let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+                failpoint::arm(fail_at, usize::MAX);
+                let switched = agent.switch_api(ProviderKind::Anthropic, provider);
+                let seen = failpoint::disarm();
+                assert_eq!(switched.is_ok(), fail_at.is_none());
+                if fail_at.is_none() {
+                    writes = seen;
+                }
+            });
+        }
+        assert_eq!(writes, 6, "every write of a switch has to fail once");
+    }
+
+    #[tokio::test]
+    async fn an_open_session_can_be_forked() {
+        let parent = Crashable::new(None, Some("FIRST"));
+        let agent = parent.open(false, None).unwrap();
+        let child = Session::fork(&parent.dir, &parent.root.path().join("forks")).unwrap();
+        assert_eq!(child.meta.cache_key, agent.meta().cache_key);
     }
 }

@@ -9,7 +9,7 @@ use barehand::config::Config;
 use barehand::events::{AgentEvent, JsonlWriter, UsageTotals};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, Session, SessionLock, SessionStatus};
+use barehand::{Agent, PromptOverride, Session, SessionLock, SessionStatus};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -135,6 +135,42 @@ struct Cli {
     /// session, so resuming it later stays tool-free.
     #[arg(long)]
     no_tools: bool,
+    /// Append this text to the system prompt.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    append_system_prompt: Option<String>,
+    /// Use this text instead of the built-in system prompt.
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        value_parser = non_blank,
+        conflicts_with = "append_system_prompt"
+    )]
+    system_prompt: Option<String>,
+    /// First message of an interactive session.
+    #[arg(last = true, value_name = "PROMPT", conflicts_with_all = ["prompt", "session"])]
+    initial_prompt: Option<String>,
+}
+
+fn non_blank(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("the text is empty".into());
+    }
+    Ok(raw.to_string())
+}
+
+impl Cli {
+    fn prompt_override(&self) -> Option<PromptOverride> {
+        // clap rejects the two flags together.
+        self.system_prompt
+            .clone()
+            .map(PromptOverride::Replace)
+            .or_else(|| {
+                self.append_system_prompt
+                    .clone()
+                    .map(PromptOverride::Append)
+            })
+    }
 }
 
 #[derive(Subcommand)]
@@ -266,6 +302,9 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
     }
     if let Some(w) = events.clone() {
         builder = builder.on_event(move |e| w.write(&e));
+    }
+    if let Some(change) = cli.prompt_override() {
+        builder = builder.prompt_override(change);
     }
     builder.build().map_err(|e| {
         // A bad setup (a missing API key, say) leaves no unused copy behind. The lock keeps
@@ -535,6 +574,8 @@ fn run_interactive(cli: Cli) -> i32 {
     barehand::cli::run(barehand::cli::Options {
         home,
         start,
+        prompt_override: cli.prompt_override(),
+        initial_prompt: cli.initial_prompt.clone(),
         load_config: Box::new(move |dir| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
