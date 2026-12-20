@@ -397,8 +397,9 @@ impl ModelError {
         if !status_ok || is_rate_limit_text(&text) {
             return false;
         }
-        // 413 is a size rejection whatever the body says.
+        // 413 is a size rejection whatever the body says, also as a code inside a stream.
         matches!(&self.kind, ModelErrorKind::HttpStatus { status: 413, .. })
+            || matches!(&self.kind, ModelErrorKind::StreamFailure { code: Some(c), .. } if c == "413")
             || MARKERS.iter().any(|m| text.contains(m))
     }
 

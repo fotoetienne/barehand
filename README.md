@@ -81,6 +81,11 @@ You can also pass custom headers per invocation with repeatable `-H "Name: Value
 
 Local Ollama servers (which expose `/v1/messages` and `/v1/responses`) work directly with `--api-base http://127.0.0.1:11434` (for `anthropic`) or `--api-base http://127.0.0.1:11434/v1` (for `openai-responses`) and `"auth": "none"` (or a dummy API key).
 
+Reasoning effort with `openai-chat`:
+
+- From GPT-5.4 on, OpenAI's Chat Completions accepts tools only without reasoning, so `barehand` sends `reasoning_effort: "none"` whatever effort is configured. Use `openai-responses` to keep reasoning.
+- On compatible hosts it does not recognize, `barehand` sends an effort only for OpenAI and `gpt-oss` models, because some servers reject the field for models that cannot reason. Set it for other models with `"request_extra": {"reasoning_effort": "high"}`.
+
 ## Development
 
 Run the workspace checks:

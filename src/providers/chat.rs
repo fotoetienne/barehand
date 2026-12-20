@@ -599,7 +599,12 @@ fn sends_reasoning(cfg: &Config, host: Host) -> bool {
 
 /// The fields that set the reasoning effort on this host and model; empty when it has no such
 /// control or would reject one.
-fn effort_fields(host: Host, model: &str, effort: &str) -> Vec<(&'static str, Value)> {
+fn effort_fields(
+    host: Host,
+    model: &str,
+    effort: &str,
+    has_tools: bool,
+) -> Vec<(&'static str, Value)> {
     let model = base_model(model).to_ascii_lowercase();
     let off = matches!(effort, "off" | "none");
     // Tops out at "high".
@@ -639,11 +644,15 @@ fn effort_fields(host: Host, model: &str, effort: &str) -> Vec<(&'static str, Va
         Host::OpenAi | Host::Generic => {
             let non_reasoning = ["gpt-3.5", "gpt-4", "chatgpt-"]
                 .iter()
-                .any(|p| model.starts_with(p));
+                .any(|p| model.starts_with(p))
+                || model.starts_with("gpt-5-chat");
             if non_reasoning {
                 Vec::new()
             } else if is_openai_reasoning(&model) {
-                if !off {
+                if has_tools && tools_need_no_reasoning(&model) {
+                    // Explicit, since later models reason by default.
+                    vec![("reasoning_effort", json!("none"))]
+                } else if !off {
                     let effort = map_effort(ProviderKind::OpenaiChat, effort);
                     vec![("reasoning_effort", json!(effort))]
                 } else if model.starts_with("gpt-5.") {
@@ -652,12 +661,27 @@ fn effort_fields(host: Host, model: &str, effort: &str) -> Vec<(&'static str, Va
                     // The first GPT-5 and the o-series have no "none".
                     Vec::new()
                 }
-            } else if off {
-                Vec::new()
-            } else {
+            } else if model.starts_with("gpt-oss") && !off {
                 vec![("reasoning_effort", json!(basic))]
+            } else {
+                // Servers such as Ollama answer HTTP 400 for a model that cannot reason; set
+                // the field through `request_extra` for one that can.
+                Vec::new()
             }
         }
+    }
+}
+
+/// From GPT-5.4 on, OpenAI's Chat Completions takes function tools only with an effort of
+/// "none" (<https://developers.openai.com/api/docs/guides/migrate-to-responses>).
+fn tools_need_no_reasoning(base: &str) -> bool {
+    let Some(version) = base.strip_prefix("gpt-").and_then(|r| r.split('-').next()) else {
+        return false;
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => (major, minor) >= (5, 4),
+        _ => false,
     }
 }
 
@@ -717,7 +741,9 @@ pub fn build_body(ctx: &SendContext<'_>, no_stream_options: bool) -> Value {
         "thinking",
         "enable_thinking",
     ]) {
-        for (key, value) in effort_fields(host, cfg.request_model(), &cfg.reasoning_effort) {
+        for (key, value) in
+            effort_fields(host, cfg.request_model(), &cfg.reasoning_effort, has_tools)
+        {
             body.insert(key.into(), value);
         }
     }
@@ -1318,8 +1344,8 @@ impl StreamState {
         if let Some(extra) = delta.get("extra_content").filter(|v| !v.is_null()) {
             self.extra_content = Some(extra.clone());
         }
-        for call in calls {
-            self.merge_call(call);
+        for (position, call) in calls.iter().enumerate() {
+            self.merge_call(call, position);
         }
     }
 
@@ -1333,8 +1359,8 @@ impl StreamState {
         }
     }
 
-    /// Add one `tool_calls` delta to the call it belongs to.
-    fn merge_call(&mut self, delta: &Value) {
+    /// Add one `tool_calls` delta, at `position` in its array, to the call it belongs to.
+    fn merge_call(&mut self, delta: &Value, position: usize) {
         let Some(delta) = delta.as_object() else {
             return;
         };
@@ -1350,7 +1376,17 @@ impl StreamState {
             .is_some_and(|n| !n.is_empty());
         let at = match index {
             Some(_) => self.tool_calls.iter().rposition(|(i, _)| *i == index),
-            None => self.tool_calls.len().checked_sub(1),
+            // Without an index: the call with this id, else the last one. Entries of one array
+            // are separate calls, so a later entry never continues the one before it.
+            None => self
+                .tool_calls
+                .iter()
+                .rposition(|(_, c)| id.is_some() && c.get("id").and_then(Value::as_str) == id)
+                .or(if position == 0 {
+                    self.tool_calls.len().checked_sub(1)
+                } else {
+                    None
+                }),
         }
         // Some servers give every parallel call index 0, or none: a new id with a name starts
         // a new call.
@@ -1724,8 +1760,9 @@ mod tests {
             (Host::OpenAi, "gpt-4.1", "high", vec![]),
             (Host::Generic, "openai/gpt-5.4", "max", e(json!("xhigh"))),
             (Host::Generic, "gpt-oss-120b", "max", e(json!("high"))),
-            (Host::Generic, "llama", "minimal", e(json!("low"))),
-            (Host::Generic, "llama", "none", vec![]),
+            (Host::Generic, "gpt-oss", "minimal", e(json!("low"))),
+            (Host::Generic, "gpt-oss", "none", vec![]),
+            (Host::Generic, "llama", "high", vec![]),
             (Host::Gemini, "gemini-3-pro", "max", e(json!("high"))),
             (Host::Mistral, "mistral-large", "high", vec![]),
             (
@@ -1763,7 +1800,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                effort_fields(host, model, effort),
+                effort_fields(host, model, effort, false),
                 want,
                 "{host:?} {model} {effort}"
             );

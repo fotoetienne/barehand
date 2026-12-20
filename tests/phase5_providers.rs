@@ -2072,6 +2072,90 @@ mod chat {
     }
 
     #[tokio::test]
+    async fn calls_in_one_array_without_an_index_stay_separate() {
+        let bare = |args: &str| json!({"function": {"name": "bash", "arguments": args}});
+        let resp = replay_data(
+            &[
+                delta(json!({"tool_calls": [bare("{\"command\":\"a\"}"), bare("{\"command\":")]})),
+                // A lone fragment continues the last call.
+                delta(json!({"tool_calls": [{"function": {"arguments": "\"b\"}"}}]})),
+                finish("tool_calls"),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        let calls = ChatProvider::digest(&resp, true).tool_calls;
+        let args: Vec<_> = calls.iter().map(|c| c.arguments_json.as_str()).collect();
+        assert_eq!(args, [r#"{"command":"a"}"#, r#"{"command":"b"}"#]);
+        assert_ne!(calls[0].call_id, calls[1].call_id);
+
+        // With ids but no index, fragments find their call by id.
+        let part = |id: &str, args: &str| json!({"id": id, "function": {"arguments": args}});
+        let resp = replay_data(
+            &[
+                delta(json!({"tool_calls": [call("x", "{"), call("y", "{")]})),
+                delta(json!({"tool_calls": [part("x", "}"), part("y", "}")]})),
+                finish("tool_calls"),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        let calls = ChatProvider::digest(&resp, true).tool_calls;
+        let got: Vec<_> = calls
+            .iter()
+            .map(|c| (c.call_id.as_str(), c.arguments_json.as_str()))
+            .collect();
+        assert_eq!(got, [("x", "{}"), ("y", "{}")]);
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_where_it_is_accepted() {
+        let effort = |c: &Config, tools: &[Value]| {
+            body_for(c, &[user("hi")], tools)
+                .get("reasoning_effort")
+                .cloned()
+        };
+        // The default configuration: OpenAI takes tools from GPT-5.4 on only with "none".
+        let default = Config {
+            provider: ProviderKind::OpenaiChat,
+            ..Config::default()
+        };
+        assert_eq!(effort(&default, &[tool()]), Some(json!("none")));
+        assert_eq!(effort(&default, &[]), Some(json!("high")));
+        let mut extra = default.clone();
+        extra.request_extra.insert("tools".into(), json!([tool()]));
+        assert_eq!(effort(&extra, &[]), Some(json!("none")));
+        extra
+            .request_extra
+            .insert("reasoning_effort".into(), json!("low"));
+        assert_eq!(effort(&extra, &[]), Some(json!("low")));
+        for (model, want) in [
+            ("gpt-5.3", Some(json!("high"))),
+            ("gpt-5.10", Some(json!("none"))),
+            ("openai/gpt-6", Some(json!("none"))),
+            ("gpt-5-chat-latest", None),
+            ("gpt-oss:20b", Some(json!("high"))),
+            ("llama3.1", None),
+        ] {
+            assert_eq!(effort(&cfg(LOCAL, model), &[tool()]), want, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_in_stream_413_is_an_overflow_and_is_not_resent() {
+        let late = json!({"error": {"code": 413, "message": "Request too large"}});
+        let sse = format!("data: {late}\n\n");
+        let server = MockServer::start(vec![Reply::sse_bytes(sse.as_bytes())]).await;
+        let mut c = cfg_for(&server);
+        c.stream_max_retries = 1;
+        let err = Harness::new().send(&c, None).await.result.unwrap_err();
+        assert_eq!(server.request_count(), 1);
+        assert!(err.is_context_overflow(), "{err:?}");
+    }
+
+    #[tokio::test]
     async fn a_call_id_used_by_an_earlier_turn_is_renamed() {
         let reply = json!({"choices": [{"finish_reason": "tool_calls", "message": {
             "content": null, "tool_calls": [call("call_0", "{}"), call("call_1", "{}")]}}]});
@@ -2247,7 +2331,7 @@ mod chat {
             r#"{"content":"","role":"assistant","tool_calls":[{"function":{"arguments":"{\"z\":1,\"a\":2}","name":"bash"},"id":"c1","type":"function"}]},"#,
             r#"{"content":"ok","role":"tool","tool_call_id":"c1"}],"#,
             r#""tools":[{"type":"function","function":{"name":"bash","description":"run","parameters":{"type":"object","properties":{"zeta":{"type":"string","description":"z"},"alpha":{"type":"integer"}},"required":["zeta"]}}}],"#,
-            r#""stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"high","#,
+            r#""stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"none","#,
             r#""prompt_cache_key":"0123456789abcdef0123456789abcdef"}"#
         );
         assert_eq!(body.to_string(), expected);

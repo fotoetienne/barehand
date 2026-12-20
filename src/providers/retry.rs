@@ -146,6 +146,7 @@ fn is_fatal_stream_code(code: &str) -> bool {
             | "402"
             | "403"
             | "404"
+            | "413"
             | "422"
     )
 }
