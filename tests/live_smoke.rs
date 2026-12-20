@@ -5,13 +5,18 @@
 //! BAREHAND_LIVE_TESTS=1 cargo test --test live_smoke -- --ignored --nocapture
 //! ```
 //!
-//! A provider whose API key variable is unset is skipped with a message.
+//! A provider whose API key variable is unset is skipped with a message, unless its
+//! configuration (below) has `"auth": "none"`, for a local server without keys.
 //!
 //! `BAREHAND_LIVE_RESPONSES_CONFIG`, `BAREHAND_LIVE_ANTHROPIC_CONFIG`, and
 //! `BAREHAND_LIVE_CHAT_CONFIG` each take a JSON object in the `config.json` format, to test
-//! another model or host. OpenAI never returns reasoning through Chat Completions, so the
-//! reasoning round trip of that provider is only tested with `send_reasoning` on, against a host
-//! that returns it:
+//! another model or host.
+//!
+//! The default Chat Completions run has no reasoning to check: with tools, `barehand` sends
+//! `reasoning_effort: "none"` from GPT-5.4 on, so "0 reasoning" in its summary is expected, and
+//! OpenAI does not return the reasoning of older models there. The round trip is checked when a
+//! host that `barehand` sends reasoning back to by default (OpenRouter, DeepSeek, Kimi, GLM)
+//! returns some. With `send_reasoning` on, the host must return some:
 //!
 //! ```sh
 //! BAREHAND_LIVE_CHAT_CONFIG='{"api_base": "https://openrouter.ai/api/v1",
@@ -74,7 +79,7 @@ fn live_config(provider: ProviderKind) -> Option<Config> {
         Config::from_json_overlay(&overlay, true).unwrap_or_else(|e| panic!("{var}: {e}"));
     cfg.provider = provider;
     let key = cfg.effective_api_key_env();
-    if std::env::var(key).map_or(true, |v| v.trim().is_empty()) {
+    if cfg.auth != "none" && std::env::var(key).map_or(true, |v| v.trim().is_empty()) {
         eprintln!("skipping {name}: {key} is not set");
         return None;
     }
@@ -85,6 +90,28 @@ fn live_config(provider: ProviderKind) -> Option<Config> {
     // The default policy of a configured shell keeps the API keys out of it.
     cfg.shell_environment_policy = Some(ShellEnvironmentPolicy::default());
     Some(cfg)
+}
+
+/// Whether Chat reasoning should go back to the provider when `send_reasoning` is unset. Written
+/// out here, not taken from the provider, so that a change there is noticed.
+fn chat_replays_by_default(cfg: &Config) -> bool {
+    let (base, model) = (
+        cfg.effective_api_base().to_lowercase(),
+        cfg.request_model().to_lowercase(),
+    );
+    [
+        "openrouter.ai",
+        "deepseek.com",
+        "moonshot.ai",
+        "moonshot.cn",
+        "z.ai",
+        "bigmodel.cn",
+    ]
+    .iter()
+    .any(|host| base.contains(&format!("/{host}")) || base.contains(&format!(".{host}")))
+        || ["deepseek", "kimi", "glm"]
+            .iter()
+            .any(|family| model.contains(family))
 }
 
 /// The opaque or literal reasoning payloads in `items`, as the provider must get them back.
@@ -209,12 +236,8 @@ async fn smoke(provider: ProviderKind) {
     )
     .unwrap();
     cfg.workdir = work;
-    // OpenAI counts reasoning in Chat Completions but does not return it.
-    let returns_reasoning =
-        provider != ProviderKind::OpenaiChat || cfg.send_reasoning == Some(true);
-    if !returns_reasoning {
-        eprintln!("CHAT: not checking the reasoning round trip: send_reasoning is not true");
-    }
+    let must_reason = provider != ProviderKind::OpenaiChat || cfg.send_reasoning == Some(true);
+    let replays = must_reason || (cfg.send_reasoning.is_none() && chat_replays_by_default(&cfg));
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -247,8 +270,17 @@ async fn smoke(provider: ProviderKind) {
     );
 
     let reasoning = reasoning_payloads(provider, live.agent.items());
-    if returns_reasoning {
-        assert!(!reasoning.is_empty(), "the model returned no reasoning");
+    // With adaptive thinking the model may decide not to think, though the prompt asks for it.
+    assert!(
+        !must_reason || !reasoning.is_empty(),
+        "the model returned no reasoning; if it thinks adaptively, try again"
+    );
+    let check_replay = replays && !reasoning.is_empty();
+    if !check_replay {
+        eprintln!(
+            "CHAT: reasoning round trip not checked: the host returned none, or barehand does \
+             not send it back there"
+        );
     }
 
     // An image the API accepts and the model sees, behind the same history.
@@ -274,7 +306,7 @@ async fn smoke(provider: ProviderKind) {
         any_string(&body, &|s| s.ends_with(SWATCH_PNG)),
         "the image was not sent"
     );
-    if returns_reasoning {
+    if check_replay {
         assert!(
             reasoning.iter().all(|r| any_string(&body, &|s| s == r)),
             "reasoning was not sent back"
