@@ -168,6 +168,17 @@ class MeasureTest(unittest.TestCase):
         self.assertGreater(peak, 90)
 
 
+class ElapsedTest(unittest.TestCase):
+    def test_interpreter_startup_is_not_counted(self):
+        # An interpreter that takes 300 ms to start, timing a command that takes next to nothing.
+        code = "import sys, time; time.sleep(0.3); sys.path.insert(0, sys.argv[1]); " \
+               "import harness; print(harness.elapsed_ms(['/bin/echo', 'hi']))"
+        samples = [eval(subprocess.run([sys.executable, "-B", "-c", code, str(harness.REPO / "bench")], check=True,
+                                       capture_output=True, text=True).stdout) for _ in range(3)]
+        self.assertEqual(samples[0][1], "hi")
+        self.assertLess(min(ms for ms, _ in samples), 200)
+
+
 class ReplyTest(unittest.TestCase):
     def test_a_request_that_does_not_stream_gets_one_json_object(self):
         for provider in harness.MODELS:
@@ -207,7 +218,7 @@ class OverheadTest(unittest.TestCase):
                                   capture_output=True, text=True, timeout=120)
 
     def test_a_container_failure_is_named_and_memory_is_still_measured(self):
-        for fail, message in (("cp", "cannot copy"), ("exec /barehand", "does not run in the x86_64 container")):
+        for fail, message in (("cp", "cannot copy"), ("exec /barehand", "does not run in the container")):
             with self.subTest(fail=fail):
                 r = self.run_script(fail)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)

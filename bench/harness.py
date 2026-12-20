@@ -458,6 +458,27 @@ def time_command(command: list[str], runs: int) -> dict[str, float]:
     return {"median_ms": statistics.median(samples), "min_ms": min(samples), "max_ms": max(samples)}
 
 
+def elapsed_ms(command: list[str]) -> tuple[float, str]:
+    """Wall time of one run of `command`, and its output."""
+    started = time.perf_counter()
+    out = subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                         timeout=600).stdout
+    return (time.perf_counter() - started) * 1000, out.strip()
+
+
+def bootstrap(runtime: str, container: str, binary: str) -> str:
+    """Times copying the binary into a running container and starting it there."""
+    try:
+        copied, _ = elapsed_ms([runtime, "cp", binary, f"{container}:/barehand"])
+    except subprocess.SubprocessError:
+        raise RuntimeError(f"cannot copy {binary} into the container") from None
+    try:
+        ran, version = elapsed_ms([runtime, "exec", container, "/barehand", "--version"])
+    except subprocess.SubprocessError:
+        raise RuntimeError(f"{binary} does not run in the container") from None
+    return f"{copied + ran:.0f} ms (copy the binary and run {version})"
+
+
 # Runs a command and writes its exit code and `ru_maxrss` to a file. On Linux a process starts
 # with the peak of the one that spawned it, so this has to be a small interpreter of its own:
 # spawned from the benchmark, a command could never measure less than the benchmark itself.
@@ -515,15 +536,30 @@ def main() -> int:
     p = sub.add_parser("startup", help="median wall time of a command")
     p.add_argument("--runs", type=int, default=20)
     p.add_argument("command", nargs="+")
+    p = sub.add_parser("elapsed", help="wall time of one run of a command")
+    p.add_argument("command", nargs="+")
+    p = sub.add_parser("bootstrap", help="time to copy barehand into a running container and start it")
+    p.add_argument("runtime")
+    p.add_argument("container")
+    p.add_argument("binary")
     p = sub.add_parser("rss", help="peak memory during a mock-server run")
     p.add_argument("--bin")
     p.add_argument("--turns", type=int, default=50)
     p.add_argument("--provider", choices=list(MODELS), default="anthropic")
     args = ap.parse_args()
+    if args.what == "bootstrap":
+        try:
+            print(bootstrap(args.runtime, args.container, args.binary))
+        except (RuntimeError, OSError) as e:
+            print(e)  # on stdout, for the caller to put in its table
+            return 1
+        return 0
     try:
         if args.what == "startup":
             r = time_command(args.command, args.runs)
             print(f"{r['median_ms']:.1f} ms (median of {args.runs}; {r['min_ms']:.1f} to {r['max_ms']:.1f})")
+        elif args.what == "elapsed":
+            print(f"{elapsed_ms(args.command)[0]:.0f} ms")
         else:
             r = measure_rss(find_binary(args.bin), args.provider, args.turns)
             print(f"{r['peak_rss_mb']} MB over {args.turns} turns ({args.provider})")

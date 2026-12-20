@@ -34,7 +34,6 @@ fi
 
 row() { printf '  %-28s %s\n' "$1" "$2"; }
 size_of() { awk -v b="$(wc -c <"$1")" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
-now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
 musl_for() {
   case "$1" in
@@ -86,7 +85,7 @@ failed() {
 }
 
 container_bench() {
-  local arch musl started version
+  local arch musl result
   for candidate in docker podman; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
       RUNTIME=$candidate
@@ -114,25 +113,20 @@ container_bench() {
     failed barehand "$IMAGE already has Python or Node; choose a minimal BENCH_IMAGE"
     return 0
   fi
-  started=$(now_ms)
-  if ! "$RUNTIME" cp "$musl" "$CONTAINER:/barehand" >/dev/null; then
-    failed barehand "cannot copy $musl into the container"
+  # On failure the output names the step.
+  if ! result=$(python3 "$HERE/harness.py" bootstrap "$RUNTIME" "$CONTAINER" "$musl"); then
+    failed barehand "$result"
     return 0
   fi
-  if ! version=$("$RUNTIME" exec "$CONTAINER" /barehand --version); then
-    failed barehand "$musl does not run in the $arch container"
-    return 0
-  fi
-  row barehand "$(($(now_ms) - started)) ms (copy the binary and run $version)"
+  row barehand "$result"
   if [ "${BENCH_BOOTSTRAP_PYTHON:-0}" != 1 ]; then
     row "python3 install" "skipped (set BENCH_BOOTSTRAP_PYTHON=1; needs network)"
     return 0
   fi
-  started=$(now_ms)
-  if "$RUNTIME" exec "$CONTAINER" sh -c \
+  if result=$(python3 "$HERE/harness.py" elapsed -- "$RUNTIME" exec "$CONTAINER" sh -c \
     'if command -v apk; then apk add --no-cache python3; else apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3; fi && python3 --version' \
-    >/dev/null 2>&1; then
-    row "python3 install" "$(($(now_ms) - started)) ms"
+    2>/dev/null); then
+    row "python3 install" "$result"
   else
     row "python3 install" "skipped (install failed)"
   fi
