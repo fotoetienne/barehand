@@ -637,6 +637,11 @@ impl ParentSnapshot {
                 if let Some(undo) = undo {
                     this.undo_switch(&SwitchUndo::parse(&undo)?)?;
                 }
+                // Checked here, before the caller creates anything.
+                if let Some(prompt) = &this.prompt {
+                    std::str::from_utf8(prompt)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                }
                 return Ok(this);
             }
             meta = meta_after;
@@ -652,7 +657,7 @@ impl ParentSnapshot {
         let mut meta: Meta = serde_json::from_slice(&self.meta)?;
         undo.restore_meta(&mut meta);
         self.meta = serde_json::to_vec(&meta)?;
-        self.transcript = undo.undone_transcript(self.transcript.take());
+        self.transcript = undo.undone_transcript(self.transcript.take()).content;
         self.last_good = undo.last_good.undone(self.last_good.take());
         if let Some(prompt) = &undo.prompt {
             self.prompt = prompt.undone(self.prompt.take());

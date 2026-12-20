@@ -31,8 +31,9 @@
 //!   `last_good`, so `last_good` never changes while `meta.json` on disk is pending (a
 //!   pending `meta.json` would otherwise carry `prev_cache_anchors` for the old `last_good`).
 //! - provider switch, `switch_api`: `switch_undo.json` → `prompt.md` (when switched by the
-//!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`. While that record exists the switch did not
-//!   happen, and recovery restores the original files from it.
+//!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
+//!   While that record exists the switch did not happen, and recovery restores the original
+//!   files from it. The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
@@ -59,7 +60,7 @@ use crate::config::{Meta, PendingPrompt, ProviderKind};
 use crate::images::{snapshot_file, snapshot_path_images};
 use crate::providers::convert::convert;
 use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_meta};
-use crate::switch_undo::{self, FileUndo, SwitchUndo, SwitchedFormat};
+use crate::switch_undo::{self, FileUndo, SwitchUndo};
 
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
@@ -170,6 +171,9 @@ pub struct TranscriptStore {
     /// A provider switch still to be undone, and the path of `meta.json`. The history files
     /// are not used until that is done. Also on disk, as `.state/switch_undo.json`.
     unfinished_switch: Option<(SwitchUndo, PathBuf)>,
+    /// Where undoing a switch saved an edit of the converted transcript, until that is
+    /// reported.
+    pub(crate) edit_set_aside: Option<PathBuf>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -192,6 +196,7 @@ impl TranscriptStore {
             pins_unsaved: false,
             baseline_tokens: None,
             unfinished_switch: None,
+            edit_set_aside: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -251,8 +256,14 @@ impl TranscriptStore {
         Ok(())
     }
 
-    /// Atomically writes `meta` to `meta_path` and reports [`CrashPoint::Meta`].
-    pub fn persist_meta(&self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
+    /// Atomically writes `meta` to `meta_path` and reports [`CrashPoint::Meta`]. A provider
+    /// switch that is still to be undone is undone first.
+    pub fn persist_meta(&mut self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
+        self.undo_unfinished_switch()?;
+        self.save_meta(meta, meta_path)
+    }
+
+    fn save_meta(&self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
         write_meta(meta_path, meta)?;
         self.checkpoint(CrashPoint::Meta)
     }
@@ -285,10 +296,10 @@ impl TranscriptStore {
             self.record_tail();
             let bytes = Self::serialize_items(&self.items)?;
             meta.transcript_sha.clear();
-            self.persist_meta(meta, meta_path)?;
+            self.save_meta(meta, meta_path)?;
             self.write_transcript(&bytes)?;
             meta.transcript_sha = self.transcript_sha.clone();
-            self.persist_meta(meta, meta_path)?;
+            self.save_meta(meta, meta_path)?;
         } else {
             self.commit_clean(good, false, true, meta, meta_path)?;
         }
@@ -319,13 +330,13 @@ impl TranscriptStore {
         if good {
             if clean_first {
                 meta.transcript_sha.clear();
-                self.persist_meta(meta, meta_path)?;
+                self.save_meta(meta, meta_path)?;
             }
             write_bytes_atomic(&self.last_good_path, &bytes)?;
             self.checkpoint(CrashPoint::LastGood)?;
         }
         meta.transcript_sha = sha256_hex(&bytes);
-        self.persist_meta(meta, meta_path)?;
+        self.save_meta(meta, meta_path)?;
         self.tail.clear();
         Ok(())
     }
@@ -604,8 +615,8 @@ impl TranscriptStore {
         remove_if_exists(&state_dir.join("pending_tail.json"))?;
         let converted = convert(&self.items, src, dst);
         let bytes = Self::serialize_items(&converted)?;
-        let undo = SwitchUndo::new(
-            SwitchedFormat::new(src, dst, &self.items, &converted),
+        let mut undo = SwitchUndo::new(
+            src,
             FileUndo::new(&self.path, &bytes)?,
             FileUndo::new(&self.last_good_path, &bytes)?,
             prompt
@@ -638,6 +649,11 @@ impl TranscriptStore {
             switch_undo::remove_record(&state_dir)
         })();
         if let Err(cause) = switched {
+            // `transcript_sha` says what this store last wrote. A write that failed after its
+            // rename did not set it.
+            undo.transcript_written = self.transcript_sha == sha256_hex(&bytes)
+                || switch_undo::read_if_exists(&self.path)
+                    .is_ok_and(|now| undo.is_switched_transcript(now.as_deref()));
             self.items = old_items;
             self.tail = old_tail;
             self.transcript_sha = old_sha;
@@ -657,11 +673,21 @@ impl TranscriptStore {
         Ok(())
     }
 
-    /// Restores the files of a failed provider switch, if that is still to be done.
+    /// Restores the files of a failed provider switch, if that is still to be done. Fails when
+    /// another store or process left one behind: [`Self::recover_on_start`] comes first then.
     pub(crate) fn undo_unfinished_switch(&mut self) -> Result<(), SessionError> {
-        if let Some((undo, meta_path)) = &self.unfinished_switch {
-            undo.undo(self.session_dir(), meta_path)?;
-            self.unfinished_switch = None;
+        if let Some((mut undo, meta_path)) = self.unfinished_switch.take() {
+            match undo.undo(self.session_dir(), &meta_path) {
+                Ok(edit) => self.edit_set_aside = edit.or(self.edit_set_aside.take()),
+                Err(e) => {
+                    self.unfinished_switch = Some((undo, meta_path));
+                    return Err(e);
+                }
+            }
+        } else if SwitchUndo::path(&self.session_dir().join(".state")).try_exists()? {
+            return Err(SessionError::Io(std::io::Error::other(
+                "a provider switch was left unfinished; recover_on_start has to undo it first",
+            )));
         }
         Ok(())
     }
@@ -739,8 +765,14 @@ impl TranscriptStore {
         workdir: &Path,
         max_image_bytes: usize,
     ) -> Result<Recovered, SessionError> {
-        if let Some(undo) = switch_undo::recover(self.session_dir())? {
+        // This store's own failed switch comes first: its record may be in memory only.
+        if let Some((undo, _)) = self.unfinished_switch.clone() {
+            self.undo_unfinished_switch()?;
             undo.restore_meta(meta);
+        }
+        if let Some((undo, edit)) = switch_undo::recover(self.session_dir())? {
+            undo.restore_meta(meta);
+            self.edit_set_aside = edit;
         }
         let last_good = read_item_file(&self.last_good_path)?;
         let interrupted = self.read_inflight()?.unwrap_or_default();

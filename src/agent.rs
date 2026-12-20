@@ -343,12 +343,15 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
+        let mut edit_set_aside = None;
         let (mut session, lock) = match open_dir {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
                 // Before anything reads the prompt or the metadata.
-                crate::switch_undo::recover(&dir)?;
+                if let Some((_, edit)) = crate::switch_undo::recover(&dir)? {
+                    edit_set_aside = edit;
+                }
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
@@ -407,7 +410,8 @@ impl AgentBuilder {
         };
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
-        let store = TranscriptStore::new(&session.dir);
+        let mut store = TranscriptStore::new(&session.dir);
+        store.edit_set_aside = edit_set_aside;
         Ok(Agent {
             session,
             cfg,
@@ -963,6 +967,7 @@ impl Agent {
                 message: message.to_string(),
             });
         }
+        self.report_edit_set_aside();
 
         let mut changed = false;
         let mut note = None;
@@ -2122,6 +2127,21 @@ impl Agent {
         error.to_string()
     }
 
+    /// Says where an edit went that undoing a provider switch could not keep.
+    fn report_edit_set_aside(&mut self) {
+        if let Some(path) = self.store.edit_set_aside.take() {
+            self.event(AgentEvent::Recovery {
+                turn: self.session.meta.turn,
+                action: "undo_switch",
+                message: format!(
+                    "an unfinished provider switch was undone; transcript.json had been edited \
+                     in the new provider's format, and that edit was saved as {}",
+                    path.display()
+                ),
+            });
+        }
+    }
+
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
     /// file is unusable.
     fn sync_transcript(&mut self, when: &str) -> Result<(), AgentError> {
@@ -2129,6 +2149,7 @@ impl Agent {
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
+        self.report_edit_set_aside();
         let turn = self.session.meta.turn;
         match outcome {
             EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
@@ -2455,7 +2476,6 @@ fn trusted_root(cfg: &Config) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::providers::ModelErrorKind;
-    use crate::providers::convert::convert;
     use crate::session::{ParentSnapshot, failpoint};
     use crate::switch_undo::SwitchUndo;
 
@@ -3204,9 +3224,9 @@ mod tests {
     #[tokio::test]
     async fn a_fork_while_a_failed_api_switch_is_undone_later_is_consistent() {
         let mut race = ForkRace::new();
-        // Write 4 is `meta.json`. Then the rollback restores three files, syncs, and saves
-        // `meta.json`.
-        for crash_at in 5..10 {
+        // Write 4 is `meta.json`. Then the rollback syncs the undo record, restores three
+        // files, syncs, and saves `meta.json`.
+        for crash_at in 5..11 {
             let states = race.run(&format!("rollback stopped at {crash_at}"), |_, agent| {
                 failpoint::arm(Some(4), crash_at);
                 let error = switch_to_anthropic(agent).unwrap_err();
@@ -3245,6 +3265,19 @@ mod tests {
         agent.start().unwrap();
         assert_eq!(agent.meta().cache_anchors, [1, 3]);
         agent
+    }
+
+    /// The transcripts that undoing a switch saved instead of keeping them.
+    fn edits_set_aside(dir: &Path) -> Vec<Vec<Value>> {
+        std::fs::read_dir(dir.join(".state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("switch_edit.")
+            })
+            .map(|path| items_of(&std::fs::read(path).unwrap()))
+            .collect()
     }
 
     /// Makes write `fail_at` fail, before or after its rename, and all from `crash_at`.
@@ -3305,15 +3338,8 @@ mod tests {
                         let bytes = TranscriptStore::serialize_items(&live).unwrap();
                         std::fs::write(session.dir.join("transcript.json"), bytes).unwrap();
                     }
-                    // An edit of the converted transcript comes back in the old format.
-                    if !is_responses_format(&live) {
-                        live = convert(
-                            &live,
-                            ProviderKind::Anthropic,
-                            ProviderKind::OpenaiResponses,
-                        );
-                        assert!(is_responses_format(&live), "{case}");
-                    }
+                    // An edit of the converted transcript is set aside.
+                    let kept = is_responses_format(&live);
                     let forks = session.root.path().join("forks");
                     let fork = Session::fork(&session.dir, &forks).expect(&case).dir;
 
@@ -3337,8 +3363,14 @@ mod tests {
                             assert!(now.prompt == before.prompt, "{case}");
                             assert_eq!(agent.meta().prompt_sha, prompt_sha, "{case}");
                         }
-                        assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
-                        if edited {
+                        let pending = edited && kept;
+                        assert_eq!(agent.meta().transcript_edit_pending, pending, "{case}");
+                        if *dir == session.dir {
+                            let saved = edits_set_aside(dir);
+                            assert_eq!(saved.len(), usize::from(edited && !kept), "{case}");
+                            assert!(saved.iter().all(|s| *s == live), "{case}");
+                        }
+                        if pending {
                             assert_eq!(agent.items(), live, "{case}");
                             let meta = &mut agent.session.meta;
                             agent.store.rollback_pending(meta).expect(&case);
@@ -3489,9 +3521,21 @@ mod tests {
         edited[1]["content"][0]["text"] = json!(text[1..]);
         let bytes = TranscriptStore::serialize_items(&edited).unwrap();
         assert!(converted.len() < bytes.len() && bytes.len() < original.len());
-        std::fs::write(&agent.store.path, bytes).unwrap();
+        std::fs::write(&agent.store.path, &bytes).unwrap();
 
+        // It replaced the converted history, so it may be based on that. The agent goes on with
+        // its own, and measures the edit when it is made again.
+        let before = agent.items().to_vec();
         let workdir = agent.cfg.workdir.clone();
+        let meta = &mut agent.session.meta;
+        let seen = agent
+            .store
+            .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+            .unwrap();
+        assert!(!matches!(seen, EditOutcome::Invalid { .. }));
+        assert_eq!(agent.items(), before);
+        assert_eq!(edits_set_aside(&session.dir), [edited.clone()]);
+        std::fs::write(&agent.store.path, bytes).unwrap();
         let meta = &mut agent.session.meta;
         agent
             .store
@@ -3507,7 +3551,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_api_switch_does_not_save_an_unsaved_rollback() {
         let session = session_with_two_turns();
-        for crash_at in (5..12).chain([usize::MAX]) {
+        for crash_at in (5..13).chain([usize::MAX]) {
             let case = format!("crash at {crash_at}");
             let mut agent = reopen(&session);
             let original = agent.items().to_vec();
@@ -3568,9 +3612,10 @@ mod tests {
     #[tokio::test]
     async fn an_edit_during_a_failed_api_switch_is_kept() {
         let session = session_with_two_turns();
-        // Write 2 is `transcript.json`. When 3 fails, 4 restores it and 5 restores `prompt.md`.
-        // An edit at 4 comes after the rollback looked at the file for the first time.
-        for (fail_at, edit_at) in [(2, 2), (3, 4), (3, 5)] {
+        // Write 2 is `transcript.json`. When 3 fails, 4 syncs the undo record, 5 restores the
+        // file, and 6 restores `prompt.md`. An edit at 5 comes after the rollback looked at the
+        // file for the first time, and replaces the converted history.
+        for (fail_at, edit_at) in [(2, 2), (3, 5), (3, 6)] {
             let mut agent = reopen(&session);
             let mut edited = agent.items().to_vec();
             edited[1]["content"][0]["text"] = json!("edited");
@@ -3588,6 +3633,13 @@ mod tests {
             failpoint::disarm();
             failpoint::watch(None);
             assert!(switched.is_err());
+            if edit_at == 5 {
+                assert_eq!(edits_set_aside(&session.dir), [edited]);
+                let now = items_of(&Files::of(&session.dir).transcript);
+                assert_eq!(now, agent.items());
+                continue;
+            }
+            assert!(edits_set_aside(&session.dir).is_empty());
             assert_eq!(items_of(&Files::of(&session.dir).transcript), edited);
             let workdir = agent.cfg.workdir.clone();
             let meta = &mut agent.session.meta;
@@ -3598,6 +3650,137 @@ mod tests {
             assert!(agent.meta().transcript_edit_pending);
             assert_eq!(agent.items(), edited);
         }
+    }
+
+    /// The edit is not silently dropped from the history.
+    #[tokio::test]
+    async fn an_edit_that_is_set_aside_is_reported() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let original = agent.items().to_vec();
+        failpoint::arm(Some(4), 5);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        drop(agent);
+        let path = session.dir.join("transcript.json");
+        let mut live = items_of(&std::fs::read(&path).unwrap());
+        live[0]["content"][0]["text"] = json!("edited");
+        std::fs::write(&path, TranscriptStore::serialize_items(&live).unwrap()).unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = session.root.path().to_path_buf();
+        let mut agent = Agent::open(&session.dir)
+            .barehand_home(session.root.path().join("home"))
+            .config(cfg)
+            .on_event(move |e| sink.lock().unwrap().push(e))
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        assert_eq!(agent.items(), original);
+        assert_eq!(edits_set_aside(&session.dir), [live]);
+        let events = events.lock().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Recovery { action: "undo_switch", message, .. }
+                    if message.contains("switch_edit.")
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// The undo record may have been left by another store or process.
+    #[tokio::test]
+    async fn a_new_store_does_not_use_switched_files() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let original = agent.items().to_vec();
+        let workdir = agent.cfg.workdir.clone();
+        let meta_path = agent.session.meta_path();
+        failpoint::arm(Some(4), 5);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        drop(agent);
+        let left = Files::of(&session.dir);
+        let mut meta: Meta = serde_json::from_slice(&left.meta).unwrap();
+
+        let mut store = TranscriptStore::new(&session.dir);
+        let when = "between turns";
+        assert!(store.load_if_edited(&mut meta, &workdir, 1, when).is_err());
+        assert!(store.commit(true, &mut meta, &meta_path).is_err());
+        assert!(store.confirm_accepted(&mut meta, &meta_path).is_err());
+        assert!(store.persist_meta(&meta, &meta_path).is_err());
+        let (src, dst) = (ProviderKind::OpenaiResponses, ProviderKind::Anthropic);
+        assert!(store.switch_api(src, dst, &mut meta, &meta_path).is_err());
+        assert!(Files::of(&session.dir) == left);
+
+        store
+            .recover_on_start(&mut meta, &meta_path, &workdir, 1 << 20)
+            .unwrap();
+        assert_eq!(store.items, original);
+        assert_eq!(meta.cache_anchors, [1, 3]);
+        store.commit(false, &mut meta, &meta_path).unwrap();
+    }
+
+    /// Syncing the removal of the undo record fails, and so does writing the record again. Then
+    /// it is in memory only, and whatever the agent does next has to finish the undo.
+    #[tokio::test]
+    async fn an_undo_that_only_the_agent_knows_of_is_finished_first() {
+        let session = session_with_two_turns();
+        for next in ["recover", "idle", "final"] {
+            let mut agent = reopen(&session);
+            let original = agent.items().to_vec();
+            let before = Files::of(&session.dir);
+            failpoint::arm(Some(6), 7);
+            switch_to_anthropic(&mut agent).unwrap_err();
+            failpoint::disarm();
+            let left = Files::of(&session.dir);
+            assert!(left.undo.is_none() && left.transcript != before.transcript);
+            match next {
+                "recover" => {
+                    let meta_path = agent.session.meta_path();
+                    let workdir = agent.cfg.workdir.clone();
+                    let meta = &mut agent.session.meta;
+                    agent
+                        .store
+                        .recover_on_start(meta, &meta_path, &workdir, 1 << 20)
+                        .unwrap();
+                    assert_eq!(agent.items(), original);
+                    assert_eq!(agent.meta().cache_anchors, [1, 3]);
+                }
+                "idle" => {
+                    agent.session.meta.status = SessionStatus::Running;
+                    agent.set_idle().unwrap();
+                }
+                _ => agent
+                    .write_final(&TurnOutcome {
+                        status: SessionStatus::Done,
+                        text: "done".into(),
+                    })
+                    .unwrap(),
+            }
+            drop(agent);
+            let after = Files::of(&session.dir);
+            assert!(after.transcript == before.transcript, "{next}");
+            assert!(after.last_good == before.last_good, "{next}");
+            assert!(after.prompt == before.prompt, "{next}");
+            let mut agent = session.open(false, None).unwrap();
+            agent.start().unwrap();
+            assert_eq!(agent.items(), original, "{next}");
+            assert_eq!(agent.meta().cache_anchors, [1, 3], "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_that_fails_on_the_prompt_leaves_nothing_behind() {
+        let session = session_with_two_turns();
+        std::fs::write(session.dir.join("prompt.md"), [0xff]).unwrap();
+        let forks = session.root.path().join("no forks");
+        assert!(Session::fork(&session.dir, &forks).is_err());
+        assert!(!forks.exists());
     }
 
     #[tokio::test]

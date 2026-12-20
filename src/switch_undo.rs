@@ -3,20 +3,19 @@
 //! A switch saves the original files here before it changes any of them, and removes the
 //! record as its last step. While the record is there, the switch has not happened: whoever
 //! finds it (the store, the next open, a fork) takes a file that holds what the switch wrote
-//! for the original. A file with any other content was not written by the switch and is kept.
-//! If it is an edit of the switched transcript, its items are translated back, since the old
-//! provider cannot read the new format.
+//! for the original. A file with any other content was edited by someone else and is kept. The
+//! one exception is an edit of the switched transcript, which the old provider cannot read:
+//! it is set aside in a file of its own, and the original is restored.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Meta, PendingPrompt, PromptOverride, ProviderKind};
-use crate::providers::convert::convert;
 use crate::session::{
-    SessionError, sha256_hex, sync_dir, write_bytes_atomic_if, write_json_atomic, write_meta,
+    SessionError, sha256_hex, sync_dir, write_bytes_atomic, write_bytes_atomic_if,
+    write_json_atomic, write_meta,
 };
 use crate::transcript::{TranscriptStore, parse_items};
 
@@ -34,6 +33,13 @@ struct SwitchedMeta {
     prompt_sha: Option<String>,
     prompt_no_tools: Option<bool>,
     prompt_pending: Option<PendingPrompt>,
+}
+
+/// What `transcript.json` has to hold, and whether it held an edit that this replaces.
+#[derive(Debug, PartialEq)]
+pub(crate) struct UndoneTranscript {
+    pub(crate) content: Option<Vec<u8>>,
+    edit_replaced: bool,
 }
 
 /// One file a switch replaces.
@@ -72,89 +78,28 @@ impl FileUndo {
     }
 }
 
-/// Tells the items in the new provider's format from those in the old one's.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SwitchedFormat {
-    src: ProviderKind,
-    dst: ProviderKind,
-    /// The [`features`] that the conversion brought into this transcript.
-    new_features: BTreeSet<String>,
-}
-
-impl SwitchedFormat {
-    pub(crate) fn new(
-        src: ProviderKind,
-        dst: ProviderKind,
-        original: &[Value],
-        converted: &[Value],
-    ) -> Self {
-        let all =
-            |items: &[Value]| -> BTreeSet<String> { items.iter().flat_map(features).collect() };
-        Self {
-            src,
-            dst,
-            new_features: &all(converted) - &all(original),
-        }
+/// Whether a request to `provider` can hold `item`, as far as its structure says. Text alone
+/// fits every format, so an item without a sign of another one does.
+fn readable_by(provider: ProviderKind, item: &Value) -> bool {
+    use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
+    let chat_item = item["role"] == "tool" || item["tool_calls"].is_array();
+    // `{"type": "image", "path": ..}` works everywhere, as an item and as a block.
+    let typed_item = item["type"].as_str().is_some_and(|t| t != "image");
+    if (chat_item && provider != OpenaiChat) || (typed_item && provider != OpenaiResponses) {
+        return false;
     }
-
-    fn is_switched(&self, item: &Value) -> bool {
-        match call_format(item) {
-            Some(format) => format == self.dst,
-            None => !features(item).is_disjoint(&self.new_features),
-        }
-    }
-
-    /// `items` with those in the new format translated back; `None` when there are none. The
-    /// others are kept as they are, reasoning included.
-    fn translate_back(&self, items: &[Value]) -> Option<Vec<Value>> {
-        if !items.iter().any(|item| self.is_switched(item)) {
-            return None;
-        }
-        let mut out = Vec::new();
-        for run in items.chunk_by(|a, b| self.is_switched(a) == self.is_switched(b)) {
-            if self.is_switched(&run[0]) {
-                out.extend(convert(run, self.dst, self.src));
-            } else {
-                out.extend_from_slice(run);
-            }
-        }
-        Some(out)
-    }
-}
-
-/// What the form of an item says about its format, whatever its text is.
-fn features(item: &Value) -> BTreeSet<String> {
-    let kind = |v: &Value| v["type"].as_str().unwrap_or("none").to_string();
-    let mut found = BTreeSet::from([format!("item {}", kind(item))]);
-    match &item["content"] {
-        Value::String(_) => {
-            found.insert("string content".to_string());
-        }
-        Value::Array(blocks) => {
-            found.extend(blocks.iter().map(|b| format!("block {}", kind(b))));
-        }
-        _ => {}
-    }
-    found
-}
-
-/// The format of an item that holds a tool call or its result. Each format has its own, and
-/// `convert` drops those of another one.
-fn call_format(item: &Value) -> Option<ProviderKind> {
-    let has_block = |blocks: &Vec<Value>| {
-        blocks
-            .iter()
-            .any(|b| b["type"] == "tool_use" || b["type"] == "tool_result")
-    };
-    if item["type"] == "function_call" || item["type"] == "function_call_output" {
-        Some(ProviderKind::OpenaiResponses)
-    } else if item["role"] == "tool" || item["tool_calls"].is_array() {
-        Some(ProviderKind::OpenaiChat)
-    } else if item["content"].as_array().is_some_and(has_block) {
-        Some(ProviderKind::Anthropic)
-    } else {
-        None
-    }
+    let blocks = item["content"].as_array().map_or(&[][..], Vec::as_slice);
+    blocks.iter().all(|block| {
+        let formats: &[ProviderKind] = match block["type"].as_str().unwrap_or("") {
+            "input_text" | "output_text" | "input_image" | "input_file" => &[OpenaiResponses],
+            "text" => &[Anthropic, OpenaiChat],
+            "image_url" => &[OpenaiChat],
+            "tool_use" | "tool_result" | "thinking" | "redacted_thinking" => &[Anthropic],
+            "image" if block["source"].is_object() => &[Anthropic],
+            _ => return true,
+        };
+        formats.contains(&provider)
+    })
 }
 
 /// Replaces the content of `path` by what `undone` makes of it. The content is compared again
@@ -162,11 +107,11 @@ fn call_format(item: &Value) -> Option<ProviderKind> {
 /// only be lost in the instant between the comparison and the rename.
 fn restore(
     path: &Path,
-    undone: impl Fn(Option<Vec<u8>>) -> Option<Vec<u8>>,
+    mut undone: impl FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, SessionError>,
 ) -> Result<(), SessionError> {
     loop {
         let now = read_if_exists(path)?;
-        let original = undone(now.clone());
+        let original = undone(now.clone())?;
         if original == now {
             return Ok(());
         }
@@ -176,7 +121,7 @@ fn restore(
         if write_bytes_atomic_if(path, &bytes, || Ok(read_if_exists(path)? == now))? {
             return Ok(());
         }
-        // Edited meanwhile: the edit may be in the new format as well.
+        // Edited meanwhile.
     }
 }
 
@@ -184,11 +129,19 @@ fn restore(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwitchUndo {
     transcript: FileUndo,
-    format: SwitchedFormat,
+    /// The provider that was switched from.
+    src: ProviderKind,
     pub(crate) last_good: FileUndo,
     /// `None` when the switch does not change `prompt.md`.
     pub(crate) prompt: Option<FileUndo>,
     meta: SwitchedMeta,
+    /// The converted transcript is in `transcript.json`, or someone edited it there. Only
+    /// the process that switched knows.
+    #[serde(skip)]
+    pub(crate) transcript_written: bool,
+    /// Where an edit of the converted transcript was saved.
+    #[serde(skip)]
+    edit_set_aside: Option<PathBuf>,
 }
 
 impl SwitchUndo {
@@ -198,7 +151,7 @@ impl SwitchUndo {
 
     /// `meta` is what `meta.json` holds: the metadata in memory can be ahead of the files.
     pub(crate) fn new(
-        format: SwitchedFormat,
+        src: ProviderKind,
         transcript: FileUndo,
         last_good: FileUndo,
         prompt: Option<FileUndo>,
@@ -206,7 +159,9 @@ impl SwitchUndo {
     ) -> Self {
         Self {
             transcript,
-            format,
+            src,
+            transcript_written: false,
+            edit_set_aside: None,
             last_good,
             prompt,
             meta: SwitchedMeta {
@@ -249,46 +204,99 @@ impl SwitchUndo {
         meta.prompt_pending = old.prompt_pending;
     }
 
-    /// [`FileUndo::undone`] for `transcript.json`, which may have been edited since. Such an
-    /// edit is kept, in the old format.
-    pub(crate) fn undone_transcript(&self, now: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        let now = self.transcript.undone(now)?;
-        let translated = parse_items(&now)
-            .ok()
-            .and_then(|items| self.format.translate_back(&items))
-            .and_then(|items| TranscriptStore::serialize_items(&items).ok());
-        Some(translated.unwrap_or(now))
+    /// Whether `now` is what the switch writes to `transcript.json`.
+    pub(crate) fn is_switched_transcript(&self, now: Option<&[u8]>) -> bool {
+        self.transcript.is_switched(now)
+    }
+
+    /// [`FileUndo::undone`] for `transcript.json`, which may have been edited since. An edit
+    /// of the original is kept. An edit of the converted transcript is replaced: the old
+    /// provider may not be able to read it, and converting it back would lose what the first
+    /// conversion dropped.
+    pub(crate) fn undone_transcript(&self, now: Option<Vec<u8>>) -> UndoneTranscript {
+        let original = self.transcript.original.as_deref().map(str::as_bytes);
+        let keep = |content| UndoneTranscript {
+            content,
+            edit_replaced: false,
+        };
+        let Some(raw) = now else {
+            return keep(None);
+        };
+        let items = parse_items(&raw).ok();
+        if original.is_some_and(|o| o == raw || (items.is_some() && parse_items(o).ok() == items)) {
+            return keep(Some(raw));
+        }
+        // Compared as the switch writes it, so that a mere reformat is not an edit.
+        let canonical = items
+            .as_deref()
+            .and_then(|items| TranscriptStore::serialize_items(items).ok());
+        if self.is_switched_transcript(canonical.as_deref()) {
+            return keep(original.map(<[u8]>::to_vec));
+        }
+        let unreadable = items
+            .iter()
+            .flatten()
+            .any(|item| !readable_by(self.src, item));
+        if self.transcript_written || unreadable {
+            return UndoneTranscript {
+                content: original.map(<[u8]>::to_vec),
+                edit_replaced: true,
+            };
+        }
+        keep(Some(raw))
     }
 
     /// Restores the files of the session in `dir` and then removes the record. Can be
-    /// repeated after an error.
-    pub(crate) fn undo(&self, dir: &Path, meta_path: &Path) -> Result<(), SessionError> {
+    /// repeated after an error. Returns where an edit of the converted transcript was saved.
+    pub(crate) fn undo(
+        &mut self,
+        dir: &Path,
+        meta_path: &Path,
+    ) -> Result<Option<PathBuf>, SessionError> {
         let state_dir = dir.join(".state");
-        let mut files = vec![
-            (&self.last_good, state_dir.join("transcript.last_good.json")),
-            (&self.transcript, dir.join("transcript.json")),
-        ];
-        files.extend(self.prompt.as_ref().map(|p| (p, dir.join("prompt.md"))));
+        let last_good_path = state_dir.join("transcript.last_good.json");
+        let transcript_path = dir.join("transcript.json");
+        let prompt_path = dir.join("prompt.md");
 
-        if !Self::path(&state_dir).try_exists()? {
-            let mut switched = false;
-            for (file, path) in &files {
-                switched |= file.is_switched(read_if_exists(path)?.as_deref());
-            }
+        if Self::path(&state_dir).try_exists()? {
+            // Written again by an earlier attempt, perhaps, that could not sync it. It has to
+            // last before a file is restored.
+            sync_dir(&state_dir)?;
+        } else {
+            let transcript = read_if_exists(&transcript_path)?;
+            let last_good = read_if_exists(&last_good_path)?;
+            let prompt = read_if_exists(&prompt_path)?;
+            let switched = self.last_good.is_switched(last_good.as_deref())
+                || self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|p| p.is_switched(prompt.as_deref()))
+                || self.undone_transcript(transcript.clone()).content != transcript;
             if !switched {
                 // Nothing was changed yet, or an earlier attempt got this far.
-                return Ok(());
+                return Ok(self.edit_set_aside.clone());
             }
             // The switch removed the record and then failed, as the removal may not last. It
             // has to be back before a file is restored.
             self.save(&state_dir)?;
         }
-        for (file, path) in &files {
-            if std::ptr::eq(*file, &self.transcript) {
-                restore(path, |now| self.undone_transcript(now))?;
-            } else {
-                restore(path, |now| file.undone(now))?;
+        restore(&last_good_path, |now| Ok(self.last_good.undone(now)))?;
+        let mut set_aside = None;
+        restore(&transcript_path, |now| {
+            let undone = self.undone_transcript(now.clone());
+            if let (true, Some(edit)) = (undone.edit_replaced, now) {
+                // Named by its content, so that trying again does not save it twice.
+                let path = state_dir.join(format!("switch_edit.{}.json", &sha256_hex(&edit)[..12]));
+                write_bytes_atomic(&path, &edit)?;
+                set_aside = Some(path);
             }
+            Ok(undone.content)
+        })?;
+        self.edit_set_aside = set_aside.or(self.edit_set_aside.take());
+        // From here on, an edit is one of the original.
+        self.transcript_written = false;
+        if let Some(prompt) = &self.prompt {
+            restore(&prompt_path, |now| Ok(prompt.undone(now)))?;
         }
         // An earlier attempt may have restored a file and failed to sync its directory. The
         // save of `meta.json` does this for `.state`.
@@ -301,9 +309,10 @@ impl SwitchUndo {
         match remove_record(&state_dir) {
             // Gone, but a power loss may bring it back. That does no harm: the files are the
             // original ones, and the next save of `meta.json` syncs the directory.
-            Err(_) if matches!(Self::path(&state_dir).try_exists(), Ok(false)) => Ok(()),
-            result => result,
+            Err(_) if matches!(Self::path(&state_dir).try_exists(), Ok(false)) => {}
+            result => result?,
         }
+        Ok(self.edit_set_aside.clone())
     }
 }
 
@@ -319,19 +328,20 @@ pub(crate) fn remove_record(state_dir: &Path) -> Result<(), SessionError> {
 }
 
 /// Undoes a switch that a previous process did not finish in the session directory `dir`,
-/// whose lock the caller holds. To be called before any of its files is used.
-pub(crate) fn recover(dir: &Path) -> Result<Option<SwitchUndo>, SessionError> {
+/// whose lock the caller holds. To be called before any of its files is used. Also returns
+/// where an edit of the converted transcript was saved.
+pub(crate) fn recover(dir: &Path) -> Result<Option<(SwitchUndo, Option<PathBuf>)>, SessionError> {
     let state_dir = dir.join(".state");
     let Some(raw) = read_if_exists(&SwitchUndo::path(&state_dir))? else {
         return Ok(None);
     };
-    let undo = SwitchUndo::parse(&raw)?;
-    undo.undo(dir, &state_dir.join("meta.json"))?;
-    Ok(Some(undo))
+    let mut undo = SwitchUndo::parse(&raw)?;
+    let edit = undo.undo(dir, &state_dir.join("meta.json"))?;
+    Ok(Some((undo, edit)))
 }
 
 /// The bytes of `path`; `None` when absent.
-fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
+pub(crate) fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
     match std::fs::read(path) {
         Ok(raw) => Ok(Some(raw)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -342,6 +352,7 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::convert::convert;
     use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
     use serde_json::json;
 
@@ -356,52 +367,85 @@ mod tests {
         convert(&items, OpenaiResponses, kind)
     }
 
-    fn edited(items: &[Value]) -> Vec<Value> {
-        let text = serde_json::to_string(items).unwrap();
-        serde_json::from_str(&text.replace("question", "edited").replace("listing", "cut")).unwrap()
+    fn bytes(items: &[Value]) -> Vec<u8> {
+        TranscriptStore::serialize_items(items).unwrap()
+    }
+
+    fn undo(src: ProviderKind, original: &[Value], switched: &[Value]) -> SwitchUndo {
+        let file = || FileUndo {
+            original: Some(String::from_utf8(bytes(original)).unwrap()),
+            switched_sha: sha256_hex(&bytes(switched)),
+        };
+        let meta = Meta::new("id".into(), "key".into(), 0.0, None);
+        SwitchUndo::new(src, file(), file(), None, meta)
     }
 
     #[test]
-    fn an_edit_of_the_switched_transcript_is_translated_back() {
+    fn an_edit_is_kept_only_if_the_old_provider_can_read_it() {
         for src in [OpenaiResponses, Anthropic, OpenaiChat] {
             for dst in [OpenaiResponses, Anthropic, OpenaiChat] {
                 if src == dst {
                     continue;
                 }
                 let case = format!("{src:?} to {dst:?}");
-                let original = history(src);
-                let converted = history(dst);
-                let format = SwitchedFormat::new(src, dst, &original, &converted);
-                let back = format.translate_back(&edited(&converted)).expect(&case);
-                assert_eq!(back, edited(&original), "{case}");
-                // So a second undo, after one that failed halfway, changes nothing.
-                assert_eq!(format.translate_back(&back), None, "{case}");
-                // An edit of the original is not touched.
-                assert_eq!(format.translate_back(&edited(&original)), None, "{case}");
-                // Nor are items in the old format that were added to the converted ones.
-                let mixed = [edited(&converted), original.clone()].concat();
-                let back = format.translate_back(&mixed).expect(&case);
-                assert_eq!(back, [edited(&original), original].concat(), "{case}");
+                // Nothing of the new format is in the original or what it was converted to.
+                for original in [history(src), Vec::new()] {
+                    let undo = undo(src, &original, &convert(&original, src, dst));
+                    let edit = Some(bytes(&history(dst)[1..]));
+                    let undone = undo.undone_transcript(edit);
+                    assert!(undone.edit_replaced, "{case}");
+                    assert_eq!(undone.content, Some(bytes(&original)), "{case}");
+
+                    let edit = Some(bytes(&history(src)[1..]));
+                    let undone = undo.undone_transcript(edit.clone());
+                    assert!(!undone.edit_replaced, "{case}");
+                    assert_eq!(undone.content, edit, "{case}");
+                }
             }
         }
+        // An image that every provider takes does not hide one that only Anthropic does.
+        let path = json!({"role": "user", "content": [{"type": "image", "path": "a.png"}]});
+        let native = json!({"role": "user", "content": [
+            {"type": "image", "path": "a.png"},
+            {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+        ]});
+        for kind in [OpenaiResponses, OpenaiChat] {
+            assert!(readable_by(kind, &path));
+            assert!(!readable_by(kind, &native));
+        }
+        assert!(readable_by(Anthropic, &native));
     }
 
     #[test]
-    fn items_only_the_old_format_has_survive_among_switched_ones() {
-        let original = history(OpenaiResponses);
-        let converted = history(Anthropic);
-        let format = SwitchedFormat::new(OpenaiResponses, Anthropic, &original, &converted);
+    fn a_reformat_of_the_converted_transcript_restores_the_original() {
         let reasoning = json!({"type": "reasoning", "id": "r1", "encrypted_content": "x"});
-        let mixed = [
-            &converted[..1],
-            std::slice::from_ref(&reasoning),
-            &converted[1..],
-        ]
-        .concat();
-        let back = format.translate_back(&mixed).unwrap();
-        assert_eq!(
-            back,
-            [&original[..1], &[reasoning], &original[1..]].concat()
-        );
+        let original = [vec![reasoning], history(OpenaiResponses)].concat();
+        let switched = convert(&original, OpenaiResponses, Anthropic);
+        let undo = undo(OpenaiResponses, &original, &switched);
+        let compact = serde_json::to_vec(&json!({"items": switched})).unwrap();
+        let undone = undo.undone_transcript(Some(compact));
+        assert!(!undone.edit_replaced);
+        assert_eq!(undone.content, Some(bytes(&original)));
+    }
+
+    #[test]
+    fn an_edit_of_the_original_is_not_changed() {
+        let original = history(OpenaiResponses);
+        let mut undo = undo(OpenaiResponses, &original, &history(Anthropic));
+        // Untyped, with a role and a block that a conversion would not keep.
+        let edit = bytes(&[
+            json!({"role": "developer", "content": "be brief"}),
+            json!({"role": "user", "content": [{"type": "input_file", "file_id": "f1"}]}),
+        ]);
+        let undone = undo.undone_transcript(Some(edit.clone()));
+        assert_eq!(undone.content, Some(edit.clone()));
+
+        // Once the converted transcript was written, any edit is one of that.
+        undo.transcript_written = true;
+        let undone = undo.undone_transcript(Some(edit));
+        assert!(undone.edit_replaced);
+        assert_eq!(undone.content, Some(bytes(&original)));
+        let undone = undo.undone_transcript(Some(bytes(&original)));
+        assert!(!undone.edit_replaced);
     }
 }
