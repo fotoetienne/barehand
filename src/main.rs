@@ -344,6 +344,23 @@ fn stall_limit(status: SessionStatus, cancelled: bool) -> Option<Duration> {
     (cancelled || status == SessionStatus::Interrupted).then_some(INTERRUPTED_STALL)
 }
 
+/// How often a run that waits for its reader looks whether it was cancelled meanwhile.
+const CANCEL_POLL: Duration = Duration::from_millis(500);
+
+/// Waits until stdout has taken everything, or has taken nothing for the time `limit` gives.
+/// `limit` is asked again while the reader stalls: the agent's watcher may act on a signal
+/// only after the first look. Returns whether everything was written.
+fn drain_events(w: &JsonlWriter, limit: impl Fn() -> Option<Duration>) -> bool {
+    loop {
+        if let Some(stall) = limit() {
+            return w.drain(Some(stall));
+        }
+        if w.drain(Some(CANCEL_POLL)) {
+            return true;
+        }
+    }
+}
+
 /// Writes the last event of a `--json` run and waits until stdout has taken everything.
 fn emit_end(
     events: &Events,
@@ -361,8 +378,10 @@ fn emit_end(
             turns: agent.map_or(0, |a| a.meta().turn),
             usage: agent.map_or_else(UsageTotals::default, |a| a.meta().into()),
         });
-        let cancelled = agent.is_some_and(|a| a.cancel_token().is_cancelled());
-        w.drain(stall_limit(status, cancelled));
+        drain_events(w, || {
+            let cancelled = agent.is_some_and(|a| a.cancel_token().is_cancelled());
+            stall_limit(status, cancelled)
+        });
     }
 }
 
@@ -646,5 +665,43 @@ mod tests {
         // A signal during the final saves.
         assert_eq!(stall_limit(Done, true), Some(INTERRUPTED_STALL));
         assert_eq!(stall_limit(Error, true), Some(INTERRUPTED_STALL));
+    }
+
+    /// Takes nothing until the sender is dropped.
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+
+    impl std::io::Write for Stuck {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancellation_during_the_final_wait_bounds_it() {
+        let (gate, opened) = std::sync::mpsc::channel();
+        let w = JsonlWriter::new(Stuck(opened));
+        w.write(&AgentEvent::ResponseCompleted { turn: 1 });
+        let looks = std::cell::Cell::new(0);
+        let cancelled_late = || {
+            looks.set(looks.get() + 1);
+            (looks.get() > 1).then_some(Duration::from_millis(20))
+        };
+        assert!(!drain_events(&w, cancelled_late));
+        assert_eq!(looks.get(), 2);
+
+        // Without a cancellation it outlasts several looks and gets everything out.
+        let looks = std::cell::Cell::new(0);
+        let gate = std::cell::Cell::new(Some(gate));
+        assert!(drain_events(&w, || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 3 {
+                gate.take();
+            }
+            None
+        }));
     }
 }

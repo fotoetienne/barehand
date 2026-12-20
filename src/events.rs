@@ -255,19 +255,29 @@ impl JsonlWriter {
         Self::with_limit(out, MAX_QUEUED_BYTES)
     }
 
-    fn with_limit(mut out: impl Write + Send + 'static, limit: usize) -> Self {
+    fn with_limit(out: impl Write + Send + 'static, limit: usize) -> Self {
+        Self::with_report(out, limit, warn)
+    }
+
+    /// `report` gets the message of a failed write.
+    fn with_report(
+        mut out: impl Write + Send + 'static,
+        limit: usize,
+        report: impl FnOnce(&str) + Send + 'static,
+    ) -> Self {
         let (lines, queue) = mpsc::channel::<Vec<u8>>();
         let shared = Arc::new(Shared::default());
         let state = shared.clone();
         std::thread::spawn(move || {
             for line in queue {
                 if let Err(e) = write_line(&mut out, &line, &state) {
+                    // First: the process may exit as soon as `drain` returns.
+                    report(&format!("cannot write events to stdout: {e}"));
                     let mut st = state.lock();
                     st.closed = true;
                     st.pending = 0;
                     drop(st);
                     state.progress.notify_all();
-                    warn(&format!("cannot write events to stdout: {e}"));
                     return;
                 }
             }
@@ -428,6 +438,27 @@ mod tests {
         w.write(&AgentEvent::ResponseCompleted { turn: 2 });
         assert!(w.drain(None));
         assert!(lines(&sink).is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_before_the_queue_counts_as_drained() {
+        let sink = Sink::default();
+        sink.0.lock().unwrap().fail = true;
+        let (gate, opened) = mpsc::channel::<()>();
+        let (reports, reported) = mpsc::channel();
+        let w = JsonlWriter::with_report(sink, MAX_QUEUED_BYTES, move |m| {
+            reports.send(m.to_string()).unwrap();
+            let _ = opened.recv();
+        });
+        w.write(&AgentEvent::ResponseCompleted { turn: 1 });
+        let message = reported.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(message.contains("cannot write events"), "{message}");
+        assert!(
+            !w.drain(Some(Duration::from_millis(50))),
+            "still being reported"
+        );
+        drop(gate);
+        assert!(w.drain(None));
     }
 
     /// Blocks every write until the gate opens.

@@ -18,7 +18,7 @@ use super::retry::{
 use super::sse::{SseError, SseFrame, SseReader};
 use super::{
     AcceptedResponse, Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus,
-    SendContext, StreamEvent, ToolCall, Usage, canonicalize_json,
+    SendContext, StreamEvent, ToolCall, Usage, canonicalize_json, report_unanswered,
 };
 use crate::config::{
     Config, ProviderKind, claude_version, default_max_output_tokens, min_cache_tokens,
@@ -134,6 +134,7 @@ impl AnthropicProvider {
             let resp = tokio::time::timeout(first_byte_wait, req.send())
                 .await
                 .map_err(|_| {
+                    report_unanswered(on_abandoned, None);
                     ModelError::new(ModelErrorKind::Connection {
                         message: format!("no response headers received for {first_byte_wait:?}"),
                         is_local_refused: false,
@@ -141,7 +142,10 @@ impl AnthropicProvider {
                         is_network_down: false,
                     })
                 })?
-                .map_err(|e| connection_error(&e, loopback))?;
+                .map_err(|e| {
+                    report_unanswered(on_abandoned, Some(&e));
+                    connection_error(&e, loopback)
+                })?;
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = resp

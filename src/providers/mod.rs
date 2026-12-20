@@ -33,8 +33,9 @@ pub struct SendContext<'a> {
     pub images_dir: &'a Path,
     pub trace: Option<&'a mut CallTrace>,
     pub observer: retry::Observer<'a>,
-    /// Called when a response the server accepted (HTTP 2xx) is given up without a result,
-    /// because it failed or was cancelled: it may be billed, and its usage is unknown.
+    /// Called when an attempt that may be billed ends without its usage being known: a response
+    /// the server accepted (HTTP 2xx) failed or was cancelled, or a request that may have
+    /// reached the server got no response headers.
     pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
 }
@@ -60,6 +61,15 @@ impl Drop for AcceptedResponse<'_> {
         if let Some(report) = self.0 {
             report();
         }
+    }
+}
+
+/// Reports a request that failed before any response headers. `err` is `None` after a timeout.
+/// Without a connection nothing was sent, so nothing can be billed.
+pub(crate) fn report_unanswered(on_abandoned: Abandoned<'_>, err: Option<&reqwest::Error>) {
+    let unsent = err.is_some_and(|e| e.is_connect() || e.is_builder());
+    if !unsent && let Some(report) = on_abandoned {
+        report();
     }
 }
 

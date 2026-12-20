@@ -16,6 +16,7 @@ use super::sse::{SseError, SseFrame, SseReader};
 use super::{
     AcceptedResponse, Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus,
     SendContext, StreamEvent, ToolCall, Usage, canonicalize_json, is_tool_item, map_effort,
+    report_unanswered,
 };
 use crate::config::{Config, ProviderKind};
 use crate::headers::custom_headers;
@@ -128,6 +129,7 @@ impl ResponsesProvider {
             let resp = tokio::time::timeout(first_byte_wait, req.send())
                 .await
                 .map_err(|_| {
+                    report_unanswered(on_abandoned, None);
                     ModelError::new(ModelErrorKind::Connection {
                         message: format!("no response headers received for {first_byte_wait:?}"),
                         is_local_refused: false,
@@ -135,7 +137,10 @@ impl ResponsesProvider {
                         is_network_down: false,
                     })
                 })?
-                .map_err(|e| connection_error(&e, loopback))?;
+                .map_err(|e| {
+                    report_unanswered(on_abandoned, Some(&e));
+                    connection_error(&e, loopback)
+                })?;
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = resp

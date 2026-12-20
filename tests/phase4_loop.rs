@@ -506,6 +506,65 @@ async fn usage_stays_incomplete_after_a_dropped_run() {
     }
 }
 
+/// The server may have worked on a request whose headers never came.
+#[tokio::test]
+async fn a_header_timeout_before_a_retry_leaves_the_usage_incomplete() {
+    use barehand::config::ProviderKind;
+    for provider in [ProviderKind::OpenaiResponses, ProviderKind::Anthropic] {
+        let anthropic = provider == ProviderKind::Anthropic;
+        let fixture = if anthropic {
+            "anthropic_text.sse"
+        } else {
+            "responses_text.sse"
+        };
+        let env = Env::new(vec![
+            Reply::sse(fixture).delay(Duration::from_secs(120)),
+            Reply::sse(fixture),
+        ])
+        .await;
+        let mut cfg = env.cfg();
+        if anthropic {
+            cfg.api_base = Some(env.server.root());
+            cfg.model = Some("claude-sonnet-4-6".into());
+        }
+        cfg.provider = provider;
+        cfg.request_max_retries = 1;
+        cfg.stream_idle_timeout_ms = 2_000;
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+        assert_eq!(env.server.request_count(), 2);
+        let meta = disk_meta(&agent.session().dir);
+        assert_eq!(meta["usage_complete"], false, "{provider:?}");
+        assert_eq!(meta["usage_pending"], false);
+        assert!(meta["output_tokens"].as_u64().unwrap() > 0);
+    }
+}
+
+#[tokio::test]
+async fn only_a_request_that_was_sent_leaves_the_usage_incomplete() {
+    use std::io::Read;
+    for connects in [true, false] {
+        let env = Env::new(vec![]).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = env.cfg();
+        cfg.api_base = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+        if connects {
+            // Takes each request and hangs up without an answer.
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let _ = conn.unwrap().read(&mut [0; 1_024]);
+                }
+            });
+        } else {
+            drop(listener);
+        }
+        let (out, agent) = run(&env, cfg).await;
+        assert_eq!(out.status, SessionStatus::Error);
+        let meta = disk_meta(&agent.session().dir);
+        assert_eq!(meta["usage_complete"], !connects, "{}", out.summary);
+    }
+}
+
 #[tokio::test]
 async fn settled_calls_leave_the_totals_complete() {
     // A refused request, an HTTP error, was never answered, so nothing is missing.
