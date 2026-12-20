@@ -62,7 +62,7 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionErro
 /// not at all, so a process that dies is one whose writes all fail from some point on.
 #[cfg(test)]
 pub(crate) mod failpoint {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     #[derive(Clone, Copy)]
     struct Plan {
@@ -73,6 +73,12 @@ pub(crate) mod failpoint {
 
     thread_local! {
         static PLAN: Cell<Option<Plan>> = const { Cell::new(None) };
+        static WATCH: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// Calls `f` before every atomic write of the current thread, until `None` is passed.
+    pub(crate) fn watch(f: Option<Box<dyn FnMut()>>) {
+        WATCH.set(f);
     }
 
     /// Counts writes from 0. Write `fail_at` fails alone; `crash_at` and all later ones fail.
@@ -90,6 +96,11 @@ pub(crate) mod failpoint {
     }
 
     pub(super) fn before_write() -> std::io::Result<()> {
+        WATCH.with_borrow_mut(|w| {
+            if let Some(f) = w {
+                f();
+            }
+        });
         let Some(mut plan) = PLAN.get() else {
             return Ok(());
         };
@@ -507,11 +518,11 @@ impl Session {
 }
 
 /// The files of a fork's parent that have to fit together.
-struct ParentSnapshot {
-    meta: Vec<u8>,
-    prompt: Option<String>,
-    transcript: Option<Vec<u8>>,
-    last_good: Option<Vec<u8>>,
+pub(crate) struct ParentSnapshot {
+    pub(crate) meta: Vec<u8>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) transcript: Option<Vec<u8>>,
+    pub(crate) last_good: Option<Vec<u8>>,
 }
 
 impl ParentSnapshot {
@@ -521,7 +532,7 @@ impl ParentSnapshot {
     /// crash could have left, and opening the fork recovers from that. The same bytes mean
     /// that nothing was saved in between, not even a change and its rollback: [`write_meta`]
     /// never writes the same file twice.
-    fn take(
+    pub(crate) fn take(
         dir: &Path,
         mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Result<Self, SessionError> {

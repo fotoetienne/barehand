@@ -2194,7 +2194,7 @@ fn trusted_root(cfg: &Config) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::failpoint;
+    use crate::session::{ParentSnapshot, failpoint};
 
     #[test]
     fn an_unfinished_prompt_rollback_stays_recoverable() {
@@ -2530,6 +2530,292 @@ mod tests {
                 parent.check_fork(&child, &case);
             }
         }
+    }
+
+    /// The files a fork reads, as they were at one moment.
+    #[derive(Clone, PartialEq)]
+    struct Files {
+        meta: Vec<u8>,
+        prompt: Vec<u8>,
+        transcript: Vec<u8>,
+        last_good: Vec<u8>,
+    }
+
+    impl Files {
+        fn of(dir: &Path) -> Self {
+            let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            Self {
+                meta: read(".state/meta.json"),
+                prompt: read("prompt.md"),
+                transcript: read("transcript.json"),
+                last_good: read(".state/transcript.last_good.json"),
+            }
+        }
+
+        fn get(&self, path: &Path) -> Vec<u8> {
+            match path.file_name().unwrap().to_str().unwrap() {
+                "meta.json" => &self.meta,
+                "prompt.md" => &self.prompt,
+                "transcript.json" => &self.transcript,
+                "transcript.last_good.json" => &self.last_good,
+                other => panic!("{other}"),
+            }
+            .clone()
+        }
+    }
+
+    /// Every way to spread `reads` reads over `states` successive states of the files.
+    fn schedules(reads: usize, states: usize) -> Vec<Vec<usize>> {
+        let mut all = vec![vec![]];
+        for _ in 0..reads {
+            all = all
+                .into_iter()
+                .flat_map(|s: Vec<usize>| {
+                    (s.last().copied().unwrap_or(0)..states).map(move |next| {
+                        let mut s = s.clone();
+                        s.push(next);
+                        s
+                    })
+                })
+                .collect();
+        }
+        all
+    }
+
+    fn items_of(raw: &[u8]) -> Vec<Value> {
+        let doc: Value = serde_json::from_slice(raw).unwrap();
+        doc["items"].as_array().unwrap().clone()
+    }
+
+    /// Forks a session at every point of what its agent does to the transcript.
+    struct ForkRace {
+        parent: Crashable,
+        /// The transcripts the API accepted. A cache anchor is the length of one, and holds
+        /// only for a transcript that starts with it.
+        accepted: Vec<Vec<Value>>,
+        /// States already forked from, without the `save_id`.
+        forked: Vec<(Value, Files)>,
+    }
+
+    impl ForkRace {
+        fn new() -> Self {
+            Self {
+                parent: Crashable::new(None, Some("FIRST")),
+                accepted: Vec::new(),
+                forked: Vec::new(),
+            }
+        }
+
+        fn say(agent: &mut Agent, role: &str, text: &str) {
+            let item = match role {
+                "user" => agent.provider.user_message(&[text]),
+                _ => json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }),
+            };
+            agent.push_item(item);
+        }
+
+        /// What the loop does when the API accepts a request and answers it.
+        fn accept(&mut self, agent: &mut Agent, answer: &str) {
+            let meta_path = agent.session.meta_path();
+            let sent = agent.store.items.clone();
+            agent
+                .store
+                .confirm_accepted(&mut agent.session.meta, &meta_path)
+                .unwrap();
+            agent.session.meta.cache_anchors.push(sent.len());
+            self.accepted.push(sent);
+            Self::say(agent, "assistant", answer);
+            agent.commit(false).unwrap();
+        }
+
+        /// Another program shortens the second item, and the agent adopts that.
+        fn edit(agent: &mut Agent) {
+            let mut items = agent.store.items.clone();
+            items[1]["content"][0]["text"] = json!("x");
+            let bytes = TranscriptStore::serialize_items(&items).unwrap();
+            std::fs::write(&agent.store.path, bytes).unwrap();
+            let workdir = agent.cfg.workdir.clone();
+            let meta = &mut agent.session.meta;
+            agent
+                .store
+                .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+                .unwrap();
+            assert!(meta.transcript_edit_pending);
+            assert_eq!(meta.prev_cache_anchors, [1, 3]);
+        }
+
+        /// Runs `op` on an agent with two accepted turns, and forks between its writes.
+        fn run(&mut self, name: &str, op: impl FnOnce(&mut Self, &mut Agent)) {
+            self.parent.restore();
+            self.accepted.clear();
+            let mut agent = self.parent.open(false, None).unwrap();
+            agent.start().unwrap();
+            self.accept(&mut agent, "a long first answer");
+            Self::say(&mut agent, "user", "more");
+            self.accept(&mut agent, "a second answer");
+            agent.commit(true).unwrap();
+            assert_eq!(agent.meta().cache_anchors, [1, 3]);
+
+            let states = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Files>::new()));
+            let record = {
+                let (states, dir) = (states.clone(), self.parent.dir.clone());
+                move || {
+                    let now = Files::of(&dir);
+                    let mut states = states.borrow_mut();
+                    if states.last() != Some(&now) {
+                        states.push(now);
+                    }
+                }
+            };
+            failpoint::watch(Some(Box::new(record.clone())));
+            op(self, &mut agent);
+            failpoint::watch(None);
+            record();
+            drop(agent);
+            let states = states.take();
+            assert!(states.len() > 2, "{name}: {}", states.len());
+
+            // After five reads the snapshot is taken or starts over from its last read, which
+            // is one of the other schedules. So later reads can all see the last state.
+            for schedule in schedules(5, states.len()) {
+                let mut reads = schedule.iter();
+                let mut at = 0;
+                let got = ParentSnapshot::take(&self.parent.dir, |path| {
+                    at = reads.next().copied().unwrap_or(at);
+                    Ok(states[at].get(path))
+                })
+                .unwrap();
+                let got = Files {
+                    meta: got.meta,
+                    prompt: got.prompt.unwrap().into_bytes(),
+                    transcript: got.transcript.unwrap(),
+                    last_good: got.last_good.unwrap(),
+                };
+                // Exactly what a crash at some point would have left.
+                assert!(states.contains(&got), "{name}: mixed files at {schedule:?}");
+            }
+            for (i, files) in states.iter().enumerate() {
+                let mut meta: Value = serde_json::from_slice(&files.meta).unwrap();
+                for varies in ["save_id", "elapsed_s"] {
+                    meta.as_object_mut().unwrap().remove(varies);
+                }
+                let rest = Files {
+                    meta: Vec::new(),
+                    ..files.clone()
+                };
+                let state = (meta, rest);
+                if !self.forked.contains(&state) {
+                    self.forked.push(state);
+                    self.fork_from(files, &format!("{name}, state {i}"));
+                }
+            }
+        }
+
+        /// A fork of `files` recovers, with anchors that fit what it has or rolls back to.
+        fn fork_from(&self, files: &Files, case: &str) {
+            let forks = self.parent.root.path().join("forks");
+            let child =
+                Session::fork_with_reader(&self.parent.dir, &forks, generate_session_id, |path| {
+                    Ok(files.get(path))
+                })
+                .expect(case);
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = self.parent.root.path().to_path_buf();
+            let mut agent = Agent::open(&child.dir)
+                .barehand_home(self.parent.root.path().join("home"))
+                .config(cfg)
+                .build()
+                .expect(case);
+            agent.start().expect(case);
+
+            let fits = |anchors: &[usize], items: &[Value]| {
+                for &a in anchors {
+                    assert!(
+                        self.accepted
+                            .iter()
+                            .any(|sent| sent.len() == a && items.starts_with(sent)),
+                        "{case}: anchor {a} of {anchors:?} does not fit {items:?}"
+                    );
+                }
+            };
+            let last_good = items_of(&files.last_good);
+            assert_eq!(agent.items(), items_of(&files.transcript), "{case}");
+            let meta = agent.meta().clone();
+            fits(&meta.cache_anchors, agent.items());
+            if meta.transcript_edit_pending {
+                fits(&meta.prev_cache_anchors, &last_good);
+                let meta = &mut agent.session.meta;
+                agent.store.rollback_pending(meta).expect(case);
+                agent.commit(false).expect(case);
+                assert_eq!(agent.items(), last_good, "{case}");
+                assert!(!agent.meta().transcript_edit_pending, "{case}");
+                fits(&agent.meta().cache_anchors, &last_good);
+            } else {
+                // A later edit that is rejected puts these anchors onto `last_good`.
+                fits(&meta.cache_anchors, &last_good);
+            }
+            drop(agent);
+            self.parent.check_fork(&child, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_during_transcript_commits_is_consistent() {
+        let mut race = ForkRace::new();
+        race.run("turn", |race, agent| {
+            ForkRace::say(agent, "user", "next");
+            agent.commit(false).unwrap();
+            race.accept(agent, "a third answer");
+            agent.commit(true).unwrap();
+        });
+        // Without a save before the request, `transcript.json` and `last_good` both change
+        // between two saves of `meta.json`.
+        race.run("unsaved turn", |race, agent| {
+            ForkRace::say(agent, "user", "next");
+            race.accept(agent, "a third answer");
+        });
+        race.run("accepted edit", |race, agent| {
+            ForkRace::edit(agent);
+            agent.commit(false).unwrap();
+            race.accept(agent, "an answer to the edit");
+        });
+        race.run("rejected edit", |_, agent| {
+            ForkRace::edit(agent);
+            ForkRace::say(agent, "user", "next");
+            agent.commit(false).unwrap();
+            // First `last_good` with the new message, then without.
+            for kept_tail in [true, false] {
+                let meta = &mut agent.session.meta;
+                assert_eq!(agent.store.rollback_pending(meta).unwrap(), kept_tail);
+                agent.commit(false).unwrap();
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_fork_during_an_api_switch_is_consistent() {
+        let mut race = ForkRace::new();
+        let mut writes = 0;
+        // A switch that works, then one rolled back after each write that can fail.
+        for fail_at in std::iter::once(None).chain((0..6).map(Some)) {
+            race.run(&format!("switch, failed write {fail_at:?}"), |_, agent| {
+                let client = build_client("http://127.0.0.1:1").unwrap();
+                let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+                failpoint::arm(fail_at, usize::MAX);
+                let switched = agent.switch_api(ProviderKind::Anthropic, provider);
+                let seen = failpoint::disarm();
+                assert_eq!(switched.is_ok(), fail_at.is_none());
+                if fail_at.is_none() {
+                    writes = seen;
+                }
+            });
+        }
+        assert_eq!(writes, 6, "every write of a switch has to fail once");
     }
 
     #[tokio::test]
