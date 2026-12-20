@@ -244,12 +244,16 @@ ErrStep3RollbackStage1 ==
     /\ ~tried_s1
     /\ has_pending_tail
     /\ tried_s1' = TRUE
+    \* The restored history need not have what the edited one had repaired or removed.
+    /\ has_unpaired' \in BOOLEAN
+    /\ has_images' \in BOOLEAN
+    /\ has_reasoning' \in BOOLEAN
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
-                   has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_pending_tail, compacted_this_turn, refusal_pure,
+                   precedence_ok>>
 
 ErrStep3RollbackStage2 ==
     \* History rejection or growth-edit overflow when Stage 1 tried or tail empty: Stage 2.
@@ -261,16 +265,23 @@ ErrStep3RollbackStage2 ==
     /\ edit_grew' = FALSE
     /\ tried_s1' = FALSE
     /\ has_pending_tail' = FALSE
+    \* The restored history need not have what the edited one had repaired or removed.
+    /\ has_unpaired' \in BOOLEAN
+    /\ has_images' \in BOOLEAN
+    /\ has_reasoning' \in BOOLEAN
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, compacted_this_turn,
-                   has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   refusal_pure, precedence_ok>>
+
+\* Steps 4 to 6 repair the history in place. Step 3 takes most of their errors while an edit is
+\* pending, but not all (no last_good to roll back to, or an error that is not about the edit);
+\* then the repair runs with edited_pending unchanged.
 
 ErrStep4RepairToolPairs ==
     /\ CanCall
     /\ inner_recoveries < MaxInnerRecoveries
-    /\ ~edited_pending
     /\ has_unpaired
     /\ has_unpaired' = FALSE
     /\ inner_recoveries' = inner_recoveries + 1
@@ -281,10 +292,8 @@ ErrStep4RepairToolPairs ==
                    has_images, has_reasoning, refusal_pure, precedence_ok>>
 
 ErrStep5StripImages ==
-    \* Only runs when ~edited_pending (Step 3 takes precedence when edited_pending).
     /\ CanCall
     /\ inner_recoveries < MaxInnerRecoveries
-    /\ ~edited_pending
     /\ has_images
     /\ has_images' = FALSE
     /\ inner_recoveries' = inner_recoveries + 1
@@ -297,7 +306,6 @@ ErrStep5StripImages ==
 ErrStep6StripReasoning ==
     /\ CanCall
     /\ inner_recoveries < MaxInnerRecoveries
-    /\ ~edited_pending
     /\ has_reasoning
     /\ has_reasoning' = FALSE
     /\ inner_recoveries' = inner_recoveries + 1
