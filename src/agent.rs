@@ -758,7 +758,7 @@ impl Agent {
         if src != dst {
             // Everything fallible runs before any in-memory state moves. `prompt.md` goes
             // first (restored with its metadata if a later step fails), the store rolls itself
-            // back.
+            // and its files back before that.
             let path_str = self
                 .session
                 .meta
@@ -2683,6 +2683,18 @@ mod tests {
         assert_eq!(load().prompt_sha, old.prompt_sha);
     }
 
+    /// How many writes put files back after write `fail_at` of a switch failed. Then come
+    /// the three of [`restore_prompt`].
+    fn files_put_back(fail_at: usize) -> usize {
+        match fail_at {
+            // transcript.json is write 2.
+            0..=2 => 0,
+            3 | 4 => 1,
+            // last_good is write 4: last_good, meta.json, transcript.json.
+            _ => 3,
+        }
+    }
+
     /// An operation to crash. It calls its second argument once its setup is done.
     type Op<'a> = dyn Fn(&Crashable, &dyn Fn()) -> Result<(), AgentError> + 'a;
 
@@ -2711,16 +2723,22 @@ mod tests {
             let mut agent = this.open(false, change).unwrap();
             agent.submit_user_message("hello").unwrap();
             drop(agent);
-            for dir in [this.dir.clone(), this.dir.join(".state")] {
+            this.save();
+            this
+        }
+
+        /// Makes the files as they are now the ones `restore` puts back.
+        fn save(&mut self) {
+            self.files.clear();
+            for dir in [self.dir.clone(), self.dir.join(".state")] {
                 for entry in std::fs::read_dir(dir).unwrap() {
                     let path = entry.unwrap().path();
                     if path.is_file() && !path.ends_with("session.lock") {
-                        this.files
+                        self.files
                             .push((path.clone(), std::fs::read(path).unwrap()));
                     }
                 }
             }
-            this
         }
 
         fn open(&self, no_tools: bool, append: Option<&str>) -> Result<Agent, AgentError> {
@@ -2883,7 +2901,8 @@ mod tests {
         // One write fails, the switch rolls back, and the process dies during that.
         for fail_at in 0..writes {
             let total = session.crash_everywhere("switch", Some(fail_at), None, &switch);
-            assert_eq!(total, fail_at + 1 + 3, "the rollback makes three writes");
+            let files = files_put_back(fail_at);
+            assert_eq!(total, fail_at + 1 + files + 3, "failed write {fail_at}");
         }
     }
 
@@ -3091,8 +3110,8 @@ mod tests {
             assert_eq!(meta.prev_cache_anchors, [1, 3]);
         }
 
-        /// Runs `op` on an agent with two accepted turns, and forks between its writes.
-        fn run(&mut self, name: &str, op: impl FnOnce(&mut Self, &mut Agent)) {
+        /// The session from its start, with two accepted turns.
+        fn two_turns(&mut self) -> Agent {
             self.parent.restore();
             self.accepted.clear();
             let mut agent = self.parent.open(false, None).unwrap();
@@ -3102,7 +3121,12 @@ mod tests {
             self.accept(&mut agent, "a second answer");
             agent.commit(true).unwrap();
             assert_eq!(agent.meta().cache_anchors, [1, 3]);
+            agent
+        }
 
+        /// Runs `op` on an agent with two accepted turns, and forks between its writes.
+        fn run(&mut self, name: &str, op: impl FnOnce(&mut Self, &mut Agent)) {
+            let mut agent = self.two_turns();
             let states = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Files>::new()));
             let record = {
                 let (states, dir) = (states.clone(), self.parent.dir.clone());
@@ -3247,10 +3271,8 @@ mod tests {
         // A switch that works, then one rolled back after each write that can fail.
         for fail_at in std::iter::once(None).chain((0..6).map(Some)) {
             race.run(&format!("switch, failed write {fail_at:?}"), |_, agent| {
-                let client = build_client("http://127.0.0.1:1").unwrap();
-                let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
                 failpoint::arm(fail_at, usize::MAX);
-                let switched = agent.switch_api(ProviderKind::Anthropic, provider);
+                let switched = switch_to_anthropic(agent);
                 let seen = failpoint::disarm();
                 assert_eq!(switched.is_ok(), fail_at.is_none());
                 if fail_at.is_none() {
@@ -3259,6 +3281,143 @@ mod tests {
             });
         }
         assert_eq!(writes, 6, "every write of a switch has to fail once");
+    }
+
+    fn switch_to_anthropic(agent: &mut Agent) -> Result<(), AgentError> {
+        let client = build_client("http://127.0.0.1:1").unwrap();
+        let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+        agent.switch_api(ProviderKind::Anthropic, provider)
+    }
+
+    /// A session with two accepted turns, which `restore` goes back to.
+    fn session_with_two_turns() -> Crashable {
+        let mut race = ForkRace::new();
+        drop(race.two_turns());
+        race.parent.save();
+        race.parent
+    }
+
+    fn reopen(session: &Crashable) -> Agent {
+        session.restore();
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        assert_eq!(agent.meta().cache_anchors, [1, 3]);
+        agent
+    }
+
+    /// A switch fails at one write, the rollback works or stops before one of its own writes,
+    /// and the session is opened again with the old provider.
+    #[tokio::test]
+    async fn a_failed_api_switch_keeps_the_history_in_the_old_format() {
+        let session = session_with_two_turns();
+        for fail_at in 0..6 {
+            // A crash right after `last_good` was replaced (write 5 fails, nothing is put
+            // back) cannot be told from a finished switch, so that one is left out.
+            let first_crash = if fail_at == 5 { 7 } else { fail_at + 1 };
+            let last_write = fail_at + files_put_back(fail_at) + 3;
+            let crashes = (first_crash..=last_write).chain([usize::MAX]);
+            for (crash_at, edited) in crashes.flat_map(|c| [(c, false), (c, true)]) {
+                let case = format!("failed write {fail_at}, crash at {crash_at}, edit {edited}");
+                let mut agent = reopen(&session);
+                let original = agent.items().to_vec();
+                let before = Files::of(&session.dir);
+                failpoint::arm(Some(fail_at), crash_at);
+                let switched = switch_to_anthropic(&mut agent);
+                failpoint::disarm();
+                assert!(switched.is_err(), "{case}");
+                assert_eq!(agent.items(), original, "{case}");
+                drop(agent);
+
+                let after = Files::of(&session.dir);
+                assert!(after.last_good == before.last_good, "{case}");
+                let rolled_back = crash_at == usize::MAX;
+                if rolled_back {
+                    assert!(after.transcript == before.transcript, "{case}");
+                    assert!(after.prompt == before.prompt, "{case}");
+                }
+                let mut live = items_of(&after.transcript);
+                if edited {
+                    live[1]["content"][0]["text"] = json!("edited offline");
+                    let bytes = TranscriptStore::serialize_items(&live).unwrap();
+                    std::fs::write(session.dir.join("transcript.json"), bytes).unwrap();
+                }
+
+                let mut agent = session.open(false, None).expect(&case);
+                agent.start().expect(&case);
+                assert_eq!(agent.items(), live, "{case}");
+                let pending = agent.meta().transcript_edit_pending;
+                if edited {
+                    assert!(pending, "{case}");
+                }
+                if rolled_back {
+                    assert_eq!(pending, edited, "{case}");
+                    let meta = agent.meta();
+                    let anchors = if edited {
+                        &meta.prev_cache_anchors
+                    } else {
+                        &meta.cache_anchors
+                    };
+                    assert_eq!(anchors, &[1, 3], "{case}");
+                }
+                if pending {
+                    let meta = &mut agent.session.meta;
+                    agent.store.rollback_pending(meta).expect(&case);
+                    agent.commit(false).expect(&case);
+                }
+                assert_eq!(agent.items(), original, "{case}");
+            }
+        }
+    }
+
+    /// The agent goes on after a failed switch as if it had not been tried.
+    #[tokio::test]
+    async fn an_agent_works_on_after_a_failed_api_switch() {
+        let session = session_with_two_turns();
+        for (fail_at, crash_at) in (0..6).flat_map(|f| [(f, usize::MAX), (f, f + 1)]) {
+            for pending in [false, true] {
+                let case = format!("failed write {fail_at}, crash at {crash_at}, edit {pending}");
+                let mut agent = reopen(&session);
+                if pending {
+                    ForkRace::edit(&mut agent);
+                    ForkRace::say(&mut agent, "user", "saved");
+                    agent.commit(false).unwrap();
+                }
+                ForkRace::say(&mut agent, "user", "unsaved");
+                let items = agent.items().to_vec();
+                let tail = agent.store.pending_tail().to_vec();
+                let before = Files::of(&session.dir);
+                failpoint::arm(Some(fail_at), crash_at);
+                assert!(switch_to_anthropic(&mut agent).is_err(), "{case}");
+                failpoint::disarm();
+                assert_eq!(agent.store.pending_tail(), tail, "{case}");
+                if crash_at == usize::MAX {
+                    let after = Files::of(&session.dir);
+                    assert!(after.transcript == before.transcript, "{case}");
+                    assert!(after.last_good == before.last_good, "{case}");
+                }
+
+                // Whatever is on disk is the agent's own, not an edit.
+                let workdir = agent.cfg.workdir.clone();
+                let meta = &mut agent.session.meta;
+                let seen = agent
+                    .store
+                    .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+                    .unwrap();
+                assert_eq!(seen, EditOutcome::Unchanged, "{case}");
+                assert_eq!(agent.items(), items, "{case}");
+                agent.commit(false).expect(&case);
+                let saved = std::fs::read(&agent.store.path).unwrap();
+                assert_eq!(items_of(&saved), items, "{case}");
+                if pending {
+                    assert_eq!(agent.store.pending_tail(), tail, "{case}");
+                }
+
+                switch_to_anthropic(&mut agent).expect(&case);
+                let now = Files::of(&session.dir);
+                assert!(now.transcript == now.last_good, "{case}");
+                assert_ne!(items_of(&now.transcript), items, "{case}");
+            }
+        }
     }
 
     #[tokio::test]

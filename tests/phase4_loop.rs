@@ -3738,7 +3738,7 @@ async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
     assert_ne!(raw_meta(), raw_before);
     std::fs::remove_dir(&blocker).unwrap();
 
-    // Nor can it promote `last_good` here, after it saved the new metadata.
+    // Nor can it read `last_good` here, which it would need to undo a later failure.
     let last_good = dir.join(".state/transcript.last_good.json");
     let saved = std::fs::read(&last_good).unwrap();
     std::fs::remove_file(&last_good).unwrap();

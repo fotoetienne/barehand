@@ -550,6 +550,13 @@ impl TranscriptStore {
     /// transcript, so a later rollback never restores the old provider's schema. The write
     /// order is the clean one: `transcript.json`, `meta.json` (blank SHA), `last_good`,
     /// `meta.json` (SHA).
+    ///
+    /// If a write fails, `self` and `meta` are put back, then each file that was replaced:
+    /// `last_good`, `meta.json` (still the switched one, blank SHA), `transcript.json`. The
+    /// caller has to save the old `meta` after that. `last_good` goes first so that a crash
+    /// in between leaves the converted transcript as a pending edit that rolls back to the
+    /// original one. The `meta.json` between them tells a concurrent fork that the
+    /// `last_good` it read may be the converted one.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -561,10 +568,16 @@ impl TranscriptStore {
         if let Some(dir) = self.last_good_path.parent() {
             remove_if_exists(&dir.join("pending_tail.json"))?;
         }
+        let old_last_good = read_if_exists(&self.last_good_path)?;
+        let old_live = read_if_exists(&self.path)?;
         let converted = convert(&self.items, src, dst);
         let old_items = std::mem::replace(&mut self.items, converted);
         let old_meta = meta.clone();
         let old_tail = std::mem::take(&mut self.tail);
+        let old_sha = self.transcript_sha.clone();
+        let old_saved = (self.saved_len, self.saved_bytes);
+        let (old_recorded, old_pins) = (self.tail_recorded, self.pins_unsaved);
+        let old_tokens = (self.baseline_tokens, self.context_est);
         meta.set_edit_state(EditState::Clean);
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
@@ -572,13 +585,56 @@ impl TranscriptStore {
         self.baseline_tokens = None;
         self.context_est = None;
         if let Err(e) = self.commit_clean(true, true, true, meta, meta_path) {
-            // Nothing was promoted that a retry could not redo from the old schema.
             self.items = old_items;
             self.tail = old_tail;
-            *meta = old_meta;
+            self.transcript_sha = old_sha;
+            (self.saved_len, self.saved_bytes) = old_saved;
+            (self.tail_recorded, self.pins_unsaved) = (old_recorded, old_pins);
+            (self.baseline_tokens, self.context_est) = old_tokens;
+            let mut switched = std::mem::replace(meta, old_meta);
+            switched.transcript_sha.clear();
+            // The converted transcript may have reached either file, and the old provider
+            // cannot use it. Each file is tried even if the other cannot be restored.
+            let good = self.put_back(
+                &self.last_good_path,
+                old_last_good.as_deref(),
+                CrashPoint::LastGood,
+            );
+            if matches!(good, Ok(true)) {
+                let _ = self.persist_meta(&switched, meta_path);
+            }
+            let _ = self.put_back(&self.path, old_live.as_deref(), CrashPoint::Transcript);
+            // A converted transcript that is still there is not an edit to adopt; the next
+            // save replaces it.
+            if let Ok(Some(raw)) = read_if_exists(&self.path)
+                && old_live.as_ref() != Some(&raw)
+            {
+                self.transcript_sha = sha256_hex(&raw);
+            }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Restores the `original` content of `path` (`None`: no file) unless it is still there.
+    /// Returns whether the file had to be changed.
+    fn put_back(
+        &self,
+        path: &Path,
+        original: Option<&[u8]>,
+        point: CrashPoint,
+    ) -> Result<bool, SessionError> {
+        if matches!(read_if_exists(path), Ok(now) if now.as_deref() == original) {
+            return Ok(false);
+        }
+        match original {
+            Some(bytes) => {
+                write_bytes_atomic(path, bytes)?;
+                self.checkpoint(point)?;
+            }
+            None => remove_if_exists(path)?,
+        }
+        Ok(true)
     }
 
     /// Records that the API accepted `self.items` (call it before appending the response, and
@@ -757,6 +813,15 @@ fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
                 format!("{}: {e}", path.display()),
             ))
         }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The bytes of `path`; `None` when absent.
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
+    match std::fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
