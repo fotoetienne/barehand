@@ -698,10 +698,13 @@ impl StreamState {
 }
 
 fn stream_failure(err: Option<&Value>, body: &str) -> ModelError {
-    let code = err
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let text = |key: &str| {
+        err.and_then(|e| e.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    // A flat `error` event is its own error object, so its `type` is the event's name.
+    let code = text("code").or_else(|| text("type").filter(|t| t != "error"));
     ModelError::new(ModelErrorKind::StreamFailure {
         code,
         body: body.to_string(),
@@ -804,4 +807,24 @@ fn find_refusal(output: &Value) -> Option<Value> {
         .flatten()
         .find(|part| item_type(part) == Some("refusal"))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_failure_without_a_code_takes_the_error_type_not_the_event_name() {
+        for (err, want) in [
+            (json!({"code": "c", "type": "t"}), Some("c")),
+            (json!({"code": null, "type": "t"}), Some("t")),
+            (json!({"code": null, "type": "error"}), None),
+        ] {
+            let got = stream_failure(Some(&err), "body");
+            let ModelErrorKind::StreamFailure { code, .. } = got.kind else {
+                panic!("{got:?}");
+            };
+            assert_eq!(code.as_deref(), want, "{err}");
+        }
+    }
 }

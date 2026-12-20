@@ -83,9 +83,13 @@ pub fn classify(kind: &ModelErrorKind) -> RetryErrorClass {
             _ => RetryErrorClass::Fatal,
         },
         ModelErrorKind::StreamFailure {
-            code, retry_after, ..
+            code,
+            body,
+            retry_after,
         } => {
-            if code.as_deref().is_some_and(is_fatal_stream_code) {
+            if code.as_deref().is_some_and(is_fatal_stream_code)
+                || super::is_validation_failure(code.as_deref(), body)
+            {
                 RetryErrorClass::Fatal
             } else {
                 RetryErrorClass::StreamRetryable {

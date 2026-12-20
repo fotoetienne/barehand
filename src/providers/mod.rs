@@ -431,17 +431,48 @@ impl ModelError {
         }
     }
 
-    /// The structured `error.param` of an HTTP error body, when it has one.
+    /// The structured `error.param` of an HTTP or stream error body, when it has one.
     fn error_param(&self) -> Option<String> {
-        let ModelErrorKind::HttpStatus { body, .. } = &self.kind else {
-            return None;
-        };
-        let v = serde_json::from_str::<Value>(body).ok()?;
-        v.pointer("/error/param")
-            .or_else(|| v.get("param"))
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
+        match &self.kind {
+            ModelErrorKind::HttpStatus { body, .. }
+            | ModelErrorKind::StreamFailure { body, .. } => error_field(body, "param"),
+            _ => None,
+        }
+    }
+
+    /// Whether a structured `error.param` blames a part of the request that steps 4 to 6
+    /// cannot repair, such as the tool schemas, whatever words the message contains. `model`
+    /// is not listed: a model without vision is what stripping images is for.
+    pub fn names_request_parameter(&self) -> bool {
+        const ROOTS: &[&str] = &[
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "functions",
+            "function_call",
+            "instructions",
+            "system",
+            "temperature",
+            "top_p",
+            "text",
+            "response_format",
+            "metadata",
+            "include",
+            "stream",
+            "stream_options",
+            "reasoning",
+            "reasoning_effort",
+            "thinking",
+            "output_config",
+            "service_tier",
+            "max_tokens",
+            "max_output_tokens",
+            "max_completion_tokens",
+        ];
+        self.error_param().is_some_and(|param| {
+            let root = param.split(['.', '[']).next().unwrap_or_default();
+            ROOTS.contains(&root)
+        })
     }
 
     fn http_status(&self) -> Option<u16> {
@@ -501,9 +532,10 @@ impl ModelError {
     }
 
     /// Step 3 of the recovery cascade: whether the server refused the history a transcript
-    /// edit produced. Not a parameter error, and either a context overflow after an edit
-    /// that grew the context, or any other HTTP 400 (an overflow after a shrinking edit is
-    /// not the edit's fault).
+    /// edit produced. Not a parameter error, and one of: a context overflow after an edit
+    /// that grew the context (an overflow after a shrinking edit is not the edit's fault), any
+    /// other HTTP 400, an HTTP 422 that names a content schema problem, or a stream that fails
+    /// validation because of unpaired tool calls.
     pub fn rejects_transcript_edit(&self, edit_grew_context: bool) -> bool {
         // A spent quota says nothing about the history, whatever the status.
         if self.is_non_history_config_error() || self.is_quota_exhausted() {
@@ -520,11 +552,43 @@ impl ModelError {
         if self.is_context_overflow() {
             return edit_grew_context;
         }
-        self.http_status() == Some(400)
+        match &self.kind {
+            ModelErrorKind::HttpStatus { status: 400, .. } => true,
+            ModelErrorKind::HttpStatus {
+                status: 422, body, ..
+            } => names_content_schema_problem(body, self.error_param().as_deref()),
+            ModelErrorKind::StreamFailure { .. } => self.is_unpaired_stream_failure(),
+            _ => false,
+        }
     }
 
-    /// Step 4: the server reports a tool call without a result (or a result without a call).
+    /// Whether the error is about the history that was sent, so that another history may pass:
+    /// anything steps 2 to 6 handle, whatever the session holds now.
+    pub fn blames_history(&self) -> bool {
+        !self.is_non_history_config_error()
+            && !self.is_quota_exhausted()
+            && !self.names_request_parameter()
+            && (self.is_context_overflow()
+                || self.rejects_transcript_edit(true)
+                || self.reports_unpaired_tool_calls()
+                || self.rejects_image()
+                || self.rejects_reasoning())
+    }
+
+    /// Step 4: an HTTP 400 or a stream validation failure that reports a tool call without a
+    /// result (or a result without a call).
     pub fn reports_unpaired_tool_calls(&self) -> bool {
+        self.is_unpaired_stream_failure()
+            || (self.http_status() == Some(400) && self.mentions_unpaired_tool_calls())
+    }
+
+    fn is_unpaired_stream_failure(&self) -> bool {
+        matches!(&self.kind, ModelErrorKind::StreamFailure { code, body, .. }
+            if is_validation_failure(code.as_deref(), body))
+            && self.mentions_unpaired_tool_calls()
+    }
+
+    fn mentions_unpaired_tool_calls(&self) -> bool {
         const MARKERS: &[&str] = &[
             "no tool output found",
             "no tool call found",
@@ -532,10 +596,8 @@ impl ModelError {
             "did not have response messages",
             "must be followed by tool messages",
         ];
-        self.http_status() == Some(400)
-            && self
-                .text()
-                .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
+        self.text()
+            .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
     }
 
     /// Step 5: an HTTP 400 or 422, or a failure inside a stream, that names image data.
@@ -596,21 +658,156 @@ fn is_rate_limit_text(text: &str) -> bool {
     text.contains("rate limit") || text.contains("rate_limit")
 }
 
+/// A string field of the error object in an error body: an HTTP body, a stream `error` event,
+/// a `response.failed` event, or the choice that the Chat provider reads (its `error`, or the
+/// choice itself when the fields are flat).
+fn error_field(body: &str, key: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    let choices = v.get("choices").and_then(Value::as_array);
+    let choice = choices.and_then(|all| {
+        all.iter()
+            .find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
+            .or(all.first())
+    });
+    [
+        v.get("error"),
+        v.pointer("/response/error"),
+        choice.and_then(|c| c.get("error")),
+        choice,
+        Some(&v),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|err| err.get(key).and_then(Value::as_str))
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
+}
+
+/// Whether a stream failure says that the request itself is invalid. The error `type` counts
+/// too, because a more specific `code` (`invalid_value`) may hide it, unless the code names a
+/// condition that can clear.
+pub(crate) fn is_validation_failure(code: Option<&str>, body: &str) -> bool {
+    const TYPES: &[&str] = &["validation_error", "invalid_request_error"];
+    const TRANSIENT: &[&str] = &["rate_limit", "server_error", "overloaded", "timeout"];
+    if let Some(code) = code {
+        // OpenRouter puts the upstream HTTP status in `code`.
+        if code == "400" || TYPES.contains(&code) {
+            return true;
+        }
+        if code.parse::<u16>().is_ok() || TRANSIENT.iter().any(|t| code.contains(t)) {
+            return false;
+        }
+    }
+    error_field(body, "type").is_some_and(|t| TYPES.contains(&t.as_str()))
+}
+
 /// Whether `text` names a transcript item by position: `messages[N]`, `messages.N`,
 /// `input[N]` or `input.N`.
 fn references_history_item(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["messages", "input"].iter().any(|key| {
-        lower.match_indices(key).any(|(at, _)| {
+    !history_paths(&text.to_ascii_lowercase()).is_empty()
+}
+
+/// One mention of a transcript item in an error text.
+struct HistoryPath<'a> {
+    before: &'a str,
+    /// The path inside the item: `.content[0]` for `messages[3].content[0]`.
+    inside: &'a str,
+    after: &'a str,
+}
+
+impl HistoryPath<'_> {
+    fn is_content(&self) -> bool {
+        self.inside
+            .strip_prefix(".content")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+    }
+}
+
+/// Every transcript item position in `lower` (already lowercased). The index needs a bracket
+/// or a dot (`input1` is a name), and the path must start at the request: a tool schema can
+/// have a property called `input` too.
+fn history_paths(lower: &str) -> Vec<HistoryPath<'_>> {
+    let in_path = |c: char| c.is_ascii_alphanumeric() || "_.[]$".contains(c);
+    let mut found = Vec::new();
+    for key in ["messages", "input"] {
+        for (at, _) in lower.match_indices(key) {
+            let before = &lower[..at];
+            let parent = &before[before.trim_end_matches(in_path).len()..];
+            // In raw JSON text, the `n` of an escaped newline is not a name.
+            let escaped = before[..before.len() - parent.len()].ends_with('\\');
+            let parent = if escaped {
+                parent.get(1..).unwrap_or_default()
+            } else {
+                parent
+            };
+            if !matches!(parent, "" | "$." | "body." | "request.") {
+                continue;
+            }
             let rest = &lower[at + key.len()..];
-            let digits = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_digit());
             // `messages.[2].role` (Chat Completions) is a position too.
-            let rest = rest
-                .strip_prefix('.')
-                .map_or(rest, |r| r.strip_prefix('[').unwrap_or(r));
-            digits(rest.strip_prefix('[').unwrap_or(rest))
-        })
-    })
+            let Some(index) = [".[", "[", "."].iter().find_map(|p| rest.strip_prefix(p)) else {
+                continue;
+            };
+            let tail = index.trim_start_matches(|c: char| c.is_ascii_digit());
+            if tail.len() == index.len() {
+                continue;
+            }
+            let tail = tail.strip_prefix(']').unwrap_or(tail);
+            let end = tail.find(|c| !in_path(c)).unwrap_or(tail.len());
+            found.push(HistoryPath {
+                before,
+                inside: tail[..end].trim_end_matches('.'),
+                after: &tail[end..],
+            });
+        }
+    }
+    found
+}
+
+/// Whether an HTTP 422 body says that the `content` of a transcript item does not fit the
+/// schema. The problem must be reported for that very path, as a deserializer writes it
+/// (`messages[1].content: invalid type: ...`, ``messages[1]: missing field `content` ``),
+/// before the path (`Invalid type for 'messages[1].content'`), or with the path in
+/// `error.param`. Another field's problem in the same body does not count.
+fn names_content_schema_problem(body: &str, param: Option<&str>) -> bool {
+    const PROBLEMS: &[&str] = &[
+        "missing field",
+        "invalid type",
+        "unknown variant",
+        "unknown field",
+    ];
+    const QUOTES: [char; 4] = ['"', '\'', '`', '\\'];
+    let fits = |path: &HistoryPath, text: &str| {
+        (path.is_content() && PROBLEMS.iter().any(|p| text.starts_with(p)))
+            || (path.inside.is_empty() && text.starts_with("missing field `content`"))
+    };
+    let lower = body.to_ascii_lowercase();
+    if history_paths(&lower).iter().any(|path| {
+        let follows = path
+            .after
+            .trim_start_matches(QUOTES)
+            .strip_prefix(':')
+            .is_some_and(|text| fits(path, text.trim_start()));
+        let before = path.before.trim_end_matches(QUOTES);
+        let precedes = [" for", " at", " in"]
+            .iter()
+            .find_map(|word| before.trim_end().strip_suffix(word))
+            .and_then(|text| text.rsplit([':', ';', '\n']).next())
+            .is_some_and(|text| {
+                fits(
+                    path,
+                    text.trim_start_matches(|c: char| c == ' ' || QUOTES.contains(&c)),
+                )
+            });
+        follows || precedes
+    }) {
+        return true;
+    }
+    let message = error_detail(body).to_ascii_lowercase();
+    let param = param.unwrap_or_default().to_ascii_lowercase();
+    history_paths(&param)
+        .iter()
+        .any(|path| path.before.is_empty() && fits(path, message.trim_start()))
 }
 
 impl std::fmt::Display for ModelError {
@@ -751,6 +948,7 @@ mod overflow_tests {
 #[cfg(test)]
 mod classifier_tests {
     use super::*;
+    use serde_json::json;
 
     fn http(status: u16, body: &str) -> ModelError {
         ModelError::new(ModelErrorKind::HttpStatus {
@@ -773,6 +971,9 @@ mod classifier_tests {
         }
         for t in [
             "messages: invalid",
+            "input1.content",
+            "tools[0].properties.input[1]",
+            "my_input[1]",
             "input",
             "max_tokens: 5",
             "messages.content",
@@ -837,6 +1038,119 @@ mod classifier_tests {
         );
         let broke = http(400, "Your credit balance is too low");
         assert!(!broke.rejects_transcript_edit(true));
+    }
+
+    #[test]
+    fn a_422_rejects_an_edit_only_for_a_content_schema_problem() {
+        for body in [
+            "messages[1].content: missing field `type`",
+            "input[2].content[0]: unknown variant `foo`, expected `input_text`",
+            "Messages.3.Content: Invalid type: integer `5`, expected a string",
+            r#"{"error":{"message":"unknown field `x`","param":"messages[1].content"}}"#,
+            "messages[2]: missing field `content` at line 1 column 90",
+            r#"{"error":{"message":"Invalid type for 'messages[1].content[0]': expected a string"}}"#,
+            r#"{"error":{"message":"bad body:\nmessages[1].content: invalid type: map"}}"#,
+        ] {
+            assert!(http(422, body).rejects_transcript_edit(false), "{body}");
+            assert!(!http(500, body).rejects_transcript_edit(false), "{body}");
+        }
+        for body in [
+            "unprocessable",
+            "messages[1].content: too long",
+            "messages[1].role: unknown variant `x`",
+            "messages[1].content_type: unknown field `content_type`",
+            "tools[0].content: missing field `type`",
+            "missing field `content`",
+            r#"{"error":{"message":"messages[1].content: missing field","param":"tools"}}"#,
+            // The problem belongs to another field.
+            "messages[0].content: too long; tools[0].function: missing field `name`",
+            "messages[2].tool_calls[0].function: missing field `content`",
+            "tools[0].function.parameters.properties.input1.content: invalid type: map",
+            "tools[0].function.parameters.properties.input[1].content: invalid type: map",
+        ] {
+            assert!(!http(422, body).rejects_transcript_edit(true), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_stream_failure_rejects_an_edit_only_for_unpaired_calls() {
+        let stream = |code: Option<&str>, body: &str| {
+            ModelError::new(ModelErrorKind::StreamFailure {
+                code: code.map(str::to_string),
+                body: body.into(),
+                retry_after: None,
+            })
+        };
+        let unpaired = "No tool output found for function call call_1.";
+        for code in ["validation_error", "invalid_request_error", "400"] {
+            assert!(stream(Some(code), unpaired).rejects_transcript_edit(false));
+            assert!(!stream(Some(code), "bad request").rejects_transcript_edit(true));
+        }
+        assert!(!stream(Some("server_error"), unpaired).rejects_transcript_edit(true));
+        // A specific code does not hide the validation type, for the transport retries either.
+        let typed = |code: &str| {
+            let body = json!({"type": "response.failed", "response": {"error": {
+                "type": "invalid_request_error", "code": code, "message": unpaired}}});
+            stream(Some(code), &body.to_string())
+        };
+        use barehand_core::retry::RetryErrorClass;
+        let specific = typed("invalid_value");
+        assert!(specific.rejects_transcript_edit(false));
+        assert!(specific.reports_unpaired_tool_calls());
+        assert_eq!(retry::classify(&specific.kind), RetryErrorClass::Fatal);
+        // Chat Completions hosts may put the error into the choice, nested or flat.
+        let error = json!({"type": "invalid_request_error", "code": "invalid_value",
+            "param": "tools[0].function", "message": unpaired});
+        let mut flat = error.clone();
+        flat["index"] = json!(0);
+        flat["finish_reason"] = json!("error");
+        for choice in [json!({"index": 0, "error": error}), flat] {
+            let other = json!({"index": 1, "error": {"type": "server_error", "param": "input"}});
+            let body = json!({"choices": [other, choice]}).to_string();
+            let err = stream(Some("invalid_value"), &body);
+            assert_eq!(retry::classify(&err.kind), RetryErrorClass::Fatal, "{body}");
+            assert!(err.reports_unpaired_tool_calls(), "{body}");
+            assert!(err.names_request_parameter(), "{body}");
+        }
+        for code in ["rate_limit_exceeded", "server_error", "503"] {
+            let transient = typed(code);
+            assert!(!transient.rejects_transcript_edit(false), "{code}");
+            assert_ne!(retry::classify(&transient.kind), RetryErrorClass::Fatal);
+        }
+        assert!(!stream(None, unpaired).rejects_transcript_edit(true));
+    }
+
+    #[test]
+    fn only_errors_about_the_sent_history_give_an_unsent_edit_its_own_request() {
+        for e in [
+            http(400, "bad request"),
+            http(400, "context_length_exceeded"),
+            http(413, "too large"),
+            http(422, "Model does not support vision input"),
+            http(422, "messages[1].content: invalid type: map"),
+            http(
+                400,
+                r#"{"error":{"message":"cannot load image","param":"url"}}"#,
+            ),
+        ] {
+            assert!(e.blames_history(), "{e}");
+        }
+        for e in [
+            http(400, "max_tokens: 9 > 5"),
+            http(
+                400,
+                "Your credit balance is too low to process image requests",
+            ),
+            http(
+                422,
+                r#"{"error":{"message":"unknown field `image`","param":"tools[0]"}}"#,
+            ),
+            http(422, "unprocessable"),
+            http(429, "rate_limit_exceeded"),
+            http(500, "image"),
+        ] {
+            assert!(!e.blames_history(), "{e}");
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ VARIABLES
     edit_grew,               \* meta.edit_grew_context
     tried_s1,                \* meta.rollback_tried_with_tail
     has_pending_tail,        \* in-memory pending tail non-empty
+    edit_unsent,             \* The edit was adopted after the rejected request went out
     compacted_this_turn,     \* Compaction already ran on this turn
     has_unpaired,            \* Transcript has unpaired tool calls
     has_images,              \* Transcript has image parts
@@ -40,7 +41,7 @@ VARIABLES
 vars == <<
     interactive, status, turn, cost, tool_turns_left,
     inner_recoveries, empty_replies, incomplete_streak,
-    edited_pending, edit_grew, tried_s1, has_pending_tail,
+    edited_pending, edit_grew, tried_s1, has_pending_tail, edit_unsent,
     compacted_this_turn, has_unpaired, has_images, has_reasoning,
     refusal_pure, precedence_ok, last_was_recovery
 >>
@@ -57,15 +58,17 @@ MaxInnerRecoveries == 6
 MaxEmptyRetries == 2
 MaxIncompleteContinuations == 5
 
-\* Strictly decreasing measure across every recovery retry inside a single turn.
+\* Strictly decreasing measure across every recovery retry inside a single turn. Only an edit
+\* adopted in flight can raise it, which is why the retries also need a budget. The Stage 1 term
+\* does not depend on has_pending_tail: the note of any retry can fill an empty tail.
 RecoveryRank ==
-    (IF edited_pending THEN 64 ELSE 0)
-  + (IF edited_pending /\ ~tried_s1 /\ has_pending_tail THEN 32 ELSE 0)
+    (IF edit_unsent THEN 128 ELSE 0)
+  + (IF edited_pending THEN 64 ELSE 0)
+  + (IF edited_pending /\ ~tried_s1 THEN 32 ELSE 0)
   + (IF ~compacted_this_turn THEN 16 ELSE 0)
   + (IF has_unpaired THEN 8 ELSE 0)
   + (IF has_images THEN 4 ELSE 0)
   + (IF has_reasoning THEN 2 ELSE 0)
-  + (MaxInnerRecoveries - inner_recoveries)
 
 Init ==
     /\ interactive \in {TRUE, FALSE}
@@ -80,6 +83,7 @@ Init ==
     /\ edit_grew \in (IF edited_pending THEN {TRUE, FALSE} ELSE {FALSE})
     /\ tried_s1 = FALSE
     /\ has_pending_tail \in (IF edited_pending THEN {TRUE, FALSE} ELSE {FALSE})
+    /\ edit_unsent = FALSE
     /\ compacted_this_turn = FALSE
     /\ has_unpaired \in {TRUE, FALSE}
     /\ has_images \in {TRUE, FALSE}
@@ -93,12 +97,16 @@ CanCall ==
     /\ (interactive \/ turn < MaxTurnsHeadless)
     /\ cost < MaxCost
 
+\* A request whose edits, if any, were all in it.
+CanReply == CanCall /\ ~edit_unsent
+
 \* ---------------------------------------------------------------------------
 \* Budget stop checks (Step 1)
 \* ---------------------------------------------------------------------------
 
 StopMaxTurns ==
     /\ status = "running"
+    /\ edit_unsent' = FALSE
     /\ ~interactive
     /\ turn >= MaxTurnsHeadless
     /\ status' = "stopped_max_turns"
@@ -110,6 +118,7 @@ StopMaxTurns ==
 
 StopMaxCost ==
     /\ status = "running"
+    /\ edit_unsent' = FALSE
     /\ cost >= MaxCost
     /\ status' = "stopped_max_cost"
     /\ last_was_recovery' = FALSE
@@ -123,7 +132,8 @@ StopMaxCost ==
 \* ---------------------------------------------------------------------------
 
 ApiReplyDone ==
-    /\ CanCall
+    /\ CanReply
+    /\ edit_unsent' = FALSE
     /\ turn' = turn + 1
     /\ cost' = cost + 1
     /\ status' = IF interactive THEN "replied" ELSE "done"
@@ -140,7 +150,8 @@ ApiReplyDone ==
                    has_reasoning, refusal_pure, precedence_ok>>
 
 ApiToolCallTurn ==
-    /\ CanCall
+    /\ CanReply
+    /\ edit_unsent' = FALSE
     /\ tool_turns_left > 0
     /\ turn' = turn + 1
     /\ cost' = cost + 1
@@ -159,7 +170,8 @@ ApiToolCallTurn ==
 
 ApiRefusal ==
     \* Step 6: immediately terminal, never appends items, never runs tools, never retries.
-    /\ CanCall
+    /\ CanReply
+    /\ edit_unsent' = FALSE
     /\ status' = "stopped_refusal"
     /\ refusal_pure' = TRUE
     /\ last_was_recovery' = FALSE
@@ -170,7 +182,8 @@ ApiRefusal ==
 
 ApiEmptyReply ==
     \* Step 8: inner retry up to 2 times without incrementing turn; 3rd -> error.
-    /\ CanCall
+    /\ CanReply
+    /\ edit_unsent' = FALSE
     /\ IF empty_replies < MaxEmptyRetries
        THEN /\ empty_replies' = empty_replies + 1
             /\ status' = "running"
@@ -184,7 +197,8 @@ ApiEmptyReply ==
 
 ApiIncompleteNoTools ==
     \* Step 11: allow up to 4 continuations; 5th consecutive cutoff -> stopped_incomplete.
-    /\ CanCall
+    /\ CanReply
+    /\ edit_unsent' = FALSE
     /\ empty_replies' = 0
     /\ inner_recoveries' = 0
     /\ edited_pending' = FALSE
@@ -207,11 +221,13 @@ ApiIncompleteNoTools ==
 \* ---------------------------------------------------------------------------
 \* 8-Step Error Recovery Cascade (inner loop, capped at MaxInnerRecoveries = 6)
 \* Every recovery retry keeps turn unchanged and strictly lowers RecoveryRank.
+\* At the cap no step retries: the turn ends without touching the history.
 \* ---------------------------------------------------------------------------
 
 ErrStep1Config400 ==
     \* Non-history config error fails immediately without mutating history.
     /\ CanCall
+    /\ edit_unsent' = FALSE
     /\ status' = "error"
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
@@ -222,93 +238,154 @@ ErrStep1Config400 ==
 ErrStep2OverflowCompactOrStop ==
     \* Overflow when NOT (edited_pending /\ edit_grew): compact once or stop context_full.
     /\ CanCall
+    /\ ~edit_unsent
+    /\ edit_unsent' = FALSE
     /\ ~(edited_pending /\ edit_grew)
     /\ IF ~compacted_this_turn /\ inner_recoveries < MaxInnerRecoveries
        THEN /\ compacted_this_turn' = TRUE
+            /\ has_unpaired' = FALSE
             /\ inner_recoveries' = inner_recoveries + 1
             /\ last_was_recovery' = TRUE
             /\ status' = "running"
        ELSE /\ status' = "context_full"
             /\ last_was_recovery' = FALSE
-            /\ UNCHANGED <<compacted_this_turn, inner_recoveries>>
+            /\ UNCHANGED <<compacted_this_turn, inner_recoveries, has_unpaired>>
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, empty_replies,
                    incomplete_streak, edited_pending, edit_grew, tried_s1,
-                   has_pending_tail, has_unpaired, has_images, has_reasoning,
+                   has_pending_tail, has_images, has_reasoning,
+                   refusal_pure, precedence_ok>>
+
+AdoptEditInFlight ==
+    \* A request failed, and transcript.json was edited while it ran: the cascade adopts the
+    \* edit before it picks a step. At most once per request, but on any number of requests.
+    /\ CanCall
+    /\ ~edit_unsent
+    /\ edit_unsent' = TRUE
+    /\ edited_pending' = TRUE
+    /\ edit_grew' \in BOOLEAN
+    /\ tried_s1' = FALSE
+    /\ has_pending_tail' \in BOOLEAN
+    /\ has_unpaired' \in BOOLEAN
+    /\ has_images' \in BOOLEAN
+    /\ has_reasoning' \in BOOLEAN
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+                   inner_recoveries, empty_replies, incomplete_streak,
+                   compacted_this_turn, refusal_pure, precedence_ok>>
+
+ErrStep3SendNewEdit ==
+    \* The rejected request did not hold the edit, so it is sent before steps 2 to 6 may stop
+    \* for, roll back or repair anything.
+    /\ CanCall
+    /\ inner_recoveries < MaxInnerRecoveries
+    /\ edit_unsent
+    /\ edit_unsent' = FALSE
+    /\ has_unpaired' = FALSE  \* finish_recovery closes every open call
+    /\ has_pending_tail' = TRUE  \* the note joins the tail
+    /\ inner_recoveries' = inner_recoveries + 1
+    /\ last_was_recovery' = TRUE
+    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+                   empty_replies, incomplete_streak, edited_pending, edit_grew,
+                   tried_s1, compacted_this_turn, has_images, has_reasoning,
                    refusal_pure, precedence_ok>>
 
 ErrStep3RollbackStage1 ==
     \* History rejection or growth-edit overflow with pending_tail: Stage 1 rollback.
     /\ CanCall
+    /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ edited_pending
+    /\ ~edit_unsent
     /\ ~tried_s1
     /\ has_pending_tail
     /\ tried_s1' = TRUE
+    \* The restored history need not have what the edited one had repaired or removed.
+    /\ has_unpaired' = FALSE  \* finish_recovery closes every open call
+    /\ has_images' \in BOOLEAN
+    /\ has_reasoning' \in BOOLEAN
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
-                   has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_pending_tail, compacted_this_turn, refusal_pure,
+                   precedence_ok>>
 
 ErrStep3RollbackStage2 ==
     \* History rejection or growth-edit overflow when Stage 1 tried or tail empty: Stage 2.
     /\ CanCall
+    /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ edited_pending
+    /\ ~edit_unsent
     /\ (tried_s1 \/ ~has_pending_tail)
     /\ edited_pending' = FALSE
     /\ edit_grew' = FALSE
     /\ tried_s1' = FALSE
     /\ has_pending_tail' = FALSE
+    \* The restored history need not have what the edited one had repaired or removed.
+    /\ has_unpaired' = FALSE  \* finish_recovery closes every open call
+    /\ has_images' \in BOOLEAN
+    /\ has_reasoning' \in BOOLEAN
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, compacted_this_turn,
-                   has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   refusal_pure, precedence_ok>>
+
+\* Steps 4 to 6 repair the history in place. Step 3 takes most of their errors while an edit is
+\* pending, but not all (no last_good to roll back to, or an error that is not about the edit);
+\* then the repair runs with edited_pending unchanged.
 
 ErrStep4RepairToolPairs ==
     /\ CanCall
+    /\ ~edit_unsent
+    /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
-    /\ ~edited_pending
     /\ has_unpaired
     /\ has_unpaired' = FALSE
+    /\ has_pending_tail' = edited_pending  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
-                   tried_s1, has_pending_tail, compacted_this_turn,
+                   tried_s1, compacted_this_turn,
                    has_images, has_reasoning, refusal_pure, precedence_ok>>
 
 ErrStep5StripImages ==
-    \* Only runs when ~edited_pending (Step 3 takes precedence when edited_pending).
     /\ CanCall
+    /\ ~edit_unsent
+    /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
-    /\ ~edited_pending
     /\ has_images
     /\ has_images' = FALSE
+    /\ has_unpaired' = FALSE  \* finish_recovery closes every open call
+    /\ has_pending_tail' = edited_pending  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
-                   tried_s1, has_pending_tail, compacted_this_turn,
-                   has_unpaired, has_reasoning, refusal_pure, precedence_ok>>
+                   tried_s1, compacted_this_turn,
+                   has_reasoning, refusal_pure, precedence_ok>>
 
 ErrStep6StripReasoning ==
     /\ CanCall
+    /\ ~edit_unsent
+    /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
-    /\ ~edited_pending
     /\ has_reasoning
     /\ has_reasoning' = FALSE
+    /\ has_unpaired' = FALSE  \* finish_recovery closes every open call
+    /\ has_pending_tail' = edited_pending  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
-                   tried_s1, has_pending_tail, compacted_this_turn,
-                   has_unpaired, has_images, refusal_pure, precedence_ok>>
+                   tried_s1, compacted_this_turn,
+                   has_images, refusal_pure, precedence_ok>>
 
 ErrStep7Quota ==
     /\ CanCall
+    /\ edit_unsent' = FALSE
     /\ status' = "stopped_usage_limit"
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
@@ -318,6 +395,7 @@ ErrStep7Quota ==
 
 ErrStep8OtherOrRecoveryCap ==
     /\ CanCall
+    /\ edit_unsent' = FALSE
     /\ status' = "error"
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
@@ -339,6 +417,8 @@ Next ==
     \/ ApiIncompleteNoTools
     \/ ErrStep1Config400
     \/ ErrStep2OverflowCompactOrStop
+    \/ AdoptEditInFlight
+    \/ ErrStep3SendNewEdit
     \/ ErrStep3RollbackStage1
     \/ ErrStep3RollbackStage2
     \/ ErrStep4RepairToolPairs
@@ -371,6 +451,10 @@ RecoveryPrecedence ==
     /\ precedence_ok
     /\ inner_recoveries <= MaxInnerRecoveries
 
+\* Every recovery retry sends a history in which each tool call has its result.
+RecoveryRetriesArePaired ==
+    last_was_recovery => ~has_unpaired
+
 EmptyReplyBound ==
     /\ empty_replies <= MaxEmptyRetries + 1
     /\ (empty_replies = MaxEmptyRetries + 1) => (status = "error")
@@ -391,6 +475,13 @@ BudgetStopsLoop ==
 \* and never increments the outer turn counter.
 RecoveryStrictlyDecreases ==
     [][last_was_recovery' => (RecoveryRank' < RecoveryRank /\ turn' = turn)]_vars
+
+\* Action property: every recovery retry uses one unit of the turn's budget, so retries stay
+\* bounded even when a new edit arrives during every request, and adopting one costs nothing
+\* back.
+RecoverySpendsBudget ==
+    [][/\ (last_was_recovery' => inner_recoveries' = inner_recoveries + 1)
+       /\ (edit_unsent' => inner_recoveries' = inner_recoveries)]_vars
 
 \* Liveness property: every run (including interactive mode with max_turns = null)
 \* eventually reaches a terminal status under weak fairness.

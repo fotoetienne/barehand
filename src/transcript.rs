@@ -382,6 +382,22 @@ impl TranscriptStore {
         remove_if_exists(&self.inflight_path)
     }
 
+    /// Reads `last_good`; `None` when it is absent, may not be read, or holds no transcript,
+    /// since none of these can be rolled back to. The next acceptance replaces it.
+    fn read_last_good(&self) -> Result<Option<Vec<Value>>, SessionError> {
+        match read_item_file(&self.last_good_path) {
+            Err(SessionError::Io(e))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::InvalidData | ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
     /// Reads `.state/inflight.json`; `None` when absent.
     pub fn read_inflight(&self) -> Result<Option<Vec<Value>>, SessionError> {
         read_item_file(&self.inflight_path)
@@ -405,6 +421,49 @@ impl TranscriptStore {
     pub fn append_pending_tail(&mut self, item: &Value) {
         self.items.push(item.clone());
         self.record_tail();
+    }
+
+    /// Applies a harness repair (pairing tool calls, stripping rejected images or reasoning)
+    /// to the in-memory history, and returns whether it changed anything. Unlike a direct
+    /// change to `items`, it may touch items that are already saved, also while an edit is
+    /// pending: the saved boundary follows items that were inserted or removed before it, and
+    /// anchors past the first changed item are pruned.
+    ///
+    /// While an edit is pending, `rewrite` also runs on the tail, so Stage 1 restores the
+    /// repaired turn output. `last_good` and `prev_cache_anchors` are untouched, so after a
+    /// rollback the caller repeats the repairs that the restored items still need. The edit
+    /// stays pending. The caller still calls `commit`.
+    ///
+    /// The tail and the boundary come from running `rewrite` on the turn output alone, so it
+    /// must repair items one by one, or pair calls with results. If the saved part ends in an
+    /// open call and the turn output starts with another call, the result added for the first
+    /// may land after the second: the boundary is then off until `commit` resets it, so commit
+    /// before anything else reads the file.
+    pub fn rewrite_items(&mut self, meta: &mut Meta, rewrite: impl Fn(&mut Vec<Value>)) -> bool {
+        let mut rewritten = self.items.clone();
+        rewrite(&mut rewritten);
+        if rewritten == self.items {
+            return false;
+        }
+        if meta.transcript_edit_pending {
+            self.record_tail();
+            rewrite(&mut self.tail);
+        }
+        let len_after = |items: &[Value]| {
+            let mut items = items.to_vec();
+            rewrite(&mut items);
+            items.len()
+        };
+        let unsaved = &self.items[self.saved_len.min(self.items.len())..];
+        let unsaved_len = len_after(unsaved);
+        let unrecorded_len = len_after(&unsaved[self.tail_recorded.min(unsaved.len())..]);
+        self.saved_len = rewritten.len().saturating_sub(unsaved_len);
+        self.tail_recorded = unsaved_len.saturating_sub(unrecorded_len);
+
+        let (first_changed_idx, _) = common_ends(&self.items, &rewritten, false);
+        prune_cache_anchors(&mut meta.cache_anchors, TranscriptIdx(first_changed_idx));
+        self.items = rewritten;
+        true
     }
 
     /// Detects an external edit of `transcript.json` and adopts it when it matters.
@@ -486,7 +545,7 @@ impl TranscriptStore {
         };
         let grew_context = match (accepted_tokens, tokens_after_est) {
             (Some(before), Some(after)) => after > before,
-            _ if was_pending => match read_item_file(&self.last_good_path)? {
+            _ if was_pending => match self.read_last_good()? {
                 Some(good) => bytes_after > Self::serialize_items(&good)?.len(),
                 None => bytes_after > self.saved_bytes,
             },
@@ -549,10 +608,10 @@ impl TranscriptStore {
             return Ok(false);
         }
         self.undo_unfinished_switch()?;
-        let good = read_item_file(&self.last_good_path)?.ok_or_else(|| {
+        let good = self.read_last_good()?.ok_or_else(|| {
             SessionError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
-                "transcript.last_good.json is missing",
+                "transcript.last_good.json is missing or unreadable",
             ))
         })?;
         self.record_tail();
@@ -774,7 +833,7 @@ impl TranscriptStore {
             undo.restore_meta(meta);
             self.edit_set_aside = edit;
         }
-        let last_good = read_item_file(&self.last_good_path)?;
+        let last_good = self.read_last_good()?;
         let interrupted = self.read_inflight()?.unwrap_or_default();
         let disk = match std::fs::read(&self.path) {
             Ok(raw) => parse_items(&raw)
@@ -789,7 +848,7 @@ impl TranscriptStore {
                 let good = last_good.clone().ok_or_else(|| {
                     SessionError::Io(std::io::Error::new(
                         ErrorKind::NotFound,
-                        "transcript.json is unusable and transcript.last_good.json is missing",
+                        "transcript.json is unusable and transcript.last_good.json is missing or unreadable",
                     ))
                 })?;
                 // Anchors that fit inside `last_good` stay; a crashed save that shortened
