@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +41,8 @@ PATHS = {
 IMAGE_TOKENS = 1000
 MIN_CACHE_TOKENS = 1024  # OpenAI's minimum, and Anthropic's for claude-sonnet-4-6
 OPENAI_STEP = 128  # OpenAI caches in steps of 128 tokens
-ANTHROPIC_LOOKBACK = 20  # blocks checked per breakpoint, the breakpoint's own included
+ANTHROPIC_LOOKBACK = 20  # positions checked per breakpoint, the breakpoint's own included
+ANTHROPIC_RUNS = ("tool_use", "tool_result")  # consecutive blocks of these count as one position
 ANTHROPIC_MAX_BREAKPOINTS = 4
 
 
@@ -55,6 +56,8 @@ class Unit:
     text: str
     tokens: int
     breakpoint: bool = False
+    kind: str = ""  # an Anthropic block's `type`
+    salt: str = ""  # changes the cache key without being prompt text
 
 
 def _replace_images(value: Any, seen: list[str]) -> Any:
@@ -80,7 +83,8 @@ def make_unit(value: Any, images: list[str], *, label: str = "") -> Unit:
     found: list[str] = []
     text = label + json.dumps(_replace_images(value, found), ensure_ascii=False, separators=(",", ":"))
     images.extend(found)
-    return Unit(text, (len(text.encode()) + 3) // 4 + IMAGE_TOKENS * len(found), marked)
+    return Unit(text, (len(text.encode()) + 3) // 4 + IMAGE_TOKENS * len(found), marked,
+                str(value.get("type", "")) if isinstance(value, dict) else "")
 
 
 def split_units(provider: str, body: dict[str, Any]) -> tuple[list[Unit], list[str]]:
@@ -98,15 +102,18 @@ def split_units(provider: str, body: dict[str, Any]) -> tuple[list[Unit], list[s
         units += [make_unit(b, images, label="system:") for b in blocks]
         # Changing these keeps the tools and system cached but not the messages.
         params = {k: body.get(k) for k in ("thinking", "output_config", "tool_choice")}
-        units.append(Unit("params:" + json.dumps(params, sort_keys=True), 0))
+        settings = Unit("params:" + json.dumps(params, sort_keys=True), 0)
+        units.append(settings)
         for message in body["messages"]:
             content = message["content"]
             blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
             units += [make_unit(b, images, label=f"{message['role']}:") for b in blocks]
+        # So does adding the first image, or removing the last one, anywhere in the prompt.
+        settings.salt = "images" if images else ""
         if "cache_control" in body:
             # The automatic marker goes on the last block that may carry one.
             for unit in reversed(units):
-                if '"type":"thinking"' not in unit.text and '"type":"redacted_thinking"' not in unit.text:
+                if unit.kind not in ("thinking", "redacted_thinking"):
                     unit.breakpoint = True
                     break
     return units, images
@@ -147,7 +154,7 @@ class OpenAICache:
 
 class AnthropicCache:
     """Explicit breakpoints: each one writes the prefix that ends there, and reads the longest
-    prefix an earlier request wrote at one of the 20 blocks that end at the breakpoint."""
+    prefix an earlier request wrote at one of the 20 positions that end at the breakpoint."""
 
     def __init__(self) -> None:
         self.written: set[str] = set()
@@ -156,7 +163,7 @@ class AnthropicCache:
         digest = hashlib.sha256(str(body.get("model")).encode())
         prefixes, totals, total = [], [], 0
         for unit in units:
-            digest.update(unit.text.encode() + b"\0")
+            digest.update(f"{unit.text}\0{unit.salt}\0".encode())
             total += unit.tokens
             prefixes.append(digest.hexdigest())
             totals.append(total)
@@ -165,13 +172,26 @@ class AnthropicCache:
             raise ValueError(f"{len(marked)} cache breakpoints, at most {ANTHROPIC_MAX_BREAKPOINTS} allowed")
         cached = 0
         for at in marked:
-            for i in range(at, max(-1, at - ANTHROPIC_LOOKBACK), -1):
+            for i in self._lookback(units, at):
                 if prefixes[i] in self.written:
                     cached = max(cached, totals[i])
                     break
         cacheable = [i for i in marked if totals[i] >= MIN_CACHE_TOKENS]
         self.written.update(prefixes[i] for i in cacheable)
         return cached, max(0, totals[cacheable[-1]] - cached) if cacheable else 0
+
+    @staticmethod
+    def _lookback(units: list[Unit], at: int) -> Iterator[int]:
+        """The blocks checked for the breakpoint at `at`, nearest first."""
+        positions, run = 0, None
+        for i in range(at, -1, -1):
+            kind = units[i].kind
+            if kind not in ANTHROPIC_RUNS or kind != run:
+                positions += 1
+            run = kind
+            if positions > ANTHROPIC_LOOKBACK:
+                return
+            yield i
 
 
 # ----- mock provider -----
@@ -197,6 +217,8 @@ class Reply:
 
     commands: list[str] = field(default_factory=list)
     text: str = ""
+    # Put a text block before every call (Anthropic only), so the calls are not one run.
+    interleaved: bool = False
 
 
 def _usage(req: Request) -> dict[str, Any]:
@@ -257,8 +279,11 @@ def render_reply(req: Request, n: int, reply: Reply) -> bytes:
                 {"type": "signature_delta", "signature": f"sig-{n}"}])]
     if reply.text:
         blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": reply.text}]))
-    blocks += [({"type": "tool_use", "id": cid, "name": "bash", "input": {}},
-                [{"type": "input_json_delta", "partial_json": args}]) for cid, args in calls]
+    for cid, args in calls:
+        if reply.interleaved:
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": f"Next: {cid}."}]))
+        blocks.append(({"type": "tool_use", "id": cid, "name": "bash", "input": {}},
+                       [{"type": "input_json_delta", "partial_json": args}]))
     events = [("message_start", {"type": "message_start", "message": {
         "id": f"msg_{n}", "type": "message", "role": "assistant", "model": model, "content": [],
         "stop_reason": None, "usage": usage}})]

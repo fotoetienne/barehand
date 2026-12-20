@@ -3,7 +3,8 @@
 against a local mock server that scores prompt-cache hits (see harness.py for the rules).
 
 Every trace holds `barehand` to the same standard: each request repeats the previous one
-unchanged and adds to its end, and everything the previous request sent is read from cache.
+unchanged and adds to its end, and everything the previous request sent is read from cache. The
+one exception is Anthropic's: the first image in a prompt invalidates the cached messages.
 
     bench/cache_replay.py [--bin PATH] [--provider P] [--trace NAME] [--jobs N] [--json] [--verbose]
 
@@ -53,7 +54,8 @@ class Trace:
         turn = n + 1
         if turn >= self.turns or turn in self.replies:
             return Reply(text=f"Done with step {turn}.")
-        return Reply(commands=self.commands.get(turn, [f"echo step {turn}"]))
+        commands = self.commands.get(turn, [f"echo step {turn}"])
+        return Reply(commands=commands, interleaved=len(commands) > 1)
 
 
 def check_prefix(requests: list[Request]) -> list[str]:
@@ -66,6 +68,8 @@ def check_prefix(requests: list[Request]) -> list[str]:
             problems.append(f"request {n} changed item {same} of {len(prev.units)}: "
                             f"{prev.units[same].text[:160]!r} became {new!r}")
         expected = prev.tokens
+        if cur.provider == "anthropic" and bool(prev.images) != bool(cur.images):
+            continue
         if cur.provider != "anthropic":
             expected = expected // harness.OPENAI_STEP * harness.OPENAI_STEP
         if cur.cached < expected:
@@ -151,7 +155,7 @@ def check_rewrites(s: Session, requests: list[Request]) -> list[str]:
 
 PYTHON = shlex.quote(sys.executable)
 TRACES = [
-    # Turn 12 makes 12 calls at once: more new blocks than Anthropic looks back from a breakpoint.
+    # Turn 12 makes 12 calls with text between them: more than Anthropic looks back from a breakpoint.
     Trace("append-only", "40 turns, no edits", drive_once,
           commands={12: [f"echo part {i}" for i in range(12)]}),
     Trace("restart", "new process after turn 15", drive_restart),

@@ -55,7 +55,9 @@ for arch in x86_64 aarch64; do
 done
 
 echo "Startup (--version)"
-row barehand "$(python3 "$HERE/harness.py" startup --runs "$RUNS" "$BIN" -- --version)"
+# Assigned first, because a failure inside an argument would not stop the script.
+startup=$(python3 "$HERE/harness.py" startup --runs "$RUNS" "$BIN" -- --version)
+row barehand "$startup"
 for other in freehand pi claude; do
   if ! command -v "$other" >/dev/null 2>&1; then
     row "$other" "skipped (not installed)"
@@ -67,10 +69,11 @@ for other in freehand pi claude; do
 done
 
 echo "Container bootstrap ($IMAGE)"
-CONTAINER=""
+CONTAINER="barehand-bench-$$"
 RUNTIME=""
 cleanup() {
-  if [ -n "$CONTAINER" ]; then "$RUNTIME" rm -f "$CONTAINER" >/dev/null 2>&1 || true; fi
+  # By name, so a container that was created but did not start is removed too.
+  if [ -n "$RUNTIME" ]; then "$RUNTIME" rm -f "$CONTAINER" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
 
@@ -86,8 +89,7 @@ container_bench() {
     row barehand "skipped (no running Docker or Podman)"
     return 0
   fi
-  if ! CONTAINER=$("$RUNTIME" run -d --entrypoint sleep "$IMAGE" 600 2>/dev/null); then
-    CONTAINER=""
+  if ! "$RUNTIME" run -d --name "$CONTAINER" --entrypoint sleep "$IMAGE" 600 >/dev/null; then
     row barehand "skipped (cannot start $IMAGE)"
     return 0
   fi
@@ -102,7 +104,7 @@ container_bench() {
     return 1
   fi
   started=$(now_ms)
-  "$RUNTIME" cp "$musl" "$CONTAINER:/barehand" >/dev/null 2>&1
+  "$RUNTIME" cp "$musl" "$CONTAINER:/barehand" >/dev/null
   version=$("$RUNTIME" exec "$CONTAINER" /barehand --version)
   row barehand "$(($(now_ms) - started)) ms (copy the binary and run $version)"
   if [ "${BENCH_BOOTSTRAP_PYTHON:-0}" != 1 ]; then
@@ -121,4 +123,5 @@ container_bench() {
 container_bench
 
 echo "Peak memory (mock server)"
-row barehand "$(python3 "$HERE/harness.py" rss --bin "$BIN" --turns "$TURNS")"
+rss=$(python3 "$HERE/harness.py" rss --bin "$BIN" --turns "$TURNS")
+row barehand "$rss"

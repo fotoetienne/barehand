@@ -11,21 +11,25 @@ Agent kwargs (`--ak key=value`): `mode` (`default` or `parity`), `binary` (a pat
 target/<arch>-unknown-linux-musl/release/barehand), `session_root`, and any key in CONFIG_KEYS.
 The API key is read from the agent's `--ae` variables or the host environment, under
 `api_key_env` or the provider's usual name, and reaches the container as an environment
-variable only. It is never written to a file.
+variable only. It is kept out of the environment of the model's shell commands, whose output is
+saved in the transcript.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import shlex
+import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from harbor.agents.base import BaseAgent
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
@@ -34,6 +38,8 @@ ROOT_CANDIDATES = ("/barehand", "$HOME/.barehand/session", "/tmp/.barehand/sessi
 ARTIFACTS = (".state/meta.json", "log/result.md", "log/journal.jsonl", "transcript.json")
 TARGETS = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 POLL_S = 60
+STOP_GRACE_S = 10
+HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 
 # Both modes leave out `bash.description`, which barehand offers in interactive sessions only.
 MODES: dict[str, dict[str, Any]] = {
@@ -61,6 +67,10 @@ CACHE_HINT = ("\nPrompt caching matches from the start of {transcript_path}: unc
               "edits invalidate caching for everything after the earliest changed item.\n")
 
 
+def key_env(config: dict[str, Any]) -> str:
+    return config.get("api_key_env") or KEY_ENVS[config["provider"]]
+
+
 def build_config(model_name: str | None, mode: str, overrides: dict[str, Any]) -> dict[str, Any]:
     """The session `config.json`: the mode's settings, the Harbor model, then the overrides."""
     if mode not in MODES:
@@ -74,6 +84,9 @@ def build_config(model_name: str | None, mode: str, overrides: dict[str, Any]) -
     config.update(overrides)
     if config.get("provider") not in KEY_ENVS:
         raise ValueError(f"cannot tell the provider of model {model_name!r}: pass --ak provider=<{'|'.join(KEY_ENVS)}>")
+    # By name only: the default patterns would also drop variables that the task itself sets.
+    secrets = sorted({key_env(config), *KEY_ENVS.values(), HEADERS_ENV})
+    config.setdefault("shell_environment_policy", {"ignore_default_excludes": True, "exclude": secrets})
     return config
 
 
@@ -96,12 +109,16 @@ def apply_meta(context: AgentContext, meta: dict[str, Any], **extra: Any) -> Non
 
 
 class BarehandAgent(BaseAgent):
-    SUPPORTS_ATIF = False
+    # Without this Harbor refuses `--ak reasoning_effort=...` before the trial starts.
+    capabilities = AgentCapabilities(reasoning_effort=True)
 
     def __init__(self, logs_dir: Path, model_name: str | None = None, *args: Any, mode: str = "default",
                  binary: str | None = None, session_root: str | None = None, **kwargs: Any) -> None:
         overrides = {k: kwargs.pop(k) for k in list(kwargs) if k in CONFIG_KEYS}
         super().__init__(logs_dir, model_name, *args, **kwargs)
+        # Harbor drops these silently, and a typo would benchmark the wrong configuration.
+        for unknown in kwargs.keys() - inspect.signature(BaseAgent.__init__).parameters.keys():
+            self.logger.warning("barehand: ignoring unknown agent kwarg %s", unknown)
         self.mode, self.binary = mode, binary
         self.config = build_config(model_name, mode, overrides)
         self.candidates = ((session_root,) if session_root else ()) + ROOT_CANDIDATES
@@ -123,8 +140,10 @@ class BarehandAgent(BaseAgent):
         return (r.stdout or "").strip()
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        # The agent user is whatever the image declares, and may not be able to write to /.
-        probe = "; ".join(f'r="{c}"; mkdir -p "$r/.stage" 2>/dev/null && touch "$r/.w" 2>/dev/null && '
+        # The agent user is whatever the image declares, and may not be able to write to /. Some
+        # images mount /tmp without permission to execute, so the probe runs a file too.
+        probe = "; ".join(f'r="{c}"; mkdir -p "$r/.stage" 2>/dev/null && touch "$r/.stage/w" 2>/dev/null && '
+                          'printf "#!/bin/sh\n" > "$r/.w" && chmod 755 "$r/.w" && "$r/.w" 2>/dev/null && '
                           'rm -f "$r/.w" && echo "$r" && exit 0' for c in self.candidates)
         found = await self._sh(environment, f"{probe}; exit 1", f"finding a writable directory in {self.candidates}")
         self.root = found.splitlines()[-1]
@@ -135,14 +154,19 @@ class BarehandAgent(BaseAgent):
         if not binary.is_file():
             raise RuntimeError(f"barehand: {binary} not found, build it with cargo zigbuild or pass --ak binary=<path>")
         # Uploads may arrive owned by root, so the agent user copies them out of the staging directory.
-        await environment.upload_file(binary, f"{self.root}/.stage/barehand")
-        out = await self._sh(environment, f"cd {shlex.quote(self.root)} && cp .stage/barehand barehand && "
+        with tempfile.TemporaryDirectory() as tmp:
+            await self._upload(environment, Path(shutil.copyfile(binary, Path(tmp) / "barehand")), 0o755)
+        out = await self._sh(environment, f"cd {shlex.quote(self.root)} && cp -f .stage/barehand barehand && "
                              "chmod 755 barehand && ./barehand --version", "installing the binary")
         self._version = out.split()[-1]
 
+    async def _upload(self, environment: BaseEnvironment, path: Path, mode: int) -> None:
+        path.chmod(mode)  # `docker cp` keeps the host's mode, which may shut out the agent user
+        await environment.upload_file(path, f"{self.root}/.stage/{path.name}")
+
     def _env(self) -> dict[str, str]:
         env = dict(self.extra_env)
-        key = self.config.get("api_key_env") or KEY_ENVS[self.config["provider"]]
+        key = key_env(self.config)
         if key not in env and os.environ.get(key):
             env[key] = os.environ[key]
         if key not in env and self.config.get("auth", "api_key") == "api_key":
@@ -151,23 +175,30 @@ class BarehandAgent(BaseAgent):
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         env = self._env()
+        # A later step of a trial may run as another user, who needs a directory of their own.
+        if (await environment.exec(f"cd {shlex.quote(self.root)} && test -w . && test -w .stage")).return_code != 0:
+            await self.setup(environment)
         prompt = render_prompt((REPO / "src/prompt.md").read_text(encoding="utf-8"), self.config, self.root)
         files = {"config.json": json.dumps(self.config, indent=1) + "\n", "prompt.md": prompt, "task.md": instruction}
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in files.items():
                 path = Path(tmp) / name
                 path.write_text(text, encoding="utf-8")
-                path.chmod(0o644)  # `docker cp` keeps the host's mode
-                await environment.upload_file(path, f"{self.root}/.stage/{name}")
+                await self._upload(environment, path, 0o644)
         # A later step of the same trial starts a new session instead of resuming the last one.
         await self._sh(environment, f"cd {shlex.quote(self.root)} && rm -rf .state log transcript.json && "
-                       + " && ".join(f"cp .stage/{name} {name}" for name in files), "installing the session files")
+                       + " && ".join(f"cp -f .stage/{name} {name}" for name in files), "installing the session files")
         started = time.time()
         poller = asyncio.create_task(self._poll(environment, context, started))
         root = shlex.quote(self.root)
         try:
             # No cwd: the agent works in the image's own WORKDIR.
-            result = await environment.exec(f"{root}/barehand --session {root}", env=env)
+            launch = f"echo $$ > {root}/pid; exec {root}/barehand --session {root}"
+            result = await environment.exec(f"sh -c {shlex.quote(launch)}", env=env)
+        except BaseException:
+            # A timeout cancels the call above but leaves the process running in the container.
+            await self._stop(environment)
+            raise
         finally:
             poller.cancel()
             await asyncio.gather(poller, return_exceptions=True)
@@ -176,6 +207,16 @@ class BarehandAgent(BaseAgent):
         if result.return_code not in (0, 2):
             raise RuntimeError(f"barehand exited {result.return_code}: "
                                f"{((result.stdout or '') + (result.stderr or ''))[-800:]}")
+
+    async def _stop(self, environment: BaseEnvironment) -> None:
+        """Ends a run that is still going: SIGTERM lets it save its state, then SIGKILL."""
+        script = (f"p=$(cat {shlex.quote(self.root)}/pid) && kill -TERM $p 2>/dev/null || exit 0; "
+                  f"i=0; while [ $i -lt {STOP_GRACE_S} ] && kill -0 $p 2>/dev/null; do sleep 1; i=$((i+1)); done; "
+                  "kill -KILL $p 2>/dev/null; exit 0")
+        try:
+            await self._sh(environment, script, "stopping the run")
+        except Exception:
+            self.logger.warning("barehand: cannot stop the run", exc_info=True)
 
     async def _poll(self, environment: BaseEnvironment, context: AgentContext, started: float) -> None:
         """Keeps the context current, in case Harbor stops the run at its timeout."""

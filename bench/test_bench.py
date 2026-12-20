@@ -71,6 +71,26 @@ class AnthropicTest(unittest.TestCase):
                 self.assertEqual(second.cached, first.tokens if hits else 0)
                 self.assertEqual(not cache_replay.check_prefix(replay.requests), hits)
 
+    def test_a_run_of_tool_calls_is_one_lookback_position(self):
+        first = self.replay.send(messages_request(("user", [text(BIG)]), **MARK))
+        calls = [{"type": "tool_use", "id": str(i), "name": "bash", "input": {}} for i in range(30)]
+        results = [{"type": "tool_result", "tool_use_id": str(i), "content": "ok"} for i in range(30)]
+        second = self.replay.send(messages_request(
+            ("user", [text(BIG)]), ("assistant", calls), ("user", results), **MARK))
+        self.assertEqual(second.cached, first.tokens)
+
+    def test_the_first_image_drops_the_messages_and_later_ones_do_not(self):
+        def image(data):
+            return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+        blocks = [text(BIG)]
+        hits = []
+        for new in (text("a"), image("AAAA"), image("BBBB")):
+            blocks = [*blocks, new]
+            hits.append(self.replay.send(messages_request(("user", blocks), **MARK)).cached)
+        self.assertEqual(hits, [0, 0, self.replay.requests[1].tokens])
+        self.assertEqual(cache_replay.check_prefix(self.replay.requests), [])
+
     def test_an_explicit_breakpoint_reaches_past_the_lookback(self):
         first = self.replay.send(messages_request(("user", [text(BIG)]), **MARK))
         blocks = [text(str(i)) for i in range(30)]

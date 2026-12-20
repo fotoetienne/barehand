@@ -39,6 +39,7 @@ class StubBaseAgent:
 for name, attrs in {
     "harbor": {}, "harbor.agents": {}, "harbor.environments": {}, "harbor.models": {}, "harbor.models.agent": {},
     "harbor.agents.base": {"BaseAgent": StubBaseAgent},
+    "harbor.agents.capabilities": {"AgentCapabilities": SimpleNamespace},
     "harbor.environments.base": {"BaseEnvironment": object},
     "harbor.models.agent.context": {"AgentContext": SimpleNamespace},
 }.items():
@@ -78,15 +79,24 @@ class LocalEnvironment:
 
 
 class ConfigTest(unittest.TestCase):
+    POLICY = {"ignore_default_excludes": True,
+              "exclude": ["ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_API_KEY"]}
+
+    def test_a_custom_key_variable_is_kept_from_the_shell(self):
+        config = ba.build_config("openai/gpt-5.4", "default", {"api_key_env": "GATEWAY_KEY"})
+        self.assertIn("GATEWAY_KEY", config["shell_environment_policy"]["exclude"])
+
     def test_parity_mode_matches_freehand(self):
         config = ba.build_config("openai/gpt-5.4", "parity", {})
         self.assertEqual(config, {"stream": False, "prompt_cache_key": False, "prompt_cache_hint": False,
-                                  "cache_ttl": "5m", "model": "gpt-5.4", "provider": "openai-responses"})
+                                  "cache_ttl": "5m", "model": "gpt-5.4", "provider": "openai-responses",
+                                  "shell_environment_policy": self.POLICY})
 
     def test_default_mode(self):
         config = ba.build_config("anthropic/claude-sonnet-4-6", "default", {})
         self.assertEqual(config, {"stream": True, "prompt_cache_key": True, "prompt_cache_hint": False,
-                                  "cache_ttl": "1h", "model": "claude-sonnet-4-6", "provider": "anthropic"})
+                                  "cache_ttl": "1h", "model": "claude-sonnet-4-6", "provider": "anthropic",
+                                  "shell_environment_policy": self.POLICY})
 
     def test_overrides_win_and_the_model_keeps_inner_slashes(self):
         config = ba.build_config("openrouter/z-ai/glm", "parity", {"provider": "openai-chat", "stream": True})
@@ -99,7 +109,11 @@ class ConfigTest(unittest.TestCase):
             ba.build_config("mystery/model", "default", {})
 
     def test_agent_splits_config_keys_from_harbor_kwargs(self):
-        agent = ba.BarehandAgent(Path("/x"), "openai/gpt-5.4", mode="parity", max_turns=7, harbor_thing=1)
+        with self.assertLogs("test", "WARNING") as logs:
+            agent = ba.BarehandAgent(Path("/x"), "openai/gpt-5.4", mode="parity", max_turns=7, harbor_thing=1,
+                                     skills_dir="/skills")
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["barehand: ignoring unknown agent kwarg harbor_thing"])
         self.assertEqual(agent.config["max_turns"], 7)
         self.assertEqual(agent.unclaimed, {"harbor_thing": 1})
 
@@ -185,10 +199,42 @@ class ContainerTest(unittest.TestCase):
                 else:
                     asyncio.run(agent.run("x", self.env, SimpleNamespace()))
 
+    def test_a_run_moves_when_its_directory_is_not_writable(self):
+        agent = self.agent(binary=self.fake_binary())
+        asyncio.run(agent.setup(self.env))
+        agent.root = self.blocked  # as another user would find it
+        with self.assertLogs("test", "WARNING"):
+            asyncio.run(agent.run("x", self.env, SimpleNamespace()))
+        self.assertEqual(agent.root, str(self.env.home / ".barehand/session"))
+
+    @needs_binary
+    def test_a_timeout_stops_the_run_and_keeps_its_usage(self):
+        def script(n):
+            return harness.Reply(commands=["echo one" if n == 0 else "touch started; sleep 60"])
+
+        async def trial(agent, ctx):
+            await agent.setup(self.env)
+            run = asyncio.create_task(agent.run("x", self.env, ctx))
+            while not (self.env.work / "started").exists():
+                self.assertFalse(run.done())
+                await asyncio.sleep(0.05)
+            run.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await run
+
+        with harness.MockProvider(script) as server:
+            agent, ctx = self.agent(api_base=server.api_base("anthropic")), SimpleNamespace()
+            asyncio.run(asyncio.wait_for(trial(agent, ctx), 60))
+        pid = int((Path(agent.root) / "pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertEqual(ctx.metadata["status"], "interrupted")
+        self.assertEqual(ctx.n_input_tokens, sum(r.tokens for r in server.requests))
+
     @needs_binary
     def test_full_run_in_both_modes(self):
         def script(n):
-            return harness.Reply(text="All done.") if n % 2 else harness.Reply(commands=["pwd"])
+            return harness.Reply(text="All done.") if n % 2 else harness.Reply(commands=["pwd; env"])
 
         for mode, model in (("default", "anthropic/claude-sonnet-4-6"), ("parity", "openai/gpt-5.4")):
             with self.subTest(mode=mode), harness.MockProvider(script) as server:
@@ -215,7 +261,7 @@ class ContainerTest(unittest.TestCase):
                     self.assertIn("All done.", (out / "log/result.md").read_text())
                 for path in [*Path(agent.root).rglob("*"), *self.logs.rglob("*")]:
                     if path.is_file():
-                        self.assertNotIn(SECRET.encode(), path.read_bytes(), path)
+                        self.assertFalse(SECRET.encode() in path.read_bytes(), f"the key is in {path}")
                 self.assertFalse([c for c, _ in self.env.calls if SECRET in c])
                 self.assertEqual({k for _, e in self.env.calls for k in e}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
 
