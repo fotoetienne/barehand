@@ -501,9 +501,10 @@ impl ModelError {
     }
 
     /// Step 3 of the recovery cascade: whether the server refused the history a transcript
-    /// edit produced. Not a parameter error, and either a context overflow after an edit
-    /// that grew the context, or any other HTTP 400 (an overflow after a shrinking edit is
-    /// not the edit's fault).
+    /// edit produced. Not a parameter error, and one of: a context overflow after an edit
+    /// that grew the context (an overflow after a shrinking edit is not the edit's fault), any
+    /// other HTTP 400, an HTTP 422 that names a content schema problem, or a stream that fails
+    /// validation because of unpaired tool calls.
     pub fn rejects_transcript_edit(&self, edit_grew_context: bool) -> bool {
         // A spent quota says nothing about the history, whatever the status.
         if self.is_non_history_config_error() || self.is_quota_exhausted() {
@@ -520,11 +521,26 @@ impl ModelError {
         if self.is_context_overflow() {
             return edit_grew_context;
         }
-        self.http_status() == Some(400)
+        match &self.kind {
+            ModelErrorKind::HttpStatus { status: 400, .. } => true,
+            ModelErrorKind::HttpStatus {
+                status: 422, body, ..
+            } => names_content_schema_problem(body),
+            ModelErrorKind::StreamFailure { code: Some(c), .. } => {
+                matches!(c.as_str(), "validation_error" | "invalid_request_error")
+                    && self.mentions_unpaired_tool_calls()
+            }
+            _ => false,
+        }
     }
 
-    /// Step 4: the server reports a tool call without a result (or a result without a call).
+    /// Step 4: an HTTP 400 that reports a tool call without a result (or a result without a
+    /// call).
     pub fn reports_unpaired_tool_calls(&self) -> bool {
+        self.http_status() == Some(400) && self.mentions_unpaired_tool_calls()
+    }
+
+    fn mentions_unpaired_tool_calls(&self) -> bool {
         const MARKERS: &[&str] = &[
             "no tool output found",
             "no tool call found",
@@ -532,10 +548,8 @@ impl ModelError {
             "did not have response messages",
             "must be followed by tool messages",
         ];
-        self.http_status() == Some(400)
-            && self
-                .text()
-                .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
+        self.text()
+            .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
     }
 
     /// Step 5: an HTTP 400 or 422, or a failure inside a stream, that names image data.
@@ -599,18 +613,49 @@ fn is_rate_limit_text(text: &str) -> bool {
 /// Whether `text` names a transcript item by position: `messages[N]`, `messages.N`,
 /// `input[N]` or `input.N`.
 fn references_history_item(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["messages", "input"].iter().any(|key| {
-        lower.match_indices(key).any(|(at, _)| {
-            let rest = &lower[at + key.len()..];
-            let digits = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_digit());
-            // `messages.[2].role` (Chat Completions) is a position too.
-            let rest = rest
-                .strip_prefix('.')
-                .map_or(rest, |r| r.strip_prefix('[').unwrap_or(r));
-            digits(rest.strip_prefix('[').unwrap_or(rest))
+    !after_history_positions(&text.to_ascii_lowercase()).is_empty()
+}
+
+/// What follows each transcript item position in `lower` (already lowercased): for
+/// `messages[3].content: x` it is `.content: x`.
+fn after_history_positions(lower: &str) -> Vec<&str> {
+    ["messages", "input"]
+        .iter()
+        .flat_map(|key| {
+            lower.match_indices(key).filter_map(|(at, _)| {
+                let rest = &lower[at + key.len()..];
+                // `messages.[2].role` (Chat Completions) is a position too.
+                let rest = rest
+                    .strip_prefix('.')
+                    .map_or(rest, |r| r.strip_prefix('[').unwrap_or(r));
+                let rest = rest.strip_prefix('[').unwrap_or(rest);
+                let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                (after.len() < rest.len()).then(|| after.strip_prefix(']').unwrap_or(after))
+            })
         })
-    })
+        .collect()
+}
+
+/// Whether an HTTP 422 body says that the `content` of a transcript item does not fit the
+/// schema, in the words of a deserializer: `messages[1].content: invalid type: ...`, or
+/// ``messages[1]: missing field `content` ``.
+fn names_content_schema_problem(body: &str) -> bool {
+    const PROBLEMS: &[&str] = &[
+        "missing field",
+        "invalid type",
+        "unknown variant",
+        "unknown field",
+    ];
+    let lower = body.to_ascii_lowercase();
+    let positions = after_history_positions(&lower);
+    let names_content = positions.iter().any(|after| {
+        after.strip_prefix(".content").is_some_and(|rest| {
+            // Not a longer name, such as `.content_type`.
+            !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    });
+    (names_content && PROBLEMS.iter().any(|p| lower.contains(p)))
+        || (!positions.is_empty() && lower.contains("missing field `content`"))
 }
 
 impl std::fmt::Display for ModelError {
@@ -837,6 +882,49 @@ mod classifier_tests {
         );
         let broke = http(400, "Your credit balance is too low");
         assert!(!broke.rejects_transcript_edit(true));
+    }
+
+    #[test]
+    fn a_422_rejects_an_edit_only_for_a_content_schema_problem() {
+        for body in [
+            "messages[1].content: missing field `type`",
+            "input[2].content[0]: unknown variant `foo`, expected `input_text`",
+            "Messages.3.Content: Invalid type: integer `5`, expected a string",
+            r#"{"error":{"message":"unknown field `x`","param":"messages[1].content"}}"#,
+            "messages[2]: missing field `content` at line 1 column 90",
+        ] {
+            assert!(http(422, body).rejects_transcript_edit(false), "{body}");
+            assert!(!http(500, body).rejects_transcript_edit(false), "{body}");
+        }
+        for body in [
+            "unprocessable",
+            "messages[1].content: too long",
+            "messages[1].role: unknown variant `x`",
+            "messages[1].content_type: unknown field `content_type`",
+            "tools[0].content: missing field `type`",
+            "missing field `content`",
+            r#"{"error":{"message":"messages[1].content: missing field","param":"tools"}}"#,
+        ] {
+            assert!(!http(422, body).rejects_transcript_edit(true), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_stream_failure_rejects_an_edit_only_for_unpaired_calls() {
+        let stream = |code: Option<&str>, body: &str| {
+            ModelError::new(ModelErrorKind::StreamFailure {
+                code: code.map(str::to_string),
+                body: body.into(),
+                retry_after: None,
+            })
+        };
+        let unpaired = "No tool output found for function call call_1.";
+        for code in ["validation_error", "invalid_request_error"] {
+            assert!(stream(Some(code), unpaired).rejects_transcript_edit(false));
+            assert!(!stream(Some(code), "bad request").rejects_transcript_edit(true));
+        }
+        assert!(!stream(Some("server_error"), unpaired).rejects_transcript_edit(true));
+        assert!(!stream(None, unpaired).rejects_transcript_edit(true));
     }
 
     #[test]

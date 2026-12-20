@@ -407,6 +407,45 @@ impl TranscriptStore {
         self.record_tail();
     }
 
+    /// Applies a harness repair (pairing tool calls, stripping rejected images or reasoning)
+    /// to the in-memory history, and returns whether it changed anything. Unlike a direct
+    /// change to `items`, it may touch items that are already saved, also while an edit is
+    /// pending: the saved boundary follows items that were inserted or removed before it, and
+    /// anchors past the first changed item are pruned.
+    ///
+    /// While an edit is pending, `rewrite` also runs on the tail, so Stage 1 does not bring
+    /// back what was repaired. The edit stays pending, and `last_good` and
+    /// `prev_cache_anchors` are untouched. The caller still calls `commit`.
+    ///
+    /// `rewrite` must give the same result for turn output alone as inside the whole history,
+    /// which holds for repairs of single items and of calls that a turn made itself.
+    pub fn rewrite_items(&mut self, meta: &mut Meta, rewrite: impl Fn(&mut Vec<Value>)) -> bool {
+        let mut rewritten = self.items.clone();
+        rewrite(&mut rewritten);
+        if rewritten == self.items {
+            return false;
+        }
+        if meta.transcript_edit_pending {
+            self.record_tail();
+            rewrite(&mut self.tail);
+        }
+        let len_after = |items: &[Value]| {
+            let mut items = items.to_vec();
+            rewrite(&mut items);
+            items.len()
+        };
+        let unsaved = &self.items[self.saved_len.min(self.items.len())..];
+        let unsaved_len = len_after(unsaved);
+        let unrecorded_len = len_after(&unsaved[self.tail_recorded.min(unsaved.len())..]);
+        self.saved_len = rewritten.len().saturating_sub(unsaved_len);
+        self.tail_recorded = unsaved_len.saturating_sub(unrecorded_len);
+
+        let (first_changed_idx, _) = common_ends(&self.items, &rewritten, false);
+        prune_cache_anchors(&mut meta.cache_anchors, TranscriptIdx(first_changed_idx));
+        self.items = rewritten;
+        true
+    }
+
     /// Detects an external edit of `transcript.json` and adopts it when it matters.
     ///
     /// `when` labels the edit site (`"between turns"` skips the image-view classifier).

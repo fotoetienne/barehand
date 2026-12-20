@@ -2967,6 +2967,155 @@ async fn contradictory_server_errors_stop_instead_of_spinning() {
     assert_eq!(env.server.request_count(), 6);
 }
 
+#[tokio::test]
+async fn recovery_retries_are_capped_when_every_attempt_is_repairable() {
+    let root = TempDir::new().unwrap();
+    let replies = std::iter::repeat_with(|| http_error(400, BAD_HISTORY)).take(20);
+    let env = Env {
+        root,
+        server: MockServer::start(replies.collect()).await,
+    };
+    let dir = saved_session(&env, &[user_text("task")]);
+    let path = dir.join("transcript.json");
+    let edits = std::sync::atomic::AtomicUsize::new(0);
+    // Something else edits the transcript during every request, so each rejection finds a new
+    // edit to roll back. The error event comes right before the cascade looks for edits.
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |ev| {
+            if matches!(ev, barehand::events::AgentEvent::Error { .. }) {
+                let n = edits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let items = [user_text("task"), user_text(&format!("edit {n}"))];
+                std::fs::write(&path, json!({"items": items}).to_string()).unwrap();
+            }
+        })
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(out.summary, "gave up after 6 recovery retries in one turn");
+    assert_eq!(env.server.request_count(), 7, "the call and 6 retries");
+    assert_eq!(agent.meta().turn, 1);
+    let steps = journal(&agent)
+        .iter()
+        .filter(|e| e["kind"] == "recovery" && e["step"] == 3)
+        .count();
+    assert_eq!(steps, 7, "the cap is checked after the 7th repair");
+}
+
+#[tokio::test]
+async fn a_content_schema_422_or_an_unpaired_stream_failure_rolls_back_the_edit() {
+    let failed = |code: &str, message: &str| {
+        sse(
+            "response.failed",
+            json!({"id": "r", "status": "failed", "error": {"code": code, "message": message}}),
+        )
+    };
+    let cases = [
+        http_error(
+            422,
+            r#"{"error":{"message":"messages[1].content[0]: unknown variant `foo`"}}"#,
+        ),
+        failed(
+            "invalid_request_error",
+            "No tool output found for function call call_1.",
+        ),
+    ];
+    for reply in cases {
+        let (env, out, agent) = edited_run(
+            &[user_text("task")],
+            &[user_text("task"), bad_item()],
+            vec![reply, say("recovered")],
+            |_| {},
+        )
+        .await;
+        assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+        assert_eq!(env.server.request_count(), 3);
+        let retry = body_json(&env, 2);
+        assert!(!retry.contains("BADEDIT"), "{retry}");
+        assert!(retry.contains("EARLIER-OUTPUT"), "{retry}");
+        assert!(!agent.meta().transcript_edit_pending);
+    }
+}
+
+#[tokio::test]
+async fn a_pending_edit_without_last_good_is_repaired_in_place() {
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    // The command edits the transcript and loses the rollback target.
+    let edit = call(
+        "c1",
+        "cat edited.json > \"$(cat tpath)\"; rm \"$(dirname \"$(cat tpath)\")/.state/transcript.last_good.json\"; echo EARLIER-OUTPUT",
+    );
+    let env = Env::new(vec![
+        edit,
+        http_error(
+            400,
+            r#"{"error":{"message":"Invalid signature in thinking block"}}"#,
+        ),
+        http_error(
+            400,
+            r#"{"error":{"message":"this model does not support image input"}}"#,
+        ),
+        say("recovered"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    prepare_edit(
+        &env,
+        &dir,
+        &[user_text("EDITED"), reasoning, image_message()],
+    );
+    let mut agent = env.reopen(&dir, env.cfg());
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 4);
+    let sent = body_json(&env, 3);
+    assert!(sent.contains("EDITED"), "the edit stays: {sent}");
+    assert!(!sent.contains("encrypted_content\":\"abc"), "{sent}");
+    assert!(!sent.contains("base64,AAAA"), "{sent}");
+    for once in [
+        "EARLIER-OUTPUT\\n",
+        "rejected reasoning",
+        "images were replaced",
+    ] {
+        assert_eq!(sent.matches(once).count(), 1, "{once}: {sent}");
+    }
+    // Accepted: the edit is the new rollback target.
+    assert!(!agent.meta().transcript_edit_pending);
+    let good = flat(&disk_items(&dir.join(".state/transcript.last_good.json")));
+    assert!(good.contains("EDITED"), "{good}");
+}
+
+#[tokio::test]
+async fn images_stripped_while_an_edit_is_pending_stay_out_of_a_later_rollback() {
+    let (env, out, _agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), bad_item(), image_message()],
+        vec![
+            // Not about the edit, so the images go and the edit stays.
+            http_error(
+                422,
+                r#"{"error":{"message":"Model does not support vision input"}}"#,
+            ),
+            http_error(400, BAD_HISTORY),
+            say("recovered"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    let stripped = body_json(&env, 2);
+    assert!(stripped.contains("BADEDIT"), "{stripped}");
+    assert!(!stripped.contains("base64,AAAA"), "{stripped}");
+    // Stage 1: last_good, the turn's output once, and the note about the images once.
+    let stage1 = body_json(&env, 3);
+    assert!(!stage1.contains("BADEDIT"), "{stage1}");
+    assert_eq!(stage1.matches("function_call_output").count(), 1);
+    assert_eq!(stage1.matches("rejected image data").count(), 1, "{stage1}");
+}
+
 // ----- no_tools -----
 
 #[tokio::test]

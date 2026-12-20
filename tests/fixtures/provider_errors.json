@@ -1188,9 +1188,9 @@
    "expected_step": 8
   },
   {
-   "name": "image error with an edit pending but no last_good cannot strip in place",
+   "name": "image error with an edit pending but no last_good strips in place",
    "provider": "openai-chat",
-   "source": "design-spec step 5 and the pending-edit guard",
+   "source": "design-spec steps 3 and 5: without last_good there is nothing to roll back to",
    "error": {
     "kind": "http",
     "status": 400,
@@ -1204,6 +1204,177 @@
     "edit_pending": true,
     "last_good_exists": false,
     "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "reasoning error with an edit pending but no last_good strips in place",
+   "provider": "openrouter",
+   "source": "design-spec steps 3 and 6",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "The encrypted content for item rs_1 could not be verified."
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "last_good_exists": false,
+    "has_reasoning": true
+   },
+   "expected_step": 6
+  },
+  {
+   "name": "unpaired call with an edit pending but no last_good is repaired",
+   "provider": "openrouter",
+   "source": "design-spec steps 3 and 4",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "message": "No tool output found for function call call_abc123."
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "last_good_exists": false,
+    "has_open_calls": true
+   },
+   "expected_step": 4
+  },
+  {
+   "name": "422 unknown content variant with an edit pending",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "Failed to deserialize the JSON body into the target type: messages[1].content[0]: unknown variant `foo`, expected `text` or `image_url`"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "422 missing content field with an edit pending",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "Failed to deserialize the JSON body into the target type: messages[2]: missing field `content`"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "422 unknown content variant without an edit falls through",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "messages[1].content[0]: unknown variant `foo`"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 8
+  },
+  {
+   "name": "422 about another field is not an edit rejection",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "tools[0].function: missing field `name`"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 8
+  },
+  {
+   "name": "422 vision error with an edit pending is not a schema problem and strips in place",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "Model does not support vision input"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_images": true
+   },
+   "expected_step": 5
+  },
+  {
+   "name": "stream failure on an unpaired call with an edit pending",
+   "provider": "openai-responses",
+   "source": "design-spec step 3: a stream that fails validation because of unpaired tool calls",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_request_error",
+    "body": "No tool output found for function call call_abc123."
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "stream validation_error on an unpaired call with an edit pending",
+   "provider": "anthropic",
+   "source": "design-spec step 3: a stream that fails validation because of unpaired tool calls",
+   "error": {
+    "kind": "stream",
+    "code": "validation_error",
+    "body": "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_1"
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "stream validation failure about something else is not an edit rejection",
+   "provider": "openai-responses",
+   "source": "design-spec step 3: a stream that fails validation because of unpaired tool calls",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_request_error",
+    "body": "bad request"
+   },
+   "facts": {
+    "edit_pending": true
    },
    "expected_step": 8
   }

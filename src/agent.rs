@@ -186,19 +186,17 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     if err.is_quota_exhausted() {
         return CascadeStep::Quota;
     }
-    // Steps 4 to 6 rewrite the saved prefix, which the store's pending-tail accounting only
-    // tolerates right after a save, so they never run while an edit is pending (step 3 takes
-    // such errors when it can). Tracked in #47.
-    if !facts.edit_pending {
-        if facts.has_open_calls && err.reports_unpaired_tool_calls() {
-            return CascadeStep::RepairToolPairs;
-        }
-        if facts.has_images && err.rejects_image() {
-            return CascadeStep::StripImages;
-        }
-        if facts.has_reasoning && err.rejects_reasoning() {
-            return CascadeStep::StripReasoning;
-        }
+    // Step 3 takes most of these errors while an edit is pending. What reaches steps 4 to 6
+    // then (no `last_good` to roll back to, or an error that is not about the edit) is
+    // repaired in place, and the edit stays pending.
+    if facts.has_open_calls && err.reports_unpaired_tool_calls() {
+        return CascadeStep::RepairToolPairs;
+    }
+    if facts.has_images && err.rejects_image() {
+        return CascadeStep::StripImages;
+    }
+    if facts.has_reasoning && err.rejects_reasoning() {
+        return CascadeStep::StripReasoning;
     }
     CascadeStep::Other
 }
@@ -1077,8 +1075,7 @@ impl Agent {
         Ok(())
     }
 
-    /// Repairs open calls and saves at once. A repair inserts items into the saved prefix,
-    /// so the store's saved boundary and pending tail are only right after a save.
+    /// Repairs open calls and saves if that changed anything.
     fn repair_and_save(&mut self) -> Result<(), AgentError> {
         if self.repair_tool_pairs() {
             self.commit(false)?;
@@ -1093,7 +1090,10 @@ impl Agent {
         if added == 0 {
             return false;
         }
-        self.store.items = self.provider.pair_calls(&self.store.items);
+        let provider = &self.provider;
+        self.store.rewrite_items(&mut self.session.meta, |items| {
+            *items = provider.pair_calls(items);
+        });
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "tool_result_repair", json!({"inserted": added}));
@@ -1755,9 +1755,6 @@ impl Agent {
     /// this runs it. A retry mutates history and saves before returning
     /// [`Recovery::Retry`], and the inner loop in `run_turn_inner` caps the retries.
     ///
-    /// Not yet covered (tracked in #47): the 422 and stream-failure forms of step 3, and
-    /// steps 4 to 6 while an edit is pending.
-    ///
     /// Step 2 has no compaction to run yet, so an overflow that is not a growth-edit
     /// rollback ends the turn as `context_full`.
     pub fn recover_model_error(&mut self, err: &ModelError) -> Result<Recovery, AgentError> {
@@ -1819,7 +1816,10 @@ impl Agent {
                 )
             }
             CascadeStep::StripImages => {
-                if self.provider.strip_images(&mut self.store.items) == 0 {
+                let provider = &self.provider;
+                if !self.store.rewrite_items(&mut self.session.meta, |items| {
+                    provider.strip_images(items);
+                }) {
                     return self.give_up(text);
                 }
                 self.finish_recovery(
@@ -1830,7 +1830,10 @@ impl Agent {
                 )
             }
             CascadeStep::StripReasoning => {
-                if self.provider.strip_reasoning(&mut self.store.items) == 0 {
+                let provider = &self.provider;
+                if !self.store.rewrite_items(&mut self.session.meta, |items| {
+                    provider.strip_reasoning(items);
+                }) {
                     return self.give_up(text);
                 }
                 self.finish_recovery(
@@ -1864,9 +1867,8 @@ impl Agent {
         }
     }
 
-    /// Ends a retrying cascade step: saves the repaired history, then adds the `role: "user"`
-    /// note and saves again (a repair rewrites the saved prefix, which the store's pending
-    /// tail accounting only tolerates right after a save).
+    /// Ends a retrying cascade step: adds the `role: "user"` note to the repaired history and
+    /// saves both together.
     fn finish_recovery(&mut self, step: CascadeStep, note: &str) -> Result<Recovery, AgentError> {
         self.turn_had_recovery = true;
         let turn = self.session.meta.turn;
@@ -1877,7 +1879,6 @@ impl Agent {
             action: step.name(),
             message: note.to_string(),
         });
-        self.commit(false)?;
         let item = self.provider.user_message(&[note]);
         self.push_item(item);
         self.commit(false)?;
@@ -1930,10 +1931,13 @@ impl Agent {
         // A detached job may have edited transcript.json since the last check; adopt it
         // before saving so the save cannot overwrite the edit.
         self.sync_transcript("mid-turn")?;
-        for id in self.provider.open_calls(&self.store.items) {
-            let result = self.provider.tool_result(&id, INTERRUPTED_OUTPUT);
-            self.insert_tool_result(&id, result);
-        }
+        let provider = &self.provider;
+        self.store.rewrite_items(&mut self.session.meta, |items| {
+            for id in provider.open_calls(items) {
+                let result = provider.tool_result(&id, INTERRUPTED_OUTPUT);
+                provider.insert_tool_result(items, &id, result);
+            }
+        });
         self.repair_tool_pairs();
         self.notes
             .push("[harness] the user interrupted your previous turn.".to_string());

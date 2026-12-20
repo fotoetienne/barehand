@@ -1196,6 +1196,12 @@ enum Op {
     Queued(u8),
     Rollback,
     Accept,
+    /// A harness repair of the history, with turn output that is not saved yet.
+    Rewrite {
+        target: u8,
+        drop: bool,
+        unsaved: Option<u8>,
+    },
     Restart {
         inflight: bool,
     },
@@ -1226,6 +1232,20 @@ fn mutate(base: &[Value], m: &Mutation) -> Vec<Value> {
     out
 }
 
+/// What [`Op::Rewrite`] does: drops every item that says `target`, or adds one after it.
+fn repair(items: &mut Vec<Value>, target: u8, drop: bool) {
+    let text = letter(target);
+    let hit = |i: &Value| *i == user(text) || *i == assistant(text);
+    *items = items
+        .iter()
+        .flat_map(|i| match (hit(i), drop) {
+            (false, _) => vec![i.clone()],
+            (true, true) => vec![],
+            (true, false) => vec![i.clone(), user("repair")],
+        })
+        .collect();
+}
+
 fn first_diff(a: &[Value], b: &[Value]) -> usize {
     a.iter()
         .zip(b)
@@ -1252,6 +1272,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => (0..3u8).prop_map(Op::Queued),
         3 => Just(Op::Rollback),
         2 => Just(Op::Accept),
+        3 => (0..3u8, any::<bool>(), prop::option::of(0..3u8))
+            .prop_map(|(target, drop, unsaved)| Op::Rewrite { target, drop, unsaved }),
         2 => any::<bool>().prop_map(|inflight| Op::Restart { inflight }),
         3 => (mutation_strategy(), prop::collection::vec(0..3u8, 0..3), 0..9usize)
             .prop_map(|(m, tail, at)| Op::CrashEdit { m, tail, at }),
@@ -1604,6 +1626,39 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             env.commit(true).unwrap();
             model.saved();
         }
+        Op::Rewrite {
+            target,
+            drop,
+            unsaved,
+        } => {
+            if !model.pending {
+                return;
+            }
+            if let Some(t) = unsaved {
+                let item = assistant(letter(*t));
+                env.store.items.push(item.clone());
+                model.items.push(item.clone());
+                model.tail.push(item);
+            }
+            let before = model.items.clone();
+            repair(&mut model.items, *target, *drop);
+            let changed = env
+                .store
+                .rewrite_items(&mut env.meta, |items| repair(items, *target, *drop));
+            assert_eq!(changed, model.items != before, "{label}: changed");
+            if changed {
+                repair(&mut model.tail, *target, *drop);
+                let first = first_diff(&before, &model.items);
+                model.anchors.retain(|a| *a <= first);
+            }
+            // Added before the save: it joins the tail once, and nothing else does.
+            let note = user("note");
+            env.store.append_pending_tail(&note);
+            model.tail.push(note.clone());
+            model.items.push(note);
+            env.commit(false).unwrap();
+            model.saved();
+        }
         Op::Restart { inflight } => {
             if *inflight {
                 env.store.write_inflight(&[assistant("call")]).unwrap();
@@ -1739,6 +1794,16 @@ fn state_machine_smoke_sequences() {
             bare: true,
         },
         Queued(1),
+        Rewrite {
+            target: 2,
+            drop: false,
+            unsaved: Some(2),
+        },
+        Rewrite {
+            target: 1,
+            drop: true,
+            unsaved: None,
+        },
         Rollback,
         Rollback,
         Turn(0),
@@ -1774,6 +1839,32 @@ fn state_machine_smoke_sequences() {
         Reformat,
         Restart { inflight: false },
     ]);
+}
+
+/// Without a save after it (an unreadable edit holds the file), a repair still leaves the
+/// boundary between saved and unsaved items where it was.
+#[test]
+fn a_repair_moves_the_saved_boundary_with_the_items() {
+    for drop in [false, true] {
+        let mut env = Env::standard();
+        env.meta.cache_anchors = vec![1, 2, 3];
+        env.store.items.push(assistant("t1"));
+        assert!(
+            env.store
+                .rewrite_items(&mut env.meta, |items| repair(items, 1, drop))
+        );
+        assert_eq!(
+            env.meta.cache_anchors,
+            if drop { vec![1] } else { vec![1, 2] }
+        );
+        assert_eq!(env.store.saved_len, if drop { 2 } else { 4 });
+        assert!(env.tail().is_empty(), "no edit is pending");
+
+        env.external_write(&[user("edited")]);
+        adopted(env.load("mid-turn"));
+        assert_eq!(env.store.items, [user("edited"), assistant("t1")]);
+        assert_eq!(env.tail(), [assistant("t1")]);
+    }
 }
 
 #[test]
