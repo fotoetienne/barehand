@@ -55,7 +55,7 @@ use serde_json::{Map, Value};
 use crate::config::{Meta, ProviderKind};
 use crate::images::{snapshot_file, snapshot_path_images};
 use crate::providers::convert::convert;
-use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_json_atomic};
+use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_meta};
 
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
@@ -245,7 +245,7 @@ impl TranscriptStore {
 
     /// Atomically writes `meta` to `meta_path` and reports [`CrashPoint::Meta`].
     pub fn persist_meta(&self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
-        write_json_atomic(meta_path, meta)?;
+        write_meta(meta_path, meta)?;
         self.checkpoint(CrashPoint::Meta)
     }
 
