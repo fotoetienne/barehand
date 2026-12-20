@@ -1144,8 +1144,9 @@ impl Agent {
     /// watcher sees every signal, so a host that keeps a finished agent calls this before it
     /// runs another: otherwise the signal meant to cancel the new run may be the second one
     /// for the old agent, and end the process. The default action of `SIGINT` and `SIGTERM`
-    /// does not come back: while no agent handles them, they are ignored unless the host
-    /// handles them itself.
+    /// does not come back: while no agent handles them, they are lost, not deferred, unless the
+    /// host handles them itself. To keep that gap short, build the next agent first, then call
+    /// this right before its [`Agent::handle_signals`].
     pub fn stop_handling_signals(&self) {
         if let Some(task) = self
             .signal_task
