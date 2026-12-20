@@ -38,7 +38,7 @@ pub struct SendContext<'a> {
     /// Called when an attempt that may be billed ends without its usage being known: a response
     /// the server accepted (HTTP 2xx) failed or was cancelled, or a request that may have
     /// reached the server got no response headers, also because `send` was cancelled or
-    /// dropped while waiting for them.
+    /// dropped while waiting for them (even if it was still connecting: that is not known).
     pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
 }

@@ -2729,8 +2729,8 @@ mod abandoned {
     use barehand::config::{Config, Meta, ProviderKind};
     use barehand::providers::client::build_client;
     use barehand::providers::{
-        AnthropicProvider, AnyProvider, ChatProvider, ModelError, ResponsesProvider, SendContext,
-        StreamEvent,
+        AnthropicProvider, AnyProvider, ChatProvider, ModelError, ModelErrorKind,
+        ResponsesProvider, SendContext, StreamEvent,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2924,22 +2924,24 @@ mod abandoned {
             }
             // The status is known, even if its body never ends.
             let reply = Reply::status(500, "no\n\n").hang_after_frames(1);
-            let quick = |cfg: &mut Config| cfg.stream_idle_timeout_ms = 500;
+            let quick = |cfg: &mut Config| cfg.stream_idle_timeout_ms = 2000;
             let (result, calls) = serve(kind, reply, quick, Stop::No).await;
-            assert!(result.unwrap().is_err(), "{kind:?}");
+            let err = result.unwrap().unwrap_err();
+            assert!(
+                matches!(err.kind, ModelErrorKind::HttpStatus { status: 500, .. }),
+                "{kind:?} {err}"
+            );
             assert_eq!(calls, 0, "{kind:?}");
         }
     }
 
     #[tokio::test]
     async fn a_request_that_was_never_sent_is_not_reported() {
-        // Bound, then closed: nothing listens on this port.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // Nothing listens here, and the port is never handed out to another test's server.
+        let base = "http://127.0.0.1:9";
         for (kind, _) in PROVIDERS {
             for stop in [Stop::No, Stop::CancelFirst] {
-                let (result, calls) = run(kind, &base, |_| (), None, stop).await;
+                let (result, calls) = run(kind, base, |_| (), None, stop).await;
                 let err = result.unwrap().unwrap_err();
                 assert_eq!(err.is_cancelled(), stop == Stop::CancelFirst, "{err}");
                 assert_eq!(calls, 0, "{kind:?} {stop:?}");
