@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Tests for the Harbor adapter: python3 contrib/harbor/test_barehand_agent.py
+
+Harbor itself is not needed: its three classes are replaced by small stand-ins, and the
+"container" is this machine's `sh` with paths under / moved into a temporary directory. The
+tests marked as needing a binary are skipped until `cargo build --release` has run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1] / "bench")]
+
+
+class StubBaseAgent:
+    def __init__(self, logs_dir, model_name=None, logger=None, mcp_servers=None, skills_dir=None, *,
+                 extra_env=None, **kwargs):
+        self.logs_dir, self.model_name = logs_dir, model_name
+        self.logger = logger or logging.getLogger("test")
+        self.extra_env = dict(extra_env or {})
+        self.unclaimed = kwargs
+
+
+for name, attrs in {
+    "harbor": {}, "harbor.agents": {}, "harbor.environments": {}, "harbor.models": {}, "harbor.models.agent": {},
+    "harbor.agents.base": {"BaseAgent": StubBaseAgent},
+    "harbor.environments.base": {"BaseEnvironment": object},
+    "harbor.models.agent.context": {"AgentContext": SimpleNamespace},
+}.items():
+    module = types.ModuleType(name)
+    vars(module).update(attrs)
+    sys.modules[name] = module
+
+import barehand_agent as ba  # noqa: E402
+import harness  # noqa: E402
+
+BINARY = Path(os.environ.get("BAREHAND_BIN") or harness.REPO / "target/release/barehand").resolve()
+needs_binary = unittest.skipUnless(os.access(BINARY, os.X_OK), "needs target/release/barehand")
+SECRET = "sk-test-do-not-write"
+
+
+class LocalEnvironment:
+    """Runs commands with the local `sh`, as a user whose home is `tmp/home`."""
+
+    def __init__(self, tmp: Path):
+        self.home, self.work = tmp / "home", tmp / "work"
+        self.home.mkdir()
+        self.work.mkdir()
+        self.calls: list[tuple[str, dict]] = []
+
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        self.calls.append((command, env or {}))
+        base = {"PATH": os.environ["PATH"], "HOME": str(self.home), "USER": "bench"}
+        r = await asyncio.to_thread(subprocess.run, ["sh", "-c", command], cwd=cwd or self.work,
+                                    env={**base, **(env or {})}, capture_output=True, text=True)
+        return SimpleNamespace(stdout=r.stdout, stderr=r.stderr, return_code=r.returncode)
+
+    async def upload_file(self, source, target):
+        shutil.copy2(source, target)
+
+    async def download_file(self, source, target):
+        shutil.copy2(source, target)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_parity_mode_matches_freehand(self):
+        config = ba.build_config("openai/gpt-5.4", "parity", {})
+        self.assertEqual(config, {"stream": False, "prompt_cache_key": False, "prompt_cache_hint": False,
+                                  "cache_ttl": "5m", "model": "gpt-5.4", "provider": "openai-responses"})
+
+    def test_default_mode(self):
+        config = ba.build_config("anthropic/claude-sonnet-4-6", "default", {})
+        self.assertEqual(config, {"stream": True, "prompt_cache_key": True, "prompt_cache_hint": False,
+                                  "cache_ttl": "1h", "model": "claude-sonnet-4-6", "provider": "anthropic"})
+
+    def test_overrides_win_and_the_model_keeps_inner_slashes(self):
+        config = ba.build_config("openrouter/z-ai/glm", "parity", {"provider": "openai-chat", "stream": True})
+        self.assertEqual((config["model"], config["provider"], config["stream"]), ("z-ai/glm", "openai-chat", True))
+
+    def test_unknown_mode_and_provider_are_errors(self):
+        with self.assertRaisesRegex(ValueError, "unknown mode"):
+            ba.build_config("openai/gpt-5.4", "fast", {})
+        with self.assertRaisesRegex(ValueError, "cannot tell the provider"):
+            ba.build_config("mystery/model", "default", {})
+
+    def test_agent_splits_config_keys_from_harbor_kwargs(self):
+        agent = ba.BarehandAgent(Path("/x"), "openai/gpt-5.4", mode="parity", max_turns=7, harbor_thing=1)
+        self.assertEqual(agent.config["max_turns"], 7)
+        self.assertEqual(agent.unclaimed, {"harbor_thing": 1})
+
+
+class MetaTest(unittest.TestCase):
+    META = {"input_tokens": 900, "cached_tokens": 600, "output_tokens": 50, "cost_usd": 0.25, "cost_known": True,
+            "turn": 4}
+
+    def test_tokens_and_cost(self):
+        ctx = SimpleNamespace()
+        ba.apply_meta(ctx, self.META, mode="parity")
+        self.assertEqual((ctx.n_input_tokens, ctx.n_cache_tokens, ctx.n_output_tokens, ctx.cost_usd),
+                         (900, 600, 50, 0.25))
+        self.assertEqual((ctx.metadata["turn"], ctx.metadata["mode"]), (4, "parity"))
+
+    def test_a_partial_cost_is_not_reported(self):
+        ctx = SimpleNamespace()
+        ba.apply_meta(ctx, {**self.META, "cost_known": False})
+        self.assertIsNone(ctx.cost_usd)
+        self.assertIsNone(ctx.metadata["cost_usd"])
+
+
+class ContainerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.env = LocalEnvironment(self.tmp)
+        self.logs = self.tmp / "logs"
+        # Never probe this machine's real /barehand or /tmp.
+        (self.tmp / "file").write_text("")
+        self.blocked = f"{self.tmp}/file/barehand"
+        patch = mock.patch.object(ba, "ROOT_CANDIDATES", (self.blocked, "$HOME/.barehand/session"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        for key in set(ba.KEY_ENVS.values()):
+            os.environ.pop(key, None)
+
+    def agent(self, model="anthropic/claude-sonnet-4-6", **kwargs):
+        kwargs.setdefault("binary", str(BINARY))
+        kwargs.setdefault("extra_env", {"ANTHROPIC_API_KEY": SECRET, "OPENAI_API_KEY": SECRET})
+        return ba.BarehandAgent(self.logs, model, **kwargs)
+
+    def fake_binary(self, body="echo barehand 9.9.9"):
+        path = self.tmp / "fake-barehand"
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        return str(path)
+
+    def test_setup_takes_the_first_writable_root(self):
+        agent = self.agent(binary=self.fake_binary())
+        asyncio.run(agent.setup(self.env))
+        self.assertEqual(agent.root, str(self.env.home / ".barehand/session"))
+        self.assertEqual(agent.version(), "9.9.9")
+        preferred = self.agent(binary=self.fake_binary(), session_root=str(self.tmp / "own"))
+        asyncio.run(preferred.setup(self.env))
+        self.assertEqual(preferred.root, str(self.tmp / "own"))
+
+    def test_setup_fails_without_a_writable_root(self):
+        with mock.patch.object(ba, "ROOT_CANDIDATES", (self.blocked,)):
+            agent = self.agent(binary=self.fake_binary())
+        with self.assertRaisesRegex(RuntimeError, "writable directory"):
+            asyncio.run(agent.setup(self.env))
+
+    def test_a_missing_key_fails_before_the_run(self):
+        agent = self.agent(binary=self.fake_binary(), extra_env={})
+        with self.assertRaisesRegex(RuntimeError, "ANTHROPIC_API_KEY is not set"):
+            agent._env()
+        os.environ["ANTHROPIC_API_KEY"] = SECRET
+        self.assertEqual(agent._env(), {"ANTHROPIC_API_KEY": SECRET})
+
+    def test_exit_codes(self):
+        for code, fails in ((0, False), (2, False), (1, True)):
+            binary = self.fake_binary(f'[ "$1" = --version ] && echo barehand 1 && exit; echo boom; exit {code}')
+            agent = self.agent(binary=binary)
+            asyncio.run(agent.setup(self.env))
+            with self.subTest(code=code), self.assertLogs("test", "WARNING"):  # nothing to collect
+                if fails:
+                    with self.assertRaisesRegex(RuntimeError, "exited 1: boom"):
+                        asyncio.run(agent.run("x", self.env, SimpleNamespace()))
+                else:
+                    asyncio.run(agent.run("x", self.env, SimpleNamespace()))
+
+    @needs_binary
+    def test_full_run_in_both_modes(self):
+        def script(n):
+            return harness.Reply(text="All done.") if n % 2 else harness.Reply(commands=["pwd"])
+
+        for mode, model in (("default", "anthropic/claude-sonnet-4-6"), ("parity", "openai/gpt-5.4")):
+            with self.subTest(mode=mode), harness.MockProvider(script) as server:
+                provider = ba.PROVIDERS[model.split("/")[0]]
+                agent = self.agent(model, mode=mode, api_base=server.api_base(provider))
+                asyncio.run(agent.setup(self.env))
+                for step in (1, 2):  # the second run in the same container starts over
+                    ctx = SimpleNamespace()
+                    asyncio.run(agent.run(f"Do step {step}.", self.env, ctx))
+                    self.assertEqual(len(server.requests), 2 * step)
+                    first, last = server.requests[-2:]
+                    self.assertIn(f"Do step {step}.", json.dumps(first.body))
+                    self.assertNotIn(f"Do step {3 - step}.", json.dumps(last.body))
+                    self.assertIn(str(self.env.work), json.dumps(last.body))
+                    self.assertEqual(first.body["stream"], mode == "default")
+                    self.assertNotIn("prompt_cache_key", first.body)
+                    schema = first.body["tools"][0]
+                    schema = schema.get("parameters") or schema["input_schema"]
+                    self.assertNotIn("description", schema["properties"])
+                    self.assertEqual(ctx.n_input_tokens, first.tokens + last.tokens)
+                    self.assertGreater(ctx.cost_usd, 0)
+                    out = self.logs / "barehand"
+                    self.assertEqual([a for a in ba.ARTIFACTS if not (out / a).is_file()], [])
+                    self.assertIn("All done.", (out / "log/result.md").read_text())
+                for path in [*Path(agent.root).rglob("*"), *self.logs.rglob("*")]:
+                    if path.is_file():
+                        self.assertNotIn(SECRET.encode(), path.read_bytes(), path)
+                self.assertFalse([c for c, _ in self.env.calls if SECRET in c])
+                self.assertEqual({k for _, e in self.env.calls for k in e}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
+
+    @needs_binary
+    def test_prompt_matches_the_binary(self):
+        template = (harness.REPO / "src/prompt.md").read_text()
+        for provider in harness.MODELS:
+            for hint in (False, True):
+                with self.subTest(provider=provider, hint=hint), \
+                        harness.MockProvider(lambda n: harness.Reply(text="Done.")) as server, \
+                        tempfile.TemporaryDirectory() as tmp:
+                    s = harness.Session(BINARY, Path(tmp).resolve(), server, provider, "Hi.")
+                    config = {**json.loads((s.dir / "config.json").read_text()), "prompt_cache_hint": hint}
+                    (s.dir / "config.json").write_text(json.dumps(config))
+                    s.run()
+                    self.assertEqual(ba.render_prompt(template, config, str(s.dir)), (s.dir / "prompt.md").read_text())
+
+    @needs_binary
+    def test_config_keys_exist_in_the_binary(self):
+        with harness.MockProvider(lambda n: harness.Reply(text="Done.")) as server:
+            env = {"PATH": os.environ["PATH"], "HOME": str(self.env.home), "ANTHROPIC_API_KEY": "x",
+                   "BAREHAND_HOME": str(self.tmp / "bh")}
+            subprocess.run([str(BINARY), "-p", "Hi.", "--provider", "anthropic", "--api-base",
+                            server.api_base("anthropic")], env=env, cwd=self.env.work, check=True, capture_output=True)
+        saved = json.loads(next((self.tmp / "bh/sessions").glob("*/config.json")).read_text())
+        self.assertEqual(ba.CONFIG_KEYS - saved.keys(), set())
+
+
+if __name__ == "__main__":
+    unittest.main()

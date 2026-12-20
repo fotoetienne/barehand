@@ -1,0 +1,481 @@
+"""Shared parts of the Tier 1 benchmarks: a scripted mock provider that scores prompt-cache hits
+by longest common prefix, and a runner that drives a real `barehand` binary against it.
+
+Standard library only. Token counts here are estimates (4 bytes per token, a flat rate per
+image); they are only compared with each other, never with a provider's bill.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[1]
+
+MODELS = {
+    "openai-responses": "gpt-5.4",
+    "anthropic": "claude-sonnet-4-6",
+    "openai-chat": "gpt-5.4",
+}
+PATHS = {
+    "/v1/responses": "openai-responses",
+    "/v1/messages": "anthropic",
+    "/v1/chat/completions": "openai-chat",
+}
+
+IMAGE_TOKENS = 1000
+MIN_CACHE_TOKENS = 1024  # OpenAI's minimum, and Anthropic's for claude-sonnet-4-6
+OPENAI_STEP = 128  # OpenAI caches in steps of 128 tokens
+ANTHROPIC_LOOKBACK = 20  # blocks checked per breakpoint, the breakpoint's own included
+ANTHROPIC_MAX_BREAKPOINTS = 4
+
+
+# ----- request -> prefix units -----
+
+
+@dataclass
+class Unit:
+    """One step of the prompt, in the order the provider renders it."""
+
+    text: str
+    tokens: int
+    breakpoint: bool = False
+
+
+def _replace_images(value: Any, seen: list[str]) -> Any:
+    """`value` with base64 image data replaced by its hash, so size does not count as tokens."""
+    if isinstance(value, list):
+        return [_replace_images(v, seen) for v in value]
+    if not isinstance(value, dict):
+        if isinstance(value, str) and value.startswith("data:image/"):
+            seen.append(hashlib.sha256(value.split(",", 1)[-1].encode()).hexdigest())
+            return f"<image {seen[-1]}>"
+        return value
+    if value.get("type") == "base64" and "data" in value:
+        seen.append(hashlib.sha256(value["data"].encode()).hexdigest())
+        return {**value, "data": f"<image {seen[-1]}>"}
+    return {k: _replace_images(v, seen) for k, v in value.items()}
+
+
+def make_unit(value: Any, images: list[str], *, label: str = "") -> Unit:
+    """Serializes without sorting keys: a provider may see a reordered key as a new prompt."""
+    marked = isinstance(value, dict) and "cache_control" in value
+    if marked:
+        value = {k: v for k, v in value.items() if k != "cache_control"}
+    found: list[str] = []
+    text = label + json.dumps(_replace_images(value, found), ensure_ascii=False, separators=(",", ":"))
+    images.extend(found)
+    return Unit(text, (len(text.encode()) + 3) // 4 + IMAGE_TOKENS * len(found), marked)
+
+
+def split_units(provider: str, body: dict[str, Any]) -> tuple[list[Unit], list[str]]:
+    """The prompt as prefix units, and the hashes of its images in order."""
+    images: list[str] = []
+    units = [make_unit(t, images, label="tool:") for t in body.get("tools", [])]
+    if provider == "openai-responses":
+        units.append(make_unit(body.get("instructions", ""), images, label="system:"))
+        units += [make_unit(item, images) for item in body["input"]]
+    elif provider == "openai-chat":
+        units += [make_unit(m, images) for m in body["messages"]]
+    else:
+        system = body.get("system", "")
+        blocks = system if isinstance(system, list) else [system]
+        units += [make_unit(b, images, label="system:") for b in blocks]
+        # Changing these keeps the tools and system cached but not the messages.
+        params = {k: body.get(k) for k in ("thinking", "output_config", "tool_choice")}
+        units.append(Unit("params:" + json.dumps(params, sort_keys=True), 0))
+        for message in body["messages"]:
+            content = message["content"]
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            units += [make_unit(b, images, label=f"{message['role']}:") for b in blocks]
+        if "cache_control" in body:
+            # The automatic marker goes on the last block that may carry one.
+            for unit in reversed(units):
+                if '"type":"thinking"' not in unit.text and '"type":"redacted_thinking"' not in unit.text:
+                    unit.breakpoint = True
+                    break
+    return units, images
+
+
+def common_units(a: list[Unit], b: list[Unit]) -> int:
+    n = 0
+    while n < min(len(a), len(b)) and a[n].text == b[n].text:
+        n += 1
+    return n
+
+
+# ----- cache scoring -----
+
+
+class OpenAICache:
+    """Automatic prefix caching: the longest prefix shared with any earlier request under the
+    same `prompt_cache_key`, from 1,024 tokens on, in steps of 128."""
+
+    def __init__(self) -> None:
+        self.seen: dict[Any, list[list[Unit]]] = {}
+
+    def score(self, body: dict[str, Any], units: list[Unit]) -> tuple[int, int]:
+        earlier = self.seen.setdefault((body.get("model"), body.get("prompt_cache_key")), [])
+        best = max((self._shared_tokens(old, units) for old in earlier), default=0)
+        earlier.append(units)
+        cached = best // OPENAI_STEP * OPENAI_STEP
+        return (cached if cached >= MIN_CACHE_TOKENS else 0), 0
+
+    @staticmethod
+    def _shared_tokens(a: list[Unit], b: list[Unit]) -> int:
+        n = common_units(a, b)
+        tokens = sum(u.tokens for u in b[:n])
+        if n < min(len(a), len(b)):
+            tokens += len(os.path.commonprefix([a[n].text, b[n].text]).encode()) // 4
+        return tokens
+
+
+class AnthropicCache:
+    """Explicit breakpoints: each one writes the prefix that ends there, and reads the longest
+    prefix an earlier request wrote at one of the 20 blocks that end at the breakpoint."""
+
+    def __init__(self) -> None:
+        self.written: set[str] = set()
+
+    def score(self, body: dict[str, Any], units: list[Unit]) -> tuple[int, int]:
+        digest = hashlib.sha256(str(body.get("model")).encode())
+        prefixes, totals, total = [], [], 0
+        for unit in units:
+            digest.update(unit.text.encode() + b"\0")
+            total += unit.tokens
+            prefixes.append(digest.hexdigest())
+            totals.append(total)
+        marked = [i for i, u in enumerate(units) if u.breakpoint]
+        if len(marked) > ANTHROPIC_MAX_BREAKPOINTS:
+            raise ValueError(f"{len(marked)} cache breakpoints, at most {ANTHROPIC_MAX_BREAKPOINTS} allowed")
+        cached = 0
+        for at in marked:
+            for i in range(at, max(-1, at - ANTHROPIC_LOOKBACK), -1):
+                if prefixes[i] in self.written:
+                    cached = max(cached, totals[i])
+                    break
+        cacheable = [i for i in marked if totals[i] >= MIN_CACHE_TOKENS]
+        self.written.update(prefixes[i] for i in cacheable)
+        return cached, max(0, totals[cacheable[-1]] - cached) if cacheable else 0
+
+
+# ----- mock provider -----
+
+
+@dataclass
+class Request:
+    provider: str
+    body: dict[str, Any]
+    units: list[Unit]
+    images: list[str]
+    cached: int
+    written: int
+
+    @property
+    def tokens(self) -> int:
+        return sum(u.tokens for u in self.units)
+
+
+@dataclass
+class Reply:
+    """What the mock model answers: shell commands to run, or text that ends the turn."""
+
+    commands: list[str] = field(default_factory=list)
+    text: str = ""
+
+
+def _usage(req: Request) -> dict[str, Any]:
+    if req.provider == "anthropic":
+        return {
+            "input_tokens": req.tokens - req.cached - req.written,
+            "cache_read_input_tokens": req.cached,
+            "cache_creation_input_tokens": req.written,
+            "output_tokens": 20,
+        }
+    details = {"cached_tokens": req.cached}
+    if req.provider == "openai-chat":
+        return {"prompt_tokens": req.tokens, "prompt_tokens_details": details,
+                "completion_tokens": 20, "total_tokens": req.tokens + 20}
+    return {"input_tokens": req.tokens, "input_tokens_details": details,
+            "output_tokens": 20, "total_tokens": req.tokens + 20}
+
+
+def _sse(events: list[tuple[str | None, Any]]) -> bytes:
+    out = []
+    for name, data in events:
+        head = f"event: {name}\n" if name else ""
+        out.append(f"{head}data: {data if isinstance(data, str) else json.dumps(data)}\n\n")
+    return "".join(out).encode()
+
+
+def render_reply(req: Request, n: int, reply: Reply) -> bytes:
+    """The reply to request number `n` as that provider's event stream."""
+    calls = [(f"call_{n}_{i}", json.dumps({"command": c})) for i, c in enumerate(reply.commands)]
+    model, usage = req.body.get("model"), _usage(req)
+    if req.provider == "openai-responses":
+        output: list[dict[str, Any]] = [{"id": f"rs_{n}", "type": "reasoning", "summary": [],
+                                         "encrypted_content": f"opaque-{n}"}]
+        if reply.text:
+            output.append({"id": f"msg_{n}", "type": "message", "role": "assistant", "status": "completed",
+                           "content": [{"type": "output_text", "text": reply.text, "annotations": []}]})
+        output += [{"id": f"fc_{cid}", "type": "function_call", "status": "completed", "call_id": cid,
+                    "name": "bash", "arguments": args} for cid, args in calls]
+        response = {"id": f"resp_{n}", "object": "response", "status": "completed", "model": model,
+                    "output": output, "usage": usage}
+        return _sse([("response.completed", {"type": "response.completed", "response": response})])
+    if req.provider == "openai-chat":
+        delta: dict[str, Any] = {"role": "assistant", "content": reply.text or None}
+        if calls:
+            delta["tool_calls"] = [{"index": i, "id": cid, "type": "function",
+                                    "function": {"name": "bash", "arguments": args}}
+                                   for i, (cid, args) in enumerate(calls)]
+        base = {"id": f"chatcmpl-{n}", "object": "chat.completion.chunk", "created": 0, "model": model}
+        finish = "tool_calls" if calls else "stop"
+        return _sse([
+            (None, {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}),
+            (None, {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+            (None, {**base, "choices": [], "usage": usage}),
+            (None, "[DONE]"),
+        ])
+    blocks = [({"type": "thinking", "thinking": "", "signature": ""},
+               [{"type": "thinking_delta", "thinking": f"step {n}"},
+                {"type": "signature_delta", "signature": f"sig-{n}"}])]
+    if reply.text:
+        blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": reply.text}]))
+    blocks += [({"type": "tool_use", "id": cid, "name": "bash", "input": {}},
+                [{"type": "input_json_delta", "partial_json": args}]) for cid, args in calls]
+    events = [("message_start", {"type": "message_start", "message": {
+        "id": f"msg_{n}", "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": None, "usage": usage}})]
+    for i, (start, deltas) in enumerate(blocks):
+        events.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": start}))
+        events += [("content_block_delta", {"type": "content_block_delta", "index": i, "delta": d}) for d in deltas]
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
+    events.append(("message_delta", {"type": "message_delta", "usage": {"output_tokens": 20}, "delta": {
+        "stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}}))
+    events.append(("message_stop", {"type": "message_stop"}))
+    return _sse(events)
+
+
+class MockProvider:
+    """Serves all three APIs on a loopback port. `script(n)` is the reply to request `n`."""
+
+    def __init__(self, script: Callable[[int], Reply]) -> None:
+        self.requests: list[Request] = []
+        self.errors: list[str] = []
+        self._script = script
+        self._caches = {"openai-responses": OpenAICache(), "openai-chat": OpenAICache(),
+                        "anthropic": AnthropicCache()}
+        self._lock = threading.Lock()
+        mock = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("content-length", 0)))
+                try:
+                    status, kind, out = 200, "text/event-stream", mock._answer(self.path, raw)
+                except Exception as e:  # noqa: BLE001 - reported by the caller as a failed check
+                    mock.errors.append(f"{self.path}: {type(e).__name__}: {e}")
+                    # 400 is not retried, so the run ends at once.
+                    status, kind = 400, "application/json"
+                    out = json.dumps({"error": {"type": "invalid_request_error", "message": str(e)}}).encode()
+                self.send_response(status)
+                self.send_header("content-type", kind)
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.port = self._server.server_address[1]
+
+    def _answer(self, path: str, raw: bytes) -> bytes:
+        provider, body = PATHS[path], json.loads(raw)
+        with self._lock:
+            units, images = split_units(provider, body)
+            cached, written = self._caches[provider].score(body, units)
+            req = Request(provider, body, units, images, cached, written)
+            n = len(self.requests)
+            self.requests.append(req)
+            return render_reply(req, n, self._script(n))
+
+    def api_base(self, provider: str) -> str:
+        return f"http://127.0.0.1:{self.port}" + ("" if provider == "anthropic" else "/v1")
+
+    def __enter__(self) -> MockProvider:
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+# ----- running barehand -----
+
+
+def find_binary(explicit: str | None = None) -> Path:
+    path = Path(explicit or os.environ.get("BAREHAND_BIN") or REPO / "target/release/barehand").resolve()
+    if not os.access(path, os.X_OK):
+        sys.exit(f"barehand binary not found: {path}\nrun `cargo build --release`, or set BAREHAND_BIN")
+    return path
+
+
+class Session:
+    """A container-mode session directory with its own home, workdir, and a clean environment."""
+
+    def __init__(self, binary: Path, root: Path, mock: MockProvider, provider: str, task: str) -> None:
+        self.binary, self.root, self.mock = binary, root, mock
+        self.dir, self.work = root / "session", root / "work"
+        for d in (self.dir, self.work, root / "home"):
+            d.mkdir(parents=True)
+        config = {"provider": provider, "model": MODELS[provider], "api_base": mock.api_base(provider),
+                  "workdir": str(self.work)}
+        (self.dir / "config.json").write_text(json.dumps(config))
+        (self.dir / "task.md").write_text(task)
+
+    def start(self, *args: str, stdout: Any = subprocess.PIPE, stderr: Any = subprocess.PIPE) -> subprocess.Popen[str]:
+        # Nothing is inherited but PATH: no user config, credentials, proxies, or custom headers.
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root / "home"), "USER": "bench",
+               "BAREHAND_HOME": str(self.root / "home/.barehand"),
+               "OPENAI_API_KEY": "bench", "ANTHROPIC_API_KEY": "bench"}
+        return subprocess.Popen([str(self.binary), "--session", str(self.dir), *args], cwd=self.work, env=env,
+                                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, text=True)
+
+    def run(self, *args: str, expect: int = 0) -> None:
+        proc = self.start(*args)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise RuntimeError("barehand did not finish within 180 s") from None
+        if proc.returncode != expect:
+            raise RuntimeError(f"barehand exited {proc.returncode}, expected {expect}: "
+                               f"{self.mock.errors} {err.strip()[-600:]} {out.strip()[-200:]}")
+
+    def meta(self) -> dict[str, Any]:
+        return json.loads((self.dir / ".state/meta.json").read_text())
+
+
+def padded_task(task: str) -> str:
+    """`task` with about 4,500 tokens of fixed context, above every cache minimum."""
+    lines = [f"- Rule {i}: keep module {i} free of side effects and record why it changes." for i in range(250)]
+    return f"{task}\n\nProject notes:\n" + "\n".join(lines)
+
+
+def png(shade: int) -> bytes:
+    """A 16x16 grayscale PNG filled with `shade`."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = (b"\0" + bytes([shade]) * 16) * 16
+    header = struct.pack(">IIBBBBB", 16, 16, 8, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+# ----- process measurements, used by overhead.sh -----
+
+
+def time_command(command: list[str], runs: int) -> dict[str, float]:
+    """Wall time of `command` in milliseconds, after one unmeasured run that warms the disk cache."""
+    samples = []
+    for _ in range(runs + 1):
+        started = time.perf_counter()
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60)
+        samples.append((time.perf_counter() - started) * 1000)
+    samples = samples[1:]
+    return {"median_ms": statistics.median(samples), "min_ms": min(samples), "max_ms": max(samples)}
+
+
+def _high_water_kb(pid: int) -> int | None:
+    """`VmHWM` of a running Linux process."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return None
+    return next((int(line.split()[1]) for line in status.splitlines() if line.startswith("VmHWM:")), None)
+
+
+def measure_rss(binary: Path, provider: str, turns: int) -> dict[str, Any]:
+    """Peak resident memory of `barehand` over a run of `turns` turns."""
+    started: list[subprocess.Popen[str]] = []
+    marks: list[int] = []
+
+    def script(n: int) -> Reply:
+        # On Linux `ru_maxrss` starts at the size of the forking process, which is this
+        # interpreter, so read the process's own high-water mark on every request instead.
+        if started and (mark := _high_water_kb(started[0].pid)):
+            marks.append(mark)
+        return Reply(text="Done.") if n + 1 >= turns else Reply(commands=[f"echo step {n + 1}; seq 1 2000"])
+
+    with tempfile.TemporaryDirectory(prefix="barehand-bench-") as tmp, MockProvider(script) as mock:
+        session = Session(binary, Path(tmp).resolve(), mock, provider, padded_task("Work through the steps."))
+        with open(Path(tmp) / "stderr", "w+") as err:
+            started.append(session.start(stdout=subprocess.DEVNULL, stderr=err))
+            proc = started[0]
+            watchdog = threading.Timer(300, proc.kill)
+            watchdog.start()
+            _, status, usage = os.wait4(proc.pid, 0)
+            watchdog.cancel()
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            err.seek(0)
+            if proc.returncode != 0 or len(mock.requests) != turns:
+                raise RuntimeError(f"run exited {proc.returncode} after {len(mock.requests)} of {turns} requests: "
+                                   f"{mock.errors} {err.read()[-600:]}")
+        if sys.platform == "linux":
+            if not marks:
+                raise RuntimeError("cannot read VmHWM from /proc")
+            peak_kb = max(marks)
+        else:
+            # Bytes on macOS. Counts the largest of barehand and its shells, which are smaller.
+            peak_kb = usage.ru_maxrss // (1024 if sys.platform == "darwin" else 1)
+    return {"provider": provider, "turns": turns, "peak_rss_mb": round(peak_kb / 1024, 1)}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Measurements behind overhead.sh.")
+    sub = ap.add_subparsers(dest="what", required=True)
+    p = sub.add_parser("startup", help="median wall time of a command")
+    p.add_argument("--runs", type=int, default=20)
+    p.add_argument("command", nargs="+")
+    p = sub.add_parser("rss", help="peak memory during a mock-server run")
+    p.add_argument("--bin")
+    p.add_argument("--turns", type=int, default=50)
+    p.add_argument("--provider", choices=list(MODELS), default="anthropic")
+    args = ap.parse_args()
+    try:
+        if args.what == "startup":
+            r = time_command(args.command, args.runs)
+            print(f"{r['median_ms']:.1f} ms (median of {args.runs}; {r['min_ms']:.1f} to {r['max_ms']:.1f})")
+        else:
+            r = measure_rss(find_binary(args.bin), args.provider, args.turns)
+            print(f"{r['peak_rss_mb']} MB over {args.turns} turns ({args.provider})")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
