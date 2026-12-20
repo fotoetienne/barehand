@@ -3315,6 +3315,29 @@ mod tests {
         assert_eq!(writes, 7, "every write of a switch has to fail once");
     }
 
+    /// The rollback of a switch stops at one of its writes, and the next save finishes it.
+    #[tokio::test]
+    async fn a_fork_while_a_failed_api_switch_is_undone_later_is_consistent() {
+        let mut race = ForkRace::new();
+        // Write 5 is the last `meta.json`. 6 and 7 restore the files, and 8 is `meta.json`.
+        for crash_at in 6..9 {
+            race.run(&format!("rollback stopped at {crash_at}"), |_, agent| {
+                failpoint::arm(Some(5), crash_at);
+                let error = switch_to_anthropic(agent).unwrap_err();
+                failpoint::disarm();
+                assert!(
+                    matches!(
+                        error,
+                        AgentError::Session(SessionError::SwitchNotUndone { .. })
+                    ),
+                    "{error}"
+                );
+                ForkRace::say(agent, "user", "next");
+                agent.commit(false).unwrap();
+            });
+        }
+    }
+
     fn switch_to_anthropic(agent: &mut Agent) -> Result<(), AgentError> {
         let client = build_client("http://127.0.0.1:1").unwrap();
         let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
@@ -3533,6 +3556,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Whether an edit grew the history is judged by the original `last_good`, not by the
+    /// converted one that a failed rollback left on disk.
+    #[tokio::test]
+    async fn an_edit_after_a_failed_api_switch_is_measured_against_the_original() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let original = Files::of(&session.dir).last_good;
+        ForkRace::edit(&mut agent);
+        failpoint::arm(Some(5), 6);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        let converted = Files::of(&session.dir).last_good;
+
+        // Smaller than the original and larger than the converted history.
+        let mut edited = items_of(&original);
+        let text = edited[1]["content"][0]["text"].as_str().unwrap();
+        edited[1]["content"][0]["text"] = json!(text[1..]);
+        let bytes = TranscriptStore::serialize_items(&edited).unwrap();
+        assert!(converted.len() < bytes.len() && bytes.len() < original.len());
+        std::fs::write(&agent.store.path, bytes).unwrap();
+
+        let workdir = agent.cfg.workdir.clone();
+        let meta = &mut agent.session.meta;
+        agent
+            .store
+            .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+            .unwrap();
+        assert_eq!(agent.items(), edited);
+        assert!(agent.meta().transcript_edit_pending);
+        assert!(!agent.meta().edit_grew_context);
+        assert!(Files::of(&session.dir).last_good == original);
     }
 
     /// Another program edits `transcript.json` while a switch fails or is undone.
