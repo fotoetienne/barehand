@@ -23,6 +23,7 @@ export const state = (v) => {
   if (v.status === "running") {
     if (v.empty_replies > 0) return "Retrying empty reply";
     if (v.incomplete_streak > 0) return "Continuing cutoff reply";
+    if (v.edit_unsent) return "Failed request, unsent edit";
     if (v.inner_recoveries > 0) return "Inner recovery retry";
     return v.edited_pending ? "Calling model (edit pending)" : "Calling model (clean)";
   }
@@ -70,6 +71,10 @@ export const step = (action, from, to) => {
       return to.status === "context_full"
         ? "Step 2: context overflow stops"
         : "Step 2: compact context and retry";
+    case "AdoptEditInFlight":
+      return "request fails; edit made meanwhile is adopted";
+    case "ErrStep3SendNewEdit":
+      return "Step 3: send the edit the server has not seen";
     case "ErrStep3RollbackStage1":
       return "Step 3: Stage 1 rollback (keep tail)";
     case "ErrStep3RollbackStage2":
