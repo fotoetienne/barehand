@@ -176,7 +176,9 @@ class BarehandAgent(BaseAgent):
         return env
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
-        # Records of an earlier step must not pass for this one's if a download fails.
+        # Usage and records of an earlier step must not pass for this one's if reading them fails.
+        context.n_input_tokens = context.n_cache_tokens = context.n_output_tokens = None
+        context.cost_usd = context.metadata = None
         saved = Path(self.logs_dir) / "barehand"
         for name in ARTIFACTS:
             (saved / name).unlink(missing_ok=True)

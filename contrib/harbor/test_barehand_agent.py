@@ -203,18 +203,22 @@ class ContainerTest(unittest.TestCase):
                     asyncio.run(agent.run("x", self.env, SimpleNamespace()))
 
     def test_a_run_without_records_does_not_keep_the_last_ones(self):
-        record = ('mkdir -p "$2/.state" "$2/log" && echo "{}" > "$2/.state/meta.json" && '
+        record = (f"mkdir -p \"$2/.state\" \"$2/log\" && echo '{json.dumps(MetaTest.META)}' > \"$2/.state/meta.json\" && "
                   'touch "$2/log/result.md" "$2/log/journal.jsonl" "$2/transcript.json"')
         agent = self.agent(binary=self.fake_binary(
             '[ "$1" = --version ] && echo barehand 1 && exit; '
             f'[ -e "$HOME/ran" ] && exit 0; touch "$HOME/ran"; {record}'))
         asyncio.run(agent.setup(self.env))
         saved = [self.logs / "barehand" / name for name in ba.ARTIFACTS]
-        asyncio.run(agent.run("x", self.env, SimpleNamespace()))
+        ctx = SimpleNamespace()  # the same one for both runs
+        asyncio.run(agent.run("x", self.env, ctx))
         self.assertTrue(all(p.is_file() for p in saved))
+        self.assertEqual((ctx.n_input_tokens, ctx.metadata["turn"]), (900, 4))
         with self.assertLogs("test", "WARNING"):
-            asyncio.run(agent.run("y", self.env, SimpleNamespace()))
+            asyncio.run(agent.run("y", self.env, ctx))
         self.assertFalse([p for p in saved if p.exists()])
+        self.assertEqual((ctx.n_input_tokens, ctx.n_cache_tokens, ctx.n_output_tokens, ctx.cost_usd), (None,) * 4)
+        self.assertEqual(ctx.metadata, {"cost_usd": None, "usage_complete": False})
 
     def test_a_failed_final_read_drops_the_polled_cost(self):
         # Usage is readable while the run lasts, and gone at its end.
