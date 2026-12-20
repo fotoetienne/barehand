@@ -61,7 +61,8 @@ class Trace:
 def check_prefix(requests: list[Request]) -> list[str]:
     """Violations of the shared standard: a changed prefix, or a miss the prefix does not explain."""
     problems = []
-    for n, (prev, cur) in enumerate(zip(requests, requests[1:], strict=False), start=2):
+    # No `strict=`, which needs Python 3.10: macOS ships 3.9.
+    for n, (prev, cur) in enumerate(zip(requests, requests[1:]), start=2):  # noqa: B905
         same = common_units(prev.units, cur.units)
         if same < len(prev.units):
             new = cur.units[same].text[:160] if same < len(cur.units) else "(missing)"

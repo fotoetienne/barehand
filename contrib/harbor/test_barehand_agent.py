@@ -207,6 +207,25 @@ class ContainerTest(unittest.TestCase):
             asyncio.run(agent.run("x", self.env, SimpleNamespace()))
         self.assertEqual(agent.root, str(self.env.home / ".barehand/session"))
 
+    def test_a_run_cancelled_before_its_launch_spares_the_last_steps_pid(self):
+        agent = self.agent(binary=self.fake_binary())
+        asyncio.run(agent.setup(self.env))
+        bystander = subprocess.Popen(["sleep", "60"])  # has the previous step's pid by now
+        self.addCleanup(bystander.wait)
+        self.addCleanup(bystander.kill)
+        (Path(agent.root) / "pid").write_text(str(bystander.pid))
+        execute = self.env.exec
+
+        async def cancelled_at_launch(command, **kwargs):
+            if "--session" in command:
+                raise asyncio.CancelledError
+            return await execute(command, **kwargs)
+
+        self.env.exec = cancelled_at_launch
+        with self.assertLogs("test", "WARNING"), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(agent.run("x", self.env, SimpleNamespace()))
+        self.assertIsNone(bystander.poll())
+
     @needs_binary
     def test_a_timeout_stops_the_run_and_keeps_its_usage(self):
         def script(n):

@@ -7,8 +7,12 @@ feed it a deliberate mistake.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 import cache_replay  # noqa: E402
@@ -141,6 +145,45 @@ class OpenAITest(unittest.TestCase):
             self.send(replay, text(BIG), before)
             self.send(replay, text(BIG), after, text("more"))
             self.assertIn("changed item 2", cache_replay.check_prefix(replay.requests)[0])
+
+
+BINARY = Path(os.environ.get("BAREHAND_BIN") or harness.REPO / "target/release/barehand").resolve()
+FAKE_DOCKER = """#!/bin/sh
+case "$1 $3 $4" in
+  "$FAIL"*) echo "fake failure" >&2; exit 1 ;;
+  "exec uname -m") echo x86_64 ;;
+  "exec /barehand --version") echo barehand 1.2.3 ;;
+  "exec sh -c") exit 1 ;;
+esac
+"""
+
+
+@unittest.skipUnless(os.access(BINARY, os.X_OK), "needs target/release/barehand")
+class OverheadTest(unittest.TestCase):
+    def run_script(self, fail):
+        """Runs overhead.sh with a `docker` whose command that starts with `fail` fails."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("docker", FAKE_DOCKER), ("python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')):
+                (Path(tmp) / name).write_text(text)
+                (Path(tmp) / name).chmod(0o755)
+            # A short PATH, so that no real competitor is timed.
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAIL": fail, "BENCH_RUNS": "1", "BENCH_TURNS": "2",
+                   "BAREHAND_MUSL_BIN": str(BINARY)}
+            return subprocess.run(["bash", str(harness.REPO / "bench/overhead.sh"), str(BINARY)], env=env,
+                                  capture_output=True, text=True, timeout=120)
+
+    def test_a_container_failure_is_named_and_memory_is_still_measured(self):
+        for fail, message in (("cp", "cannot copy"), ("exec /barehand", "does not run in the x86_64 container")):
+            with self.subTest(fail=fail):
+                r = self.run_script(fail)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stdout, f"FAILED .*{message}")
+                self.assertRegex(r.stdout, r"MB over 2 turns")
+
+    def test_a_working_container_is_a_success(self):
+        r = self.run_script("nothing")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("run barehand 1.2.3", r.stdout)
 
 
 if __name__ == "__main__":

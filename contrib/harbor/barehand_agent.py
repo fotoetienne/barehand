@@ -186,7 +186,7 @@ class BarehandAgent(BaseAgent):
                 path.write_text(text, encoding="utf-8")
                 await self._upload(environment, path, 0o644)
         # A later step of the same trial starts a new session instead of resuming the last one.
-        await self._sh(environment, f"cd {shlex.quote(self.root)} && rm -rf .state log transcript.json && "
+        await self._sh(environment, f"cd {shlex.quote(self.root)} && rm -rf .state log transcript.json pid && "
                        + " && ".join(f"cp -f .stage/{name} {name}" for name in files), "installing the session files")
         started = time.time()
         poller = asyncio.create_task(self._poll(environment, context, started))

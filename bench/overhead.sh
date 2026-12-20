@@ -71,11 +71,19 @@ done
 echo "Container bootstrap ($IMAGE)"
 CONTAINER="barehand-bench-$$"
 RUNTIME=""
+# shellcheck disable=SC2329 # run by the trap below
 cleanup() {
   # By name, so a container that was created but did not start is removed too.
   if [ -n "$RUNTIME" ]; then "$RUNTIME" rm -f "$CONTAINER" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
+
+# Reports a failed step and lets the other measurements run; the script then exits 1.
+FAILED=0
+failed() {
+  row "$1" "FAILED ($2)"
+  FAILED=1
+}
 
 container_bench() {
   local arch musl started version
@@ -93,19 +101,28 @@ container_bench() {
     row barehand "skipped (cannot start $IMAGE)"
     return 0
   fi
-  arch=$("$RUNTIME" exec "$CONTAINER" uname -m)
+  if ! arch=$("$RUNTIME" exec "$CONTAINER" uname -m); then
+    failed barehand "cannot run commands in the container"
+    return 0
+  fi
   musl="${BAREHAND_MUSL_BIN:-$(musl_for "$arch")}"
   if [ ! -f "$musl" ]; then
     row barehand "skipped (no static $arch binary; set BAREHAND_MUSL_BIN)"
     return 0
   fi
   if "$RUNTIME" exec "$CONTAINER" sh -c 'command -v python3 || command -v node' >/dev/null 2>&1; then
-    echo "$IMAGE already has Python or Node; choose a minimal BENCH_IMAGE" >&2
-    return 1
+    failed barehand "$IMAGE already has Python or Node; choose a minimal BENCH_IMAGE"
+    return 0
   fi
   started=$(now_ms)
-  "$RUNTIME" cp "$musl" "$CONTAINER:/barehand" >/dev/null
-  version=$("$RUNTIME" exec "$CONTAINER" /barehand --version)
+  if ! "$RUNTIME" cp "$musl" "$CONTAINER:/barehand" >/dev/null; then
+    failed barehand "cannot copy $musl into the container"
+    return 0
+  fi
+  if ! version=$("$RUNTIME" exec "$CONTAINER" /barehand --version); then
+    failed barehand "$musl does not run in the $arch container"
+    return 0
+  fi
   row barehand "$(($(now_ms) - started)) ms (copy the binary and run $version)"
   if [ "${BENCH_BOOTSTRAP_PYTHON:-0}" != 1 ]; then
     row "python3 install" "skipped (set BENCH_BOOTSTRAP_PYTHON=1; needs network)"
@@ -125,3 +142,4 @@ container_bench
 echo "Peak memory (mock server)"
 rss=$(python3 "$HERE/harness.py" rss --bin "$BIN" --turns "$TURNS")
 row barehand "$rss"
+exit "$FAILED"
