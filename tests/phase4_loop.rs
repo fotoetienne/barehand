@@ -3724,7 +3724,7 @@ async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
     let raw_before = raw_meta();
     let prompt_before = prompt_md(&dir);
 
-    // The store cannot remove this, so the switch fails after `prompt.md` was written.
+    // The store cannot remove this, so the switch fails before it changes a file.
     let blocker = dir.join(".state/pending_tail.json");
     std::fs::create_dir(&blocker).unwrap();
     assert!(
@@ -3734,11 +3734,10 @@ async fn a_failed_or_interrupted_api_switch_leaves_a_known_prompt() {
     );
     assert_eq!(prompt_md(&dir), prompt_before);
     assert_eq!(disk_meta(&dir), before);
-    // A fork that reads the files meanwhile can tell that something happened.
-    assert_ne!(raw_meta(), raw_before);
+    assert_eq!(raw_meta(), raw_before);
     std::fs::remove_dir(&blocker).unwrap();
 
-    // Nor can it promote `last_good` here, after it saved the new metadata.
+    // Nor can it read `last_good` here, which it would need to undo a later failure.
     let last_good = dir.join(".state/transcript.last_good.json");
     let saved = std::fs::read(&last_good).unwrap();
     std::fs::remove_file(&last_good).unwrap();

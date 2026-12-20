@@ -343,10 +343,15 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
+        let mut edit_set_aside = None;
         let (mut session, lock) = match open_dir {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
+                // Before anything reads the prompt or the metadata.
+                if let Some((_, edit)) = crate::switch_undo::recover(&dir)? {
+                    edit_set_aside = edit;
+                }
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
@@ -405,7 +410,8 @@ impl AgentBuilder {
         };
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
-        let store = TranscriptStore::new(&session.dir);
+        let mut store = TranscriptStore::new(&session.dir);
+        store.edit_set_aside = edit_set_aside;
         Ok(Agent {
             session,
             cfg,
@@ -574,27 +580,6 @@ fn write_prompt(
     Ok(())
 }
 
-/// Puts `prompt` back after the write announced by `failed` was followed by an error. `meta`
-/// is the metadata from before that write, whatever is on disk now. `failed` stays announced
-/// until the old file is back, so either file is recognized if this stops halfway; when the
-/// file cannot be restored, it stays in `meta` as well, and later saves keep it.
-fn restore_prompt(
-    prompt_path: &Path,
-    prompt: &str,
-    meta: &mut Meta,
-    meta_path: &Path,
-    failed: PendingPrompt,
-) {
-    meta.prompt_pending = Some(failed);
-    if write_meta(meta_path, meta).is_ok()
-        && write_bytes_atomic(prompt_path, prompt.as_bytes()).is_ok()
-    {
-        meta.prompt_pending = None;
-        // If this fails, the next open drops the record: it does not match the file.
-        let _ = write_meta(meta_path, meta);
-    }
-}
-
 /// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
 /// already has it, so passing the same flags on every resume keeps the cached prefix.
 ///
@@ -756,9 +741,8 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let src = self.cfg.provider;
         if src != dst {
-            // Everything fallible runs before any in-memory state moves. `prompt.md` goes
-            // first (restored with its metadata if a later step fails), the store rolls itself
-            // back.
+            // Everything fallible runs before any in-memory state moves. The store changes the
+            // files as one step: it undoes all of them, `prompt.md` included, if it fails.
             let path_str = self
                 .session
                 .meta
@@ -777,9 +761,7 @@ impl Agent {
                 &path_str,
                 self.interactive,
             );
-            let prompt_path = self.session.dir.join("prompt.md");
             let meta_path = self.session.meta_path();
-            let old_meta = self.session.meta.clone();
             let meta = &mut self.session.meta;
             let pending = PendingPrompt {
                 change: meta.prompt_override.clone(),
@@ -788,14 +770,13 @@ impl Agent {
                 transcript_path: Some(path_str),
                 cache_key: meta.cache_key.clone(),
             };
-            let switched = write_prompt(&prompt_path, &rendered, meta, &meta_path, pending.clone())
-                .and_then(|()| Ok(self.store.switch_api(src, dst, meta, &meta_path)?));
-            if let Err(e) = switched {
-                self.session.meta = old_meta;
-                let meta = &mut self.session.meta;
-                restore_prompt(&prompt_path, &self.system_prompt, meta, &meta_path, pending);
-                return Err(e);
-            }
+            self.store.switch_api_and_prompt(
+                src,
+                dst,
+                Some((&rendered, pending)),
+                meta,
+                &meta_path,
+            )?;
             self.cfg.provider = dst;
             self.system_prompt = rendered;
             self.notes.push(
@@ -858,6 +839,7 @@ impl Agent {
     /// never logged as a manual edit. Returns whether anything was reloaded.
     pub fn sync_with_disk(&mut self) -> Result<bool, AgentError> {
         self.start()?;
+        self.store.undo_unfinished_switch()?;
         if !self.session.sync(&self._lock)? {
             return Ok(false);
         }
@@ -985,6 +967,7 @@ impl Agent {
                 message: message.to_string(),
             });
         }
+        self.report_edit_set_aside();
 
         let mut changed = false;
         let mut note = None;
@@ -2154,6 +2137,21 @@ impl Agent {
         error.to_string()
     }
 
+    /// Says where an edit went that undoing a provider switch could not keep.
+    fn report_edit_set_aside(&mut self) {
+        if let Some(path) = self.store.edit_set_aside.take() {
+            self.event(AgentEvent::Recovery {
+                turn: self.session.meta.turn,
+                action: "undo_switch",
+                message: format!(
+                    "an unfinished provider switch was undone; transcript.json had been edited \
+                     in the new provider's format, and that edit was saved as {}",
+                    path.display()
+                ),
+            });
+        }
+    }
+
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
     /// file is unusable.
     fn sync_transcript(&mut self, when: &str) -> Result<(), AgentError> {
@@ -2161,6 +2159,7 @@ impl Agent {
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
+        self.report_edit_set_aside();
         let turn = self.session.meta.turn;
         match outcome {
             EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
@@ -2522,6 +2521,7 @@ mod tests {
     use super::*;
     use crate::providers::ModelErrorKind;
     use crate::session::{ParentSnapshot, failpoint};
+    use crate::switch_undo::SwitchUndo;
 
     /// Held by tests that raise a signal. `cargo test` runs tests as threads of one process,
     /// so every live watcher sees the signal, and a second one ends the process. Take it
@@ -2747,50 +2747,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unfinished_prompt_rollback_stays_recoverable() {
-        let dir = tempfile::tempdir().unwrap();
-        let meta_path = dir.path().join("meta.json");
-        let prompt_path = dir.path().join("prompt.md");
-        let mut old = Meta::new("id".into(), "key".into(), 0.0, None);
-        old.prompt_override = Some(PromptOverride::Append("OLD".into()));
-        old.prompt_sha = Some(sha256_hex(b"old prompt"));
-        let failed = PendingPrompt {
-            change: old.prompt_override.clone(),
-            sha: sha256_hex(b"new prompt"),
-            no_tools: false,
-            transcript_path: None,
-            cache_key: "key".into(),
-        };
-        let load =
-            || -> Meta { serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap() };
-
-        // Nothing can be renamed onto a directory, so the old prompt cannot be put back.
-        std::fs::create_dir(&prompt_path).unwrap();
-        let mut meta = old.clone();
-        restore_prompt(
-            &prompt_path,
-            "old prompt",
-            &mut meta,
-            &meta_path,
-            failed.clone(),
-        );
-        assert_eq!(meta.prompt_pending, Some(failed.clone()));
-        // Whichever prompt is there on the next open, its hash is the recorded one.
-        for prompt in ["old prompt", "new prompt"] {
-            let mut disk = load();
-            assert!(disk.settle_prompt(prompt.as_bytes()));
-            assert_eq!(disk.prompt_sha, Some(sha256_hex(prompt.as_bytes())));
-        }
-
-        std::fs::remove_dir(&prompt_path).unwrap();
-        restore_prompt(&prompt_path, "old prompt", &mut meta, &meta_path, failed);
-        assert_eq!(std::fs::read(&prompt_path).unwrap(), b"old prompt");
-        assert_eq!(meta.prompt_pending, None);
-        assert_eq!(load().prompt_pending, None);
-        assert_eq!(load().prompt_sha, old.prompt_sha);
-    }
-
     /// An operation to crash. It calls its second argument once its setup is done.
     type Op<'a> = dyn Fn(&Crashable, &dyn Fn()) -> Result<(), AgentError> + 'a;
 
@@ -2819,16 +2775,22 @@ mod tests {
             let mut agent = this.open(false, change).unwrap();
             agent.submit_user_message("hello").unwrap();
             drop(agent);
-            for dir in [this.dir.clone(), this.dir.join(".state")] {
+            this.save();
+            this
+        }
+
+        /// Makes the files as they are now the ones `restore` puts back.
+        fn save(&mut self) {
+            self.files.clear();
+            for dir in [self.dir.clone(), self.dir.join(".state")] {
                 for entry in std::fs::read_dir(dir).unwrap() {
                     let path = entry.unwrap().path();
                     if path.is_file() && !path.ends_with("session.lock") {
-                        this.files
+                        self.files
                             .push((path.clone(), std::fs::read(path).unwrap()));
                     }
                 }
             }
-            this
         }
 
         fn open(&self, no_tools: bool, append: Option<&str>) -> Result<Agent, AgentError> {
@@ -2985,13 +2947,18 @@ mod tests {
             arm();
             agent.switch_api(ProviderKind::Anthropic, provider)
         };
-        // pending record, prompt.md, transcript.json, clean meta.json, last_good, meta.json
+        // undo record, prompt.md, transcript.json, last_good, meta.json, and the removal of the
+        // undo record with its sync
         let writes = session.crash_everywhere("switch", None, None, &switch);
-        assert!(writes >= 6, "{writes}");
+        assert_eq!(writes, 7);
         // One write fails, the switch rolls back, and the process dies during that.
         for fail_at in 0..writes {
             let total = session.crash_everywhere("switch", Some(fail_at), None, &switch);
-            assert_eq!(total, fail_at + 1 + 3, "the rollback makes three writes");
+            // Nothing to undo before the first write.
+            assert!(
+                total > fail_at + if fail_at == 0 { 0 } else { 3 },
+                "failed write {fail_at}: {total}"
+            );
         }
     }
 
@@ -3001,7 +2968,7 @@ mod tests {
         let forks = parent.root.path().join("forks");
         // Another process changes the prompt just before read `at`, and is done with it or
         // stopped before one of its writes when the fork reads on.
-        for at in 0..5 {
+        for at in 0..6 {
             for stop in [0, 1, 2, usize::MAX] {
                 let case = format!("read {at}, stopped at write {stop}");
                 parent.restore();
@@ -3022,67 +2989,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_fork_during_a_failed_api_switch_is_consistent() {
-        let parent = Crashable::new(None, Some("FIRST"));
-        let forks = parent.root.path().join("forks");
-        let meta_path = parent.dir.join(".state").join("meta.json");
-        let prompt_path = parent.dir.join("prompt.md");
-        // An agent switches the API just before read `start`, and rolls back before read `end`.
-        for start in 0..5 {
-            for end in start..5 {
-                let case = format!("switched at read {start}, rolled back at read {end}");
-                parent.restore();
-                let agent = parent.open(false, None).expect(&case);
-                let old = agent.meta().clone();
-                let old_prompt = agent.system_prompt.clone();
-                let path_str = old.prompt_transcript_path.clone().unwrap();
-                let rendered = render_overridden_prompt(
-                    agent.config(),
-                    ProviderKind::Anthropic,
-                    old.prompt_override.as_ref(),
-                    &path_str,
-                    agent.interactive,
-                );
-                assert_ne!(rendered, old_prompt);
-                let pending = PendingPrompt {
-                    change: old.prompt_override.clone(),
-                    sha: sha256_hex(rendered.as_bytes()),
-                    no_tools: false,
-                    transcript_path: Some(path_str),
-                    cache_key: old.cache_key.clone(),
-                };
-                let mut reads = 0;
-                let child =
-                    Session::fork_with_reader(&parent.dir, &forks, generate_session_id, |path| {
-                        if reads == start {
-                            let mut meta = old.clone();
-                            let pending = pending.clone();
-                            write_prompt(&prompt_path, &rendered, &mut meta, &meta_path, pending)
-                                .unwrap();
-                        }
-                        if reads == end {
-                            let mut meta = old.clone();
-                            let failed = pending.clone();
-                            restore_prompt(
-                                &prompt_path,
-                                &old_prompt,
-                                &mut meta,
-                                &meta_path,
-                                failed,
-                            );
-                            assert_eq!(meta.prompt_pending, None);
-                        }
-                        reads += 1;
-                        std::fs::read(path)
-                    })
-                    .expect(&case);
-                drop(agent);
-                parent.check_fork(&child, &case);
-            }
-        }
-    }
-
     /// The files a fork reads, as they were at one moment.
     #[derive(Clone, PartialEq)]
     struct Files {
@@ -3090,6 +2996,7 @@ mod tests {
         prompt: Vec<u8>,
         transcript: Vec<u8>,
         last_good: Vec<u8>,
+        undo: Option<Vec<u8>>,
     }
 
     impl Files {
@@ -3100,18 +3007,46 @@ mod tests {
                 prompt: read("prompt.md"),
                 transcript: read("transcript.json"),
                 last_good: read(".state/transcript.last_good.json"),
+                undo: std::fs::read(dir.join(".state/switch_undo.json")).ok(),
             }
         }
 
-        fn get(&self, path: &Path) -> Vec<u8> {
-            match path.file_name().unwrap().to_str().unwrap() {
+        /// What a fork makes of them: an unfinished switch is undone. `meta` is reduced to
+        /// what [`Meta`] holds, which leaves out the `save_id`.
+        fn undone(&self) -> Self {
+            let mut snapshot = ParentSnapshot {
+                meta: self.meta.clone(),
+                prompt: Some(self.prompt.clone()),
+                transcript: Some(self.transcript.clone()),
+                last_good: Some(self.last_good.clone()),
+            };
+            if let Some(undo) = &self.undo {
+                let undo = SwitchUndo::parse(undo).unwrap();
+                snapshot.undo_switch(&undo).unwrap();
+            }
+            let meta: Meta = serde_json::from_slice(&snapshot.meta).unwrap();
+            Self {
+                meta: serde_json::to_vec(&meta).unwrap(),
+                prompt: snapshot.prompt.unwrap(),
+                transcript: snapshot.transcript.unwrap(),
+                last_good: snapshot.last_good.unwrap(),
+                undo: None,
+            }
+        }
+
+        fn get(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            let found = match path.file_name().unwrap().to_str().unwrap() {
                 "meta.json" => &self.meta,
                 "prompt.md" => &self.prompt,
                 "transcript.json" => &self.transcript,
                 "transcript.last_good.json" => &self.last_good,
+                "switch_undo.json" => match &self.undo {
+                    Some(undo) => undo,
+                    None => return Err(std::io::ErrorKind::NotFound.into()),
+                },
                 other => panic!("{other}"),
-            }
-            .clone()
+            };
+            Ok(found.clone())
         }
     }
 
@@ -3136,6 +3071,12 @@ mod tests {
     fn items_of(raw: &[u8]) -> Vec<Value> {
         let doc: Value = serde_json::from_slice(raw).unwrap();
         doc["items"].as_array().unwrap().clone()
+    }
+
+    fn is_responses_format(items: &[Value]) -> bool {
+        let typed = items.iter().filter(|i| i["type"] == "message").count();
+        assert!(typed == 0 || typed == items.len(), "{items:?}");
+        typed > 0
     }
 
     /// Forks a session at every point of what its agent does to the transcript.
@@ -3199,8 +3140,8 @@ mod tests {
             assert_eq!(meta.prev_cache_anchors, [1, 3]);
         }
 
-        /// Runs `op` on an agent with two accepted turns, and forks between its writes.
-        fn run(&mut self, name: &str, op: impl FnOnce(&mut Self, &mut Agent)) {
+        /// The session from its start, with two accepted turns.
+        fn two_turns(&mut self) -> Agent {
             self.parent.restore();
             self.accepted.clear();
             let mut agent = self.parent.open(false, None).unwrap();
@@ -3210,7 +3151,13 @@ mod tests {
             self.accept(&mut agent, "a second answer");
             agent.commit(true).unwrap();
             assert_eq!(agent.meta().cache_anchors, [1, 3]);
+            agent
+        }
 
+        /// Runs `op` on an agent with two accepted turns, and forks between its writes.
+        /// Returns how many states of the files it saw.
+        fn run(&mut self, name: &str, op: impl FnOnce(&mut Self, &mut Agent)) -> usize {
+            let mut agent = self.two_turns();
             let states = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Files>::new()));
             let record = {
                 let (states, dir) = (states.clone(), self.parent.dir.clone());
@@ -3228,26 +3175,27 @@ mod tests {
             record();
             drop(agent);
             let states = states.take();
-            assert!(states.len() > 2, "{name}: {}", states.len());
-
-            // After five reads the snapshot is taken or starts over from its last read, which
+            let undone: Vec<Files> = states.iter().map(Files::undone).collect();
+            // After six reads the snapshot is taken or starts over from its last read, which
             // is one of the other schedules. So later reads can all see the last state.
-            for schedule in schedules(5, states.len()) {
+            for schedule in schedules(6, states.len()) {
                 let mut reads = schedule.iter();
                 let mut at = 0;
                 let got = ParentSnapshot::take(&self.parent.dir, |path| {
                     at = reads.next().copied().unwrap_or(at);
-                    Ok(states[at].get(path))
+                    states[at].get(path)
                 })
                 .unwrap();
                 let got = Files {
                     meta: got.meta,
-                    prompt: got.prompt.unwrap().into_bytes(),
+                    prompt: got.prompt.unwrap(),
                     transcript: got.transcript.unwrap(),
                     last_good: got.last_good.unwrap(),
-                };
-                // Exactly what a crash at some point would have left.
-                assert!(states.contains(&got), "{name}: mixed files at {schedule:?}");
+                    undo: None,
+                }
+                .undone();
+                // Exactly what a crash at some point would have left, once recovered.
+                assert!(undone.contains(&got), "{name}: mixed files at {schedule:?}");
             }
             for (i, files) in states.iter().enumerate() {
                 let mut meta: Value = serde_json::from_slice(&files.meta).unwrap();
@@ -3264,6 +3212,7 @@ mod tests {
                     self.fork_from(files, &format!("{name}, state {i}"));
                 }
             }
+            states.len()
         }
 
         /// A fork of `files` recovers, with anchors that fit what it has or rolls back to.
@@ -3271,7 +3220,7 @@ mod tests {
             let forks = self.parent.root.path().join("forks");
             let child =
                 Session::fork_with_reader(&self.parent.dir, &forks, generate_session_id, |path| {
-                    Ok(files.get(path))
+                    files.get(path)
                 })
                 .expect(case);
             let mut cfg = Config::defaults(false);
@@ -3294,8 +3243,14 @@ mod tests {
                     );
                 }
             };
+            let files = files.undone();
             let last_good = items_of(&files.last_good);
             assert_eq!(agent.items(), items_of(&files.transcript), "{case}");
+            assert_eq!(
+                is_responses_format(agent.items()),
+                is_responses_format(&last_good),
+                "{case}: one history in two formats"
+            );
             let meta = agent.meta().clone();
             fits(&meta.cache_anchors, agent.items());
             if meta.transcript_edit_pending {
@@ -3318,24 +3273,27 @@ mod tests {
     #[tokio::test]
     async fn a_fork_during_transcript_commits_is_consistent() {
         let mut race = ForkRace::new();
-        race.run("turn", |race, agent| {
+        let states = race.run("turn", |race, agent| {
             ForkRace::say(agent, "user", "next");
             agent.commit(false).unwrap();
             race.accept(agent, "a third answer");
             agent.commit(true).unwrap();
         });
+        assert!(states > 2, "{states}");
         // Without a save before the request, `transcript.json` and `last_good` both change
         // between two saves of `meta.json`.
-        race.run("unsaved turn", |race, agent| {
+        let states = race.run("unsaved turn", |race, agent| {
             ForkRace::say(agent, "user", "next");
             race.accept(agent, "a third answer");
         });
-        race.run("accepted edit", |race, agent| {
+        assert!(states > 2, "{states}");
+        let states = race.run("accepted edit", |race, agent| {
             ForkRace::edit(agent);
             agent.commit(false).unwrap();
             race.accept(agent, "an answer to the edit");
         });
-        race.run("rejected edit", |_, agent| {
+        assert!(states > 2, "{states}");
+        let states = race.run("rejected edit", |_, agent| {
             ForkRace::edit(agent);
             ForkRace::say(agent, "user", "next");
             agent.commit(false).unwrap();
@@ -3346,6 +3304,7 @@ mod tests {
                 agent.commit(false).unwrap();
             }
         });
+        assert!(states > 2, "{states}");
     }
 
     #[tokio::test]
@@ -3353,20 +3312,583 @@ mod tests {
         let mut race = ForkRace::new();
         let mut writes = 0;
         // A switch that works, then one rolled back after each write that can fail.
-        for fail_at in std::iter::once(None).chain((0..6).map(Some)) {
-            race.run(&format!("switch, failed write {fail_at:?}"), |_, agent| {
-                let client = build_client("http://127.0.0.1:1").unwrap();
-                let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+        for fail_at in std::iter::once(None).chain((0..7).map(Some)) {
+            let states = race.run(&format!("switch, failed write {fail_at:?}"), |_, agent| {
                 failpoint::arm(fail_at, usize::MAX);
-                let switched = agent.switch_api(ProviderKind::Anthropic, provider);
+                let switched = switch_to_anthropic(agent);
                 let seen = failpoint::disarm();
                 assert_eq!(switched.is_ok(), fail_at.is_none());
                 if fail_at.is_none() {
                     writes = seen;
                 }
             });
+            // Nothing is changed before the first write, the undo record, is there.
+            assert_eq!(states > 2, fail_at != Some(0), "{fail_at:?}: {states}");
         }
-        assert_eq!(writes, 6, "every write of a switch has to fail once");
+        assert_eq!(writes, 7, "every write of a switch has to fail once");
+    }
+
+    /// The rollback of a switch stops at one of its writes, and the next save finishes it.
+    #[tokio::test]
+    async fn a_fork_while_a_failed_api_switch_is_undone_later_is_consistent() {
+        let mut race = ForkRace::new();
+        // Write 4 is `meta.json`. Then the rollback syncs the undo record, restores three
+        // files, syncs, and saves `meta.json`.
+        for crash_at in 5..11 {
+            let states = race.run(&format!("rollback stopped at {crash_at}"), |_, agent| {
+                failpoint::arm(Some(4), crash_at);
+                let error = switch_to_anthropic(agent).unwrap_err();
+                failpoint::disarm();
+                assert!(
+                    matches!(
+                        error,
+                        AgentError::Session(SessionError::SwitchNotUndone { .. })
+                    ),
+                    "{error}"
+                );
+                ForkRace::say(agent, "user", "next");
+                agent.commit(false).unwrap();
+            });
+            assert!(states > 2, "{states}");
+        }
+    }
+
+    fn switch_to_anthropic(agent: &mut Agent) -> Result<(), AgentError> {
+        let client = build_client("http://127.0.0.1:1").unwrap();
+        let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+        agent.switch_api(ProviderKind::Anthropic, provider)
+    }
+
+    /// A session with two accepted turns, which `restore` goes back to.
+    fn session_with_two_turns() -> Crashable {
+        let mut race = ForkRace::new();
+        drop(race.two_turns());
+        race.parent.save();
+        race.parent
+    }
+
+    fn reopen(session: &Crashable) -> Agent {
+        session.restore();
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        assert_eq!(agent.meta().cache_anchors, [1, 3]);
+        agent
+    }
+
+    /// The transcripts that undoing a switch saved instead of keeping them.
+    fn edits_set_aside(dir: &Path) -> Vec<Vec<Value>> {
+        std::fs::read_dir(dir.join(".state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("switch_edit.")
+            })
+            .map(|path| items_of(&std::fs::read(path).unwrap()))
+            .collect()
+    }
+
+    /// Makes write `fail_at` fail, before or after its rename, and all from `crash_at`.
+    fn arm_switch(fail_at: usize, renamed: bool, crash_at: usize) {
+        if renamed {
+            failpoint::arm_after_rename(fail_at, crash_at);
+        } else {
+            failpoint::arm(Some(fail_at), crash_at);
+        }
+    }
+
+    /// Every write of a switch that can fail, and whether it fails after its rename. Writes 5
+    /// and 6 remove the undo record and sync that, and have none.
+    fn failed_writes() -> impl Iterator<Item = (usize, bool)> {
+        (0..7).map(|n| (n, false)).chain((0..5).map(|n| (n, true)))
+    }
+
+    /// A switch fails at one write, the rollback works or stops before one of its own writes,
+    /// and the session is forked, and opened again, with the old provider.
+    #[tokio::test]
+    async fn a_failed_api_switch_keeps_the_history_in_the_old_format() {
+        let session = session_with_two_turns();
+        for (fail_at, renamed) in failed_writes() {
+            // Write 6 syncs the removal of the undo record. If it fails and the record cannot be
+            // written again either, the files are those of a finished switch, so a process that
+            // ends there has switched. The same agent still undoes it: see the next test.
+            let mut crash_at = fail_at + if fail_at == 6 { 2 } else { 1 };
+            loop {
+                let mut writes = 0;
+                for edited in [false, true] {
+                    let case = format!(
+                        "failed write {fail_at} (renamed: {renamed}), crash at {crash_at}, \
+                         edit {edited}"
+                    );
+                    let mut agent = reopen(&session);
+                    let original = agent.items().to_vec();
+                    assert!(is_responses_format(&original));
+                    let native = "native image blocks";
+                    let prompt_sha = agent.meta().prompt_sha.clone();
+                    let before = Files::of(&session.dir);
+                    arm_switch(fail_at, renamed, crash_at);
+                    let switched = switch_to_anthropic(&mut agent);
+                    writes = failpoint::disarm();
+                    assert!(switched.is_err(), "{case}");
+                    assert_eq!(agent.items(), original, "{case}");
+                    drop(agent);
+
+                    let after = Files::of(&session.dir);
+                    if writes <= crash_at {
+                        assert!(after.transcript == before.transcript, "{case}");
+                        assert!(after.last_good == before.last_good, "{case}");
+                        assert!(after.prompt == before.prompt, "{case}");
+                        assert!(after.undo.is_none(), "{case}");
+                    }
+                    let mut live = items_of(&after.transcript);
+                    live[1]["content"][0]["text"] = json!("edited offline");
+                    if edited {
+                        let bytes = TranscriptStore::serialize_items(&live).unwrap();
+                        std::fs::write(session.dir.join("transcript.json"), bytes).unwrap();
+                    }
+                    // An edit of the converted transcript is set aside.
+                    let kept = is_responses_format(&live);
+                    let forks = session.root.path().join("forks");
+                    let fork = Session::fork(&session.dir, &forks).expect(&case).dir;
+
+                    for dir in [&fork, &session.dir] {
+                        let mut cfg = Config::defaults(false);
+                        cfg.auth = "none".into();
+                        cfg.workdir = session.root.path().to_path_buf();
+                        let mut agent = Agent::open(dir)
+                            .barehand_home(session.root.path().join("home"))
+                            .config(cfg)
+                            .build()
+                            .expect(&case);
+                        agent.start().expect(&case);
+                        let now = Files::of(dir);
+                        assert!(now.last_good == before.last_good, "{case}");
+                        assert!(now.undo.is_none(), "{case}");
+                        // The agent was built with the prompt of the old provider.
+                        assert!(now.prompt == agent.system_prompt.as_bytes(), "{case}");
+                        assert!(!agent.system_prompt.contains(native), "{case}");
+                        if *dir == session.dir {
+                            assert!(now.prompt == before.prompt, "{case}");
+                            assert_eq!(agent.meta().prompt_sha, prompt_sha, "{case}");
+                        }
+                        let pending = edited && kept;
+                        assert_eq!(agent.meta().transcript_edit_pending, pending, "{case}");
+                        if *dir == session.dir {
+                            let saved = edits_set_aside(dir);
+                            assert_eq!(saved.len(), usize::from(edited && !kept), "{case}");
+                            assert!(saved.iter().all(|s| *s == live), "{case}");
+                        }
+                        if pending {
+                            assert_eq!(agent.items(), live, "{case}");
+                            let meta = &mut agent.session.meta;
+                            agent.store.rollback_pending(meta).expect(&case);
+                            agent.commit(false).expect(&case);
+                        }
+                        assert_eq!(agent.items(), original, "{case}");
+                        assert_eq!(agent.meta().cache_anchors, [1, 3], "{case}");
+                    }
+                }
+                if writes <= crash_at {
+                    break;
+                }
+                crash_at += 1;
+            }
+        }
+    }
+
+    /// The agent goes on after a failed switch as if it had not been tried, whatever it does
+    /// first and however much of the rollback failed.
+    #[tokio::test]
+    async fn an_agent_works_on_after_a_failed_api_switch() {
+        let session = session_with_two_turns();
+        for (fail_at, renamed) in failed_writes() {
+            for crash_at in (1..=7).map(|n| fail_at + n).chain([usize::MAX]) {
+                for (pending, first) in [false, true].into_iter().flat_map(|p| {
+                    [
+                        "load",
+                        "save",
+                        "roll back",
+                        "accept",
+                        "sync",
+                        "switch",
+                        "fail",
+                    ]
+                    .map(|first| (p, first))
+                }) {
+                    let case = format!(
+                        "failed write {fail_at} (renamed: {renamed}), crash at {crash_at}, \
+                         edit {pending}, then {first}"
+                    );
+                    let mut agent = reopen(&session);
+                    let original = agent.items().to_vec();
+                    if pending {
+                        ForkRace::edit(&mut agent);
+                        ForkRace::say(&mut agent, "user", "saved");
+                        agent.commit(false).unwrap();
+                    }
+                    ForkRace::say(&mut agent, "user", "unsaved");
+                    let items = agent.items().to_vec();
+                    let tail = agent.store.pending_tail().to_vec();
+                    let before = Files::of(&session.dir);
+                    arm_switch(fail_at, renamed, crash_at);
+                    let error = switch_to_anthropic(&mut agent).unwrap_err();
+                    failpoint::disarm();
+                    // The caller is told when the files are not back yet.
+                    let not_undone = matches!(
+                        error,
+                        AgentError::Session(SessionError::SwitchNotUndone { .. })
+                    );
+                    let after = Files::of(&session.dir);
+                    let record_lost = (fail_at, crash_at) == (6, 7);
+                    let expected = after.undo.is_some() || record_lost;
+                    assert_eq!(not_undone, expected, "{case}: {error}");
+                    if !not_undone {
+                        assert!(after.transcript == before.transcript, "{case}");
+                        assert!(after.last_good == before.last_good, "{case}");
+                    }
+                    assert_eq!(agent.items(), items, "{case}");
+                    assert_eq!(agent.store.pending_tail(), tail, "{case}");
+
+                    let meta_path = agent.session.meta_path();
+                    let workdir = agent.cfg.workdir.clone();
+                    let meta = &mut agent.session.meta;
+                    let mut expected = items.clone();
+                    match first {
+                        "load" => {
+                            let seen = agent
+                                .store
+                                .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+                                .expect(&case);
+                            // What is on disk is the agent's own, not an edit.
+                            assert_eq!(seen, EditOutcome::Unchanged, "{case}");
+                        }
+                        "save" => agent.commit(false).expect(&case),
+                        "roll back" => {
+                            let kept_tail = agent.store.rollback_pending(meta).expect(&case);
+                            assert_eq!(kept_tail, pending, "{case}");
+                            assert_eq!(agent.meta().cache_anchors, [1, 3], "{case}");
+                            if pending {
+                                expected = [original, tail].concat();
+                            }
+                        }
+                        "accept" => agent.store.confirm_accepted(meta, &meta_path).expect(&case),
+                        "sync" => assert!(!agent.sync_with_disk().expect(&case), "{case}"),
+                        "switch" => switch_to_anthropic(&mut agent).expect(&case),
+                        _ => {
+                            // All writes from here, as one may be a harmless failure of
+                            // finishing the first undo.
+                            failpoint::arm(None, 4);
+                            switch_to_anthropic(&mut agent).unwrap_err();
+                            failpoint::disarm();
+                        }
+                    }
+                    let now = Files::of(&session.dir);
+                    // Without an edit there is nothing to roll back, so no file was used. And
+                    // the second failure can be one of finishing the undo.
+                    if first != "fail" && (first != "roll back" || pending) {
+                        assert!(now.undo.is_none(), "{case}");
+                        match first {
+                            "accept" => assert_eq!(items_of(&now.last_good), items, "{case}"),
+                            "switch" => {
+                                assert!(now.last_good == now.transcript, "{case}");
+                                assert!(!is_responses_format(agent.items()), "{case}");
+                                continue;
+                            }
+                            _ => assert!(now.last_good == before.last_good, "{case}"),
+                        }
+                    }
+                    assert_eq!(agent.items(), expected, "{case}");
+                    agent.commit(false).expect(&case);
+                    let saved = Files::of(&session.dir);
+                    assert!(saved.undo.is_none(), "{case}");
+                    assert_eq!(items_of(&saved.transcript), expected, "{case}");
+                    if first != "accept" {
+                        assert!(saved.last_good == before.last_good, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether an edit grew the history is judged by the original `last_good`, not by the
+    /// converted one that a failed rollback left on disk.
+    #[tokio::test]
+    async fn an_edit_after_a_failed_api_switch_is_measured_against_the_original() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let original = Files::of(&session.dir).last_good;
+        ForkRace::edit(&mut agent);
+        failpoint::arm(Some(4), 5);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        let converted = Files::of(&session.dir).last_good;
+
+        // Smaller than the original and larger than the converted history.
+        let mut edited = items_of(&original);
+        let text = edited[1]["content"][0]["text"].as_str().unwrap();
+        edited[1]["content"][0]["text"] = json!(text[1..]);
+        let bytes = TranscriptStore::serialize_items(&edited).unwrap();
+        assert!(converted.len() < bytes.len() && bytes.len() < original.len());
+        std::fs::write(&agent.store.path, &bytes).unwrap();
+
+        // It replaced the converted history, so it may be based on that. The agent goes on with
+        // its own, and measures the edit when it is made again.
+        let before = agent.items().to_vec();
+        let workdir = agent.cfg.workdir.clone();
+        let meta = &mut agent.session.meta;
+        let seen = agent
+            .store
+            .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+            .unwrap();
+        assert!(!matches!(seen, EditOutcome::Invalid { .. }));
+        assert_eq!(agent.items(), before);
+        assert_eq!(edits_set_aside(&session.dir), [edited.clone()]);
+        std::fs::write(&agent.store.path, bytes).unwrap();
+        let meta = &mut agent.session.meta;
+        agent
+            .store
+            .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+            .unwrap();
+        assert_eq!(agent.items(), edited);
+        assert!(agent.meta().transcript_edit_pending);
+        assert!(!agent.meta().edit_grew_context);
+        assert!(Files::of(&session.dir).last_good == original);
+    }
+
+    /// The metadata in memory can be ahead of the files, which the undo record is about.
+    #[tokio::test]
+    async fn a_failed_api_switch_does_not_save_an_unsaved_rollback() {
+        let session = session_with_two_turns();
+        for crash_at in (5..13).chain([usize::MAX]) {
+            let case = format!("crash at {crash_at}");
+            let mut agent = reopen(&session);
+            let original = agent.items().to_vec();
+            ForkRace::edit(&mut agent);
+            agent.commit(false).unwrap();
+            let edited = agent.items().to_vec();
+            let meta = &mut agent.session.meta;
+            assert!(!agent.store.rollback_pending(meta).unwrap());
+            assert!(!agent.meta().transcript_edit_pending);
+            failpoint::arm(Some(4), crash_at);
+            switch_to_anthropic(&mut agent).unwrap_err();
+            failpoint::disarm();
+            assert_eq!(agent.items(), original, "{case}");
+            assert!(!agent.meta().transcript_edit_pending, "{case}");
+            drop(agent);
+
+            // The rejected edit is still on disk, and still not accepted.
+            let mut agent = session.open(false, None).expect(&case);
+            agent.start().expect(&case);
+            assert_eq!(agent.items(), edited, "{case}");
+            assert!(agent.meta().transcript_edit_pending, "{case}");
+            let meta = &mut agent.session.meta;
+            agent.store.rollback_pending(meta).expect(&case);
+            assert_eq!(agent.items(), original, "{case}");
+            assert_eq!(agent.meta().cache_anchors, [1, 3], "{case}");
+        }
+    }
+
+    /// `adopt_disk_transcript` is public, and its caller may have looked at switched files.
+    #[tokio::test]
+    async fn a_history_that_is_still_switched_is_not_adopted() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let items = agent.items().to_vec();
+        failpoint::arm(Some(5), 6);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        assert!(agent.store.adopt_disk_transcript().is_err());
+        assert!(
+            TranscriptStore::new(&session.dir)
+                .adopt_disk_transcript()
+                .is_err()
+        );
+        assert_eq!(agent.items(), items);
+
+        // `Session::sync` holds the lock, so it can undo the switch first.
+        let Agent {
+            session: s, _lock, ..
+        } = &mut agent;
+        assert!(!s.sync(_lock).unwrap());
+        assert!(Files::of(&session.dir).undo.is_none());
+        agent.store.undo_unfinished_switch().unwrap();
+        agent.store.adopt_disk_transcript().unwrap();
+        assert_eq!(agent.items(), items);
+    }
+
+    /// Another program edits `transcript.json` while a switch fails or is undone.
+    #[tokio::test]
+    async fn an_edit_during_a_failed_api_switch_is_kept() {
+        let session = session_with_two_turns();
+        // Write 2 is `transcript.json`. When 3 fails, 4 syncs the undo record, 5 restores the
+        // file, and 6 restores `prompt.md`. An edit at 5 comes after the rollback looked at the
+        // file for the first time, and replaces the converted history.
+        for (fail_at, edit_at) in [(2, 2), (3, 5), (3, 6)] {
+            let mut agent = reopen(&session);
+            let mut edited = agent.items().to_vec();
+            edited[1]["content"][0]["text"] = json!("edited");
+            let bytes = TranscriptStore::serialize_items(&edited).unwrap();
+            let path = agent.store.path.clone();
+            let mut seen = 0;
+            failpoint::watch(Some(Box::new(move || {
+                if seen == edit_at {
+                    std::fs::write(&path, &bytes).unwrap();
+                }
+                seen += 1;
+            })));
+            failpoint::arm(Some(fail_at), usize::MAX);
+            let switched = switch_to_anthropic(&mut agent);
+            failpoint::disarm();
+            failpoint::watch(None);
+            assert!(switched.is_err());
+            if edit_at == 5 {
+                assert_eq!(edits_set_aside(&session.dir), [edited]);
+                let now = items_of(&Files::of(&session.dir).transcript);
+                assert_eq!(now, agent.items());
+                continue;
+            }
+            assert!(edits_set_aside(&session.dir).is_empty());
+            assert_eq!(items_of(&Files::of(&session.dir).transcript), edited);
+            let workdir = agent.cfg.workdir.clone();
+            let meta = &mut agent.session.meta;
+            agent
+                .store
+                .load_if_edited(meta, &workdir, 1 << 20, "between turns")
+                .unwrap();
+            assert!(agent.meta().transcript_edit_pending);
+            assert_eq!(agent.items(), edited);
+        }
+    }
+
+    /// The edit is not silently dropped from the history.
+    #[tokio::test]
+    async fn an_edit_that_is_set_aside_is_reported() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let original = agent.items().to_vec();
+        failpoint::arm(Some(4), 5);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        drop(agent);
+        let path = session.dir.join("transcript.json");
+        let mut live = items_of(&std::fs::read(&path).unwrap());
+        live[0]["content"][0]["text"] = json!("edited");
+        std::fs::write(&path, TranscriptStore::serialize_items(&live).unwrap()).unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = session.root.path().to_path_buf();
+        let mut agent = Agent::open(&session.dir)
+            .barehand_home(session.root.path().join("home"))
+            .config(cfg)
+            .on_event(move |e| sink.lock().unwrap().push(e))
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        assert_eq!(agent.items(), original);
+        assert_eq!(edits_set_aside(&session.dir), [live]);
+        let events = events.lock().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Recovery { action: "undo_switch", message, .. }
+                    if message.contains("switch_edit.")
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// The undo record may have been left by another store or process.
+    #[tokio::test]
+    async fn a_new_store_does_not_use_switched_files() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let original = agent.items().to_vec();
+        let workdir = agent.cfg.workdir.clone();
+        let meta_path = agent.session.meta_path();
+        failpoint::arm(Some(4), 5);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        drop(agent);
+        let left = Files::of(&session.dir);
+        let mut meta: Meta = serde_json::from_slice(&left.meta).unwrap();
+
+        let mut store = TranscriptStore::new(&session.dir);
+        let when = "between turns";
+        assert!(store.load_if_edited(&mut meta, &workdir, 1, when).is_err());
+        assert!(store.commit(true, &mut meta, &meta_path).is_err());
+        assert!(store.confirm_accepted(&mut meta, &meta_path).is_err());
+        assert!(store.persist_meta(&meta, &meta_path).is_err());
+        let (src, dst) = (ProviderKind::OpenaiResponses, ProviderKind::Anthropic);
+        assert!(store.switch_api(src, dst, &mut meta, &meta_path).is_err());
+        assert!(Files::of(&session.dir) == left);
+
+        store
+            .recover_on_start(&mut meta, &meta_path, &workdir, 1 << 20)
+            .unwrap();
+        assert_eq!(store.items, original);
+        assert_eq!(meta.cache_anchors, [1, 3]);
+        store.commit(false, &mut meta, &meta_path).unwrap();
+    }
+
+    /// Syncing the removal of the undo record fails, and so does writing the record again. Then
+    /// it is in memory only, and whatever the agent does next has to finish the undo.
+    #[tokio::test]
+    async fn an_undo_that_only_the_agent_knows_of_is_finished_first() {
+        let session = session_with_two_turns();
+        for next in ["recover", "idle", "final"] {
+            let mut agent = reopen(&session);
+            let original = agent.items().to_vec();
+            let before = Files::of(&session.dir);
+            failpoint::arm(Some(6), 7);
+            switch_to_anthropic(&mut agent).unwrap_err();
+            failpoint::disarm();
+            let left = Files::of(&session.dir);
+            assert!(left.undo.is_none() && left.transcript != before.transcript);
+            match next {
+                "recover" => {
+                    let meta_path = agent.session.meta_path();
+                    let workdir = agent.cfg.workdir.clone();
+                    let meta = &mut agent.session.meta;
+                    agent
+                        .store
+                        .recover_on_start(meta, &meta_path, &workdir, 1 << 20)
+                        .unwrap();
+                    assert_eq!(agent.items(), original);
+                    assert_eq!(agent.meta().cache_anchors, [1, 3]);
+                }
+                "idle" => {
+                    agent.session.meta.status = SessionStatus::Running;
+                    agent.set_idle().unwrap();
+                }
+                _ => agent
+                    .write_final(&TurnOutcome {
+                        status: SessionStatus::Done,
+                        text: "done".into(),
+                    })
+                    .unwrap(),
+            }
+            drop(agent);
+            let after = Files::of(&session.dir);
+            assert!(after.transcript == before.transcript, "{next}");
+            assert!(after.last_good == before.last_good, "{next}");
+            assert!(after.prompt == before.prompt, "{next}");
+            let mut agent = session.open(false, None).unwrap();
+            agent.start().unwrap();
+            assert_eq!(agent.items(), original, "{next}");
+            assert_eq!(agent.meta().cache_anchors, [1, 3], "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_that_fails_on_the_prompt_leaves_nothing_behind() {
+        let session = session_with_two_turns();
+        std::fs::write(session.dir.join("prompt.md"), [0xff]).unwrap();
+        let forks = session.root.path().join("no forks");
+        assert!(Session::fork(&session.dir, &forks).is_err());
+        assert!(!forks.exists());
     }
 
     #[tokio::test]

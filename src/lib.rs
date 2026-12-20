@@ -16,6 +16,7 @@ pub mod meter;
 pub mod providers;
 pub mod session;
 pub mod shellenv;
+mod switch_undo;
 pub mod transcript;
 
 pub use agent::{Agent, AgentBuilder};

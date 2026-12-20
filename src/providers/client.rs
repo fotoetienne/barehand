@@ -55,15 +55,35 @@ pub fn build_client(api_base: &str) -> Result<reqwest::Client, reqwest::Error> {
     build_client_with_diagnostics(api_base).map(|(c, _)| c)
 }
 
+/// The system's certificates and how many could not be read.
+#[cfg(not(test))]
+fn native_certs() -> (Vec<CertificateDer<'static>>, usize) {
+    let native = rustls_native_certs::load_native_certs();
+    (native.certs, native.errors.len())
+}
+
+/// Read once per test process: macOS takes a while to evaluate them, and crash tests open
+/// hundreds of sessions.
+#[cfg(test)]
+fn native_certs() -> (Vec<CertificateDer<'static>>, usize) {
+    static CERTS: std::sync::OnceLock<(Vec<CertificateDer<'static>>, usize)> =
+        std::sync::OnceLock::new();
+    CERTS
+        .get_or_init(|| {
+            let native = rustls_native_certs::load_native_certs();
+            (native.certs, native.errors.len())
+        })
+        .clone()
+}
+
 /// Like [`build_client`], also reporting which roots were selected so callers
 /// can log a silent fallback to `webpki-roots` (which drops custom corporate CAs).
 #[allow(deprecated)] // the plan pins the ring provider via `builder_with_provider`
 pub fn build_client_with_diagnostics(
     api_base: &str,
 ) -> Result<(reqwest::Client, RootDiagnostics), reqwest::Error> {
-    let native = rustls_native_certs::load_native_certs();
-    let native_errors = native.errors.len();
-    let (roots, source) = select_roots(native.certs);
+    let (native, native_errors) = native_certs();
+    let (roots, source) = select_roots(native);
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

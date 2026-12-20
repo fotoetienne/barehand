@@ -30,6 +30,10 @@
 //!   pending, a clean `meta.json` with a blank SHA goes between `transcript.json` and
 //!   `last_good`, so `last_good` never changes while `meta.json` on disk is pending (a
 //!   pending `meta.json` would otherwise carry `prev_cache_anchors` for the old `last_good`).
+//! - provider switch, `switch_api`: `switch_undo.json` → `prompt.md` (when switched by the
+//!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
+//!   While that record exists the switch did not happen, and recovery restores the original
+//!   files from it. The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
@@ -52,10 +56,11 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use crate::config::{Meta, ProviderKind};
+use crate::config::{Meta, PendingPrompt, ProviderKind};
 use crate::images::{snapshot_file, snapshot_path_images};
 use crate::providers::convert::convert;
 use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_meta};
+use crate::switch_undo::{self, FileUndo, SwitchUndo};
 
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
@@ -163,6 +168,12 @@ pub struct TranscriptStore {
     pins_unsaved: bool,
     /// Token estimate of the accepted transcript while an edit is pending.
     baseline_tokens: Option<u64>,
+    /// A provider switch still to be undone, and the path of `meta.json`. The history files
+    /// are not used until that is done. Also on disk, as `.state/switch_undo.json`.
+    unfinished_switch: Option<(SwitchUndo, PathBuf)>,
+    /// Where undoing a switch saved an edit of the converted transcript, until that is
+    /// reported.
+    pub(crate) edit_set_aside: Option<PathBuf>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -184,6 +195,8 @@ impl TranscriptStore {
             tail_recorded: 0,
             pins_unsaved: false,
             baseline_tokens: None,
+            unfinished_switch: None,
+            edit_set_aside: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -243,8 +256,14 @@ impl TranscriptStore {
         Ok(())
     }
 
-    /// Atomically writes `meta` to `meta_path` and reports [`CrashPoint::Meta`].
-    pub fn persist_meta(&self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
+    /// Atomically writes `meta` to `meta_path` and reports [`CrashPoint::Meta`]. A provider
+    /// switch that is still to be undone is undone first.
+    pub fn persist_meta(&mut self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
+        self.undo_unfinished_switch()?;
+        self.save_meta(meta, meta_path)
+    }
+
+    fn save_meta(&self, meta: &Meta, meta_path: &Path) -> Result<(), SessionError> {
         write_meta(meta_path, meta)?;
         self.checkpoint(CrashPoint::Meta)
     }
@@ -272,14 +291,15 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        self.undo_unfinished_switch()?;
         if meta.transcript_edit_pending {
             self.record_tail();
             let bytes = Self::serialize_items(&self.items)?;
             meta.transcript_sha.clear();
-            self.persist_meta(meta, meta_path)?;
+            self.save_meta(meta, meta_path)?;
             self.write_transcript(&bytes)?;
             meta.transcript_sha = self.transcript_sha.clone();
-            self.persist_meta(meta, meta_path)?;
+            self.save_meta(meta, meta_path)?;
         } else {
             self.commit_clean(good, false, true, meta, meta_path)?;
         }
@@ -310,20 +330,30 @@ impl TranscriptStore {
         if good {
             if clean_first {
                 meta.transcript_sha.clear();
-                self.persist_meta(meta, meta_path)?;
+                self.save_meta(meta, meta_path)?;
             }
             write_bytes_atomic(&self.last_good_path, &bytes)?;
             self.checkpoint(CrashPoint::LastGood)?;
         }
         meta.transcript_sha = sha256_hex(&bytes);
-        self.persist_meta(meta, meta_path)?;
+        self.save_meta(meta, meta_path)?;
         self.tail.clear();
         Ok(())
     }
 
     /// Replaces the in-memory history with `transcript.json` after another process saved a
     /// turn there. The caller has verified that `meta.json` describes these bytes.
+    ///
+    /// Fails while a provider switch is still to be undone, since `meta.json` then describes
+    /// files that are about to be restored.
     pub fn adopt_disk_transcript(&mut self) -> Result<(), SessionError> {
+        if self.unfinished_switch.is_some()
+            || SwitchUndo::path(&self.session_dir().join(".state")).try_exists()?
+        {
+            return Err(SessionError::Io(std::io::Error::other(
+                "transcript.json is part of an unfinished provider switch",
+            )));
+        }
         let raw = std::fs::read(&self.path)?;
         let items = parse_items(&raw)
             .map_err(|e| SessionError::Io(std::io::Error::new(ErrorKind::InvalidData, e)))?;
@@ -388,6 +418,7 @@ impl TranscriptStore {
         max_image_bytes: usize,
         when: &str,
     ) -> Result<EditOutcome, SessionError> {
+        self.undo_unfinished_switch()?;
         let raw = match std::fs::read(&self.path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -517,6 +548,7 @@ impl TranscriptStore {
         if !meta.transcript_edit_pending {
             return Ok(false);
         }
+        self.undo_unfinished_switch()?;
         let good = read_item_file(&self.last_good_path)?.ok_or_else(|| {
             SessionError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
@@ -547,9 +579,16 @@ impl TranscriptStore {
     /// Converts `self.items` (see [`crate::providers::convert::convert`]), clears the edit
     /// state, both cache-anchor lists and the in-memory pending tail, removes any stale
     /// `pending_tail.json`, and saves clean with `last_good` overwritten by the converted
-    /// transcript, so a later rollback never restores the old provider's schema. The write
-    /// order is the clean one: `transcript.json`, `meta.json` (blank SHA), `last_good`,
-    /// `meta.json` (SHA).
+    /// transcript, so a later rollback never restores the old provider's schema.
+    ///
+    /// The write order is `switch_undo.json` (the original files and their metadata),
+    /// `transcript.json`, `last_good`, `meta.json`. Then `switch_undo.json` is removed, which
+    /// completes the switch. Until that, the files on disk count as not switched, wherever
+    /// the process stops: the next open undoes the switch, and so does a fork in its copy.
+    ///
+    /// If a step fails, `self` and `meta` are put back and the files are restored from the
+    /// record. If that fails too, the error is [`SessionError::SwitchNotUndone`], and every
+    /// later operation on the history finishes the undo first or fails.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -557,28 +596,104 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        self.switch_api_and_prompt(src, dst, None, meta, meta_path)
+    }
+
+    /// [`Self::switch_api`] that also replaces `prompt.md`, after the undo record was saved.
+    pub(crate) fn switch_api_and_prompt(
+        &mut self,
+        src: ProviderKind,
+        dst: ProviderKind,
+        prompt: Option<(&str, PendingPrompt)>,
+        meta: &mut Meta,
+        meta_path: &Path,
+    ) -> Result<(), SessionError> {
+        self.undo_unfinished_switch()?;
+        let state_dir = self.session_dir().join(".state");
+        let prompt_path = self.session_dir().join("prompt.md");
         // Removed first: it is idempotent, and a failure here leaves everything untouched.
-        if let Some(dir) = self.last_good_path.parent() {
-            remove_if_exists(&dir.join("pending_tail.json"))?;
-        }
+        remove_if_exists(&state_dir.join("pending_tail.json"))?;
         let converted = convert(&self.items, src, dst);
+        let bytes = Self::serialize_items(&converted)?;
+        let mut undo = SwitchUndo::new(
+            src,
+            FileUndo::new(&self.path, &bytes)?,
+            FileUndo::new(&self.last_good_path, &bytes)?,
+            prompt
+                .as_ref()
+                .map(|(text, _)| FileUndo::new(&prompt_path, text.as_bytes()))
+                .transpose()?,
+            serde_json::from_slice(&std::fs::read(meta_path)?)?,
+        );
         let old_items = std::mem::replace(&mut self.items, converted);
         let old_meta = meta.clone();
         let old_tail = std::mem::take(&mut self.tail);
+        let old_sha = self.transcript_sha.clone();
+        let old_saved = (self.saved_len, self.saved_bytes);
+        let (old_recorded, old_pins) = (self.tail_recorded, self.pins_unsaved);
+        let old_tokens = (self.baseline_tokens, self.context_est);
         meta.set_edit_state(EditState::Clean);
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;
-        if let Err(e) = self.commit_clean(true, true, true, meta, meta_path) {
-            // Nothing was promoted that a retry could not redo from the old schema.
+        let switched = (|| {
+            undo.save(&state_dir)?;
+            if let Some((text, settled)) = prompt {
+                write_bytes_atomic(&prompt_path, text.as_bytes())?;
+                meta.prompt_pending = Some(settled);
+                meta.settle_prompt(text.as_bytes());
+            }
+            self.commit_clean(true, false, true, meta, meta_path)?;
+            switch_undo::remove_record(&state_dir)
+        })();
+        if let Err(cause) = switched {
+            // `transcript_sha` says what this store last wrote. A write that failed after its
+            // rename did not set it.
+            undo.transcript_written = self.transcript_sha == sha256_hex(&bytes)
+                || switch_undo::read_if_exists(&self.path)
+                    .is_ok_and(|now| undo.is_switched_transcript(now.as_deref()));
             self.items = old_items;
             self.tail = old_tail;
+            self.transcript_sha = old_sha;
+            (self.saved_len, self.saved_bytes) = old_saved;
+            (self.tail_recorded, self.pins_unsaved) = (old_recorded, old_pins);
+            (self.baseline_tokens, self.context_est) = old_tokens;
             *meta = old_meta;
-            return Err(e);
+            self.unfinished_switch = Some((undo, meta_path.to_path_buf()));
+            return Err(match self.undo_unfinished_switch() {
+                Ok(()) => cause,
+                Err(undo) => SessionError::SwitchNotUndone {
+                    cause: Box::new(cause),
+                    undo: Box::new(undo),
+                },
+            });
         }
         Ok(())
+    }
+
+    /// Restores the files of a failed provider switch, if that is still to be done. Fails when
+    /// another store or process left one behind: [`Self::recover_on_start`] comes first then.
+    pub(crate) fn undo_unfinished_switch(&mut self) -> Result<(), SessionError> {
+        if let Some((mut undo, meta_path)) = self.unfinished_switch.take() {
+            match undo.undo(self.session_dir(), &meta_path) {
+                Ok(edit) => self.edit_set_aside = edit.or(self.edit_set_aside.take()),
+                Err(e) => {
+                    self.unfinished_switch = Some((undo, meta_path));
+                    return Err(e);
+                }
+            }
+        } else if SwitchUndo::path(&self.session_dir().join(".state")).try_exists()? {
+            return Err(SessionError::Io(std::io::Error::other(
+                "a provider switch was left unfinished; recover_on_start has to undo it first",
+            )));
+        }
+        Ok(())
+    }
+
+    fn session_dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new(""))
     }
 
     /// Records that the API accepted `self.items` (call it before appending the response, and
@@ -601,6 +716,7 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
+        self.undo_unfinished_switch()?;
         // Work on a copy: if a write fails, `meta` still says what is on disk, so a retry
         // writes the clean `meta.json` before `last_good` again.
         let mut accepted = meta.clone();
@@ -631,6 +747,8 @@ impl TranscriptStore {
     /// branches of `TranscriptLifecycle.tla`, takes that branch's action, snapshots path
     /// images, and saves the result like `commit(false)`, except that `inflight.json` stays.
     ///
+    /// A provider switch that did not finish is undone first.
+    ///
     /// - `transcript.json` missing or unparsable: restore `last_good`, clean.
     /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`.
     /// - otherwise, if it equals `last_good`: clean, with cache anchors cleared.
@@ -647,6 +765,15 @@ impl TranscriptStore {
         workdir: &Path,
         max_image_bytes: usize,
     ) -> Result<Recovered, SessionError> {
+        // This store's own failed switch comes first: its record may be in memory only.
+        if let Some((undo, _)) = self.unfinished_switch.clone() {
+            self.undo_unfinished_switch()?;
+            undo.restore_meta(meta);
+        }
+        if let Some((undo, edit)) = switch_undo::recover(self.session_dir())? {
+            undo.restore_meta(meta);
+            self.edit_set_aside = edit;
+        }
         let last_good = read_item_file(&self.last_good_path)?;
         let interrupted = self.read_inflight()?.unwrap_or_default();
         let disk = match std::fs::read(&self.path) {
@@ -733,7 +860,7 @@ impl TranscriptStore {
 }
 
 /// Parses `{"items": [...]}` or a bare array, requiring every element to be an object.
-fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
+pub(crate) fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
     let value: Value = serde_json::from_slice(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     let items = match value {
         Value::Array(items) => items,
@@ -763,11 +890,11 @@ fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
 }
 
 /// Removes `path` if present and makes the removal durable, as `write_bytes_atomic` does for
-/// a rename.
+/// a rename (and, like it, not in this crate's unit tests).
 fn remove_if_exists(path: &Path) -> Result<(), SessionError> {
     match std::fs::remove_file(path) {
         Ok(()) => {
-            #[cfg(unix)]
+            #[cfg(all(unix, not(test)))]
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::File::open(parent)?.sync_all()?;
             }

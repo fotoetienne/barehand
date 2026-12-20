@@ -18,6 +18,7 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
+use crate::switch_undo::SwitchUndo;
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
 const MAX_SESSION_ID_ATTEMPTS: usize = 8;
@@ -32,11 +33,36 @@ pub enum SessionError {
     Json(#[from] serde_json::Error),
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
+    /// A provider switch failed and so did undoing it. The original files are kept, as a rule
+    /// in `.state/switch_undo.json`; the next use of the session tries again.
+    #[error(
+        "{cause}; the provider switch could not be undone yet ({undo}), which is tried again \
+         when the session is next used"
+    )]
+    SwitchNotUndone {
+        #[source]
+        cause: Box<SessionError>,
+        /// Why undoing it failed.
+        undo: Box<SessionError>,
+    },
 }
 
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
+///
+/// This crate's unit tests skip the syncs: they simulate crashes with `failpoint`, which acts
+/// before a write, and syncing is most of the time they would take.
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
+    write_bytes_atomic_if(target, bytes, || Ok(true)).map(drop)
+}
+
+/// [`write_bytes_atomic`], unless `replace` says otherwise right before the rename. Returns
+/// whether the file was replaced.
+pub(crate) fn write_bytes_atomic_if(
+    target: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce() -> Result<bool, SessionError>,
+) -> Result<bool, SessionError> {
     #[cfg(test)]
     failpoint::before_write()?;
     // A bare relative target has an empty parent, which is the current directory.
@@ -50,11 +76,33 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), SessionErro
         .suffix(".tmp")
         .tempfile_in(parent)?;
     tmp.write_all(bytes)?;
+    #[cfg(not(test))]
     tmp.as_file().sync_all()?;
+    if !replace()? {
+        return Ok(false);
+    }
     tmp.persist(target).map_err(|e| e.error)?;
     // Make the rename itself durable; directories cannot be opened for sync on Windows.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(test)))]
     std::fs::File::open(parent)?.sync_all()?;
+    #[cfg(test)]
+    failpoint::after_write()?;
+    Ok(true)
+}
+
+/// Makes the renames and removals in `dir` durable. Unit tests count it as a write that can
+/// fail.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), SessionError> {
+    #[cfg(test)]
+    failpoint::before_write()?;
+    #[cfg(all(unix, not(test)))]
+    std::fs::File::open(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })?
+    .sync_all()?;
+    let _ = dir;
     Ok(())
 }
 
@@ -69,6 +117,8 @@ pub(crate) mod failpoint {
         seen: usize,
         fail_at: Option<usize>,
         crash_at: usize,
+        /// `fail_at` fails after its rename, as when the directory cannot be synced.
+        renamed: bool,
     }
 
     thread_local! {
@@ -87,7 +137,14 @@ pub(crate) mod failpoint {
             seen: 0,
             fail_at,
             crash_at,
+            renamed: false,
         }));
+    }
+
+    /// [`arm`], but write `fail_at` replaces its file before it fails.
+    pub(crate) fn arm_after_rename(fail_at: usize, crash_at: usize) {
+        arm(Some(fail_at), crash_at);
+        PLAN.set(PLAN.get().map(|p| Plan { renamed: true, ..p }));
     }
 
     /// Lets writes through again and returns how many were attempted.
@@ -95,7 +152,7 @@ pub(crate) mod failpoint {
         PLAN.take().map_or(0, |p| p.seen)
     }
 
-    pub(super) fn before_write() -> std::io::Result<()> {
+    pub(crate) fn before_write() -> std::io::Result<()> {
         WATCH.with_borrow_mut(|w| {
             if let Some(f) = w {
                 f();
@@ -107,10 +164,19 @@ pub(crate) mod failpoint {
         let n = plan.seen;
         plan.seen += 1;
         PLAN.set(Some(plan));
-        if n >= plan.crash_at || plan.fail_at == Some(n) {
+        if n >= plan.crash_at || (plan.fail_at == Some(n) && !plan.renamed) {
             return Err(std::io::Error::other("failpoint"));
         }
         Ok(())
+    }
+
+    pub(super) fn after_write() -> std::io::Result<()> {
+        match PLAN.get() {
+            Some(p) if p.renamed && p.fail_at == Some(p.seen - 1) => {
+                Err(std::io::Error::other("failpoint after the rename"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -167,7 +233,22 @@ impl SessionLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match file.try_lock() {
+        let locked = file.try_lock();
+        // A child forked by a concurrent test holds a copy of every open fd until it execs, so a
+        // lock this process has dropped can stay held for a moment.
+        #[cfg(test)]
+        let locked = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut locked = locked;
+            while matches!(locked, Err(TryLockError::WouldBlock))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                locked = file.try_lock();
+            }
+            locked
+        };
+        match locked {
             Ok(()) => Ok(Self {
                 _file: file,
                 path: lock_path,
@@ -421,7 +502,12 @@ impl Session {
             .join("transcript.json")
             .to_string_lossy()
             .into_owned();
-        if let Some(prompt) = parent.prompt {
+        let parent_prompt = parent
+            .prompt
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if let Some(prompt) = parent_prompt {
             meta.settle_prompt(prompt.as_bytes());
             // A prompt changed behind the parent's back stays recognizable in the child.
             let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
@@ -498,6 +584,7 @@ impl Session {
     /// Returns `Ok(true)` if another process committed a newer turn and `self.meta`
     /// was reloaded cleanly without counting as a manual edit.
     pub fn sync(&mut self, _lock: &SessionLock) -> Result<bool, SessionError> {
+        crate::switch_undo::recover(&self.dir)?;
         let meta_path = self.meta_path();
         let transcript_path = self.transcript_path();
         if !meta_path.exists() || !transcript_path.exists() {
@@ -520,7 +607,7 @@ impl Session {
 /// The files of a fork's parent that have to fit together.
 pub(crate) struct ParentSnapshot {
     pub(crate) meta: Vec<u8>,
-    pub(crate) prompt: Option<String>,
+    pub(crate) prompt: Option<Vec<u8>>,
     pub(crate) transcript: Option<Vec<u8>>,
     pub(crate) last_good: Option<Vec<u8>>,
 }
@@ -532,6 +619,10 @@ impl ParentSnapshot {
     /// crash could have left, and opening the fork recovers from that. The same bytes mean
     /// that nothing was saved in between, not even a change and its rollback: [`write_meta`]
     /// never writes the same file twice.
+    ///
+    /// An unfinished provider switch is undone in the snapshot. Its undo record is read after
+    /// the files it is about, so it is seen if one of them was already converted: the record
+    /// is removed only after another save of `meta.json`.
     pub(crate) fn take(
         dir: &Path,
         mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
@@ -549,18 +640,24 @@ impl ParentSnapshot {
             let last_good = optional(dir.join(".state").join("transcript.last_good.json"))?;
             let transcript = optional(dir.join("transcript.json"))?;
             let prompt = optional(dir.join("prompt.md"))?;
+            let undo = optional(SwitchUndo::path(&dir.join(".state")))?;
             let meta_after = read(&meta_path)?;
             if meta_after == meta {
-                let prompt = prompt
-                    .map(String::from_utf8)
-                    .transpose()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                return Ok(Self {
+                let mut this = Self {
                     meta,
                     prompt,
                     transcript,
                     last_good,
-                });
+                };
+                if let Some(undo) = undo {
+                    this.undo_switch(&SwitchUndo::parse(&undo)?)?;
+                }
+                // Checked here, before the caller creates anything.
+                if let Some(prompt) = &this.prompt {
+                    std::str::from_utf8(prompt)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                }
+                return Ok(this);
             }
             meta = meta_after;
         }
@@ -568,6 +665,19 @@ impl ParentSnapshot {
             "session {} keeps changing; try again",
             dir.display()
         ))))
+    }
+
+    /// Puts the original files in place of the switched ones.
+    pub(crate) fn undo_switch(&mut self, undo: &SwitchUndo) -> Result<(), SessionError> {
+        let mut meta: Meta = serde_json::from_slice(&self.meta)?;
+        undo.restore_meta(&mut meta);
+        self.meta = serde_json::to_vec(&meta)?;
+        self.transcript = undo.undone_transcript(self.transcript.take()).content;
+        self.last_good = undo.last_good.undone(self.last_good.take());
+        if let Some(prompt) = &undo.prompt {
+            self.prompt = prompt.undone(self.prompt.take());
+        }
+        Ok(())
     }
 }
 
