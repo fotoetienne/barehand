@@ -203,7 +203,8 @@ class ContainerTest(unittest.TestCase):
                     asyncio.run(agent.run("x", self.env, SimpleNamespace()))
 
     def test_a_run_without_records_does_not_keep_the_last_ones(self):
-        record = (f"mkdir -p \"$2/.state\" \"$2/log\" && echo '{json.dumps(MetaTest.META)}' > \"$2/.state/meta.json\" && "
+        record = (f"mkdir -p \"$2/.state\" \"$2/log\" && "
+                  f"echo '{json.dumps(MetaTest.META)}' > \"$2/.state/meta.json\" && "
                   'touch "$2/log/result.md" "$2/log/journal.jsonl" "$2/transcript.json"')
         agent = self.agent(binary=self.fake_binary(
             '[ "$1" = --version ] && echo barehand 1 && exit; '
