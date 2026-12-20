@@ -1,0 +1,16 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"anthropic/claude-sonnet-5-5","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Let me ","reasoning_details":[{"type":"reasoning.text","text":"Let me ","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"anthropic/claude-sonnet-5-5","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"think.","reasoning_details":[{"type":"reasoning.text","text":"think.","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"anthropic/claude-sonnet-5-5","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_details":[{"type":"reasoning.text","signature":"EqQBCgIYAhIM","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"anthropic/claude-sonnet-5-5","choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"anthropic/claude-sonnet-5-5","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"anthropic/claude-sonnet-5-5","choices":[],"usage":{"prompt_tokens":410,"completion_tokens":40,"total_tokens":450,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":100,"cache_write_tokens":300},"completion_tokens_details":{"reasoning_tokens":15}}}
+
+data: [DONE]
+

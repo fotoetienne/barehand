@@ -1632,3 +1632,973 @@ mod anthropic {
         }
     }
 }
+
+mod chat {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use barehand::calltrace::{CallTrace, TraceReader};
+    use barehand::config::{Config, Meta, ProviderKind};
+    use barehand::providers::chat::{
+        CUT_OFF_REASON, build_body, mistral_ids, open_calls, parse_non_stream,
+    };
+    use barehand::providers::client::build_client;
+    use barehand::providers::retry::Retried;
+    use barehand::providers::{
+        AnyProvider, ChatProvider, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus,
+        SendContext, StreamEvent, first_tool_item,
+    };
+    use barehand_core::types::CacheTtl;
+    use proptest::prelude::*;
+    use serde_json::{Map, Value, json};
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::mock_server::{MockServer, Reply};
+
+    const CACHE_KEY: &str = "0123456789abcdef0123456789abcdef";
+    const LOCAL: &str = "http://127.0.0.1:1/v1";
+    const OPENAI: &str = "https://api.openai.com/v1";
+    const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+    const MISTRAL: &str = "https://api.mistral.ai/v1";
+    const DEEPSEEK: &str = "https://api.deepseek.com";
+
+    fn meta() -> Meta {
+        Meta::new("sid".into(), CACHE_KEY.into(), 0.0, None)
+    }
+
+    fn cfg(api_base: &str, model: &str) -> Config {
+        Config {
+            provider: ProviderKind::OpenaiChat,
+            model: Some(model.into()),
+            api_base: Some(api_base.into()),
+            request_max_retries: 0,
+            stream_max_retries: 0,
+            ..Config::default()
+        }
+    }
+
+    fn cfg_for(server: &MockServer) -> Config {
+        cfg(&server.api_base(), "gpt-5.4")
+    }
+
+    fn body_in(dir: &TempDir, cfg: &Config, items: &[Value], tools: &[Value]) -> Value {
+        let images = dir.path().join("images");
+        let ctx = SendContext {
+            cfg,
+            meta: &meta(),
+            system_prompt: "be brief",
+            tools,
+            items,
+            workdir: dir.path(),
+            images_dir: &images,
+            trace: None,
+            observer: None,
+            on_abandoned: None,
+            cancel: CancellationToken::new(),
+        };
+        build_body(&ctx, false)
+    }
+
+    fn body_for(cfg: &Config, items: &[Value], tools: &[Value]) -> Value {
+        body_in(&TempDir::new().unwrap(), cfg, items, tools)
+    }
+
+    /// The wire messages for `items`, without the system prompt.
+    fn wire(cfg: &Config, items: &[Value]) -> Vec<Value> {
+        let messages = body_for(cfg, items, &[])["messages"].clone();
+        messages.as_array().unwrap()[1..].to_vec()
+    }
+
+    struct Harness {
+        dir: TempDir,
+        provider: AnyProvider,
+        events: Arc<Mutex<Vec<StreamEvent>>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self::with_client(build_client(LOCAL).unwrap())
+        }
+
+        fn with_client(client: reqwest::Client) -> Self {
+            Self {
+                dir: TempDir::new().unwrap(),
+                provider: AnyProvider::Chat(ChatProvider::new(client, Some("sk-test".into()))),
+                events: Arc::default(),
+            }
+        }
+
+        fn events(&self) -> Vec<StreamEvent> {
+            self.events.lock().unwrap().clone()
+        }
+
+        async fn send(
+            &self,
+            cfg: &Config,
+            trace: Option<&mut CallTrace>,
+        ) -> Retried<NormalizedResponse> {
+            let events = self.events.clone();
+            let observer = move |e: StreamEvent| events.lock().unwrap().push(e);
+            let images = self.dir.path().join("images");
+            let mut ctx = SendContext {
+                cfg,
+                meta: &meta(),
+                system_prompt: "be brief",
+                tools: &[],
+                items: &[user("hi")],
+                workdir: self.dir.path(),
+                images_dir: &images,
+                trace,
+                observer: Some(&observer),
+                on_abandoned: None,
+                cancel: CancellationToken::new(),
+            };
+            self.provider.send(&mut ctx).await
+        }
+
+        async fn ok(&self, cfg: &Config) -> NormalizedResponse {
+            self.send(cfg, None).await.result.expect("send succeeds")
+        }
+    }
+
+    async fn replay(fixture: &str) -> (NormalizedResponse, Vec<StreamEvent>) {
+        let server = MockServer::start(vec![Reply::sse(fixture)]).await;
+        let h = Harness::new();
+        let resp = h.ok(&cfg_for(&server)).await;
+        (resp, h.events())
+    }
+
+    /// Replays raw SSE `data:` payloads.
+    async fn replay_data(data: &[Value], done: bool) -> Result<NormalizedResponse, ModelError> {
+        let mut sse: String = data.iter().map(|d| format!("data: {d}\n\n")).collect();
+        if done {
+            sse.push_str("data: [DONE]\n\n");
+        }
+        let server = MockServer::start(vec![Reply::sse_bytes(sse.as_bytes())]).await;
+        Harness::new().send(&cfg_for(&server), None).await.result
+    }
+
+    fn delta(delta: Value) -> Value {
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]})
+    }
+
+    fn finish(reason: &str) -> Value {
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": text})
+    }
+
+    fn call(id: &str, arguments: &str) -> Value {
+        json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": arguments}})
+    }
+
+    fn assistant_calls(ids: &[&str]) -> Value {
+        let calls: Vec<Value> = ids.iter().map(|id| call(id, "{}")).collect();
+        json!({"role": "assistant", "content": null, "tool_calls": calls})
+    }
+
+    fn result(id: &str) -> Value {
+        json!({"role": "tool", "tool_call_id": id, "content": "out"})
+    }
+
+    fn png() -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    fn tool() -> Value {
+        json!({
+            "type": "function", "name": "bash", "description": "run",
+            "parameters": {"type": "object", "properties": {
+                "zeta": {"type": "string", "description": "z"}, "alpha": {"type": "integer"},
+            }, "required": ["zeta"]},
+        })
+    }
+
+    // -- replay ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn text_fixture_replays_with_deltas_and_usage() {
+        let (resp, events) = replay("chat_text.sse").await;
+        assert_eq!(
+            resp.output,
+            json!({"role": "assistant", "content": "Hello, wörld."})
+        );
+        assert_eq!(resp.status, ResponseStatus::Completed);
+        assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.model.as_deref(), Some("gpt-5.4-2026-03-05"));
+        let u = &resp.usage;
+        assert!(u.reported);
+        assert_eq!(
+            (u.input_tokens, u.cached_tokens, u.output_tokens),
+            (25, 10, 12)
+        );
+        assert_eq!(u.reasoning_tokens, 3);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta("Hello".into()),
+                StreamEvent::TextDelta(", wörld.".into()),
+                StreamEvent::Completed,
+            ]
+        );
+        let d = ChatProvider::digest(&resp, true);
+        assert_eq!(d.reply_text, "Hello, wörld.");
+        assert_eq!(d.items, vec![resp.output]);
+    }
+
+    #[tokio::test]
+    async fn tool_call_fixture_joins_interleaved_deltas_and_keeps_thought_signatures() {
+        let (resp, _) = replay("chat_tool_calls.sse").await;
+        let d = ChatProvider::digest(&resp, false);
+        assert_eq!(d.reply_text, "Running it.");
+        let calls: Vec<_> = d
+            .tool_calls
+            .iter()
+            .map(|c| (c.call_id.as_str(), c.arguments_json.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("call_a", r#"{"command":"ls -la"}"#),
+                ("call_b", r#"{"command":"pwd"}"#),
+            ]
+        );
+        assert!(d.tool_calls.iter().all(|c| c.invalid_reason.is_none()));
+        let saved = &d.items[0]["tool_calls"];
+        assert!(saved[0].get("index").is_none());
+        // Back on the wire unchanged, except for hosts that reject unknown keys.
+        for (base, kept) in [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                true,
+            ),
+            (LOCAL, true),
+            (OPENAI, false),
+        ] {
+            let sent = wire(&cfg(base, "gemini-3-pro"), &d.items);
+            let signature = sent[0].pointer("/tool_calls/0/extra_content/google/thought_signature");
+            assert_eq!(
+                signature,
+                kept.then(|| json!("c2lnLWE=")).as_ref(),
+                "{base}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_fixture_merges_details_and_sends_them_back_to_openrouter() {
+        let (resp, events) = replay("chat_reasoning.sse").await;
+        let details = json!([{
+            "type": "reasoning.text", "text": "Let me think.", "format": "anthropic-claude-v1",
+            "index": 0, "signature": "EqQBCgIYAhIM",
+        }]);
+        assert_eq!(resp.output["reasoning"], "Let me think.");
+        assert_eq!(resp.output["reasoning_details"], details);
+        assert_eq!(resp.usage.reported_cost_usd, Some(0.0123));
+        assert_eq!(resp.usage.cache_write_5m_tokens, 300);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ReasoningDelta("Let me ".into()),
+                StreamEvent::ReasoningDelta("think.".into()),
+                StreamEvent::ReasoningPartDone,
+                StreamEvent::Completed,
+            ]
+        );
+        // A tool turn keeps its reasoning even when reasoning items are not kept.
+        let items = ChatProvider::digest(&resp, false).items;
+        let model = "anthropic/claude-sonnet-5-5";
+        let sent = wire(&cfg(OPENROUTER, model), &items);
+        assert_eq!(sent[0]["reasoning_details"], details);
+        assert!(sent[0].get("reasoning_content").is_none());
+        // Generic servers may reject the fields; `send_reasoning` overrides both defaults.
+        let has = |c: &Config| wire(c, &items)[0].get("reasoning_details").is_some();
+        assert!(!has(&cfg(LOCAL, "llama")));
+        let mut on = cfg(LOCAL, "llama");
+        on.send_reasoning = Some(true);
+        assert!(has(&on));
+        let mut off = cfg(OPENROUTER, model);
+        off.send_reasoning = Some(false);
+        assert!(!has(&off));
+    }
+
+    #[tokio::test]
+    async fn length_blocks_only_the_truncated_call() {
+        let (resp, _) = replay("chat_length.sse").await;
+        assert_eq!(resp.status, ResponseStatus::Incomplete);
+        let d = ChatProvider::digest(&resp, true);
+        let verdict: Vec<_> = d
+            .tool_calls
+            .iter()
+            .map(|c| (c.call_id.as_str(), c.invalid_reason.as_deref()))
+            .collect();
+        assert_eq!(
+            verdict,
+            vec![("call_10", None), ("call_11", Some(CUT_OFF_REASON))]
+        );
+        assert_eq!(d.tool_calls[0].arguments_json, r#"{"command":"echo done"}"#);
+        // Hosts that parse earlier arguments still get valid JSON.
+        let sent = wire(&cfg(LOCAL, "m"), &d.items);
+        let raw = sent[0]["tool_calls"][1]["function"]["arguments"].as_str();
+        let parsed: Value = serde_json::from_str(raw.unwrap()).unwrap();
+        assert_eq!(parsed["_raw_arguments"], r#"{"command":"rm -rf /tmp/bui"#);
+    }
+
+    #[tokio::test]
+    async fn error_fixture_is_a_stream_failure_and_retries() {
+        let server = MockServer::start(vec![
+            Reply::sse("chat_error.sse"),
+            Reply::sse("chat_text.sse"),
+        ])
+        .await;
+        let mut c = cfg_for(&server);
+        let err = Harness::new().send(&c, None).await.result.unwrap_err();
+        assert!(
+            matches!(&err.kind, ModelErrorKind::StreamFailure { code: Some(c), .. } if c == "502"),
+            "{err:?}"
+        );
+        let server = MockServer::start(vec![
+            Reply::sse("chat_error.sse"),
+            Reply::sse("chat_text.sse"),
+        ])
+        .await;
+        c.api_base = Some(server.api_base());
+        c.stream_max_retries = 1;
+        let h = Harness::new();
+        assert_eq!(h.ok(&c).await.output["content"], "Hello, wörld.");
+        assert!(h.events().contains(&StreamEvent::Reset));
+    }
+
+    #[tokio::test]
+    async fn a_stream_needs_done_or_a_finish_reason() {
+        let hi = delta(json!({"content": "hi"}));
+        let err = replay_data(std::slice::from_ref(&hi), false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.kind, ModelErrorKind::StreamInterrupted { .. }),
+            "{err}"
+        );
+        let done = replay_data(std::slice::from_ref(&hi), true).await.unwrap();
+        assert_eq!(done.output["content"], "hi");
+        let closed = replay_data(&[hi, finish("stop")], false).await.unwrap();
+        assert_eq!(closed.output["content"], "hi");
+        assert!(!closed.usage.reported);
+    }
+
+    #[tokio::test]
+    async fn a_finished_stream_that_drops_or_hangs_is_still_a_reply() {
+        // Frame 4 carries `finish_reason`; the usage chunk and `[DONE]` never come.
+        for hang in [false, true] {
+            let reply = Reply::sse("chat_text.sse");
+            let reply = if hang {
+                reply.hang_after_frames(4)
+            } else {
+                reply.abort_after_frames(4)
+            };
+            let server = MockServer::start(vec![reply]).await;
+            let mut c = cfg_for(&server);
+            c.stream_idle_timeout_ms = 300;
+            let started = Instant::now();
+            let resp = Harness::new().ok(&c).await;
+            assert_eq!(resp.output["content"], "Hello, wörld.");
+            assert!(!resp.usage.reported);
+            assert!(started.elapsed() < Duration::from_secs(8));
+        }
+    }
+
+    #[tokio::test]
+    async fn odd_tool_call_streams_stay_separate_and_answerable() {
+        // Every call at index 0, as some servers send parallel calls.
+        let one = |id: &str, args: &str| {
+            let mut tc = call(id, args);
+            tc["index"] = json!(0);
+            delta(json!({"tool_calls": [tc]}))
+        };
+        let resp = replay_data(
+            &[one("a", "{}"), one("b", "{\"x\":1}"), finish("tool_calls")],
+            true,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = ChatProvider::digest(&resp, true)
+            .tool_calls
+            .into_iter()
+            .map(|c| (c.call_id, c.arguments_json))
+            .collect();
+        assert_eq!(
+            ids,
+            [("a".into(), "{}".into()), ("b".into(), "{\"x\":1}".into())]
+        );
+
+        // Without ids, each call gets its own; a repeated name is not doubled.
+        let chunk = |index: u64, args: &str| {
+            delta(json!({"tool_calls": [
+                {"index": index, "id": "", "function": {"name": "bash", "arguments": args}},
+            ]}))
+        };
+        let resp = replay_data(
+            &[
+                chunk(0, "{"),
+                chunk(0, "}"),
+                chunk(1, "{}"),
+                finish("tool_calls"),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        let d = ChatProvider::digest(&resp, true);
+        assert_eq!(d.tool_calls.len(), 2);
+        assert!(d.tool_calls.iter().all(|c| {
+            c.name == "bash" && c.arguments_json == "{}" && c.call_id.starts_with("call_")
+        }));
+        assert_ne!(d.tool_calls[0].call_id, d.tool_calls[1].call_id);
+        assert_eq!(d.items[0]["tool_calls"][0]["id"], d.tool_calls[0].call_id);
+    }
+
+    #[test]
+    fn non_stream_replies_must_be_complete() {
+        let parse = |v: Value| parse_non_stream(v.to_string().as_bytes(), CacheTtl::FiveMin);
+        let message = json!({"role": "assistant", "content": null, "refusal": null,
+            "annotations": [], "tool_calls": [call("c", "{}")], "reasoning_content": "hm"});
+        let ok = parse(json!({"model": "m", "choices": [
+            {"index": 0, "message": message, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}}))
+        .unwrap();
+        assert_eq!(
+            ok.output,
+            json!({"role": "assistant", "content": null, "tool_calls": [call("c", "{}")],
+                "reasoning_content": "hm"})
+        );
+        assert!(ok.usage.reported && ok.refusal.is_none());
+
+        for bad in [
+            json!([1]),
+            json!({}),
+            json!({"choices": []}),
+            json!({"choices": [{"message": "x", "finish_reason": "stop"}]}),
+            json!({"choices": [{"message": {"content": "x"}, "finish_reason": null}]}),
+            json!({"choices": [{"message": {"content": "x"}}]}),
+        ] {
+            let err = parse(bad.clone()).unwrap_err();
+            assert!(
+                matches!(err.kind, ModelErrorKind::StreamInterrupted { .. }),
+                "{bad}"
+            );
+        }
+        for (bad, want) in [
+            (
+                json!({"error": {"code": "invalid_api_key", "type": "t"}}),
+                "invalid_api_key",
+            ),
+            (
+                json!({"error": {"code": null, "type": "server_error"}}),
+                "server_error",
+            ),
+            (
+                json!({"object": "error", "message": "m", "code": 400}),
+                "400",
+            ),
+            (
+                json!({"choices": [{"error": {"code": 502}, "finish_reason": "error"}]}),
+                "502",
+            ),
+        ] {
+            let err = parse(bad.clone()).unwrap_err();
+            assert!(
+                matches!(&err.kind, ModelErrorKind::StreamFailure { code: Some(c), .. } if c == want),
+                "{bad}: {err:?}"
+            );
+        }
+        let err = parse_non_stream(b"<html>", CacheTtl::FiveMin).unwrap_err();
+        assert!(matches!(err.kind, ModelErrorKind::JsonDecode { .. }));
+
+        let refused = parse(json!({"choices": [
+            {"message": {"content": null, "refusal": "no"}, "finish_reason": "stop"}]}));
+        assert_eq!(refused.unwrap().refusal.unwrap()["refusal"], "no");
+    }
+
+    // -- request ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn request_headers_and_the_openrouter_session_id() {
+        let server = MockServer::start(vec![Reply::sse("chat_text.sse")]).await;
+        Harness::new().ok(&cfg_for(&server)).await;
+        let req = &server.requests()[0];
+        assert_eq!(req.header("authorization"), Some("Bearer sk-test"));
+        assert_eq!(req.header("content-type"), Some("application/json"));
+        assert!(req.header("x-session-id").is_none());
+
+        // Resolve openrouter.ai to the mock server.
+        let addr = server.root()["http://".len()..].parse().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("openrouter.ai", addr)
+            .build()
+            .unwrap();
+        let h = Harness::with_client(client);
+        let mut c = cfg(&format!("http://openrouter.ai:{}/v1", addr.port()), "x/y");
+        h.ok(&c).await;
+        c.prompt_cache_key = false;
+        h.ok(&c).await;
+        let requests = server.requests();
+        assert_eq!(
+            requests[1].header("x-session-id"),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert!(requests[2].header("x-session-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_options_are_dropped_after_one_400_and_stay_dropped() {
+        let reject = || Reply::status(400, r#"{"error":{"message":"Unknown: stream_options"}}"#);
+        let server = MockServer::start(vec![reject(), Reply::sse("chat_text.sse")]).await;
+        let h = Harness::new();
+        let dir = TempDir::new().unwrap();
+        let mut trace = CallTrace::open(dir.path()).unwrap();
+        let c = cfg_for(&server);
+        h.send(&c, Some(&mut trace)).await.result.unwrap();
+        h.ok(&c).await;
+        let sent: Vec<Value> = server.requests().iter().map(|r| r.json()).collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["stream_options"], json!({"include_usage": true}));
+        let mut expected = sent[0].clone();
+        expected
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("stream_options");
+        assert_eq!(sent[1], expected);
+        assert!(sent[2].get("stream_options").is_none());
+        // The trace holds both bodies, the accepted one last.
+        let reader = TraceReader::open(dir.path()).unwrap();
+        assert_eq!(reader.body(0).unwrap(), server.requests()[0].body);
+        assert_eq!(reader.body(1).unwrap(), server.requests()[1].body);
+
+        // Once only, not for an unrelated 400, and never for the user's own setting.
+        let mut own = cfg(LOCAL, "m");
+        own.request_extra
+            .insert("stream_options".into(), json!({"include_usage": false}));
+        for (mut c, reply, want) in [
+            (cfg(LOCAL, "m"), reject(), 2),
+            (cfg(LOCAL, "m"), Reply::status(400, "bad tools"), 1),
+            (own, reject(), 1),
+        ] {
+            let server = MockServer::start(vec![reply]).await;
+            c.api_base = Some(server.api_base());
+            let err = Harness::new().send(&c, None).await.result.unwrap_err();
+            assert!(matches!(
+                err.kind,
+                ModelErrorKind::HttpStatus { status: 400, .. }
+            ));
+            assert_eq!(server.request_count(), want);
+        }
+    }
+
+    #[test]
+    fn golden_wire_sorts_messages_but_not_tools() {
+        let items = [
+            json!({"role": "user", "content": "hi", "x_vendor": {"b": 1, "a": 2}}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call("c1", "{\"z\":1,\"a\":2}")]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+        ];
+        let body = body_for(&cfg(OPENAI, "gpt-5.4"), &items, &[tool()]);
+        let expected = concat!(
+            r#"{"model":"gpt-5.4","messages":[{"content":"be brief","role":"system"},"#,
+            r#"{"content":"hi","role":"user","x_vendor":{"a":2,"b":1}},"#,
+            r#"{"content":"","role":"assistant","tool_calls":[{"function":{"arguments":"{\"z\":1,\"a\":2}","name":"bash"},"id":"c1","type":"function"}]},"#,
+            r#"{"content":"ok","role":"tool","tool_call_id":"c1"}],"#,
+            r#""tools":[{"type":"function","function":{"name":"bash","description":"run","parameters":{"type":"object","properties":{"zeta":{"type":"string","description":"z"},"alpha":{"type":"integer"}},"required":["zeta"]}}}],"#,
+            r#""stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"high","#,
+            r#""prompt_cache_key":"0123456789abcdef0123456789abcdef"}"#
+        );
+        assert_eq!(body.to_string(), expected);
+    }
+
+    #[test]
+    fn request_extra_wins_and_replaces_other_spellings() {
+        let mut c = cfg(OPENROUTER, "x/y");
+        c.max_output_tokens = Some(7);
+        c.parallel_tool_calls = false;
+        let body = body_for(&c, &[user("hi")], &[tool()]);
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert_eq!(body["max_tokens"], 7);
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert!(body.get("prompt_cache_key").is_none());
+        c.request_extra
+            .insert("reasoning_effort".into(), json!("low"));
+        c.request_extra
+            .insert("max_completion_tokens".into(), json!(9));
+        c.request_extra.insert("stream".into(), json!(false));
+        let body = body_for(&c, &[user("hi")], &[]);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert!(body.get("reasoning").is_none() && body.get("max_tokens").is_none());
+        assert!(body.get("stream_options").is_none());
+        assert!(body.get("parallel_tool_calls").is_none());
+        let mut c = cfg(OPENAI, "gpt-5.4");
+        c.max_output_tokens = Some(7);
+        assert_eq!(body_for(&c, &[], &[])["max_completion_tokens"], 7);
+    }
+
+    // -- wire sanitization ----------------------------------------------------------
+
+    #[test]
+    fn assistant_and_tool_content_is_normalized_on_the_wire_only() {
+        let items = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}),
+            json!({"role": "assistant", "content": null}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+            json!({"role": "assistant", "content": null, "reasoning_content": "only thoughts"}),
+            assistant_calls(&["c1", "c2", "c3"]),
+            json!({"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "one"}, "two", {"type": "image", "path": "s.png"},
+                {"z": 1, "b": {"y": 1, "x": 2}},
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": {"z": 1, "a": 2}}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": null}),
+            json!({"role": "developer", "content": "note"}),
+        ];
+        let before = items.clone();
+        let sent = wire(&cfg(LOCAL, "m"), &items);
+        assert_eq!(items, before);
+        let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "tool", "tool", "user"],
+            "empty assistant turns are dropped"
+        );
+        assert_eq!(sent[0]["content"], "a\nb");
+        assert_eq!(sent[1]["content"], "");
+        let flat = sent[2]["content"].as_str().unwrap();
+        assert!(flat.starts_with("one\ntwo\n[harness] image s.png not sent"));
+        assert!(
+            flat.ends_with("\n{\"b\":{\"x\":2,\"y\":1},\"z\":1}"),
+            "{flat}"
+        );
+        assert_eq!(sent[3]["content"], "{\"a\":2,\"z\":1}");
+        assert_eq!(sent[4]["content"], "");
+    }
+
+    #[test]
+    fn reasoning_content_is_backfilled_on_tool_turns_of_hosts_that_require_it() {
+        let items = [
+            assistant_calls(&["a"]),
+            result("a"),
+            json!({"role": "assistant", "content": null, "reasoning": "r", "tool_calls": [call("b", "{}")]}),
+            result("b"),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        for (base, model) in [
+            (DEEPSEEK, "deepseek-chat"),
+            ("https://api.moonshot.ai/v1", "kimi-k2.5"),
+            ("https://api.z.ai/api/paas/v4", "glm-5"),
+            (LOCAL, "moonshotai/Kimi-K2"),
+        ] {
+            let sent = wire(&cfg(base, model), &items);
+            assert_eq!(sent[0]["reasoning_content"], "", "{model}");
+            assert_eq!(sent[2]["reasoning_content"], "r", "{model}");
+            assert!(sent[4].get("reasoning_content").is_none(), "{model}");
+        }
+        let sent = wire(&cfg(LOCAL, "llama"), &items);
+        assert!(!json!(sent).to_string().contains("reasoning"));
+    }
+
+    #[test]
+    fn images_materialize_and_malformed_wrappers_are_fixed() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.png"), png()).unwrap();
+        let data = "data:image/png;base64,QUJD";
+        let items = [
+            json!({"type": "image", "path": "a.png"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image", "path": "a.png"},
+                {"type": "image", "path": "missing.png"},
+                {"type": "image_url", "image_url": data},
+                {"type": "input_image", "image_url": data, "detail": "low"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+                {"type": "image_url", "image_url": {"url": data}},
+            ]}),
+            json!({"type": "image_url", "image_url": {"url": data}}),
+        ];
+        let body = body_in(&dir, &cfg(LOCAL, "m"), &items, &[]);
+        let messages = body["messages"].as_array().unwrap();
+        let url = messages[1]["content"][0]["image_url"]["url"].as_str();
+        assert!(url.unwrap().starts_with("data:image/png;base64,iVBOR"));
+        let parts = messages[2]["content"].as_array().unwrap();
+        assert_eq!(parts[1], messages[1]["content"][0]);
+        assert_eq!(parts[2]["type"], "text");
+        assert!(
+            parts[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("image not sent")
+        );
+        let native = json!({"type": "image_url", "image_url": {"url": data}});
+        assert_eq!(parts[3], native);
+        assert_eq!(parts[4]["image_url"], json!({"url": data, "detail": "low"}));
+        assert_eq!(parts[5], native);
+        assert_eq!(parts[6], native);
+        assert_eq!(messages[3], json!({"role": "user", "content": [native]}));
+    }
+
+    #[test]
+    fn mistral_gets_short_ids_and_a_bridge() {
+        let items = [
+            user("go"),
+            assistant_calls(&["call.1", "call:1", "abcDEF123"]),
+            result("call.1"),
+            result("call:1"),
+            result("abcDEF123"),
+            user("[harness] turn 2"),
+        ];
+        let sent = wire(&cfg(MISTRAL, "mistral-large"), &items);
+        let ids: Vec<&str> = (0..3)
+            .map(|i| sent[1]["tool_calls"][i]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids[2], "abcDEF123");
+        assert_ne!(ids[0], ids[1]);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert_eq!(sent[2 + i]["tool_call_id"], *id);
+        }
+        assert_eq!(sent[5]["role"], "assistant");
+        assert_eq!(sent[6]["content"], "[harness] turn 2");
+        // Other hosts see the transcript as it is.
+        let sent = wire(&cfg(LOCAL, "m"), &items);
+        assert_eq!(sent.len(), items.len());
+        assert_eq!(sent[2]["tool_call_id"], "call.1");
+    }
+
+    #[test]
+    fn openrouter_claude_gets_two_cache_markers() {
+        let marker = json!({"type": "ephemeral"});
+        let count = |v: &Value| v.to_string().matches("cache_control").count();
+        let stale = json!({"role": "user", "content": [
+            {"type": "text", "text": "old", "cache_control": {"type": "ephemeral"}}]});
+        let items = [
+            stale,
+            assistant_calls(&["c1"]),
+            result("c1"),
+            json!({"role": "user", "content": " "}),
+        ];
+        let claude = cfg(OPENROUTER, "anthropic/claude-sonnet-5-5");
+        let body = body_for(&claude, &items, &[]);
+        assert_eq!(count(&body), 2, "{body}");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[0]["content"],
+            json!([{"type": "text", "text": "be brief", "cache_control": marker}])
+        );
+        // Blank text cannot carry a marker, so the message before it does.
+        assert_eq!(messages[3]["content"][0]["cache_control"], marker);
+        assert_eq!(messages[4]["content"], " ");
+        let mut hour = claude.clone();
+        hour.cache_ttl = CacheTtl::OneHour;
+        let body = body_for(&hour, &items, &[]);
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["ttl"],
+            "1h"
+        );
+        for other in [
+            cfg(OPENROUTER, "openai/gpt-5.4"),
+            cfg(LOCAL, "claude-sonnet-5-5"),
+        ] {
+            assert_eq!(count(&body_for(&other, &items, &[])), 0);
+        }
+    }
+
+    #[test]
+    fn no_tools_sends_an_earlier_tool_exchange_as_text() {
+        let mut c = cfg(LOCAL, "m");
+        c.no_tools = true;
+        let items = [
+            json!({"role": "assistant", "content": "ok", "tool_calls": [call("a", "{\"command\":\"ls\"}")]}),
+            result("a"),
+        ];
+        assert_eq!(
+            wire(&c, &items),
+            vec![
+                json!({"content": "ok\n[earlier tool call a: bash {\"command\":\"ls\"}]", "role": "assistant"}),
+                user("[earlier tool result for a]\nout"),
+            ]
+        );
+        assert_eq!(first_tool_item(&items[0]), Some("bash"));
+        assert_eq!(first_tool_item(&user("x")), None);
+    }
+
+    /// Reverses the key order of every object, as a script rewriting the file might.
+    fn shuffled(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .rev()
+                    .map(|(k, v)| (k.clone(), shuffled(v)))
+                    .collect::<Map<_, _>>(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(shuffled).collect()),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn shuffled_transcript_keys_and_follow_ups_keep_the_wire_prefix() {
+        let items = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "go"}, {"type": "image_url", "image_url": {"url": "data:,", "detail": "low"}}]}),
+            json!({"role": "assistant", "content": null, "reasoning_details": [{"type": "reasoning.text", "text": "t", "index": 0}],
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{\"z\":1,\"a\":2}"},
+                    "extra_content": {"google": {"thought_signature": "s", "a": 1}}}]}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": {"z": {"b": 1, "a": 2}, "c": 3}}),
+            user("next"),
+        ];
+        let mixed: Vec<Value> = items.iter().map(shuffled).collect();
+        assert_ne!(json!(items).to_string(), json!(mixed).to_string());
+        for (base, model) in [
+            (LOCAL, "m"),
+            (MISTRAL, "m"),
+            (OPENROUTER, "anthropic/claude-sonnet-5-5"),
+            (DEEPSEEK, "deepseek-chat"),
+        ] {
+            let c = cfg(base, model);
+            let wire = body_for(&c, &items, &[tool()]).to_string();
+            assert_eq!(wire, body_for(&c, &mixed, &[tool()]).to_string(), "{base}");
+            assert!(wire.contains(r#""properties":{"zeta""#), "{base}");
+        }
+        // A follow-up only appends.
+        let c = cfg(LOCAL, "m");
+        let mut longer = mixed;
+        longer.push(json!({"role": "assistant", "content": "done"}));
+        let (short, long) = (wire(&c, &items), wire(&c, &longer));
+        assert_eq!(
+            json!(short).to_string(),
+            json!(long[..short.len()]).to_string()
+        );
+    }
+
+    // -- pairing --------------------------------------------------------------------
+
+    #[test]
+    fn results_pair_with_their_own_turn() {
+        // The id repeats: only the first turn is answered.
+        let items = [
+            assistant_calls(&["c", "d"]),
+            result("d"),
+            user("x"),
+            assistant_calls(&["c"]),
+            user("y"),
+        ];
+        assert_eq!(open_calls(&items), ["c", "c"]);
+        let paired = ChatProvider::pair_calls(&items);
+        assert!(open_calls(&paired).is_empty());
+        let roles: Vec<_> = paired.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            [
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+                "assistant",
+                "tool",
+                "user"
+            ]
+        );
+
+        let provider = Harness::new().provider;
+        let mut items = vec![assistant_calls(&["a", "b"]), user("z")];
+        for id in ["a", "b"] {
+            let r = provider.tool_result(id, "out");
+            provider.insert_tool_result(&mut items, id, r);
+        }
+        assert_eq!(
+            items,
+            [
+                assistant_calls(&["a", "b"]),
+                result("a"),
+                result("b"),
+                user("z")
+            ]
+        );
+        assert!(provider.open_calls(&items).is_empty());
+    }
+
+    #[test]
+    fn strip_helpers_remove_images_and_reasoning() {
+        let provider = Harness::new().provider;
+        let img = json!({"type": "image", "path": "p.png"});
+        let mut items = vec![
+            img.clone(),
+            json!({"role": "user", "content": [{"type": "text", "text": "t"}, {"type": "image_url", "image_url": {"url": "u"}}]}),
+            json!({"role": "tool", "tool_call_id": "c", "content": [img]}),
+        ];
+        assert_eq!(provider.strip_images(&mut items), 2);
+        assert_eq!(provider.strip_images(&mut items), 0);
+        assert!(
+            items[0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("p.png")
+        );
+        let mut items = vec![
+            json!({"role": "assistant", "content": "a", "reasoning": "r", "reasoning_details": []}),
+            json!({"role": "assistant", "content": null, "reasoning_content": "r"}),
+            json!({"role": "assistant", "content": "b"}),
+        ];
+        assert_eq!(provider.strip_reasoning(&mut items), 2);
+        assert_eq!(
+            items,
+            [
+                json!({"role": "assistant", "content": "a"}),
+                json!({"role": "assistant", "content": "b"}),
+            ]
+        );
+    }
+
+    fn arb_item() -> impl Strategy<Value = Value> {
+        let id = prop::sample::select(vec!["c0", "c1", "call.1", "call:1", "abcdefghi"]);
+        prop_oneof![
+            prop::collection::btree_set(id.clone(), 1..4)
+                .prop_map(|ids| assistant_calls(&ids.into_iter().collect::<Vec<_>>())),
+            id.prop_map(result),
+            Just(user("u")),
+            Just(json!({"role": "assistant", "content": "a"})),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn pair_calls_closes_every_call_in_order_and_is_idempotent(
+            items in prop::collection::vec(arb_item(), 0..13)
+        ) {
+            let paired = ChatProvider::pair_calls(&items);
+            prop_assert!(open_calls(&paired).is_empty());
+            let mut rest = paired.iter();
+            prop_assert!(items.iter().all(|i| rest.any(|p| p == i)));
+            prop_assert_eq!(&ChatProvider::pair_calls(&paired), &paired);
+
+            // On Mistral, no `user` message directly follows a `tool` message.
+            let sent = wire(&cfg(MISTRAL, "m"), &paired);
+            for pair in sent.windows(2) {
+                prop_assert!(!(pair[0]["role"] == "tool" && pair[1]["role"] == "user"));
+            }
+        }
+
+        #[test]
+        fn mistral_ids_are_valid_and_collision_free(
+            ids in prop::collection::btree_set("[a-zA-Z0-9_.:-]{0,12}", 0..30)
+        ) {
+            let map = mistral_ids(ids.iter().map(String::as_str));
+            prop_assert_eq!(map.len(), ids.len());
+            let out: std::collections::BTreeSet<&String> = map.values().collect();
+            prop_assert_eq!(out.len(), ids.len());
+            for id in out {
+                prop_assert!(id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+            }
+        }
+    }
+}
