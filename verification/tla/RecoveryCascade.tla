@@ -238,6 +238,7 @@ ErrStep1Config400 ==
 ErrStep2OverflowCompactOrStop ==
     \* Overflow when NOT (edited_pending /\ edit_grew): compact once or stop context_full.
     /\ CanCall
+    /\ ~edit_unsent
     /\ edit_unsent' = FALSE
     /\ ~(edited_pending /\ edit_grew)
     /\ IF ~compacted_this_turn /\ inner_recoveries < MaxInnerRecoveries
@@ -273,7 +274,8 @@ AdoptEditInFlight ==
                    compacted_this_turn, refusal_pure, precedence_ok>>
 
 ErrStep3SendNewEdit ==
-    \* The rejected request did not hold the edit, so it is sent instead of rolled back.
+    \* The rejected request did not hold the edit, so it is sent before steps 2 to 6 may stop
+    \* for, roll back or repair anything.
     /\ CanCall
     /\ inner_recoveries < MaxInnerRecoveries
     /\ edit_unsent
@@ -336,6 +338,7 @@ ErrStep3RollbackStage2 ==
 
 ErrStep4RepairToolPairs ==
     /\ CanCall
+    /\ ~edit_unsent
     /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ has_unpaired
@@ -350,6 +353,7 @@ ErrStep4RepairToolPairs ==
 
 ErrStep5StripImages ==
     /\ CanCall
+    /\ ~edit_unsent
     /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ has_images
@@ -365,6 +369,7 @@ ErrStep5StripImages ==
 
 ErrStep6StripReasoning ==
     /\ CanCall
+    /\ ~edit_unsent
     /\ edit_unsent' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ has_reasoning
