@@ -1391,6 +1391,101 @@
     "edit_pending": true
    },
    "expected_step": 3
+  },
+  {
+   "name": "422 tool schema error that mentions an image field is not a strip",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "unknown field `image`",
+      "param": "tools[0].function.parameters"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_images": true
+   },
+   "expected_step": 8
+  },
+  {
+   "name": "422 content problem and an unrelated schema problem is not an edit rejection",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "messages[0].content: too long; tools[0].function: missing field `name`"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 8
+  },
+  {
+   "name": "422 tool property called input1 is not a history position",
+   "provider": "openrouter",
+   "source": "synthetic: serde wording used by OpenAI-compatible hosts; not taken from a provider document",
+   "error": {
+    "kind": "http",
+    "status": 422,
+    "body": {
+     "error": {
+      "message": "tools[0].function.parameters.properties.input1.content: invalid type: map, expected a string"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 8
+  },
+  {
+   "name": "stream failure with a specific code on an unpaired call with an edit pending",
+   "provider": "openai-responses",
+   "source": "design-spec step 3: the error type counts when the code is more specific",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_value",
+    "body": {
+     "type": "response.failed",
+     "response": {
+      "error": {
+       "type": "invalid_request_error",
+       "code": "invalid_value",
+       "message": "No tool output found for function call call_abc123."
+      }
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "stream failure on an unpaired call without last_good is repaired",
+   "provider": "openai-responses",
+   "source": "design-spec steps 3 and 4",
+   "error": {
+    "kind": "stream",
+    "code": "invalid_request_error",
+    "body": "No tool output found for function call call_abc123."
+   },
+   "facts": {
+    "edit_pending": true,
+    "last_good_exists": false,
+    "has_open_calls": true
+   },
+   "expected_step": 4
   }
  ]
 }

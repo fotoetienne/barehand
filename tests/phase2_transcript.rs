@@ -1953,6 +1953,48 @@ fn pairing_calls_across_the_saved_boundary_keeps_the_tail_for_every_provider() {
     }
 }
 
+/// Nothing can be rolled back to an unreadable `last_good`, but the live transcript is fine.
+#[test]
+fn an_unreadable_last_good_blocks_neither_another_edit_nor_a_restart() {
+    let mut env = Env::standard();
+    env.external_write(&[user("first edit")]);
+    adopted(env.load("between turns"));
+    env.commit(false).unwrap();
+    let good = env.store.last_good_path.clone();
+    fs::write(&good, "broken").unwrap();
+
+    // No token estimate, so growth would be judged against `last_good`.
+    assert_eq!(env.store.context_est, None);
+    env.external_write(&[user("second edit")]);
+    adopted(env.load("between turns"));
+    assert!(env.store.rollback_pending(&mut env.meta).is_err());
+    env.commit(false).unwrap();
+
+    let (mut store, mut meta) = restart(&env);
+    let branch = recover(&mut store, &mut meta, env.dir());
+    assert_eq!(branch, StartRecovery::Consistent);
+    assert_eq!(store.items, [user("second edit")]);
+    assert!(meta.transcript_edit_pending);
+
+    // Edited while no process ran.
+    env.external_write(&[user("third edit")]);
+    let (mut store, mut meta) = restart(&env);
+    let branch = recover(&mut store, &mut meta, env.dir());
+    assert_eq!(branch, StartRecovery::PendingEdit);
+    assert_eq!(store.items, [user("third edit")]);
+    assert_eq!(fs::read(&good).unwrap(), b"broken", "nothing is promoted");
+
+    // Without either file there is nothing to start from.
+    fs::write(&env.store.path, "broken").unwrap();
+    let (mut store, mut meta) = restart(&env);
+    let path = env.meta_path();
+    assert!(
+        store
+            .recover_on_start(&mut meta, &path, env.dir(), MAX)
+            .is_err()
+    );
+}
+
 #[test]
 fn grow_then_shrink_while_pending_still_counts_as_grown() {
     let mut env = Env::standard();

@@ -3037,7 +3037,7 @@ async fn recovery_retries_are_capped_when_every_attempt_is_repairable() {
     let path = dir.join("transcript.json");
     let edits = std::sync::atomic::AtomicUsize::new(0);
     // Something else edits the transcript during every request, so each rejection finds a new
-    // edit to roll back. The error event comes right before the cascade looks for edits.
+    // edit to send. The error event comes right before the cascade looks for edits.
     let mut agent = Agent::open(&dir)
         .barehand_home(env.home())
         .config(env.cfg())
@@ -3059,7 +3059,7 @@ async fn recovery_retries_are_capped_when_every_attempt_is_repairable() {
         .iter()
         .filter(|e| e["kind"] == "recovery" && e["step"] == 3)
         .count();
-    assert_eq!(steps, 7, "the cap is checked after the 7th repair");
+    assert_eq!(steps, 6, "the 7th error repairs nothing");
 }
 
 #[tokio::test]
@@ -3160,19 +3160,28 @@ async fn a_pending_edit_without_a_usable_last_good_is_repaired_in_place() {
 /// An edit made during the rejected request is adopted by the cascade itself, after the check
 /// for open calls that precedes each turn.
 #[tokio::test]
-async fn a_strip_closes_a_call_left_open_by_an_edit_made_during_the_request() {
+async fn a_repair_closes_a_call_left_open_by_an_edit_made_during_the_request() {
     let reasoning =
         json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
     for (status, message, keep_last_good) in [
         (422, "Model does not support vision input", true),
         (400, "this model does not support image input", false),
         (400, "Invalid signature in thinking block", false),
+        // A stream failure, not an HTTP status: step 4, as there is no rollback target.
+        (0, "No tool output found for function call open1.", false),
     ] {
-        let env = Env::new(vec![
-            http_error(status, &json!({"error": {"message": message}}).to_string()),
-            say("recovered"),
-        ])
-        .await;
+        let failure = if status == 0 {
+            sse(
+                "response.failed",
+                json!({"status": "failed", "error": {
+                    "type": "invalid_request_error", "code": "invalid_value",
+                    "message": message,
+                }}),
+            )
+        } else {
+            http_error(status, &json!({"error": {"message": message}}).to_string())
+        };
+        let env = Env::new(vec![failure, say("recovered")]).await;
         let dir = saved_session(&env, &[user_text("task"), image_message()]);
         let edited = [
             user_text("EDITED"),
@@ -3208,6 +3217,84 @@ async fn a_strip_closes_a_call_left_open_by_an_edit_made_during_the_request() {
         assert!(sent.contains("EDITED"), "{sent}");
         assert_eq!(sent.matches("function_call_output").count(), 1, "{sent}");
     }
+}
+
+/// The server rejected the first edit. A second one, made during that request, was never sent,
+/// so it gets its own request before it can be rolled back.
+#[tokio::test]
+async fn an_edit_made_during_a_rejected_request_is_sent_before_it_can_be_rolled_back() {
+    let schema = r#"{"error":{"message":"messages[1].content: invalid type: map"}}"#;
+    for (accepted, keep_last_good) in [(true, true), (true, false), (false, true)] {
+        let mut replies = vec![edit_call("c1"), http_error(422, schema)];
+        if !accepted {
+            replies.push(http_error(422, schema));
+        }
+        replies.push(say("done"));
+        let env = Env::new(replies).await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        prepare_edit(&env, &dir, &[user_text("task"), bad_item()]);
+        let edit_dir = dir.clone();
+        let once = std::sync::Once::new();
+        let actions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = actions.clone();
+        let mut agent = Agent::open(&dir)
+            .barehand_home(env.home())
+            .config(env.cfg())
+            .on_event(move |ev| match ev {
+                barehand::events::AgentEvent::Error { .. } => once.call_once(|| {
+                    let doc = json!({"items": [user_text("task"), user_text("CORRECTED")]});
+                    std::fs::write(edit_dir.join("transcript.json"), doc.to_string()).unwrap();
+                    if !keep_last_good {
+                        let good = edit_dir.join(".state/transcript.last_good.json");
+                        std::fs::remove_file(good).unwrap();
+                    }
+                }),
+                barehand::events::AgentEvent::Recovery { action, .. } => {
+                    seen.lock().unwrap().push(action);
+                }
+                _ => {}
+            })
+            .build()
+            .unwrap();
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+        let resent = body_json(&env, 2);
+        assert!(resent.contains("CORRECTED"), "{resent}");
+        assert!(!resent.contains("BADEDIT"), "{resent}");
+        assert_eq!(flat(agent.items()).contains("CORRECTED"), accepted);
+        let expected: &[&str] = if accepted {
+            &["send_new_edit"]
+        } else {
+            &["send_new_edit", "rollback_edit"]
+        };
+        assert_eq!(*actions.lock().unwrap(), expected);
+    }
+}
+
+/// `last_good` holds an image that the server now refuses: after a strip and a rollback it is
+/// stripped again at once, so the turn's output is not lost to Stage 2.
+#[tokio::test]
+async fn a_rollback_repeats_the_strips_that_last_good_still_needs() {
+    let (env, out, agent) = edited_run(
+        &[user_text("task"), image_message()],
+        &[user_text("task"), image_message(), bad_item()],
+        vec![
+            http_error(
+                422,
+                r#"{"error":{"message":"Model does not support vision input"}}"#,
+            ),
+            http_error(400, BAD_HISTORY),
+            say("recovered"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    let stage1 = body_json(&env, 3);
+    assert!(!stage1.contains("BADEDIT"), "{stage1}");
+    assert!(!stage1.contains("base64,AAAA"), "{stage1}");
+    assert!(stage1.contains("EARLIER-OUTPUT"), "{stage1}");
+    assert!(!flat(agent.items()).contains("base64,AAAA"));
 }
 
 #[tokio::test]

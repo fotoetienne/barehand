@@ -128,6 +128,14 @@ pub enum CascadeStep {
 }
 
 impl CascadeStep {
+    /// Whether the step repairs the history and calls the model again.
+    fn retries(self) -> bool {
+        matches!(
+            self,
+            Self::RollbackEdit | Self::RepairToolPairs | Self::StripImages | Self::StripReasoning
+        )
+    }
+
     /// The snake_case name used in events.
     fn name(self) -> &'static str {
         match self {
@@ -185,6 +193,10 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     // (whose markers, such as "image", a billing message may happen to contain).
     if err.is_quota_exhausted() {
         return CascadeStep::Quota;
+    }
+    // An error that blames the tool schemas or another parameter may mention "image" too.
+    if err.names_request_parameter() {
+        return CascadeStep::Other;
     }
     // Step 3 takes most of these errors while an edit is pending. What reaches steps 4 to 6
     // then (no `last_good` to roll back to, or an error that is not about the edit) is
@@ -433,6 +445,9 @@ impl AgentBuilder {
             unreadable_sha: None,
             result_error: None,
             turn_had_recovery: false,
+            recoveries: 0,
+            stripped_images: false,
+            stripped_reasoning: false,
             signal: Arc::new(AtomicI32::new(0)),
             signal_task: std::sync::Mutex::new(None),
             _lock: lock,
@@ -679,6 +694,12 @@ pub struct Agent {
     result_error: Option<String>,
     /// A recovery step changed the history during this turn (`turn_had_recovery`).
     turn_had_recovery: bool,
+    /// Recovery retries in this turn, at most [`MAX_INNER_ITERATIONS`].
+    recoveries: u32,
+    /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
+    /// `last_good`, which still has it, so it is stripped again.
+    stripped_images: bool,
+    stripped_reasoning: bool,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
@@ -783,6 +804,9 @@ impl Agent {
                     .to_string(),
             );
             self.turn_had_recovery = true;
+            // `last_good` is now the converted live transcript, with the strips in it.
+            self.stripped_images = false;
+            self.stripped_reasoning = false;
         }
         self.provider = provider;
         Ok(())
@@ -1361,7 +1385,7 @@ impl Agent {
 
             // Steps 4 to 8: the bounded inner loop around the model call.
             let mut empty_replies = 0u32;
-            let mut recoveries = 0u32;
+            self.recoveries = 0;
             let (resp, new_items, tool_calls, reply_text) = loop {
                 debug_assert!(
                     self.provider.open_calls(&self.store.items).is_empty(),
@@ -1381,12 +1405,6 @@ impl Agent {
                         match self.recover_model_error(&err)? {
                             Recovery::Stop(status, text) => return self.stop(status, text),
                             Recovery::Retry => {
-                                recoveries += 1;
-                                if recoveries > MAX_INNER_ITERATIONS {
-                                    return self.fail_turn(format!(
-                                        "gave up after {MAX_INNER_ITERATIONS} recovery retries in one turn"
-                                    ));
-                                }
                                 // The provider resets only the retries it makes itself.
                                 if self.partial_stream.load(Ordering::SeqCst)
                                     && let Some(observe) = self.stream_observer()
@@ -1456,6 +1474,8 @@ impl Agent {
                 if !self.holding_unreadable_edit() {
                     self.store
                         .confirm_accepted(&mut self.session.meta, &meta_path)?;
+                    self.stripped_images = false;
+                    self.stripped_reasoning = false;
                 }
                 if self.cfg.provider == ProviderKind::Anthropic {
                     self.session.meta.cache_anchors.push(sent_item_count);
@@ -1753,7 +1773,11 @@ impl Agent {
     /// The single call site for the 8-step recovery cascade (`RecoveryCascade.tla`,
     /// `ErrStep1Config400` to `ErrStep8OtherOrRecoveryCap`). [`cascade_step`] picks the step;
     /// this runs it. A retry mutates history and saves before returning
-    /// [`Recovery::Retry`], and the inner loop in `run_turn_inner` caps the retries.
+    /// [`Recovery::Retry`]. Once the turn has used [`MAX_INNER_ITERATIONS`] retries, a step
+    /// that would retry ends the turn instead, without touching the history.
+    ///
+    /// An edit made while the rejected request was in flight was never sent, so the rejection
+    /// says nothing about it: instead of a rollback it gets a request of its own.
     ///
     /// Step 2 has no compaction to run yet, so an overflow that is not a growth-edit
     /// rollback ends the turn as `context_full`.
@@ -1766,10 +1790,31 @@ impl Agent {
             turn,
             message: err.to_string(),
         });
-        self.sync_transcript("mid-turn")?;
+        let edited_in_flight = self.sync_transcript("mid-turn")?;
 
+        let text = err.to_string();
         let mut facts = self.cascade_facts();
         let mut step = cascade_step(err, &facts);
+        let send_edit = edited_in_flight
+            && matches!(step, CascadeStep::RollbackEdit | CascadeStep::Other)
+            && err.rejects_transcript_edit(facts.edit_grew_context);
+        if (send_edit || step.retries()) && self.recoveries >= MAX_INNER_ITERATIONS {
+            let text = format!("gave up after {MAX_INNER_ITERATIONS} recovery retries in one turn");
+            self.event(AgentEvent::Error {
+                turn,
+                message: text.clone(),
+            });
+            return self.give_up(text);
+        }
+        if send_edit {
+            return self.finish_recovery(
+                CascadeStep::RollbackEdit,
+                "send_new_edit",
+                &format!(
+                    "[harness] the API rejected the previous request ({text}). transcript.json was edited while that request was running, so the edited transcript is sent now."
+                ),
+            );
+        }
         let mut kept_tail = false;
         if step == CascadeStep::RollbackEdit {
             match self.store.rollback_pending(&mut self.session.meta) {
@@ -1782,7 +1827,6 @@ impl Agent {
                 }
             }
         }
-        let text = err.to_string();
         match step {
             CascadeStep::ConfigError | CascadeStep::Other => {
                 self.commit(false)?;
@@ -1809,7 +1853,13 @@ impl Agent {
                 // Saved without the note first: after a crash, a file equal to `last_good` is
                 // recognised as clean.
                 self.commit(false)?;
-                self.finish_recovery(step, &note)
+                if self.stripped_images {
+                    self.strip_images();
+                }
+                if self.stripped_reasoning {
+                    self.strip_reasoning();
+                }
+                self.finish_recovery(step, step.name(), &note)
             }
             CascadeStep::RepairToolPairs => {
                 if !self.repair_tool_pairs() {
@@ -1817,34 +1867,31 @@ impl Agent {
                 }
                 self.finish_recovery(
                     step,
+                    step.name(),
                     &format!(
                         "[harness] the API reported unpaired tool calls ({text}); results were filled in for them."
                     ),
                 )
             }
             CascadeStep::StripImages => {
-                let provider = &self.provider;
-                if !self.store.rewrite_items(&mut self.session.meta, |items| {
-                    provider.strip_images(items);
-                }) {
+                if !self.strip_images() {
                     return self.give_up(text);
                 }
                 self.finish_recovery(
                     step,
+                    step.name(),
                     &format!(
                         "[harness] the API rejected image data ({text}); images were replaced with text placeholders."
                     ),
                 )
             }
             CascadeStep::StripReasoning => {
-                let provider = &self.provider;
-                if !self.store.rewrite_items(&mut self.session.meta, |items| {
-                    provider.strip_reasoning(items);
-                }) {
+                if !self.strip_reasoning() {
                     return self.give_up(text);
                 }
                 self.finish_recovery(
                     step,
+                    step.name(),
                     &format!(
                         "[harness] the API rejected reasoning items ({text}); they were removed (common after switching models)."
                     ),
@@ -1853,7 +1900,29 @@ impl Agent {
         }
     }
 
-    /// A repair that [`cascade_step`] predicted changed nothing: end the turn as step 8 would.
+    /// Replaces images with placeholders, and remembers it for a rollback. Returns whether
+    /// there were any.
+    fn strip_images(&mut self) -> bool {
+        let provider = &self.provider;
+        let changed = self.store.rewrite_items(&mut self.session.meta, |items| {
+            provider.strip_images(items);
+        });
+        self.stripped_images |= changed;
+        changed
+    }
+
+    /// [`Agent::strip_images`] for reasoning items.
+    fn strip_reasoning(&mut self) -> bool {
+        let provider = &self.provider;
+        let changed = self.store.rewrite_items(&mut self.session.meta, |items| {
+            provider.strip_reasoning(items);
+        });
+        self.stripped_reasoning |= changed;
+        changed
+    }
+
+    /// Saves, and ends the turn as step 8 would: the retries are used up, or a repair that
+    /// [`cascade_step`] predicted changed nothing.
     fn give_up(&mut self, text: String) -> Result<Recovery, AgentError> {
         self.commit(false)?;
         Ok(Recovery::Stop(SessionStatus::Error, text))
@@ -1876,14 +1945,21 @@ impl Agent {
 
     /// Ends a retrying cascade step: closes tool calls left open by an edit adopted since the
     /// request, adds the `role: "user"` note, and saves.
-    fn finish_recovery(&mut self, step: CascadeStep, note: &str) -> Result<Recovery, AgentError> {
+    /// `action` names the recovery in events.
+    fn finish_recovery(
+        &mut self,
+        step: CascadeStep,
+        action: &'static str,
+        note: &str,
+    ) -> Result<Recovery, AgentError> {
         self.turn_had_recovery = true;
+        self.recoveries += 1;
         let turn = self.session.meta.turn;
         self.journal
             .emit(turn, "recovery", json!({"step": step as u8}));
         self.event(AgentEvent::Recovery {
             turn,
-            action: step.name(),
+            action,
             message: note.to_string(),
         });
         self.repair_tool_pairs();
@@ -2166,13 +2242,14 @@ impl Agent {
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
     /// file is unusable.
-    fn sync_transcript(&mut self, when: &str) -> Result<(), AgentError> {
+    fn sync_transcript(&mut self, when: &str) -> Result<bool, AgentError> {
         let max = self.max_image_bytes();
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
         self.report_edit_set_aside();
         let turn = self.session.meta.turn;
+        let adopted = matches!(outcome, EditOutcome::Adopted { .. });
         match outcome {
             EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
             EditOutcome::Invalid { error } => {
@@ -2235,7 +2312,7 @@ impl Agent {
                 );
             }
         }
-        Ok(())
+        Ok(adopted)
     }
 
     fn journal_model_call(
