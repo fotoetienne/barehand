@@ -413,8 +413,8 @@ fn str_field(item: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// `session_id` header value: the 32-hex cache key as a hyphenated UUID.
-fn hyphenate_uuid(cache_key: &str) -> String {
+/// Session header value: the 32-hex cache key as a hyphenated UUID.
+pub(super) fn hyphenate_uuid(cache_key: &str) -> String {
     uuid::Uuid::parse_str(cache_key)
         .map(|u| u.hyphenated().to_string())
         .unwrap_or_else(|_| cache_key.to_string())

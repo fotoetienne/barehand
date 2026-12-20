@@ -32,6 +32,22 @@ should keep passing unchanged, apart from ids, text, and token counts.
 | `anthropic_refusal.sse` | `stop_reason: refusal` |
 | `anthropic_error.sse` | An `error` event (`overloaded_error`) in mid-stream |
 
+## `chat_*.sse`
+
+All of these are **synthetic**, written by hand from the documented Chat Completions chunk
+shapes of OpenAI, Gemini's compatible endpoint, and OpenRouter (not recorded from a live API,
+which needs API keys). Replace them with real recordings when one is available; the replay
+tests in `tests/phase5_providers.rs` should keep passing unchanged, apart from ids, text, and
+token counts.
+
+| File | Covers |
+| --- | --- |
+| `chat_text.sse` | Text deltas, `stop`, a trailing usage chunk with empty `choices`, `[DONE]` |
+| `chat_tool_calls.sse` | Text and two interleaved `tool_calls`, one with Gemini `extra_content.google.thought_signature` |
+| `chat_reasoning.sse` | OpenRouter: a comment keepalive, `reasoning` with indexed `reasoning_details` and a signature, a tool call, `usage.cost` |
+| `chat_length.sse` | `finish_reason: length`: one complete call, one with truncated arguments |
+| `chat_error.sse` | OpenRouter: an `error` object in mid-stream, after partial text |
+
 ## Other files
 
 - `test_root.pem`: a throwaway root certificate for TLS client tests.

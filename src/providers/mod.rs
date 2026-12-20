@@ -12,6 +12,7 @@ use crate::calltrace::CallTrace;
 use crate::config::{Config, Meta, ProviderKind};
 
 pub mod anthropic;
+pub mod chat;
 pub mod client;
 pub mod convert;
 pub mod responses;
@@ -19,6 +20,7 @@ pub mod retry;
 pub mod sse;
 
 pub use anthropic::AnthropicProvider;
+pub use chat::ChatProvider;
 pub use responses::ResponsesProvider;
 
 /// Everything one provider call needs. `trace` is mutable so `send` can record
@@ -131,6 +133,7 @@ pub struct Digest {
 pub enum AnyProvider {
     Responses(ResponsesProvider),
     Anthropic(AnthropicProvider),
+    Chat(ChatProvider),
 }
 
 impl AnyProvider {
@@ -139,6 +142,7 @@ impl AnyProvider {
         match self {
             Self::Responses(p) => p.send(ctx).await,
             Self::Anthropic(p) => p.send(ctx).await,
+            Self::Chat(p) => p.send(ctx).await,
         }
     }
 
@@ -146,6 +150,7 @@ impl AnyProvider {
         match self {
             Self::Responses(_) => ResponsesProvider::digest(resp, keep_reasoning_items),
             Self::Anthropic(_) => AnthropicProvider::digest(resp, keep_reasoning_items),
+            Self::Chat(_) => ChatProvider::digest(resp, keep_reasoning_items),
         }
     }
 
@@ -153,6 +158,7 @@ impl AnyProvider {
         match self {
             Self::Responses(_) => ResponsesProvider::pair_calls(items),
             Self::Anthropic(_) => AnthropicProvider::pair_calls(items),
+            Self::Chat(_) => ChatProvider::pair_calls(items),
         }
     }
 
@@ -161,6 +167,7 @@ impl AnyProvider {
         match self {
             Self::Responses(_) => responses::strip_images(items),
             Self::Anthropic(_) => anthropic::strip_images(items),
+            Self::Chat(_) => chat::strip_images(items),
         }
     }
 
@@ -169,6 +176,7 @@ impl AnyProvider {
         match self {
             Self::Responses(_) => responses::strip_reasoning(items),
             Self::Anthropic(_) => anthropic::strip_reasoning(items),
+            Self::Chat(_) => chat::strip_reasoning(items),
         }
     }
 
@@ -177,6 +185,7 @@ impl AnyProvider {
         match self {
             Self::Responses(_) => responses::open_calls(items),
             Self::Anthropic(_) => anthropic::open_calls(items),
+            Self::Chat(_) => chat::open_calls(items),
         }
     }
 
@@ -189,12 +198,14 @@ impl AnyProvider {
                 "output": output,
             }),
             Self::Anthropic(_) => anthropic::tool_result_message(call_id, output),
+            Self::Chat(_) => chat::tool_result_message(call_id, output),
         }
     }
 
     /// Put the result of `call_id` where it pairs with its call. Responses keeps results
     /// after the contiguous group of call items; Anthropic keeps them all in the one `user`
-    /// message right after the call's `assistant` message.
+    /// message right after the call's `assistant` message; Chat keeps them in the run of `tool`
+    /// messages after it.
     pub fn insert_tool_result(&self, items: &mut Vec<Value>, call_id: &str, result: Value) {
         match self {
             Self::Responses(_) => {
@@ -221,6 +232,7 @@ impl AnyProvider {
                 items.insert(at, result);
             }
             Self::Anthropic(_) => anthropic::insert_tool_result(items, call_id, result),
+            Self::Chat(_) => chat::insert_tool_result(items, call_id, result),
         }
     }
 
@@ -236,6 +248,7 @@ impl AnyProvider {
                     .collect::<Vec<_>>(),
             }),
             Self::Anthropic(_) => anthropic::user_message(parts),
+            Self::Chat(_) => chat::user_message(parts),
         }
     }
 }
@@ -254,7 +267,13 @@ pub fn map_effort(provider: ProviderKind, effort: &str) -> String {
 /// The name (else the type) of the first tool item in a response's `output`: a call the
 /// harness would run, or any part of one the provider hosts (`server_tool_use`,
 /// `web_search_call`, `mcp_list_tools`, ...), which `digest` does not report as a tool call.
+/// For Chat, whose `output` is one message, the first entry of `tool_calls`.
 pub fn first_tool_item(output: &Value) -> Option<&str> {
+    if output.is_object() {
+        let call = output.get("tool_calls")?.as_array()?.first()?;
+        let name = call.pointer("/function/name").and_then(Value::as_str);
+        return Some(name.unwrap_or("unnamed"));
+    }
     let item = output.as_array()?.iter().find(|item| is_tool_item(item))?;
     let field = |key: &str| item.get(key).and_then(Value::as_str);
     field("name").or_else(|| field("type"))
@@ -378,8 +397,9 @@ impl ModelError {
         if !status_ok || is_rate_limit_text(&text) {
             return false;
         }
-        // 413 is a size rejection whatever the body says.
+        // 413 is a size rejection whatever the body says, also as a code inside a stream.
         matches!(&self.kind, ModelErrorKind::HttpStatus { status: 413, .. })
+            || matches!(&self.kind, ModelErrorKind::StreamFailure { code: Some(c), .. } if c == "413")
             || MARKERS.iter().any(|m| text.contains(m))
     }
 

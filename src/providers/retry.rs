@@ -140,6 +140,14 @@ fn is_fatal_stream_code(code: &str) -> bool {
             | "unauthorized"
             | "permission_denied"
             | "not_found_error"
+            // OpenRouter puts the upstream HTTP status in `code`.
+            | "400"
+            | "401"
+            | "402"
+            | "403"
+            | "404"
+            | "413"
+            | "422"
     )
 }
 

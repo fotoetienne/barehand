@@ -39,7 +39,7 @@ use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
-    AnthropicProvider, AnyProvider, ModelError, NormalizedResponse, ResponseStatus,
+    AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
     ResponsesProvider, SendContext, StreamEvent, first_tool_item,
 };
 use crate::session::{
@@ -458,9 +458,11 @@ fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> 
             let client = build_client(cfg.effective_api_base())?;
             Ok(AnyProvider::Anthropic(AnthropicProvider::new(client, key)))
         }
-        other => Err(AgentError::Other(format!(
-            "provider {other:?} is not implemented yet"
-        ))),
+        ProviderKind::OpenaiChat => {
+            let key = resolve_api_key(cfg, home)?;
+            let client = build_client(cfg.effective_api_base())?;
+            Ok(AnyProvider::Chat(ChatProvider::new(client, key)))
+        }
     }
 }
 
@@ -2285,8 +2287,8 @@ fn command_of(arguments: &str) -> Option<String> {
 }
 
 /// The tool calls one transcript item holds, as `(call id, "bash: <command>")` for the
-/// recovery note: a Responses `function_call` item, or the `tool_use` blocks of an
-/// Anthropic `assistant` message.
+/// recovery note: a Responses `function_call` item, or the calls of an `assistant` message
+/// (Anthropic `tool_use` blocks, Chat `tool_calls`).
 fn calls_of(item: &Value) -> Vec<(&str, String)> {
     let describe = |name: &str, command: Option<String>, raw: &str| match command {
         Some(c) => format!("{name}: {c}"),
@@ -2308,6 +2310,20 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
     if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return Vec::new();
     }
+    if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+        return calls
+            .iter()
+            .filter_map(|tc| {
+                let id = tc.get("id").and_then(Value::as_str)?;
+                let function = tc.get("function").unwrap_or(&Value::Null);
+                let args = function
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Some((id, describe(&name_of(function), command_of(args), args)))
+            })
+            .collect();
+    }
     item.get("content")
         .and_then(Value::as_array)
         .into_iter()
@@ -2325,7 +2341,8 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
         .collect()
 }
 
-/// For an interrupted Anthropic `assistant` message that holds multiple `tool_use` blocks
+/// For an interrupted `assistant` message that holds multiple calls (Anthropic `tool_use`
+/// blocks, or Chat `tool_calls`, whose text the edited transcript is taken to hold too)
 /// where an edited transcript already retains some of them, returns a clone carrying only
 /// the missing `tool_use` blocks (plus any `thinking`/`redacted_thinking` blocks so legacy
 /// extended-thinking validation stays satisfied) so retained calls and their results are not
@@ -2338,6 +2355,26 @@ fn strip_known_tool_uses(
     let any_known = item_calls.iter().any(|(id, _)| known_calls.contains(*id));
     if !any_known || item.get("role").and_then(Value::as_str) != Some("assistant") {
         return Some(item.clone());
+    }
+    if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+        let missing: Vec<Value> = calls
+            .iter()
+            .filter(|tc| {
+                tc.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !known_calls.contains(id))
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        let mut restored = item.clone();
+        if let Some(obj) = restored.as_object_mut() {
+            obj.insert("content".into(), Value::Null);
+            obj.insert("tool_calls".into(), Value::Array(missing));
+        }
+        return Some(restored);
     }
     let Some(blocks) = item.get("content").and_then(Value::as_array) else {
         return Some(item.clone());

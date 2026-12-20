@@ -3931,3 +3931,101 @@ async fn appended_text_keeps_its_trailing_whitespace() {
     drop(open_with(&env, &dir, PromptOverride::Append("END".into())));
     assert_eq!(prompt_md(&dir), format!("{base}\nEND\n"));
 }
+
+// ----- Chat Completions -----
+
+fn chat_cfg(env: &Env) -> Config {
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::OpenaiChat;
+    cfg
+}
+
+fn chat_reply(message: Value, finish_reason: &str) -> Reply {
+    Reply::json(&json!({
+        "model": "gpt-5.4",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }))
+}
+
+fn chat_call(id: &str, arguments: &str) -> Value {
+    json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": arguments}})
+}
+
+#[tokio::test]
+async fn chat_runs_completed_calls_of_a_cut_off_reply_and_finishes() {
+    let cut_off = json!({"role": "assistant", "content": null, "tool_calls": [
+        chat_call("c1", r#"{"command":"echo ran-it"}"#),
+        chat_call("c2", r#"{"command":"touch mar"#),
+    ]});
+    let env = Env::new(vec![
+        chat_reply(cut_off, "length"),
+        chat_reply(json!({"role": "assistant", "content": "all done"}), "stop"),
+    ])
+    .await;
+    let (out, agent) = run(&env, chat_cfg(&env)).await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(out.summary, "all done");
+    assert_eq!(agent.meta().bash_calls, 1);
+    let tools: Vec<&Value> = agent
+        .items()
+        .iter()
+        .filter(|i| i["role"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 2);
+    assert!(tools[0]["content"].as_str().unwrap().contains("ran-it"));
+    assert!(tools[1]["content"].as_str().unwrap().contains("cut off"));
+
+    let second = env.server.requests()[1].json();
+    assert_eq!(second["messages"][0]["role"], "system");
+    assert_eq!(second["tools"][0]["function"]["name"], "bash");
+}
+
+#[tokio::test]
+async fn no_tools_rejects_a_chat_tool_call() {
+    let env = Env::new(vec![Reply::sse("chat_tool_calls.sse")]).await;
+    let mut cfg = chat_cfg(&env);
+    cfg.no_tools = true;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Error);
+    assert!(out.summary.contains("tools are disabled"), "{out:?}");
+    assert_eq!(agent.meta().bash_calls, 0);
+    assert_eq!(agent.items().len(), 1, "the response was saved");
+    assert!(env.server.requests()[0].json().get("tools").is_none());
+}
+
+#[tokio::test]
+async fn chat_calls_missing_from_the_transcript_are_restored_from_inflight() {
+    let env = Env::new(vec![chat_reply(
+        json!({"role": "assistant", "content": "ok"}),
+        "stop",
+    )])
+    .await;
+    let c1 = chat_call("c1", r#"{"command":"touch one"}"#);
+    let c2 = chat_call("c2", r#"{"command":"touch two"}"#);
+    // An edit saved the first call and its result before the process died.
+    let dir = saved_session(
+        &env,
+        &[
+            json!({"role": "user", "content": "task"}),
+            json!({"role": "assistant", "content": "running", "tool_calls": [c1]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "done"}),
+        ],
+    );
+    write_inflight(
+        &dir,
+        &[json!({"role": "assistant", "content": "running", "tool_calls": [c1, c2]})],
+    );
+    let mut agent = env.reopen(&dir, chat_cfg(&env));
+    agent.run_headless().await.unwrap();
+    let items = agent.items();
+    let ids: Vec<&str> = items
+        .iter()
+        .flat_map(|i| i["tool_calls"].as_array().into_iter().flatten())
+        .map(|tc| tc["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["c1", "c2"]);
+    assert_eq!(items[3]["tool_calls"], json!([c2]));
+    assert_eq!(items[4]["tool_call_id"], "c2");
+    assert!(flat(items).contains("they may have run, and their results are lost: bash: touch two"));
+}

@@ -159,6 +159,7 @@ impl MockServer {
         let app = Router::new()
             .route("/v1/responses", post(handle))
             .route("/v1/messages", post(handle))
+            .route("/v1/chat/completions", post(handle))
             .with_state(shared.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

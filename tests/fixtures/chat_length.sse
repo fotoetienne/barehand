@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"gpt-5.4-2026-03-05","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_10","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo done\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"gpt-5.4-2026-03-05","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_11","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /tmp/bui"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"gpt-5.4-2026-03-05","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1790000000,"model":"gpt-5.4-2026-03-05","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":16,"total_tokens":46}}
+
+data: [DONE]
+
