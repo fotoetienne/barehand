@@ -1377,6 +1377,20 @@
     "edit_pending": true
    },
    "expected_step": 8
+  },
+  {
+   "name": "openrouter stream failure with a numeric code on an unpaired call with an edit pending",
+   "provider": "openrouter",
+   "source": "design-spec step 3: OpenRouter puts the upstream HTTP status in `code`",
+   "error": {
+    "kind": "stream",
+    "code": "400",
+    "body": "No tool output found for function call call_abc123."
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 3
   }
  ]
 }

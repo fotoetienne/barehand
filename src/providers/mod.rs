@@ -527,8 +527,11 @@ impl ModelError {
                 status: 422, body, ..
             } => names_content_schema_problem(body),
             ModelErrorKind::StreamFailure { code: Some(c), .. } => {
-                matches!(c.as_str(), "validation_error" | "invalid_request_error")
-                    && self.mentions_unpaired_tool_calls()
+                // OpenRouter puts the upstream HTTP status in `code`.
+                matches!(
+                    c.as_str(),
+                    "validation_error" | "invalid_request_error" | "400"
+                ) && self.mentions_unpaired_tool_calls()
             }
             _ => false,
         }
@@ -919,7 +922,7 @@ mod classifier_tests {
             })
         };
         let unpaired = "No tool output found for function call call_1.";
-        for code in ["validation_error", "invalid_request_error"] {
+        for code in ["validation_error", "invalid_request_error", "400"] {
             assert!(stream(Some(code), unpaired).rejects_transcript_edit(false));
             assert!(!stream(Some(code), "bad request").rejects_transcript_edit(true));
         }

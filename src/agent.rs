@@ -150,7 +150,7 @@ pub struct CascadeFacts {
     pub edit_pending: bool,
     /// `meta.edit_grew_context`.
     pub edit_grew_context: bool,
-    /// `transcript.last_good.json` exists.
+    /// `transcript.last_good.json` exists (and has not turned out to be unreadable).
     pub last_good_exists: bool,
     /// A tool call has no result.
     pub has_open_calls: bool,
@@ -1768,8 +1768,20 @@ impl Agent {
         });
         self.sync_transcript("mid-turn")?;
 
-        let facts = self.cascade_facts();
-        let step = cascade_step(err, &facts);
+        let mut facts = self.cascade_facts();
+        let mut step = cascade_step(err, &facts);
+        let mut kept_tail = false;
+        if step == CascadeStep::RollbackEdit {
+            match self.store.rollback_pending(&mut self.session.meta) {
+                Ok(kept) => kept_tail = kept,
+                Err(_) => {
+                    // An unreadable `last_good` is no rollback target, as if it were missing.
+                    // The failed rollback changed nothing.
+                    facts.last_good_exists = false;
+                    step = cascade_step(err, &facts);
+                }
+            }
+        }
         let text = err.to_string();
         match step {
             CascadeStep::ConfigError | CascadeStep::Other => {
@@ -1785,14 +1797,6 @@ impl Agent {
                 Ok(Recovery::Stop(SessionStatus::StoppedUsageLimit, text))
             }
             CascadeStep::RollbackEdit => {
-                let kept_tail = match self.store.rollback_pending(&mut self.session.meta) {
-                    Ok(kept) => kept,
-                    Err(_) => {
-                        // `last_good` is unreadable: nothing to roll back to.
-                        self.commit(false)?;
-                        return Ok(Recovery::Stop(SessionStatus::Error, text));
-                    }
-                };
                 let note = if kept_tail {
                     format!(
                         "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results from this turn were kept."

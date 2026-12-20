@@ -332,7 +332,7 @@ Classify an API error as a transcript-edit rejection when it is not a non-histor
 - It is a context overflow and `meta.edit_grew_context` is true.
 - It is any remaining HTTP 400 (not an overflow when `!meta.edit_grew_context`).
 - It is HTTP 422 whose diagnostic names a content schema problem on `messages[i].content` or `input[i].content` (`missing field`, `invalid type`, `unknown variant`, or `unknown field`), or a `missing field` problem for `content` itself on `messages[i]` or `input[i]`.
-- It is an HTTP 200 stream failure with code `validation_error` or `invalid_request_error` whose message reports unpaired tool calls or missing function outputs.
+- It is an HTTP 200 stream failure with code `validation_error`, `invalid_request_error`, or `400` (OpenRouter puts the upstream HTTP status in `code`) whose message reports unpaired tool calls or missing function outputs.
 
 ### Crash recovery (Phase 2)
 
@@ -420,7 +420,7 @@ Evaluate recoveries in this exact order before failing the turn:
 7. **Quota or usage limit.** Return `("stopped_usage_limit", ...)`.
 8. **All other errors.** Return `("error", failure_text)`.
 
-Steps 4 to 6 also run while `meta.transcript_edit_pending` is true, for what Step 3 does not take: `transcript.last_good.json` is missing, or the error is not a transcript-edit rejection. They repair the history in place through `TranscriptStore::rewrite_items`, which applies the repair to the pending tail too (so a later Stage 1 does not bring back what was repaired), moves the saved boundary with the items, and prunes `cache_anchors` past the first changed item. The edit stays pending, and `last_good` and `prev_cache_anchors` do not change. Every retrying step runs `repair_tool_pairs()` before it saves, because an edit made during the rejected request may have left a call open.
+Steps 4 to 6 also run while `meta.transcript_edit_pending` is true, for what Step 3 does not take: `transcript.last_good.json` is missing or unreadable, or the error is not a transcript-edit rejection. They repair the history in place through `TranscriptStore::rewrite_items`, which applies the repair to the pending tail too (so a later Stage 1 does not bring back what was repaired), moves the saved boundary with the items, and prunes `cache_anchors` past the first changed item. The edit stays pending, and `last_good` and `prev_cache_anchors` do not change. Every retrying step runs `repair_tool_pairs()` before it saves, because an edit made during the rejected request may have left a call open.
 
 ### Crash, signal, and interrupt hygiene
 

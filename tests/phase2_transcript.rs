@@ -1867,6 +1867,92 @@ fn a_repair_moves_the_saved_boundary_with_the_items() {
     }
 }
 
+/// The edit leaves call `p` open at the end of the saved part, and the turn output after it
+/// answers only the first of its own two calls.
+#[test]
+fn pairing_calls_across_the_saved_boundary_keeps_the_tail_for_every_provider() {
+    use barehand::providers::{AnthropicProvider, ChatProvider, ResponsesProvider};
+    type Pair = fn(&[Value]) -> Vec<Value>;
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "bash", "arguments": "{}"});
+    let uses = |ids: &[&str]| {
+        let blocks: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"type": "tool_use", "id": id, "name": "bash", "input": {}}))
+            .collect();
+        json!({"role": "assistant", "content": blocks})
+    };
+    let chat = |ids: &[&str]| {
+        let calls: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}}))
+            .collect();
+        json!({"role": "assistant", "content": null, "tool_calls": calls})
+    };
+    // Provider, pairing, the open call, the turn output, and its length once paired
+    // (Anthropic merges the missing result into the message that holds the other one).
+    let cases: [(&str, Pair, Value, Vec<Value>, usize); 3] = [
+        (
+            "responses",
+            ResponsesProvider::pair_calls,
+            call("p"),
+            vec![
+                call("t1"),
+                call("t2"),
+                json!({"type": "function_call_output", "call_id": "t1", "output": "ok"}),
+            ],
+            4,
+        ),
+        (
+            "anthropic",
+            AnthropicProvider::pair_calls,
+            uses(&["p"]),
+            vec![
+                uses(&["t1", "t2"]),
+                json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}),
+            ],
+            2,
+        ),
+        (
+            "chat",
+            ChatProvider::pair_calls,
+            chat(&["p"]),
+            vec![
+                chat(&["t1", "t2"]),
+                json!({"role": "tool", "tool_call_id": "t1", "content": "ok"}),
+            ],
+            3,
+        ),
+    ];
+    for (name, pair, open, output, paired_len) in cases {
+        let mut env = Env::standard();
+        env.store.items.extend(output.clone());
+        env.external_write(&[user("edited"), open]);
+        adopted(env.load("mid-turn"));
+        let before = env.store.items.clone();
+        assert!(
+            env.store
+                .rewrite_items(&mut env.meta, |items| *items = pair(items)),
+            "{name}"
+        );
+        assert_eq!(env.store.items, pair(&before), "{name}");
+        assert_eq!(env.store.saved_len, 3, "{name}: the edit and p's result");
+        let mut tail = pair(&output);
+        assert_eq!(tail.len(), paired_len, "{name}");
+        assert_eq!(env.tail(), tail, "{name}");
+
+        // Only the note joins the tail after the repair.
+        env.store.append_pending_tail(&user("note"));
+        env.commit(false).unwrap();
+        tail.push(user("note"));
+        assert_eq!(env.tail(), tail, "{name}");
+        assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+        let restored = [env.last_good(), tail].concat();
+        assert_eq!(env.store.items, restored, "{name}");
+        assert_eq!(pair(&restored), restored, "{name}: no open call");
+    }
+}
+
 #[test]
 fn grow_then_shrink_while_pending_still_counts_as_grown() {
     let mut env = Env::standard();

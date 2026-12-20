@@ -1107,6 +1107,64 @@ async fn cancelling_mid_bash_closes_open_calls_and_marks_interrupted() {
     assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
 }
 
+/// The edit ends in an open call, so its result lands after the turn's own calls.
+#[tokio::test]
+async fn interrupting_with_an_edit_pending_keeps_the_turn_paired_through_a_rollback() {
+    let env = Env::new(vec![
+        completed(json!([
+            bash_item(
+                "c1",
+                "cat edited.json > \"$(cat tpath)\"; echo EARLIER-OUTPUT",
+                "completed"
+            ),
+            bash_item("c2", "touch started; sleep 30", "completed"),
+        ])),
+        http_error(400, BAD_HISTORY),
+        say("recovered"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    prepare_edit(
+        &env,
+        &dir,
+        &[bad_item(), bash_item("open1", "true", "completed")],
+    );
+    let mut agent = env.reopen(&dir, env.cfg());
+    let (token, started) = (agent.cancel_token(), env.work().join("started"));
+    tokio::spawn(async move {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        token.cancel();
+    });
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Interrupted);
+    assert!(agent.meta().transcript_edit_pending);
+    let results = |items: &[Value]| {
+        let mut ids: Vec<String> = items
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .map(|i| i["call_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(results(agent.items()), ["c1", "c2", "open1"]);
+    assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+
+    // The API rejects the edit: Stage 1 keeps the interrupted turn, each item once.
+    agent.rearm();
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.text);
+    let sent = env.server.requests()[2].json();
+    let input = sent["input"].as_array().unwrap();
+    assert_eq!(results(input), ["c1", "c2"]);
+    let text = flat(input);
+    assert!(!text.contains("BADEDIT"), "{text}");
+    let note = "the user interrupted your previous turn";
+    assert_eq!(text.matches(note).count(), 1, "{text}");
+}
+
 #[cfg(feature = "cli")]
 mod binary {
     use super::*;
@@ -3047,52 +3105,56 @@ async fn a_content_schema_422_or_an_unpaired_stream_failure_rolls_back_the_edit(
 }
 
 #[tokio::test]
-async fn a_pending_edit_without_last_good_is_repaired_in_place() {
+async fn a_pending_edit_without_a_usable_last_good_is_repaired_in_place() {
     let reasoning =
         json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
     // The command edits the transcript and loses the rollback target.
-    let edit = call(
-        "c1",
-        "cat edited.json > \"$(cat tpath)\"; rm \"$(dirname \"$(cat tpath)\")/.state/transcript.last_good.json\"; echo EARLIER-OUTPUT",
-    );
-    let env = Env::new(vec![
-        edit,
-        http_error(
-            400,
-            r#"{"error":{"message":"Invalid signature in thinking block"}}"#,
-        ),
-        http_error(
-            400,
-            r#"{"error":{"message":"this model does not support image input"}}"#,
-        ),
-        say("recovered"),
-    ])
-    .await;
-    let dir = saved_session(&env, &[user_text("task")]);
-    prepare_edit(
-        &env,
-        &dir,
-        &[user_text("EDITED"), reasoning, image_message()],
-    );
-    let mut agent = env.reopen(&dir, env.cfg());
-    let out = agent.run_headless().await.unwrap();
-    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
-    assert_eq!(env.server.request_count(), 4);
-    let sent = body_json(&env, 3);
-    assert!(sent.contains("EDITED"), "the edit stays: {sent}");
-    assert!(!sent.contains("encrypted_content\":\"abc"), "{sent}");
-    assert!(!sent.contains("base64,AAAA"), "{sent}");
-    for once in [
-        "EARLIER-OUTPUT\\n",
-        "rejected reasoning",
-        "images were replaced",
-    ] {
-        assert_eq!(sent.matches(once).count(), 1, "{once}: {sent}");
+    for lose in ["rm", "echo broken >"] {
+        let edit = call(
+            "c1",
+            &format!(
+                "cat edited.json > \"$(cat tpath)\"; {lose} \"$(dirname \"$(cat tpath)\")/.state/transcript.last_good.json\"; echo EARLIER-OUTPUT"
+            ),
+        );
+        let env = Env::new(vec![
+            edit,
+            http_error(
+                400,
+                r#"{"error":{"message":"Invalid signature in thinking block"}}"#,
+            ),
+            http_error(
+                400,
+                r#"{"error":{"message":"this model does not support image input"}}"#,
+            ),
+            say("recovered"),
+        ])
+        .await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        prepare_edit(
+            &env,
+            &dir,
+            &[user_text("EDITED"), reasoning.clone(), image_message()],
+        );
+        let mut agent = env.reopen(&dir, env.cfg());
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+        assert_eq!(env.server.request_count(), 4);
+        let sent = body_json(&env, 3);
+        assert!(sent.contains("EDITED"), "the edit stays: {sent}");
+        assert!(!sent.contains("encrypted_content\":\"abc"), "{sent}");
+        assert!(!sent.contains("base64,AAAA"), "{sent}");
+        for once in [
+            "EARLIER-OUTPUT\\n",
+            "rejected reasoning",
+            "images were replaced",
+        ] {
+            assert_eq!(sent.matches(once).count(), 1, "{once}: {sent}");
+        }
+        // Accepted: the edit is the new rollback target.
+        assert!(!agent.meta().transcript_edit_pending);
+        let good = flat(&disk_items(&dir.join(".state/transcript.last_good.json")));
+        assert!(good.contains("EDITED"), "{good}");
     }
-    // Accepted: the edit is the new rollback target.
-    assert!(!agent.meta().transcript_edit_pending);
-    let good = flat(&disk_items(&dir.join(".state/transcript.last_good.json")));
-    assert!(good.contains("EDITED"), "{good}");
 }
 
 /// An edit made during the rejected request is adopted by the cascade itself, after the check
