@@ -233,7 +233,22 @@ impl SessionLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match file.try_lock() {
+        let locked = file.try_lock();
+        // A child forked by a concurrent test holds a copy of every open fd until it execs, so a
+        // lock this process has dropped can stay held for a moment.
+        #[cfg(test)]
+        let locked = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut locked = locked;
+            while matches!(locked, Err(TryLockError::WouldBlock))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                locked = file.try_lock();
+            }
+            locked
+        };
+        match locked {
             Ok(()) => Ok(Self {
                 _file: file,
                 path: lock_path,
