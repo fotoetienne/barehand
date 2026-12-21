@@ -237,8 +237,13 @@ impl SwitchUndo {
     }
 
     /// Restores the files of the session in `dir` and then removes the record. Can be
-    /// repeated after an error. An edit of `transcript.json` is saved, see [`set_edit_aside`].
-    pub(crate) fn undo(&self, dir: &Path, meta_path: &Path) -> Result<(), SessionError> {
+    /// repeated after an error. An edit of `transcript.json` is saved, see [`set_edit_aside`];
+    /// returns the file it is in.
+    pub(crate) fn undo(
+        &self,
+        dir: &Path,
+        meta_path: &Path,
+    ) -> Result<Option<PathBuf>, SessionError> {
         let state_dir = dir.join(".state");
         let last_good_path = state_dir.join("transcript.last_good.json");
         let transcript_path = dir.join("transcript.json");
@@ -251,16 +256,17 @@ impl SwitchUndo {
         } else {
             if self.is_undone(dir, meta_path)? {
                 // Someone else, or an earlier attempt, got this far.
-                return Ok(());
+                return Ok(None);
             }
             // The switch removed the record and then failed, as the removal may not last. It
             // has to be back before a file is restored.
             self.save(&state_dir)?;
         }
         restore(&last_good_path, |now| Ok(self.last_good.undone(now)))?;
+        let mut saved_as = None;
         restore(&transcript_path, |now| {
             if let Some(edit) = now.filter(|raw| self.is_transcript_edit(raw)) {
-                set_edit_aside(&state_dir, &edit)?;
+                saved_as = Some(set_edit_aside(&state_dir, &edit)?);
             }
             Ok(self.original_transcript())
         })?;
@@ -282,7 +288,7 @@ impl SwitchUndo {
             Err(_) if matches!(Self::path(&state_dir).try_exists(), Ok(false)) => {}
             result => result?,
         }
-        Ok(())
+        Ok(saved_as)
     }
 }
 
@@ -294,8 +300,8 @@ pub(crate) fn unreported_path(state_dir: &Path) -> PathBuf {
 
 /// Saves an edit of `transcript.json` that undoing a switch replaces, as
 /// `.state/switch_edit.<hash>.json`. It is listed as unreported first, so that a process which
-/// stops at any point after the save leaves it to the next one to report.
-pub(crate) fn set_edit_aside(state_dir: &Path, edit: &[u8]) -> Result<(), SessionError> {
+/// stops at any point after the save leaves it to the next one to report. Returns its path.
+pub(crate) fn set_edit_aside(state_dir: &Path, edit: &[u8]) -> Result<PathBuf, SessionError> {
     // Named by its content, so that trying again does not save it twice.
     let name = format!("switch_edit.{}.json", &sha256_hex(edit)[..12]);
     let list_path = unreported_path(state_dir);
@@ -306,7 +312,9 @@ pub(crate) fn set_edit_aside(state_dir: &Path, edit: &[u8]) -> Result<(), Sessio
         list.push('\n');
     }
     write_bytes_atomic(&list_path, list.as_bytes())?;
-    write_bytes_atomic(&state_dir.join(name), edit)
+    let path = state_dir.join(name);
+    write_bytes_atomic(&path, edit)?;
+    Ok(path)
 }
 
 /// The edits that were set aside and not reported yet. A listed file that does not exist was
@@ -484,7 +492,7 @@ mod tests {
             self.root.path().join("transcript.json")
         }
 
-        fn undo(&self) -> Result<(), SessionError> {
+        fn undo(&self) -> Result<Option<PathBuf>, SessionError> {
             self.undo
                 .undo(self.root.path(), &self.state().join("meta.json"))
         }

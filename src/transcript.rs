@@ -674,8 +674,12 @@ impl TranscriptStore {
     ///
     /// An edit that is found before the converted transcript is written makes the switch fail
     /// with [`SessionError::EditedDuringSwitch`]. If it was there when the switch began, but
-    /// not loaded, it stays in place. An edit made after that write does not stop the switch,
-    /// and is one of the converted transcript.
+    /// not loaded, it stays in place. A file that cannot be parsed fails the switch, too, and
+    /// stays as it is, even if [`Self::load_if_edited`] has already reported it.
+    ///
+    /// An edit made after that write does not stop the switch. It counts as an edit of the
+    /// converted transcript, although its items are in `src`'s schema if the other program read
+    /// the file before the switch. Nothing checks that when the edit is loaded.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -713,7 +717,15 @@ impl TranscriptStore {
             && sha256_hex(raw) != self.transcript_sha
             && raw != Self::serialize_items(&self.items)?
         {
-            return Err(SessionError::EditedDuringSwitch);
+            return Err(SessionError::EditedDuringSwitch { saved_as: None });
+        }
+        // `transcript_sha` matches this one as well once it was reported. It is not in
+        // `self.items` either.
+        if let Some(Err(error)) = transcript.original().map(parse_items) {
+            return Err(SessionError::Io(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("cannot switch the provider: transcript.json cannot be used ({error})"),
+            )));
         }
         let undo = SwitchUndo::new(
             transcript,
@@ -754,7 +766,7 @@ impl TranscriptStore {
                 Ok(now.is_none_or(|raw| !undo.is_transcript_edit(&raw)))
             };
             if !write_bytes_atomic_if(&self.path, &bytes, unedited)? {
-                return Err(SessionError::EditedDuringSwitch);
+                return Err(SessionError::EditedDuringSwitch { saved_as: None });
             }
             self.transcript_written(&bytes)?;
             self.commit_clean(true, false, false, meta, meta_path)?;
@@ -776,7 +788,12 @@ impl TranscriptStore {
             meta.transcript_format.get_or_insert(src);
             self.unfinished_switch = Some((undo, meta_path.to_path_buf()));
             return Err(match self.undo_unfinished_switch() {
-                Ok(()) => cause,
+                Ok(saved_as) => match cause {
+                    SessionError::EditedDuringSwitch { .. } => {
+                        SessionError::EditedDuringSwitch { saved_as }
+                    }
+                    cause => cause,
+                },
                 Err(undo) => SessionError::SwitchNotUndone {
                     cause: Box::new(cause),
                     undo: Box::new(undo),
@@ -788,16 +805,19 @@ impl TranscriptStore {
 
     /// Restores the files of a failed provider switch, if that is still to be done. Fails when
     /// another store or process left one behind: [`Self::recover_on_start`] comes first then.
-    pub(crate) fn undo_unfinished_switch(&mut self) -> Result<(), SessionError> {
+    /// Returns the file that an edit of `transcript.json` was moved to.
+    pub(crate) fn undo_unfinished_switch(&mut self) -> Result<Option<PathBuf>, SessionError> {
         if let Some((undo, meta_path)) = &self.unfinished_switch {
-            undo.undo(self.session_dir(), meta_path)?;
+            let saved_as = undo.undo(self.session_dir(), meta_path)?;
             self.unfinished_switch = None;
-        } else if SwitchUndo::path(&self.session_dir().join(".state")).try_exists()? {
+            return Ok(saved_as);
+        }
+        if SwitchUndo::path(&self.session_dir().join(".state")).try_exists()? {
             return Err(SessionError::Io(std::io::Error::other(
                 "a provider switch was left unfinished; recover_on_start has to undo it first",
             )));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn session_dir(&self) -> &Path {

@@ -47,8 +47,18 @@ pub enum SessionError {
     },
     /// Another program edited `transcript.json` while a provider switch was about to replace it,
     /// so the switch was not made.
-    #[error("transcript.json was edited while the provider was switched; the switch was not made")]
-    EditedDuringSwitch,
+    #[error(
+        "transcript.json was edited while the provider was switched; the switch was not made{}",
+        saved_as.as_ref().map_or_else(String::new, |path| {
+            format!(", and the edit was saved as {}", path.display())
+        })
+    )]
+    EditedDuringSwitch {
+        /// The file that undoing the switch moved the edit to. `None` when it did not move it, so
+        /// that it is still in `transcript.json`. As the cause of a [`Self::SwitchNotUndone`]
+        /// this is always `None`, and the edit may be in either place.
+        saved_as: Option<PathBuf>,
+    },
 }
 
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,

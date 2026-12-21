@@ -4422,10 +4422,15 @@ mod tests {
                     .collect();
                 if edit_at <= 2 && name != "reformat" {
                     let error = switched.unwrap_err();
-                    assert!(
-                        matches!(error, AgentError::Session(SessionError::EditedDuringSwitch)),
-                        "{case}: {error}"
-                    );
+                    let AgentError::Session(SessionError::EditedDuringSwitch {
+                        saved_as: Some(path),
+                    }) = &error
+                    else {
+                        panic!("{case}: {error}");
+                    };
+                    assert_eq!(std::fs::read(path).unwrap(), bytes, "{case}");
+                    let message = error.to_string();
+                    assert!(message.contains(&path.display().to_string()), "{message}");
                     assert_eq!(saved, [bytes], "{case}");
                     assert_eq!(reports.load(Ordering::SeqCst), 1, "{case}");
                     assert!(now.transcript == before.transcript, "{case}");
@@ -4443,6 +4448,30 @@ mod tests {
                 }
                 assert!(!is_responses_format(agent.items()), "{case}");
             }
+        }
+    }
+
+    /// A caller of the store alone has not checked whether the file can be parsed.
+    #[tokio::test]
+    async fn a_store_does_not_switch_over_a_malformed_edit() {
+        let session = session_with_two_turns();
+        for loaded in [false, true] {
+            let mut agent = reopen(&session);
+            std::fs::write(&agent.store.path, "{broken").unwrap();
+            let workdir = agent.cfg.workdir.clone();
+            let meta_path = agent.session.meta_path();
+            let meta = &mut agent.session.meta;
+            if loaded {
+                let seen = agent.store.load_if_edited(meta, &workdir, 1, "mid-turn");
+                assert!(matches!(seen, Ok(EditOutcome::Invalid { .. })));
+            }
+            let before = Files::of(&session.dir);
+            let (src, dst) = (ProviderKind::OpenaiResponses, ProviderKind::Anthropic);
+            let error = agent.store.switch_api(src, dst, meta, &meta_path);
+            let error = error.unwrap_err().to_string();
+            assert!(!loaded || error.contains("invalid JSON"), "{error}");
+            assert!(Files::of(&session.dir) == before);
+            assert!(is_responses_format(agent.items()));
         }
     }
 
@@ -4493,7 +4522,10 @@ mod tests {
         let (src, dst) = (ProviderKind::OpenaiResponses, ProviderKind::Anthropic);
         let meta = &mut agent.session.meta;
         let error = agent.store.switch_api(src, dst, meta, &meta_path);
-        assert!(matches!(error, Err(SessionError::EditedDuringSwitch)));
+        assert!(matches!(
+            error,
+            Err(SessionError::EditedDuringSwitch { saved_as: None })
+        ));
         assert!(Files::of(&session.dir) == before);
         assert!(edits_set_aside(&session.dir).is_empty());
 
