@@ -272,7 +272,7 @@ impl SwitchUndo {
         let mut saved_as = None;
         restore(&transcript_path, |now| {
             if let Some(edit) = now.filter(|raw| self.is_transcript_edit(raw)) {
-                saved_as = Some(set_edit_aside(&state_dir, &edit)?);
+                saved_as = Some(set_edit_aside(&state_dir, EditKind::Undone, &edit)?);
             }
             Ok(self.original_transcript())
         })?;
@@ -304,12 +304,44 @@ pub(crate) fn unreported_path(state_dir: &Path) -> PathBuf {
     state_dir.join("switch_edits.unreported")
 }
 
-/// Saves an edit of `transcript.json` that undoing a switch replaces, as
-/// `.state/switch_edit.<hash>.json`. It is listed as unreported first, so that a process which
+/// Why an edit of `transcript.json` was set aside. The name of its file says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditKind {
+    /// Undoing a switch replaced it: `switch_edit.<hash>.json`.
+    Undone,
+    /// It is in the format of the provider used before a switch: `stale_edit.<hash>.json`.
+    Stale,
+}
+
+impl EditKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Undone => "switch_edit",
+            Self::Stale => "stale_edit",
+        }
+    }
+
+    /// Of the edit saved as `path`.
+    pub(crate) fn of(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with(Self::Stale.prefix()) {
+            Self::Stale
+        } else {
+            Self::Undone
+        }
+    }
+}
+
+/// Saves an edit of `transcript.json` that is about to be replaced as
+/// `.state/<prefix>.<hash>.json`. It is listed as unreported first, so that a process which
 /// stops at any point after the save leaves it to the next one to report. Returns its path.
-pub(crate) fn set_edit_aside(state_dir: &Path, edit: &[u8]) -> Result<PathBuf, SessionError> {
+pub(crate) fn set_edit_aside(
+    state_dir: &Path,
+    kind: EditKind,
+    edit: &[u8],
+) -> Result<PathBuf, SessionError> {
     // Named by its content, so that trying again does not save it twice.
-    let name = format!("switch_edit.{}.json", &sha256_hex(edit)[..12]);
+    let name = format!("{}.{}.json", kind.prefix(), &sha256_hex(edit)[..12]);
     let list_path = unreported_path(state_dir);
     let list = read_if_exists(&list_path)?.unwrap_or_default();
     let mut list = String::from_utf8_lossy(&list).into_owned();

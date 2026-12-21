@@ -83,7 +83,9 @@ The new provider does not get the settings of the old one: `api_base`, `api_key_
 
 With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` was `"none"` when the session last used that provider (if it never did: if `auth` is `"none"` now).
 
-Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well.
+Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well. Only those values count as confirmed: another value under the same name is warned about when the session is reopened.
+
+A `prompt.md` you wrote or changed is kept. Web searches the old provider ran are kept as text. If the history has an image or file that only the old provider can look up (by a file id, for example), the switch is refused until you remove it.
 
 The session remembers the provider, model, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. barehand warns if a flag may have been meant for the old provider; add `--provider` to say that it is not. If its `config.json` names the provider in use, as after switching back, the settings there apply.
 

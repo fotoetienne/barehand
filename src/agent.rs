@@ -28,10 +28,12 @@ use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
-    ProviderKind, ProviderSettings, SessionStatus, append_to_prompt, render_overridden_prompt,
-    rerender_for_tool_mode, strip_appended,
+    ProviderKind, ProviderSettings, SessionStatus, append_to_prompt, is_generated_prompt,
+    render_overridden_prompt, rerender_for_tool_mode, strip_appended,
 };
-use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output};
+use crate::events::{
+    AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output,
+};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -46,7 +48,7 @@ use crate::session::{
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
     write_meta,
 };
-use crate::switch_undo::{mark_edits_reported, recorded_format, unreported_edits};
+use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
@@ -243,7 +245,8 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Says where the edits went that undoing a provider switch replaced, except those in `told`.
+/// Says where the edits went that were set aside because of a provider switch, except those in
+/// `told`.
 /// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
 fn report_edits(
     state: &Path,
@@ -258,14 +261,22 @@ fn report_edits(
         return;
     }
     for path in &edits {
+        let (action, what) = match EditKind::of(path) {
+            EditKind::Undone => (
+                UNDO_SWITCH,
+                "an unfinished provider switch was undone; transcript.json had been edited \
+                 meanwhile, and that edit was saved as",
+            ),
+            EditKind::Stale => (
+                STALE_EDIT,
+                "transcript.json was saved in the format of another provider than the session \
+                 was switched to, so its own history was put back; that edit was saved as",
+            ),
+        };
         events(AgentEvent::Recovery {
             turn,
-            action: UNDO_SWITCH,
-            message: format!(
-                "an unfinished provider switch was undone; transcript.json had been edited \
-                 meanwhile, and that edit was saved as {}",
-                path.display()
-            ),
+            action,
+            message: format!("{what} {}", path.display()),
         });
     }
     told.append(&mut edits);
@@ -506,16 +517,7 @@ impl AgentBuilder {
         let prompt_path = session.dir.join("prompt.md");
         let current = std::fs::read_to_string(&prompt_path)?;
         // A session resumed with the other `no_tools` setting needs the other prompt.
-        // Sessions older than `prompt_transcript_path` do not say which spelling of the path
-        // the prompt holds, so a directory opened through a symlink tries the real one too.
-        let transcript_paths = match &session.meta.prompt_transcript_path {
-            Some(path) => vec![path.clone()],
-            None => std::iter::once(session.dir.clone())
-                .chain(std::fs::canonicalize(&session.dir).ok())
-                .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
-                .collect(),
-        };
-        if let Some(rendered) = transcript_paths.iter().find_map(|path| {
+        if let Some(rendered) = prompt_transcript_paths(&session).iter().find_map(|path| {
             rerender_for_tool_mode(&current, &cfg, &session.meta, path, self.interactive)
         }) {
             let meta_path = session.meta_path();
@@ -718,6 +720,19 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         cache_key: CacheKey(meta.cache_key.clone()),
         meta,
     })
+}
+
+/// The paths of `transcript.json` that a generated `prompt.md` may hold. Sessions older than
+/// `prompt_transcript_path` do not say which spelling it is, so a directory opened through a
+/// symlink has the real one too.
+fn prompt_transcript_paths(session: &Session) -> Vec<String> {
+    match &session.meta.prompt_transcript_path {
+        Some(path) => vec![path.clone()],
+        None => std::iter::once(session.dir.clone())
+            .chain(std::fs::canonicalize(&session.dir).ok())
+            .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
+            .collect(),
+    }
 }
 
 /// Replaces `prompt.md` after announcing it in `meta.json`, so a crash in between is resolved
@@ -1024,18 +1039,31 @@ impl Agent {
                     .to_string_lossy()
                     .into_owned()
             });
-        let rendered = render_overridden_prompt(
-            &cfg,
-            dst,
-            self.session.meta.prompt_override.as_ref(),
-            &path_str,
-            self.interactive,
-        );
+        // A prompt the user wrote or changed stays. The generated ones differ by provider.
+        let kept = match std::fs::read_to_string(self.session.dir.join("prompt.md")) {
+            Ok(prompt) => {
+                let paths = prompt_transcript_paths(&self.session);
+                (!is_generated_prompt(&prompt, &self.cfg, &self.session.meta, &paths))
+                    .then_some(prompt)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let is_kept = kept.is_some();
+        let prompt = kept.unwrap_or_else(|| {
+            render_overridden_prompt(
+                &cfg,
+                dst,
+                self.session.meta.prompt_override.as_ref(),
+                &path_str,
+                self.interactive,
+            )
+        });
         let meta_path = self.session.meta_path();
         let meta = &mut self.session.meta;
         let pending = PendingPrompt {
             change: meta.prompt_override.clone(),
-            sha: sha256_hex(rendered.as_bytes()),
+            sha: sha256_hex(prompt.as_bytes()),
             no_tools: cfg.no_tools,
             transcript_path: Some(path_str),
             cache_key: meta.cache_key.clone(),
@@ -1043,7 +1071,7 @@ impl Agent {
         let switched = self.store.switch_api_and_prompt(
             src,
             dst,
-            Some((&rendered, pending)),
+            (!is_kept).then_some((prompt.as_str(), pending)),
             settings,
             meta,
             &meta_path,
@@ -1053,12 +1081,16 @@ impl Agent {
         self.report_edits_set_aside();
         switched?;
         self.cfg = cfg;
-        self.system_prompt = rendered;
-        self.notes.push(
-            "[harness] the API changed, so the transcript was converted to the new format \
-             (reasoning was dropped and tool call ids may have been renamed)."
-                .to_string(),
-        );
+        self.system_prompt = prompt;
+        let mut note = "[harness] the API changed, so the transcript was converted to the new \
+                        format (reasoning was dropped and tool call ids may have been renamed)."
+            .to_string();
+        if is_kept && !self.cfg.no_tools {
+            // The prompt may still describe the format of the old one.
+            note.push_str(" To view an image now, add this item to it: ");
+            note.push_str(dst.image_part_hint());
+        }
+        self.notes.push(note);
         // `last_good` is now the converted live transcript, with the strips in it.
         self.stripped_images = false;
         self.stripped_reasoning = false;
@@ -1286,11 +1318,16 @@ impl Agent {
         let mut settings = known.unwrap_or_else(|| ProviderSettings::fresh(&self.cfg, dst));
         if let Some(base) = &to.api_base {
             // Not echoed: it can hold a password.
-            if !reqwest::Url::parse(base)
-                .is_ok_and(|u| u.has_host() && matches!(u.scheme(), "http" | "https"))
-            {
+            let url = reqwest::Url::parse(base)
+                .ok()
+                .filter(|u| u.has_host() && matches!(u.scheme(), "http" | "https"))
+                .ok_or_else(|| {
+                    AgentError::Usage("the API base is not an http or https URL".to_string())
+                })?;
+            // The path of the endpoint is appended to the text.
+            if url.query().is_some() || url.fragment().is_some() {
                 return Err(AgentError::Usage(
-                    "the API base is not an http or https URL".to_string(),
+                    "the API base must not have a query or a fragment".to_string(),
                 ));
             }
             settings.api_base = Some(base.clone());
@@ -2690,7 +2727,8 @@ impl Agent {
         error.to_string()
     }
 
-    /// Says where the edits went that undoing a provider switch replaced, if anyone listens.
+    /// Says where the edits went that were set aside because of a provider switch, if anyone
+    /// listens.
     /// Otherwise that is left to a later process. So is a list that cannot be read: a report
     /// must not stop the caller from handling what it loaded.
     ///
@@ -2730,6 +2768,12 @@ impl Agent {
                     .map(|raw| sha256_hex(&raw));
                 self.notes.push(format!(
                     "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
+                ));
+            }
+            EditOutcome::SetAside { error, saved_as } => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but cannot be used ({error}); the edit was saved as {} and the previous transcript was put back.",
+                    saved_as.display()
                 ));
             }
             EditOutcome::Adopted {
@@ -4860,7 +4904,7 @@ mod tests {
     async fn an_edit_is_reported_again_until_the_event_is_delivered() {
         let session = session_with_two_turns();
         let state = session.dir.join(".state");
-        crate::switch_undo::set_edit_aside(&state, b"{edit").unwrap();
+        crate::switch_undo::set_edit_aside(&state, EditKind::Undone, b"{edit").unwrap();
         for (delivered, expected) in [(false, 1), (true, 1), (true, 0)] {
             let mut agent = session.open(false, None).unwrap();
             let count = Arc::new(AtomicI32::new(0));

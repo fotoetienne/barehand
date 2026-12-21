@@ -60,9 +60,9 @@ pub struct LoadedConfig {
     pub warnings: Vec<String>,
     /// The provider the files name, if the session was switched to another one.
     pub switched_from: Option<ProviderKind>,
-    /// Lowercase names of the custom headers that may go to `config.provider`, as recorded when
-    /// the session's provider was switched. Empty for a session that never switched.
-    pub confirmed_headers: Vec<String>,
+    /// The custom headers that may go to `config.provider`, as recorded when the session's
+    /// provider was switched. Empty for a session that never switched.
+    pub confirmed_headers: ConfirmedHeaders,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -531,8 +531,48 @@ pub struct ProviderSettings {
     #[serde(default)]
     pub context_window: Option<u64>,
     pub request_extra: BTreeMap<String, Value>,
-    /// Lowercase names (never values) of the custom headers that may go to this provider.
-    pub headers: Vec<String>,
+    /// The custom headers that may go to this provider.
+    pub headers: ConfirmedHeaders,
+}
+
+/// Custom headers that may go to a provider: their lowercase names, each with a fingerprint of
+/// the value, so that another value under the same name does not count as confirmed. It is
+/// `<salt>.<hash>`, with too few digits of the hash to find the value by guessing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedHeaders(BTreeMap<String, String>);
+
+impl ConfirmedHeaders {
+    fn of(headers: &ExtraHeaders) -> Self {
+        let salt = &crate::session::generate_cache_key().as_str()[..8].to_string();
+        Self(
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    let name = name.to_ascii_lowercase();
+                    let mark = Self::fingerprint(salt, &name, value);
+                    (name, mark)
+                })
+                .collect(),
+        )
+    }
+
+    fn fingerprint(salt: &str, name: &str, value: &str) -> String {
+        let hash = sha256_hex(format!("{salt}\n{name}\n{value}").as_bytes());
+        format!("{salt}.{}", &hash[..6])
+    }
+
+    /// Whether the header was confirmed with this value.
+    pub fn contains(&self, name: &str, value: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.0.get(&name).is_some_and(|mark| {
+            let salt = mark.split('.').next().unwrap_or_default();
+            *mark == Self::fingerprint(salt, &name, value)
+        })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
 }
 
 impl ProviderSettings {
@@ -547,19 +587,15 @@ impl ProviderSettings {
             max_output_tokens: cfg.max_output_tokens,
             context_window: cfg.context_window,
             request_extra: cfg.request_extra.clone(),
-            headers: cfg
-                .extra_headers
-                .keys()
-                .map(|name| name.to_ascii_lowercase())
-                .collect(),
+            headers: ConfirmedHeaders::of(&cfg.extra_headers),
         }
     }
 
     /// Those of a provider nothing is known about, when `cfg` was made for another one.
     pub(crate) fn fresh(cfg: &Config, provider: ProviderKind) -> Self {
         // Both OpenAI APIs are at the same address, so the key is right for either.
-        let same_host = cfg.api_base.is_none()
-            && cfg.provider.default_api_base() == provider.default_api_base();
+        let same_host =
+            cfg.effective_api_base().trim_end_matches('/') == provider.default_api_base();
         Self {
             model: None,
             api_base: None,
@@ -574,7 +610,7 @@ impl ProviderSettings {
             max_output_tokens: None,
             context_window: None,
             request_extra: BTreeMap::new(),
-            headers: Vec::new(),
+            headers: ConfirmedHeaders::default(),
         }
     }
 
@@ -792,7 +828,7 @@ impl Config {
             config,
             warnings,
             switched_from: None,
-            confirmed_headers: Vec::new(),
+            confirmed_headers: ConfirmedHeaders::default(),
         })
     }
 
@@ -843,12 +879,16 @@ impl Config {
     }
 
     /// Names the custom headers not in `confirmed`, which the files set for the provider `old`.
-    fn unconfirmed_headers(&self, old: ProviderKind, confirmed: &[String]) -> Option<String> {
+    fn unconfirmed_headers(
+        &self,
+        old: ProviderKind,
+        confirmed: &ConfirmedHeaders,
+    ) -> Option<String> {
         let names: Vec<&str> = self
             .extra_headers
-            .keys()
-            .filter(|name| !confirmed.contains(&name.to_ascii_lowercase()))
-            .map(String::as_str)
+            .iter()
+            .filter(|(name, value)| !confirmed.contains(name, value))
+            .map(|(name, _)| name.as_str())
             .collect();
         (!names.is_empty()).then(|| {
             format!(
@@ -1882,6 +1922,55 @@ pub(crate) fn rerender_for_tool_mode(
             == render_overridden_prompt(&other, cfg.provider, change, transcript_path, interactive)
     };
     stale.then(render)
+}
+
+/// Whether all of `prompt`, the `prompt.md` of the session with `meta`, was generated here, for
+/// any provider and mode, so that rendering it again loses nothing. `paths` are the ones of
+/// `transcript.json` it may hold.
+pub(crate) fn is_generated_prompt(
+    prompt: &str,
+    cfg: &Config,
+    meta: &Meta,
+    paths: &[String],
+) -> bool {
+    let ours = meta.prompt_sha.as_deref() == Some(&sha256_hex(prompt.as_bytes()));
+    let base = match &meta.prompt_override {
+        Some(PromptOverride::Replace(_)) => return ours,
+        None if ours => return true,
+        None => Some(prompt),
+        // The text may have been added to a prompt of the user.
+        Some(PromptOverride::Append(text)) if ours => strip_appended(prompt, text),
+        Some(PromptOverride::Append(_)) => None,
+    };
+    let Some(base) = base else {
+        return false;
+    };
+    let mut cfg = cfg.clone();
+    [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+    ]
+    .into_iter()
+    .any(|(no_tools, interactive, hint)| {
+        cfg.no_tools = no_tools;
+        cfg.prompt_cache_hint = hint;
+        paths.iter().any(|path| {
+            [
+                ProviderKind::OpenaiResponses,
+                ProviderKind::Anthropic,
+                ProviderKind::OpenaiChat,
+            ]
+            .into_iter()
+            .any(|provider| {
+                let builtin = render_session_prompt(&cfg, provider, path, interactive);
+                // Adding text to it may have ended its last line.
+                base == builtin || base.strip_suffix('\n') == Some(builtin.as_str())
+            })
+        })
+    })
 }
 
 /// Adds `text` to `prompt` as its own paragraph. `text` is literal: placeholders in it are

@@ -18,7 +18,7 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
-use crate::switch_undo::{SwitchUndo, listed_edits, set_edit_aside, unreported_path};
+use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
 const MAX_SESSION_ID_ATTEMPTS: usize = 8;
@@ -538,8 +538,8 @@ impl Session {
             write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
         }
         // Reported when the fork is opened. The parent keeps its own copies and reports them too.
-        for edit in parent.edits_set_aside {
-            set_edit_aside(&new_dir.join(".state"), &edit)?;
+        for (kind, edit) in parent.edits_set_aside {
+            set_edit_aside(&new_dir.join(".state"), kind, &edit)?;
         }
 
         // `prompt.md` is rendered at creation with the `transcript.json` path baked in.
@@ -661,9 +661,9 @@ pub(crate) struct ParentSnapshot {
     pub(crate) prompt: Option<Vec<u8>>,
     pub(crate) transcript: Option<Vec<u8>>,
     pub(crate) last_good: Option<Vec<u8>>,
-    /// Edits of `transcript.json` that undoing a provider switch replaced and that nobody was
-    /// told about: those the parent saved, and one that is still in its file.
-    pub(crate) edits_set_aside: Vec<Vec<u8>>,
+    /// Edits of `transcript.json` that were replaced because of a provider switch and that nobody
+    /// was told about: those the parent saved, and one that is still in its file.
+    pub(crate) edits_set_aside: Vec<(EditKind, Vec<u8>)>,
 }
 
 impl ParentSnapshot {
@@ -701,7 +701,8 @@ impl ParentSnapshot {
             let mut edits_set_aside = Vec::new();
             for path in listed_edits(&state_dir, &list) {
                 // One that is missing was never saved.
-                edits_set_aside.extend(optional(path)?);
+                let kind = EditKind::of(&path);
+                edits_set_aside.extend(optional(path)?.map(|edit| (kind, edit)));
             }
             let meta_after = read(&meta_path)?;
             if meta_after == meta {
@@ -737,8 +738,10 @@ impl ParentSnapshot {
         undo.restore_meta(&mut meta);
         self.meta = serde_json::to_vec(&meta)?;
         let live = self.transcript.take();
-        self.edits_set_aside
-            .extend(live.filter(|raw| undo.is_transcript_edit(raw)));
+        self.edits_set_aside.extend(
+            live.filter(|raw| undo.is_transcript_edit(raw))
+                .map(|raw| (EditKind::Undone, raw)),
+        );
         self.transcript = undo.original_transcript();
         self.last_good = undo.last_good.undone(self.last_good.take());
         if let Some(prompt) = &undo.prompt {

@@ -7,6 +7,7 @@
 //! What it does on a switch:
 //! - drops reasoning that cannot cross APIs (Responses `reasoning` items, Anthropic
 //!   `thinking` and `redacted_thinking` blocks, Chat reasoning fields) and `cache_control`;
+//! - turns what only the old provider knows, such as web searches it ran, into text;
 //! - maps `developer` and `system` roles to `user`;
 //! - remaps tool call ids through a deterministic bijection for Anthropic;
 //! - hoists images in tool results into a `user` message after the results for Responses and
@@ -18,17 +19,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::config::ProviderKind;
+use crate::images::wrap_bare_image_item;
 
 /// Key under which tool arguments that are not a JSON object ride in an Anthropic `input`.
 const RAW_ARGS: &str = "_raw_arguments";
 const MAX_ANTHROPIC_ID: usize = 64;
+/// Where Chat hosts put the reasoning of a reply.
+const CHAT_REASONING: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 
 /// Converts a transcript from `src`'s schema to `dst`'s. Same-API conversion is a copy.
 pub fn convert(items: &[Value], src: ProviderKind, dst: ProviderKind) -> Vec<Value> {
     if src == dst {
         return items.to_vec();
     }
-    let mut hub = to_hub(items, src);
+    // The providers accept an image without a message around it.
+    let items: Vec<Value> = items.iter().map(wrap_bare_image_item).collect();
+    let mut hub = to_hub(&items, src);
     name_missing_ids(&mut hub);
     if dst == ProviderKind::Anthropic {
         remap_ids(&mut hub);
@@ -47,18 +53,27 @@ fn foreign_format(item: &Value, format: ProviderKind) -> Option<ProviderKind> {
         // Of an API feature this module knows nothing about.
         Some(_) => None,
         None if role(item) == Some("tool")
-            || item.get("tool_calls").is_some_and(Value::is_array) =>
+            || item.get("tool_calls").is_some_and(Value::is_array)
+            || CHAT_REASONING
+                .iter()
+                .any(|key| item.get(key).is_some_and(|v| !v.is_null())) =>
         {
             Some(OpenaiChat)
         }
-        None => raw_parts(item).find_map(|part| match ty(part)? {
-            "tool_use" | "tool_result" | "thinking" | "redacted_thinking" => Some(Anthropic),
-            // The Chat provider rewrites the text and image parts of the others.
-            _ if format == OpenaiChat => None,
-            "input_text" | "output_text" | "input_image" => Some(OpenaiResponses),
-            "image" if part.get("source").is_some() => Some(Anthropic),
-            "image_url" => Some(OpenaiChat),
-            _ => None,
+        // A message can have parts that several providers take, so all of them count.
+        None => raw_parts(item).find_map(|part| {
+            let native = match ty(part)? {
+                // Mistral's Chat replies have a list there, Anthropic's a string.
+                "thinking" if part.get("thinking").is_some_and(Value::is_array) => OpenaiChat,
+                "tool_use" | "tool_result" | "thinking" | "redacted_thinking" => Anthropic,
+                // The Chat provider rewrites the text and image parts of the others.
+                _ if format == OpenaiChat => return None,
+                "input_text" | "output_text" | "input_image" => OpenaiResponses,
+                "image" if part.get("source").is_some() => Anthropic,
+                "image_url" => OpenaiChat,
+                _ => return None,
+            };
+            (native != format).then_some(native)
         }),
     };
     native.filter(|native| *native != format)
@@ -196,7 +211,68 @@ fn role(v: &Value) -> Option<&str> {
 }
 
 fn is_path_image(v: &Value) -> bool {
-    ty(v) == Some("image") && v.get("path").is_some()
+    ty(v) == Some("image") && (v.get("path").is_some() || v.get("snapshot").is_some())
+}
+
+/// Says which part of `items` holds content that would be lost in another provider's schema: an
+/// image or a file that only the old provider can look up, or a history it encrypted.
+pub(crate) fn unconvertible(items: &[Value]) -> Option<String> {
+    fn find(v: &Value) -> Option<&str> {
+        let kind = ty(v).unwrap_or_default();
+        let lost = match kind {
+            "image" | "input_image" | "image_url" => image_url(v).is_none(),
+            "input_file" | "file" | "document" | "container_upload" | "input_audio"
+            | "video_url" => true,
+            _ => kind.contains("compaction") && v.get("encrypted_content").is_some(),
+        };
+        if lost {
+            return Some(kind);
+        }
+        ["content", "output"]
+            .iter()
+            .filter_map(|key| v.get(key).and_then(Value::as_array))
+            .flatten()
+            .find_map(find)
+    }
+    items.iter().enumerate().find_map(|(i, item)| {
+        let kind = find(item)?;
+        Some(format!(
+            "item {i} has content of the type {kind} that only the current provider can use; \
+             remove it, or replace an image by {{\"type\": \"image\", \"path\": \"<file>\"}}"
+        ))
+    })
+}
+
+/// `v`, which has no counterpart in another schema, as text. Without what is encrypted: only the
+/// provider that wrote it can read that.
+fn as_text(v: &Value) -> String {
+    fn readable(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => o
+                .iter()
+                .filter(|(key, _)| !key.starts_with("encrypted_") && *key != "cache_control")
+                .map(|(key, v)| (key.clone(), readable(v)))
+                .collect(),
+            Value::Array(a) => a.iter().map(readable).collect(),
+            v => v.clone(),
+        }
+    }
+    format!("[harness] from the previous provider: {}", readable(v))
+}
+
+/// Adds the text of `item` to `hub`. Not between a call and its output, which have to stay
+/// together.
+fn push_as_text(hub: &mut Vec<Value>, item: &Value) {
+    let is = |i: &Value, kind| ty(i) == Some(kind);
+    let run = hub
+        .iter()
+        .rposition(|i| !is(i, "function_call") && !is(i, "function_call_output"))
+        .map_or(0, |last| last + 1);
+    let count = |kind| hub[run..].iter().filter(|i| is(i, kind)).count();
+    let open = count("function_call") > count("function_call_output");
+    let at = if open { run } else { hub.len() };
+    let part = text_part("assistant", &as_text(item));
+    hub.insert(at, hub_message("assistant", vec![part]));
 }
 
 /// `user` for every non-assistant role: only Responses has a `developer` role.
@@ -266,7 +342,8 @@ fn responses_to_hub(items: &[Value]) -> Vec<Value> {
                     out.push(hub_message("user", vec![p]));
                 }
             }
-            _ => {}
+            Some(_) => push_as_text(&mut out, item),
+            None => {}
         }
     }
     out
@@ -294,7 +371,40 @@ fn content_parts(role: &str, content: Option<&Value>) -> Vec<Value> {
     }
 }
 
-/// One content part of any schema as a hub part. `None` drops it (reasoning, empty text).
+/// The URL of an image part of any schema, or its `path` part. `None` for one that only its
+/// provider can look up.
+fn image_url(p: &Value) -> Option<Value> {
+    if is_path_image(p) {
+        return Some(strip_cache(p));
+    }
+    let url = match ty(p)? {
+        "input_image" => p.get("image_url")?.as_str()?.to_string(),
+        "image_url" => match p.get("image_url")? {
+            Value::String(s) => s.clone(),
+            o => o.get("url")?.as_str()?.to_string(),
+        },
+        "image" => {
+            let src = p.get("source")?;
+            match src.get("type").and_then(Value::as_str) {
+                Some("base64") => format!(
+                    "data:{};base64,{}",
+                    src.get("media_type").and_then(Value::as_str)?,
+                    src.get("data").and_then(Value::as_str)?
+                ),
+                Some("url") => src.get("url").and_then(Value::as_str)?.to_string(),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if ty(p) == Some("input_image") {
+        return Some(strip_cache(p));
+    }
+    Some(json!({"type": "input_image", "image_url": url}))
+}
+
+/// One content part of any schema as a hub part. `None` drops it (reasoning, empty text). What
+/// has no counterpart becomes text: see [`unconvertible`].
 fn hub_part(role: &str, p: &Value) -> Option<Value> {
     if let Some(s) = p.as_str() {
         return (!s.is_empty()).then(|| text_part(role, s));
@@ -311,28 +421,11 @@ fn hub_part(role: &str, p: &Value) -> Option<Value> {
             let t = p.get("refusal").and_then(Value::as_str)?;
             (!t.is_empty()).then(|| text_part(role, t))
         }
-        "input_image" => Some(strip_cache(p)),
-        "image_url" => {
-            let url = match p.get("image_url")? {
-                Value::String(s) => s.clone(),
-                o => o.get("url")?.as_str()?.to_string(),
-            };
-            Some(json!({"type": "input_image", "image_url": url}))
+        "input_image" | "image_url" | "image" => {
+            Some(image_url(p).unwrap_or_else(|| text_part(role, &as_text(p))))
         }
-        "image" => {
-            let src = p.get("source")?;
-            let url = match src.get("type").and_then(Value::as_str) {
-                Some("base64") => format!(
-                    "data:{};base64,{}",
-                    src.get("media_type").and_then(Value::as_str)?,
-                    src.get("data").and_then(Value::as_str)?
-                ),
-                Some("url") => src.get("url").and_then(Value::as_str)?.to_string(),
-                _ => return None,
-            };
-            Some(json!({"type": "input_image", "image_url": url}))
-        }
-        _ => None,
+        "thinking" | "redacted_thinking" | "reasoning" => None,
+        _ => Some(text_part(role, &as_text(p))),
     }
 }
 
@@ -391,6 +484,13 @@ fn anthropic_to_hub(items: &[Value]) -> Vec<Value> {
                             ));
                         }
                         Some("thinking" | "redacted_thinking") => {}
+                        // Searches the provider ran, for example.
+                        Some(kind)
+                            if kind.ends_with("_tool_use") || kind.ends_with("_tool_result") =>
+                        {
+                            flush(&mut parts, &mut out);
+                            push_as_text(&mut out, b);
+                        }
                         _ => {
                             if let Some(p) = hub_part(r, b) {
                                 parts.push(p);
@@ -769,6 +869,31 @@ mod tests {
             let items = [json!({"role": "user", "content": [part]})];
             assert_eq!(foreign_item(&items, OpenaiChat), None, "{items:?}");
         }
+        // The reply of a Chat host, without a tool call.
+        for key in CHAT_REASONING {
+            let reply = [json!({"role": "assistant", "content": "a", key: "why"})];
+            assert!(foreign_item(&reply, Anthropic).is_some(), "{key}");
+            assert!(foreign_item(&reply, OpenaiResponses).is_some(), "{key}");
+            assert_eq!(foreign_item(&reply, OpenaiChat), None, "{key}");
+        }
+        let thinking = |v: Value| {
+            [json!({"role": "assistant", "content": [{"type": "thinking", "thinking": v}]})]
+        };
+        let (chat, anthropic) = (
+            thinking(json!([{"type": "text", "text": "t"}])),
+            thinking(json!("t")),
+        );
+        assert_eq!(foreign_item(&chat, OpenaiChat), None);
+        assert!(foreign_item(&chat, Anthropic).is_some());
+        assert_eq!(foreign_item(&anthropic, Anthropic), None);
+        assert!(foreign_item(&anthropic, OpenaiChat).is_some());
+        // A part of the current schema does not hide one of another.
+        let source = json!({"type": "image", "source": {"type": "url", "url": "https://a.b/c"}});
+        let url = json!({"type": "image_url", "image_url": {"url": "https://a.b/c"}});
+        for parts in [[&source, &url], [&url, &source]] {
+            let items = [json!({"role": "user", "content": parts})];
+            assert!(foreign_item(&items, Anthropic).is_some(), "{items:?}");
+        }
         // Valid for all of them.
         let neutral = [
             json!({"role": "user", "content": "q"}),
@@ -776,6 +901,96 @@ mod tests {
         ];
         for format in all {
             assert_eq!(foreign_item(&neutral, format), None);
+        }
+    }
+
+    #[test]
+    fn a_bare_image_keeps_its_snapshot() {
+        use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
+        let image = json!({"type": "image", "path": "a.png", "snapshot": "s.png"});
+        for src in [Anthropic, OpenaiChat, OpenaiResponses] {
+            for dst in [Anthropic, OpenaiChat, OpenaiResponses] {
+                let items = convert(std::slice::from_ref(&image), src, dst);
+                let kept = if src == dst {
+                    &items[0]
+                } else {
+                    &items[0]["content"][0]
+                };
+                assert_eq!(kept, &image, "{src:?} {dst:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_provider_ran_itself_becomes_text() {
+        use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
+        let anthropic = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "c", "name": "bash", "input": {}},
+                {"type": "server_tool_use", "id": "s", "name": "web_search",
+                 "input": {"query": "the query"}},
+                {"type": "web_search_tool_result", "tool_use_id": "s", "content": [
+                    {"type": "web_search_result", "url": "https://a.b", "title": "the title",
+                     "encrypted_content": "OPAQUE"}]},
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c", "content": "o"}]}),
+        ];
+        let responses = [
+            json!({"type": "function_call", "call_id": "c", "name": "bash", "arguments": "{}"}),
+            json!({"type": "web_search_call", "id": "s", "status": "completed",
+                   "action": {"type": "search", "query": "the query", "title": "the title"}}),
+            json!({"type": "function_call_output", "call_id": "c", "output": "o"}),
+        ];
+        for (items, src, dst) in [
+            (&anthropic[..], Anthropic, OpenaiChat),
+            (&anthropic[..], Anthropic, OpenaiResponses),
+            (&responses[..], OpenaiResponses, OpenaiChat),
+            (&responses[..], OpenaiResponses, Anthropic),
+        ] {
+            assert_eq!(unconvertible(items), None);
+            let out = convert(items, src, dst);
+            let text = json!(out).to_string();
+            for part in ["the query", "the title"] {
+                assert!(text.contains(part), "{src:?} {dst:?}: {text}");
+            }
+            assert!(!text.contains("OPAQUE"), "{text}");
+            assert_eq!(foreign_item(&out, dst), None);
+            // The result still follows its call.
+            let call = &out[out.len() - 2];
+            let call = match dst {
+                OpenaiResponses => &call["call_id"],
+                OpenaiChat => &call["tool_calls"][0]["id"],
+                Anthropic => &call["content"].as_array().unwrap().last().unwrap()["id"],
+            };
+            assert_eq!(call, "c", "{src:?} {dst:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn content_only_one_provider_can_look_up_is_found() {
+        let user = |part: Value| [json!({"role": "user", "content": [part]})];
+        for part in [
+            json!({"type": "input_image", "file_id": "f"}),
+            json!({"type": "input_image", "file_id": "f", "image_url": null}),
+            json!({"type": "image", "source": {"type": "file", "file_id": "f"}}),
+            json!({"type": "input_file", "file_id": "f"}),
+            json!({"type": "document", "source": {"type": "file", "file_id": "f"}}),
+            json!({"type": "tool_result", "tool_use_id": "c", "content": [
+                {"type": "image", "source": {"type": "file", "file_id": "f"}}]}),
+        ] {
+            assert!(unconvertible(&user(part.clone())).is_some(), "{part}");
+        }
+        let compacted = json!({"type": "compaction", "encrypted_content": "x"});
+        assert!(unconvertible(&[compacted]).is_some());
+        for part in [
+            json!({"type": "input_image", "image_url": "https://a.b/c"}),
+            json!({"type": "image", "path": "a.png"}),
+            json!({"type": "image_url", "image_url": {"url": "https://a.b/c"}}),
+            json!({"type": "thinking", "thinking": "t"}),
+        ] {
+            assert_eq!(unconvertible(&user(part.clone())), None, "{part}");
         }
     }
 

@@ -99,10 +99,14 @@ mod conversion {
         let items = vec![json!({"type": "message", "role": "user", "content": [
             {"type": "input_image", "file_id": "f"},
         ]})];
-        // `file_id`-only images are kept as-is, so this stays non-empty; an empty message is dropped.
+        // A `file_id`-only image is kept as text, so this stays non-empty; an empty message is
+        // dropped. (A provider switch refuses such an image instead.)
         let empty = vec![json!({"type": "message", "role": "user", "content": []})];
         assert!(convert(&empty, OpenaiResponses, OpenaiChat).is_empty());
-        assert_eq!(convert(&items, OpenaiResponses, OpenaiChat).len(), 1);
+        let out = convert(&items, OpenaiResponses, OpenaiChat);
+        assert_eq!(out.len(), 1);
+        assert!(out[0]["content"].to_string().contains("file_id"), "{out:?}");
+        assert!(!out[0]["content"].to_string().contains("null"), "{out:?}");
     }
 
     #[test]

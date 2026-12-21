@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
-use barehand::config::{Config, LoadedConfig};
+use barehand::config::{Config, ConfirmedHeaders, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
@@ -270,10 +270,8 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     }
     for raw in &cli.headers {
         // An invalid one is reported when it is applied.
-        if let Ok((name, _)) = parse_header(raw)
-            && !loaded
-                .confirmed_headers
-                .contains(&name.to_ascii_lowercase())
+        if let Ok((name, value)) = parse_header(raw)
+            && !loaded.confirmed_headers.contains(&name, &value)
         {
             flags.push(format!("--header {name}"));
         }
@@ -291,9 +289,9 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
 }
 
 impl Cli {
-    /// The flags without those that belong to one provider. Of the headers, those named in
+    /// The flags without those that belong to one provider. Of the headers, those in
     /// `confirmed` stay.
-    fn for_another_provider(&self, confirmed: &[String]) -> Self {
+    fn for_another_provider(&self, confirmed: &ConfirmedHeaders) -> Self {
         let mut flags = self.clone();
         flags.provider = None;
         flags.model = None;
@@ -301,9 +299,7 @@ impl Cli {
         flags.api_key_env = None;
         flags.headers.retain(|raw| {
             // An invalid one is kept, to be reported.
-            parse_header(raw).map_or(true, |(name, _)| {
-                confirmed.contains(&name.to_ascii_lowercase())
-            })
+            parse_header(raw).map_or(true, |(name, value)| confirmed.contains(&name, &value))
         });
         flags
     }
