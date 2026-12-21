@@ -43,9 +43,12 @@
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
 //! rolls back to `last_good` plus only what that restart's own recovery added (through
-//! [`TranscriptStore::append_pending_tail`]). The store does not merge `inflight.json`: recovery
-//! returns the calls it records so the caller can tell the model they may have run, and
-//! the file stays until the caller's next commit, which saves that note.
+//! [`TranscriptStore::append_pending_tail`]). The store itself does not merge `inflight.json`:
+//! recovery returns the calls it records, and `Agent::start` then merges those the transcript
+//! lacks into the transcript and the tail, with their synthetic results and a harness note
+//! telling the model they may have run. While an edit is pending, these form its new tail, so
+//! a rejected edit rolls back to `last_good` plus them (Stage 1), not to bare `last_good`.
+//! The file stays until the caller's next commit, which saves that note.
 //!
 //! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
 //! `StartResume` branches of the TLA+ model and takes that branch's one action.
@@ -961,7 +964,8 @@ impl TranscriptStore {
     /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
     ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
     ///
-    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged. It is left in
+    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged here (the caller,
+    /// `Agent::start`, merges it into the items and the tail). It is left in
     /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
     /// caller's note about those calls. `last_good` is never written here.
     ///
