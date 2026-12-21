@@ -18,7 +18,9 @@ Remove API keys and private code from logs and session files, even in a private 
 
 ## Supported versions
 
-Fixes go to the `main` branch. Check that the problem still occurs there before you report it.
+Only the latest commit on `main` is supported. Older commits, and binaries built from them, do not get security fixes, and fixes are not backported.
+
+Before you report a problem in an older build, check whether it still occurs on the latest `main`. If it does not, update to `main`; you do not need to report it. If you cannot check, report it anyway and say which version or commit you tested.
 
 ## Scope
 
