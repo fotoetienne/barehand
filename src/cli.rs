@@ -14,7 +14,7 @@ use crate::events::print_diagnostic;
 use crate::input::{Input, Read};
 use crate::journal::status_name;
 use crate::markdown::sanitize;
-use crate::output::{Printer, Shown};
+use crate::output::{Printer, SessionPrinter, Shown};
 use crate::session::{Session, write_json_atomic};
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
@@ -561,8 +561,8 @@ async fn switch(
         Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
     };
-    let printer = ui.printer.clone();
-    let reported = ui.printer.clone();
+    let printer = Arc::new(SessionPrinter::new(ui.printer.clone()));
+    let reported = printer.clone();
     let opened = ui.sessions.open(target, override_prompt, |b| {
         b.on_event(move |ev| printer.event(ev))
             .confirm_events(move || reported.delivered())

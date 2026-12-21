@@ -37,8 +37,44 @@ const STOP_WAIT: Duration = Duration::from_millis(200);
 pub(crate) struct Printer {
     styled: bool,
     state: Arc<Mutex<State>>,
-    /// Reports edits of `transcript.json` that were set aside.
-    set_aside: SetAsidePrinter<WriteWarning>,
+}
+
+/// Prints the events of one opened session.
+pub(crate) struct SessionPrinter<W = WriteWarning> {
+    printer: Arc<Printer>,
+    /// Reports edits of `transcript.json` that were set aside. Not shared between sessions: a
+    /// report that could not be printed counts against its own session only.
+    set_aside: SetAsidePrinter<W>,
+}
+
+impl SessionPrinter {
+    pub(crate) fn new(printer: Arc<Printer>) -> Self {
+        Self {
+            printer,
+            set_aside: SetAsidePrinter::stderr(),
+        }
+    }
+}
+
+impl<W: Fn(&str) -> std::io::Result<()>> SessionPrinter<W> {
+    pub(crate) fn event(&self, event: AgentEvent) {
+        if let AgentEvent::Recovery {
+            action: UNDO_SWITCH,
+            ..
+        } = &event
+        {
+            self.printer.lock().end_line();
+            self.set_aside.event(&event);
+        } else {
+            self.printer.event(event);
+        }
+    }
+
+    /// Whether every report of an edit that was set aside was printed. If not, the next process
+    /// makes it again.
+    pub(crate) fn delivered(&self) -> bool {
+        self.set_aside.delivered()
+    }
 }
 
 struct State {
@@ -100,18 +136,11 @@ impl Printer {
                 line_open: false,
                 calls: Vec::new(),
             })),
-            set_aside: SetAsidePrinter::stderr(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
-    }
-
-    /// Whether every report of an edit that was set aside was printed. If not, the next process
-    /// makes it again.
-    pub(crate) fn delivered(&self) -> bool {
-        self.set_aside.delivered()
     }
 
     /// Prints a line of the user interface. It comes after an `/output` that was stopped while
@@ -136,7 +165,7 @@ impl Printer {
         st.streamed = false;
     }
 
-    pub(crate) fn event(&self, event: AgentEvent) {
+    fn event(&self, event: AgentEvent) {
         let mut st = self.lock();
         match event {
             AgentEvent::TextDelta { text, .. } => {
@@ -216,13 +245,6 @@ impl Printer {
                         source: output_path.map_or(Source::Text(output), Source::File),
                     });
                 }
-            }
-            event @ AgentEvent::Recovery {
-                action: UNDO_SWITCH,
-                ..
-            } => {
-                st.end_line();
-                self.set_aside.event(&event);
             }
             _ => {}
         }
@@ -618,6 +640,33 @@ mod tests {
         assert!(line.chars().count() < 500);
         // The full command is kept for `/output`.
         assert_eq!(p.find(Some("3")).unwrap().0.len(), 502);
+    }
+
+    #[test]
+    fn a_failed_report_counts_against_its_own_session_only() {
+        let (p, out) = printer(false);
+        let printer = Arc::new(p);
+        let open = |works: bool| SessionPrinter {
+            printer: printer.clone(),
+            set_aside: SetAsidePrinter::new(move |_: &str| {
+                works
+                    .then_some(())
+                    .ok_or_else(|| std::io::Error::other("closed"))
+            }),
+        };
+        let report = AgentEvent::Recovery {
+            turn: 1,
+            action: UNDO_SWITCH,
+            message: "saved".into(),
+        };
+        let (failing, working) = (open(false), open(true));
+        failing.event(call("ls"));
+        failing.event(report.clone());
+        working.event(report);
+        assert!(!failing.delivered());
+        assert!(working.delivered());
+        // The report does not go on the open line of a tool call.
+        assert_eq!(out(), "[1] $ ls\n");
     }
 
     #[test]

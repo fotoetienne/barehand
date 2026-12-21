@@ -132,8 +132,9 @@ pub(crate) struct Markdown {
     partial: String,
     block: Option<Block>,
     fence: Option<Fence>,
-    /// The columns where the text of the current list item and of those around it starts.
-    items: Vec<usize>,
+    /// Where the text of the current list item and of those around it starts: how many block
+    /// quotes it is in, and the column inside them.
+    items: Vec<(usize, usize)>,
     /// Some text was printed.
     started: bool,
 }
@@ -246,8 +247,14 @@ impl Markdown {
         }
         let columns = columns(indent);
         // The list items that a block starting in this column is in.
-        let within = self.items.iter().take_while(|c| **c <= columns).count();
-        let container = within.checked_sub(1).map_or(0, |i| self.items[i]);
+        let around =
+            |item: &&(usize, usize)| item.0 < depth || (item.0 == depth && item.1 <= columns);
+        let within = self.items.iter().take_while(around).count();
+        // Columns outside a quote say nothing about those inside it.
+        let container = match self.items[..within].last() {
+            Some((quotes, column)) if *quotes == depth => *column,
+            _ => 0,
+        };
         if self.block.is_none() {
             self.items.truncate(within);
         }
@@ -263,14 +270,16 @@ impl Markdown {
             self.fence = Some(fence);
             return;
         }
-        if let Some(b) = self.block.as_mut().filter(|b| !b.item && b.depth == depth)
+        if !deep
+            && let Some(b) = self.block.as_mut().filter(|b| !b.item && b.depth == depth)
             && let Some(style) = underline_style(text)
         {
             b.style = style;
             self.flush(out);
             return;
         }
-        if is_rule(text) {
+        let rule = is_rule(text);
+        if rule && !deep {
             self.flush(out);
             out.push_str(&bars(depth));
             out.push_str(&format!("{DIM}{}{RESET}\n", "─".repeat(RULE_WIDTH)));
@@ -296,10 +305,11 @@ impl Markdown {
             out.push_str(&format!("{prefix}{}\n", table_row(text)));
             return;
         }
-        if let Some((marker, rest)) = list_marker(text) {
+        // "* * *" is no list, however deep it is.
+        if !rule && let Some((marker, rest)) = list_marker(text) {
             self.flush(out);
             self.items.truncate(within);
-            self.items.push(columns + marker.len() + 1);
+            self.items.push((depth, columns + marker.len() + 1));
             let bullet = if marker.len() == 1 { "•" } else { marker };
             if let Some((fence, info)) = Fence::open(rest, depth, columns + marker.len() + 1) {
                 out.push_str(&format!("{prefix}{bullet} {info}\n"));
@@ -785,6 +795,16 @@ mod tests {
         assert_eq!(
             plain("   ```\n    ```\n*x*\n   ```\n*d*"),
             "    ```\n*x*\nd\n"
+        );
+        // Too deep to underline the text above it, or to be a rule.
+        assert_eq!(render("para\n    ---\nnext"), "para\n---\nnext\n");
+        assert_eq!(render("para\n    * * *\n"), "para\n* * *\n");
+        // A list outside a quote does not matter inside it, but goes on after it.
+        assert_eq!(plain("- a\n\n>     p *= *q\n"), "• a\n\n│     p *= *q\n");
+        assert_eq!(plain("- a\n\n>     *p*\n"), "• a\n\n│     *p*\n");
+        assert_eq!(
+            plain("- a\n\n  > q\n\n    *more*\n"),
+            "• a\n\n│ q\n\n    more\n"
         );
         // Code in a list item, as deep as its item allows.
         assert_eq!(

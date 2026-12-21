@@ -366,7 +366,7 @@ impl SetAsidePrinter<WriteWarning> {
 }
 
 impl<W: Fn(&str) -> std::io::Result<()>> SetAsidePrinter<W> {
-    fn new(write: W) -> Self {
+    pub(crate) fn new(write: W) -> Self {
         Self {
             write,
             failed: AtomicBool::new(false),
