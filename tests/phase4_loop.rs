@@ -2792,6 +2792,51 @@ async fn an_edit_after_a_crash_does_not_bring_back_finished_calls_of_other_apis(
 }
 
 #[tokio::test]
+async fn an_edit_that_removes_only_the_result_of_a_finished_call_is_named() {
+    let env = Env::new(vec![http_error(400, BAD_HISTORY), say("ok")]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task"), c1]));
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    let text = flat(agent.items());
+    assert!(outputs(agent.items())[0].contains("interrupted before it produced a result"));
+    assert!(
+        text.contains("removed their results: bash: make deploy"),
+        "{text}"
+    );
+    assert!(!text.contains("results are lost"), "{text}");
+    assert_eq!(agent.meta().crashes, 0);
+
+    // Stage 1 restores the call once, with its real result.
+    agent.run_turn(false).await.unwrap();
+    let sent = env.server.requests()[1].json();
+    assert_eq!(outputs(sent["input"].as_array().unwrap()), ["deployed"]);
+}
+
+#[tokio::test]
+async fn a_repeated_call_id_and_command_is_only_finished_as_the_last_batch() {
+    let env = Env::new(vec![]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let result =
+        |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "done"});
+    let saved = [
+        user_text("task"),
+        c1.clone(),
+        result("c1"),
+        bash_item("c2", "ls", "completed"),
+        result("c2"),
+    ];
+    let dir = saved_session(&env, &saved);
+    // The server repeated `c1`, the process died while it ran, and an edit removed the old one.
+    write_inflight(&dir, &[c1]);
+    let edited = TranscriptStore::serialize_items(&saved[..1]).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(flat(agent.items()).contains("results are lost: bash: make deploy"));
+}
+
+#[tokio::test]
 async fn a_reused_call_id_with_another_command_is_still_reported() {
     let env = Env::new(vec![]).await;
     let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task")]));

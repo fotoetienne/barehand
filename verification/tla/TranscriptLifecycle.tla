@@ -516,7 +516,7 @@ ResumeMergeInflight ==
     \* the harness note, both also to the tail while an edit is pending. The note is due
     \* for calls that were missing, and for all of them if the marker exists. (The code
     \* also reports on every branch but Consistent; those always have the marker.)
-    \* A call that last_good holds is finished (Agent::finished_calls): its turn's save died
+    \* A call that last_good holds is finished (Agent::batch_finished): its turn's save died
     \* after it wrote last_good. It is neither merged nor reported, whatever an edit did.
     /\ lock_holder = "procA"
     /\ phase = "resume_merge"
