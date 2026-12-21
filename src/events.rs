@@ -315,6 +315,17 @@ impl JsonlWriter {
         let _ = self.lines.send(bytes);
     }
 
+    /// Whether every event so far was written and flushed. Waits at most `limit` for that, also
+    /// when the reader makes progress.
+    pub fn delivered(&self, limit: Duration) -> bool {
+        let (st, _) = self
+            .shared
+            .progress
+            .wait_timeout_while(self.shared.lock(), limit, |s| s.pending > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pending == 0 && !st.closed
+    }
+
     /// Waits until everything queued is written. With `stall`, gives up once the reader has
     /// taken nothing for that long. Returns whether the queue emptied.
     pub fn drain(&self, stall: Option<Duration>) -> bool {
@@ -519,6 +530,28 @@ mod tests {
             assert_eq!(st.pending, total - written * WRITE_CHUNK);
         }
         drop(gate);
+        assert!(w.drain(None));
+    }
+
+    #[test]
+    fn only_flushed_events_are_delivered() {
+        let event = AgentEvent::TextDelta {
+            turn: 1,
+            text: "hi".into(),
+        };
+        let (gate, opened) = mpsc::channel();
+        let w = JsonlWriter::new(Gated(opened, Sink::default()));
+        w.write(&event);
+        assert!(!w.delivered(Duration::from_millis(10)));
+        gate.send(()).unwrap();
+        assert!(w.delivered(Duration::from_secs(30)));
+
+        // A failed write empties the queue without delivering it.
+        let sink = Sink::default();
+        sink.0.lock().unwrap().fail = true;
+        let w = JsonlWriter::with_report(sink, MAX_QUEUED_BYTES, |_| {});
+        w.write(&event);
+        assert!(!w.delivered(Duration::from_secs(30)));
         assert!(w.drain(None));
     }
 

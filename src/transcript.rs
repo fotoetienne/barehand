@@ -698,8 +698,10 @@ impl TranscriptStore {
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;
+        let mut recorded = false;
         let switched = (|| {
             undo.save(&state_dir)?;
+            recorded = true;
             if let Some((text, settled)) = prompt {
                 write_bytes_atomic(&prompt_path, text.as_bytes())?;
                 meta.prompt_pending = Some(settled);
@@ -716,6 +718,10 @@ impl TranscriptStore {
             (self.tail_recorded, self.pins_unsaved) = (old_recorded, old_pins);
             (self.baseline_tokens, self.context_est) = old_tokens;
             *meta = old_meta;
+            // Without its record the switch did not start, so no file was changed.
+            if !recorded && matches!(SwitchUndo::path(&state_dir).try_exists(), Ok(false)) {
+                return Err(cause);
+            }
             self.unfinished_switch = Some((undo, meta_path.to_path_buf()));
             return Err(match self.undo_unfinished_switch() {
                 Ok(()) => cause,

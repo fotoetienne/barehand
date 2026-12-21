@@ -215,6 +215,7 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 }
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 
 enum Source {
     Create { root: PathBuf, cfg: Box<Config> },
@@ -231,6 +232,7 @@ pub struct AgentBuilder {
     prompt_override: Option<PromptOverride>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
+    confirm_events: Option<ConfirmEvents>,
     provider: Option<AnyProvider>,
 }
 
@@ -245,6 +247,7 @@ impl AgentBuilder {
             prompt_override: None,
             observer: None,
             events: None,
+            confirm_events: None,
             provider: None,
         }
     }
@@ -295,6 +298,16 @@ impl AgentBuilder {
     /// caller, which also knows about failures outside the agent.
     pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
         self.events = Some(Arc::new(f));
+        self
+    }
+
+    /// Says whether every event given to [`Self::on_event`] so far was delivered. For a listener
+    /// that only queues them: the agent asks before it forgets a report that must not get lost,
+    /// and makes that report again in the next process after a `false`. It waits for the answer,
+    /// so `f` should not block for long. Without this, an event counts as delivered once the
+    /// listener returns.
+    pub fn confirm_events(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.confirm_events = Some(Arc::new(f));
         self
     }
 
@@ -434,6 +447,8 @@ impl AgentBuilder {
             queued: VecDeque::new(),
             observer: self.observer,
             events: self.events,
+            confirm_events: self.confirm_events,
+            edits_told: Vec::new(),
             partial_stream: Arc::new(AtomicBool::new(false)),
             interactive: self.interactive,
             task: self.task,
@@ -679,6 +694,9 @@ pub struct Agent {
     queued: VecDeque<String>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
+    confirm_events: Option<ConfirmEvents>,
+    /// Set-aside edits that were reported, but not confirmed to be delivered.
+    edits_told: Vec<PathBuf>,
     /// Deltas went out for a response that has not completed or been reset.
     partial_stream: Arc<AtomicBool>,
     interactive: bool,
@@ -2238,12 +2256,19 @@ impl Agent {
     /// Says where the edits went that undoing a provider switch replaced, if anyone listens.
     /// Otherwise that is left to a later process. So is a list that cannot be read: a report
     /// must not stop the caller from handling what it loaded.
-    fn report_edits_set_aside(&self) {
+    ///
+    /// They stay listed until the events are known to be delivered. This agent reports each only
+    /// once, but the next process does it again if that was not confirmed.
+    fn report_edits_set_aside(&mut self) {
         if self.events.is_none() {
             return;
         }
         let state = self.session.state_dir();
-        let edits = unreported_edits(&state).unwrap_or_default();
+        let mut edits = unreported_edits(&state).unwrap_or_default();
+        edits.retain(|path| !self.edits_told.contains(path));
+        if edits.is_empty() {
+            return;
+        }
         for path in &edits {
             self.event(AgentEvent::Recovery {
                 turn: self.session.meta.turn,
@@ -2255,9 +2280,11 @@ impl Agent {
                 ),
             });
         }
-        if !edits.is_empty() {
-            // If this fails, they are reported again.
-            let _ = mark_edits_reported(&state);
+        self.edits_told.append(&mut edits);
+        // Events are delivered in order, so this covers those of earlier calls.
+        let delivered = self.confirm_events.as_ref().is_none_or(|f| f());
+        if delivered && mark_edits_reported(&state).is_ok() {
+            self.edits_told.clear();
         }
     }
 
@@ -3129,7 +3156,7 @@ mod tests {
                 prompt: Some(self.prompt.clone()),
                 transcript: Some(self.transcript.clone()),
                 last_good: Some(self.last_good.clone()),
-                edit_set_aside: None,
+                edits_set_aside: Vec::new(),
             };
             if let Some(undo) = &self.undo {
                 let undo = SwitchUndo::parse(undo).unwrap();
@@ -3155,6 +3182,7 @@ mod tests {
                     Some(undo) => undo,
                     None => return Err(std::io::ErrorKind::NotFound.into()),
                 },
+                "switch_edits.unreported" => return Err(std::io::ErrorKind::NotFound.into()),
                 other => panic!("{other}"),
             };
             Ok(found.clone())
@@ -3293,6 +3321,10 @@ mod tests {
                 let mut reads = schedule.iter();
                 let mut at = 0;
                 let got = ParentSnapshot::take(&self.parent.dir, |path| {
+                    // There is none in any state, so it does not need a place in the schedule.
+                    if path.ends_with("switch_edits.unreported") {
+                        return Err(std::io::ErrorKind::NotFound.into());
+                    }
                     at = reads.next().copied().unwrap_or(at);
                     states[at].get(path)
                 })
@@ -3919,6 +3951,79 @@ mod tests {
                 assert_eq!(reports.count(), expected, "{events:?}");
             }
         }
+    }
+
+    /// A listener that only queues events confirms them when they are out.
+    #[tokio::test]
+    async fn an_edit_is_reported_again_until_the_event_is_delivered() {
+        let session = session_with_two_turns();
+        let state = session.dir.join(".state");
+        crate::switch_undo::set_edit_aside(&state, b"{edit").unwrap();
+        for (delivered, expected) in [(false, 1), (true, 1), (true, 0)] {
+            let mut agent = session.open(false, None).unwrap();
+            let count = Arc::new(AtomicI32::new(0));
+            let seen = count.clone();
+            agent.events = Some(Arc::new(move |event| {
+                if let AgentEvent::Recovery {
+                    action: "undo_switch",
+                    ..
+                } = event
+                {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            agent.confirm_events = Some(Arc::new(move || delivered));
+            agent.start().unwrap();
+            // The same process does not repeat itself.
+            agent.sync_transcript("between turns").unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), expected);
+            assert_eq!(unreported_edits(&state).unwrap().is_empty(), delivered);
+        }
+    }
+
+    /// An undo stops after it saved an edit and restored the original. A fork gets that edit, and
+    /// one made since, each once.
+    #[tokio::test]
+    async fn a_fork_gets_the_edits_its_parent_has_not_reported() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        failpoint::arm(Some(4), 5);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        let path = agent.store.path.clone();
+        drop(agent);
+        let edit = |text: &str| {
+            let mut live = items_of(&std::fs::read(&path).unwrap());
+            live[0]["content"][0]["text"] = json!(text);
+            std::fs::write(&path, TranscriptStore::serialize_items(&live).unwrap()).unwrap();
+            live
+        };
+        let first = edit("first");
+        // Writes: sync, `last_good`, the list, the edit, `transcript.json`, then `prompt.md`.
+        failpoint::arm(None, 5);
+        assert!(session.open(false, None).is_err());
+        failpoint::disarm();
+        assert!(Files::of(&session.dir).undo.is_some());
+        assert!(is_responses_format(&items_of(
+            &std::fs::read(&path).unwrap()
+        )));
+        let forks = session.root.path().join("forks");
+        let saved_in_fork = || {
+            let fork = Session::fork(&session.dir, &forks).unwrap().dir;
+            let edits = unreported_edits(&fork.join(".state")).unwrap();
+            edits
+                .iter()
+                .map(|path| items_of(&std::fs::read(path).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(saved_in_fork(), std::slice::from_ref(&first));
+        let second = edit("second");
+        assert_eq!(saved_in_fork(), [first.clone(), second.clone()]);
+        std::fs::write(&path, TranscriptStore::serialize_items(&first).unwrap()).unwrap();
+        assert_eq!(saved_in_fork(), std::slice::from_ref(&first));
+        // The switch is undone, but nobody listened.
+        drop(session.open(false, None).unwrap());
+        assert_eq!(saved_in_fork(), [first]);
     }
 
     /// Without an original and a `last_good`, the edit is all that is left of the history.

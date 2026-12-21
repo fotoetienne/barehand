@@ -301,7 +301,10 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
         builder = builder.task(p.clone());
     }
     if let Some(w) = events.clone() {
-        builder = builder.on_event(move |e| w.write(&e));
+        let queue = w.clone();
+        builder = builder
+            .on_event(move |e| queue.write(&e))
+            .confirm_events(move || w.delivered(CONFIRM_LIMIT));
     }
     if let Some(change) = cli.prompt_override() {
         builder = builder.prompt_override(change);
@@ -334,6 +337,10 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
 
 /// The `--json` event stream on stdout.
 type Events = Option<Arc<JsonlWriter>>;
+
+/// How long the agent waits for an event that must not get lost to reach stdout. If it takes
+/// longer, the next run reports it again.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(1);
 
 /// How long a cancelled run waits for a reader that takes no more output.
 const INTERRUPTED_STALL: Duration = Duration::from_secs(10);
