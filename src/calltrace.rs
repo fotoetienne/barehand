@@ -678,6 +678,49 @@ impl CallTrace {
     }
 }
 
+/// Compares requests `prev` and `curr` of the trace in `dir` like
+/// [`diff_without_cache_control`]. Safe while a [`CallTrace`] has the trace open.
+///
+/// The trace stores content hashes of the requests without `cache_control`, so an identical
+/// prefix is recognised from `requests.jsonl` alone. Only a real difference loads the blobs.
+pub fn diff_requests(
+    dir: impl AsRef<Path>,
+    prev: usize,
+    curr: usize,
+) -> Result<PrefixDiff, CallTraceError> {
+    let dir = dir.as_ref();
+    let mut records: Vec<RequestRecord> = Vec::new();
+    read_jsonl_stream::<RequestRecord>(&dir.join(REQUESTS_FILE), REQUESTS_FILE, |rec| {
+        records.push(rec);
+        Ok(())
+    })?;
+    let items_of = |n: usize| -> Result<Vec<&str>, CallTraceError> {
+        let mut shas = Vec::new();
+        for (idx, rec) in records.iter().enumerate().take(n + 1) {
+            apply_delta_borrowed(&mut shas, rec, idx)?;
+        }
+        Ok(shas)
+    };
+    if let (Some(p), Some(c)) = (records.get(prev), records.get(curr))
+        && p.raw.is_none()
+        && c.raw.is_none()
+        && (&p.frame, &p.items_key, p.items_index) == (&c.frame, &c.items_key, c.items_index)
+        && items_of(curr)?.starts_with(&items_of(prev)?)
+    {
+        return Ok(PrefixDiff {
+            wire_prefix_identical: true,
+            first_diff_field: None,
+            first_diff_index: None,
+            first_diff_byte: None,
+        });
+    }
+    let reader = TraceReader::open(dir)?;
+    Ok(diff_without_cache_control(
+        &reader.body_value(prev)?,
+        &reader.body_value(curr)?,
+    ))
+}
+
 /// Reader and verifier for an external call trace directory.
 #[derive(Debug)]
 pub struct TraceReader {

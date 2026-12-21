@@ -1,6 +1,6 @@
 //! The per-turn telemetry meter and per-call accounting.
 
-use crate::config::{CacheTtl, Config, Meta, cache_ttl_secs, estimate_call_cost};
+use crate::config::{CacheTtl, Config, Meta, cache_ttl_secs, estimate_call_cost, min_cache_tokens};
 use crate::providers::Usage;
 use barehand_core::pricing::UsageTokens;
 
@@ -115,6 +115,49 @@ pub fn rewrite_cost(cfg: &Config, tokens: u64) -> Option<f64> {
     estimate_call_cost(cfg, cfg.request_model(), &usage)
 }
 
+/// How long the provider keeps an unused cache entry, in seconds.
+fn cache_ttl_s(cfg: &Config) -> f64 {
+    cfg.configured_cache_ttl_s() as f64
+}
+
+/// The `last_*` counters of the previous call, taken before [`account`] overwrites them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrevCall {
+    pub ts: f64,
+    pub context_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Call-trace index of its request.
+    pub request: Option<usize>,
+}
+
+impl PrevCall {
+    pub fn of(meta: &Meta) -> Self {
+        Self {
+            ts: meta.last_call_ts,
+            context_tokens: meta.last_context_tokens,
+            cached_tokens: meta.last_cached_tokens,
+            cache_write_tokens: meta.last_cache_write_tokens,
+            request: meta.last_call_request,
+        }
+    }
+
+    /// The tokens the next append-only call should read from the cache.
+    pub fn expected_prefix_tokens(&self) -> u64 {
+        self.cached_tokens + self.cache_write_tokens
+    }
+
+    /// Whether a call with `usage`, answered at `now_ts`, missed a cache entry that this call
+    /// should have left. Whether the prefix was changed on purpose is for the caller to check.
+    pub fn is_missed_by(&self, cfg: &Config, usage: &Usage, now_ts: f64) -> bool {
+        self.ts > 0.0
+            && usage.reported
+            && now_ts - self.ts <= cache_ttl_s(cfg)
+            && self.context_tokens >= min_cache_tokens(cfg, cfg.request_model())
+            && (usage.cached_tokens == 0 || usage.cached_tokens < self.expected_prefix_tokens() / 2)
+    }
+}
+
 /// The one-line `[harness] turn ...` meter appended after every turn.
 pub fn status_line(meta: &Meta, cfg: &Config) -> String {
     let cached_pct = (meta.last_cached_tokens * 100)
@@ -152,6 +195,50 @@ pub fn status_line(meta: &Meta, cfg: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderKind;
+
+    #[test]
+    fn cache_miss_needs_a_live_entry_and_a_large_drop() {
+        let mut cfg = Config::defaults(false);
+        cfg.provider = ProviderKind::Anthropic;
+        cfg.model = Some("claude-sonnet-4-6".into());
+        let prev = PrevCall {
+            ts: 1000.0,
+            context_tokens: 1024,
+            cached_tokens: 0,
+            cache_write_tokens: 1000,
+            request: Some(0),
+        };
+        let usage = |cached_tokens| Usage {
+            cached_tokens,
+            reported: true,
+            ..Usage::default()
+        };
+        // The write of the previous call counts, and exactly half is still a hit.
+        assert!(prev.is_missed_by(&cfg, &usage(0), 1300.0));
+        assert!(prev.is_missed_by(&cfg, &usage(499), 1300.0));
+        assert!(!prev.is_missed_by(&cfg, &usage(500), 1300.0));
+        // No usage says nothing about the cache.
+        assert!(!prev.is_missed_by(&cfg, &Usage::default(), 1300.0));
+        let first = PrevCall { ts: 0.0, ..prev };
+        assert!(!first.is_missed_by(&cfg, &usage(0), 100.0));
+        let small = PrevCall {
+            context_tokens: 1023,
+            ..prev
+        };
+        assert!(!small.is_missed_by(&cfg, &usage(0), 1300.0));
+
+        assert!(!prev.is_missed_by(&cfg, &usage(0), 1301.0));
+        cfg.cache_ttl = CacheTtl::OneHour;
+        assert!(prev.is_missed_by(&cfg, &usage(0), 4600.0));
+        assert!(!prev.is_missed_by(&cfg, &usage(0), 4601.0));
+
+        cfg.provider = ProviderKind::OpenaiResponses;
+        assert!(!prev.is_missed_by(&cfg, &usage(0), 1301.0));
+        cfg.prompt_cache_retention = Some("24h".into());
+        assert!(prev.is_missed_by(&cfg, &usage(0), 87400.0));
+        assert!(!prev.is_missed_by(&cfg, &usage(0), 87401.0));
+    }
 
     #[test]
     fn groups_digits() {

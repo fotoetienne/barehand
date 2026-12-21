@@ -1,7 +1,6 @@
 //! The agent loop: `Agent::start`, `Agent::run_turn`, and the headless runner.
 //!
-//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6, minus the
-//! `unexpected_cache_miss` wire diff (step 5 only snapshots the `prev_*` counters it needs).
+//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6.
 //! A `ModelError` that survives the retry loop goes through the 8-step recovery cascade:
 //! [`cascade_step`] picks the step and [`Agent::recover_model_error`] runs it. Step 2 does not
 //! compact yet (there is no compaction), so an overflow other than a growth-edit rollback
@@ -26,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
-use crate::calltrace::{CallTrace, default_trace_dir};
+use crate::calltrace::{CallTrace, default_trace_dir, diff_requests};
 use crate::config::{
     Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
     SessionStatus, append_to_prompt, render_overridden_prompt, rerender_for_tool_mode,
@@ -40,7 +39,7 @@ use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
-    ResponsesProvider, SendContext, StreamEvent, first_tool_item,
+    ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
@@ -469,7 +468,6 @@ impl AgentBuilder {
             failure_recorded: false,
             unreadable_sha: None,
             result_error: None,
-            turn_had_recovery: false,
             cache_expiry_logged: None,
             recoveries: 0,
             stripped_images: false,
@@ -737,8 +735,6 @@ pub struct Agent {
     /// bytes, saves leave it alone and write only `meta.json`.
     unreadable_sha: Option<String>,
     result_error: Option<String>,
-    /// A recovery step changed the history during this turn (`turn_had_recovery`).
-    turn_had_recovery: bool,
     /// The `last_call_ts` whose expired cache was already logged, so that retries of a cold
     /// request do not log it again.
     cache_expiry_logged: Option<f64>,
@@ -895,7 +891,6 @@ impl Agent {
                  (reasoning was dropped and tool call ids may have been renamed)."
                     .to_string(),
             );
-            self.turn_had_recovery = true;
             // `last_good` is now the converted live transcript, with the strips in it.
             self.stripped_images = false;
             self.stripped_reasoning = false;
@@ -1016,8 +1011,8 @@ impl Agent {
         }
         self.provider = build_provider(&cfg, &self.home)?;
         self.cfg = cfg;
-        // A switch changes the request prefix on purpose, like a recovery step does.
-        self.turn_had_recovery = true;
+        // Another model does not share the cache of this one.
+        self.session.meta.prefix_changed = true;
         Ok(())
     }
 
@@ -1476,7 +1471,6 @@ impl Agent {
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
-            self.turn_had_recovery = false;
 
             // Steps 4 to 8: the bounded inner loop around the model call.
             let mut empty_replies = 0u32;
@@ -1513,19 +1507,10 @@ impl Agent {
                 };
 
                 // Step 5: accept and account.
-                // TODO(unexpected_cache_miss follow-up, blocked on the cache-timing decisions
-                // in PR #20): `prev_*` feed that diagnostic and must be read before `account`
-                // overwrites them. Unused until the wire diff lands.
-                // `was_mutated_turn` gates that diagnostic too: an edit, rollback or strip
-                // changes the prefix on purpose.
-                let _was_mutated_turn =
-                    self.session.meta.transcript_edit_pending || self.turn_had_recovery;
-                let _prev = (
-                    self.session.meta.last_call_ts,
-                    self.session.meta.last_context_tokens,
-                    self.session.meta.last_cached_tokens,
-                    self.session.meta.last_cache_write_tokens,
-                );
+                // Both are about the previous call, so they are read before `account`.
+                let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed)
+                    || self.session.meta.transcript_edit_pending;
+                let prev = meter::PrevCall::of(&self.session.meta);
                 let meta_path = self.session.meta_path();
                 let model = resp
                     .model
@@ -1545,7 +1530,11 @@ impl Agent {
                     .as_ref()
                     .filter(|t| t.len() > trace_before)
                     .map(|t| t.len() - 1);
+                self.session.meta.last_call_request = request;
                 self.journal_model_call(&resp, &model, request, &account);
+                if !prefix_changed {
+                    self.journal_cache_miss(&prev, &resp.usage, request);
+                }
                 self.store.context_est = Some(resp.usage.input_tokens);
                 // The call is paid for once the response arrived: persist its counters
                 // before the fallible acceptance writes and before any tool side effect, so
@@ -2049,7 +2038,7 @@ impl Agent {
         action: &'static str,
         note: &str,
     ) -> Result<Recovery, AgentError> {
-        self.turn_had_recovery = true;
+        self.session.meta.prefix_changed = true;
         self.recoveries += 1;
         let turn = self.session.meta.turn;
         self.journal
@@ -2503,6 +2492,44 @@ impl Agent {
                 "cost_usd": account.cost_usd,
                 "latency_s": account.latency_s,
                 "incomplete": resp.status == ResponseStatus::Incomplete,
+            }),
+        );
+    }
+
+    /// Logs `unexpected_cache_miss` when the call missed the cache that `prev` left, with
+    /// whether the request prefix changed (a bug here) or not (the provider dropped the entry).
+    /// Only a diagnostic: without a readable trace there is nothing to log.
+    fn journal_cache_miss(
+        &mut self,
+        prev: &meter::PrevCall,
+        usage: &Usage,
+        request: Option<usize>,
+    ) {
+        if !prev.is_missed_by(&self.cfg, usage, self.session.meta.last_call_ts) {
+            return;
+        }
+        let (Some(trace), Some(prev_request), Some(request)) = (&self.trace, prev.request, request)
+        else {
+            return;
+        };
+        let Ok(diff) = diff_requests(trace.dir(), prev_request, request) else {
+            return;
+        };
+        // A session resumed with another model: the request names a model only because the
+        // configuration does.
+        if diff.first_diff_field.as_deref() == Some("model") {
+            return;
+        }
+        self.journal.emit(
+            self.session.meta.turn,
+            "unexpected_cache_miss",
+            json!({
+                "request": request,
+                "expected_prefix_tokens": prev.expected_prefix_tokens(),
+                "actual_cached_tokens": usage.cached_tokens,
+                "wire_prefix_identical": diff.wire_prefix_identical,
+                "first_diff_index": diff.first_diff_index,
+                "first_diff_byte": diff.first_diff_byte,
             }),
         );
     }

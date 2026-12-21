@@ -267,6 +267,13 @@ pub struct Meta {
     /// the first call, and for sessions created before this field existed.
     #[serde(default)]
     pub last_cache_ttl_s: Option<u64>,
+    /// Call-trace index of the request behind the other `last_*` fields, if it was traced.
+    #[serde(default)]
+    pub last_call_request: Option<usize>,
+    /// The request prefix was changed on purpose (a recovery, a provider or model switch, a
+    /// new system prompt) since the last accepted call, so a cache miss is expected.
+    #[serde(default)]
+    pub prefix_changed: bool,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -343,6 +350,8 @@ impl Meta {
             last_cache_write_tokens: 0,
             last_call_ts: 0.0,
             last_cache_ttl_s: None,
+            last_call_request: None,
+            prefix_changed: false,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -416,6 +425,7 @@ impl Meta {
             self.prompt_no_tools = Some(pending.no_tools);
             self.prompt_transcript_path = pending.transcript_path;
             self.cache_key = pending.cache_key;
+            self.prefix_changed = true;
         }
         true
     }

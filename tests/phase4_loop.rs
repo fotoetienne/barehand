@@ -4896,3 +4896,257 @@ async fn a_cache_that_expires_during_a_slow_failed_attempt_is_logged_once() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
 }
+
+// ----- unexpected_cache_miss -----
+
+/// A Responses reply that read `cached` of 5000 input tokens from the cache.
+fn cached_reply(output: Value, cached: u64) -> Reply {
+    let usage = json!({
+        "input_tokens": 5000, "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": 10, "output_tokens_details": {"reasoning_tokens": 0},
+    });
+    sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "gpt-5.4", "output": output, "usage": usage}),
+    )
+}
+
+fn say_cached(cached: u64) -> Reply {
+    cached_reply(json!([message("ok")]), cached)
+}
+
+/// The fields of every `unexpected_cache_miss` in the journal.
+fn cache_misses(agent: &Agent) -> Vec<Value> {
+    journal(agent)
+        .into_iter()
+        .filter(|e| e["kind"] == "unexpected_cache_miss")
+        .map(|e| {
+            let fields = [
+                "request",
+                "expected_prefix_tokens",
+                "actual_cached_tokens",
+                "wire_prefix_identical",
+                "first_diff_index",
+                "first_diff_byte",
+            ];
+            fields
+                .iter()
+                .map(|&f| (f.to_string(), e.get(f).expect(f).clone()))
+                .collect()
+        })
+        .collect()
+}
+
+async fn next_turn(agent: &mut Agent) {
+    let calls = agent.meta().model_calls;
+    agent.submit_user_message("go on").unwrap();
+    let out = agent.run_turn(true).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Replied, "{}", out.text);
+    assert_eq!(agent.meta().model_calls, calls + 1);
+}
+
+#[tokio::test]
+async fn a_cache_miss_with_an_identical_prefix_is_the_providers() {
+    let bash = json!([bash_item("c1", "true", "completed")]);
+    let env = Env::new(vec![
+        cached_reply(bash, 4000),
+        say_cached(1999),
+        // More than half of the 1999 expected, then nothing after a restart.
+        say_cached(1000),
+        say_cached(0),
+    ])
+    .await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    let first = json!({
+        "request": 1, "expected_prefix_tokens": 4000, "actual_cached_tokens": 1999,
+        "wire_prefix_identical": true, "first_diff_index": null, "first_diff_byte": null,
+    });
+    assert_eq!(cache_misses(&agent), [first.clone()]);
+    next_turn(&mut agent).await;
+    assert_eq!(cache_misses(&agent).len(), 1);
+
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = env.reopen(&dir, env.cfg());
+    next_turn(&mut agent).await;
+    let second = json!({
+        "request": 3, "expected_prefix_tokens": 1000, "actual_cached_tokens": 0,
+        "wire_prefix_identical": true, "first_diff_index": null, "first_diff_byte": null,
+    });
+    assert_eq!(cache_misses(&agent), [first, second]);
+}
+
+#[tokio::test]
+async fn an_anthropic_miss_expects_the_tokens_the_last_call_wrote() {
+    let reply = |write: u64| {
+        Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": write},
+        }))
+    };
+    let env = Env::new(vec![reply(3000), reply(3100)]).await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.model = Some("claude-sonnet-4-6".into());
+    cfg.stream = false;
+    cfg.api_base = Some(env.server.root());
+    let (_, mut agent) = run(&env, cfg).await;
+    assert!(cache_misses(&agent).is_empty(), "nothing was cached before");
+    next_turn(&mut agent).await;
+    // The `cache_control` markers moved, which is not a change of the prefix.
+    let misses = cache_misses(&agent);
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert_eq!(misses[0]["expected_prefix_tokens"], 3000);
+    assert_eq!(misses[0]["wire_prefix_identical"], true);
+}
+
+#[tokio::test]
+async fn a_cache_miss_with_a_changed_prefix_names_the_first_difference() {
+    // `request_extra` replaces the input, as if the harness had serialized it differently.
+    let env = Env::new(vec![say_cached(4000), say_cached(0), say_cached(0)]).await;
+    let with_input = |second: &str| {
+        let mut cfg = env.cfg();
+        let input = json!([user_text("same"), user_text(second), user_text("tail")]);
+        cfg.request_extra.insert("input".into(), input);
+        cfg
+    };
+    let (_, agent) = run(&env, with_input("abc")).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = env.reopen(&dir, with_input("abd"));
+    next_turn(&mut agent).await;
+    let byte = user_text("abc").to_string().find("abc").unwrap() + 2;
+    assert_eq!(
+        cache_misses(&agent),
+        [json!({
+            "request": 1, "expected_prefix_tokens": 4000, "actual_cached_tokens": 0,
+            "wire_prefix_identical": false, "first_diff_index": 1, "first_diff_byte": byte,
+        })]
+    );
+    drop(agent);
+
+    // A system prompt changed behind the session's back is not in any item.
+    let prompt = prompt_md(&dir);
+    std::fs::write(dir.join("prompt.md"), format!("{prompt}more")).unwrap();
+    let mut agent = env.reopen(&dir, with_input("abd"));
+    next_turn(&mut agent).await;
+    let last = cache_misses(&agent).pop().unwrap();
+    assert_eq!(last["request"], 2);
+    assert_eq!(last["wire_prefix_identical"], false);
+    assert_eq!(last["first_diff_index"], Value::Null);
+    assert!(last["first_diff_byte"].is_u64(), "{last}");
+}
+
+#[tokio::test]
+async fn an_expected_cache_miss_is_not_logged() {
+    use barehand::config::ProviderKind;
+
+    // An edit of the transcript.
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    let path = agent.session().dir.join("transcript.json");
+    let edited = json!({"items": [user_text("rewritten")]});
+    std::fs::write(&path, edited.to_string()).unwrap();
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty(), "edit");
+
+    // A recovery: the images are stripped after a rejection.
+    let env = Env::new(vec![
+        say_cached(4000),
+        Reply::status(400, r#"{"error":{"message":"invalid image"}}"#),
+        say_cached(0),
+        say_cached(0),
+    ])
+    .await;
+    let dir = saved_session(&env, &[image_message()]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.run_headless().await.unwrap();
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "recovery");
+    // Only the call right after it is excused.
+    next_turn(&mut agent).await;
+    assert_eq!(cache_misses(&agent).len(), 1, "after the recovery");
+
+    // A model switch, in the session and by resuming with another model.
+    let env = Env::new(vec![say_cached(4000), say_cached(0), say_cached(0)]).await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    agent.switch_model(None, Some("gpt-5.5".into())).unwrap();
+    next_turn(&mut agent).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut cfg = env.cfg();
+    cfg.model = Some("gpt-5.4-mini".into());
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 3);
+    assert!(cache_misses(&agent).is_empty(), "model switch");
+
+    // A provider switch.
+    let chat = json!({
+        "id": "x", "model": "gpt-5.4",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005},
+    });
+    let env = Env::new(vec![say_cached(4000), Reply::json(&chat)]).await;
+    let mut cfg = env.cfg();
+    cfg.stream = false;
+    // The scripted Responses reply is a stream, so only the second request can be plain JSON.
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Chat(barehand::providers::ChatProvider::new(client, None));
+    agent
+        .switch_api(ProviderKind::OpenaiChat, provider)
+        .unwrap();
+    drop(agent);
+    // The switch is remembered across a restart.
+    cfg.provider = ProviderKind::OpenaiChat;
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "provider switch");
+
+    // A new system prompt.
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .prompt_override(PromptOverride::Append("ROLE".into()))
+        .build()
+        .unwrap();
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty(), "prompt change");
+
+    // An expired cache.
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut meta = disk_meta(&dir);
+    meta["last_call_ts"] = json!(meta["last_call_ts"].as_f64().unwrap() - 301.0);
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty(), "expired");
+}
+
+#[tokio::test]
+async fn the_first_call_of_a_fork_has_no_request_to_compare_with() {
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::session::Session::fork(&agent.session().dir, &sessions).unwrap();
+    let mut agent = env.reopen(&child.dir, env.cfg());
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty());
+}
