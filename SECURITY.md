@@ -4,7 +4,7 @@
 
 Report vulnerabilities privately through GitHub: [open a draft security advisory](https://github.com/fotoetienne/barehand/security/advisories/new), or choose **Report a vulnerability** on the repository's **Security** tab. Do not put the details in a public issue, pull request, or discussion.
 
-If GitHub does not offer you that form, open a bug report that says only that you have a security report and need a private channel. Enter "n/a" in the other required fields.
+If GitHub does not offer you that form, open a bug report that says only that you have a security report and need a private channel. Choose "Not applicable" for the provider and "Other" for the mode, and enter "n/a" in the other required text fields.
 
 In the private report, include:
 

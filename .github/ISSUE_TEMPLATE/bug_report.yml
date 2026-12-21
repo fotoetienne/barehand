@@ -5,10 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        > [!WARNING]
-        > This issue is public. Remove private code, API keys, tokens, and other secrets from everything you paste, including commands and error output. **Never attach `auth.json`**, which holds your API keys.
+        > **Warning: this issue is public.** Remove private code, API keys, tokens, and other secrets from everything you paste, including commands and error output. **Never attach `auth.json`**, which holds your API keys.
 
-        To report a security vulnerability, follow the [security policy](https://github.com/fotoetienne/barehand/security/policy) instead of filing this form.
+        To report a security vulnerability, follow the [security policy](https://github.com/fotoetienne/barehand/security/policy) instead of filing this form. If the policy sends you here to ask for a private channel, leave out all details of the vulnerability.
   - type: input
     id: version
     attributes:
@@ -63,7 +62,7 @@ body:
     id: command
     attributes:
       label: Exact command
-      description: The full command line, with secrets such as `-H` header values replaced by `REDACTED`.
+      description: The full command line, with secrets such as `-H` header values and credentials in the `--api-base` URL replaced by `REDACTED`.
       placeholder: barehand --provider anthropic --model claude-sonnet-4-6 -p "Summarize this repository."
       render: shell
     validations:
@@ -99,8 +98,7 @@ body:
 
         Session files are in `$BAREHAND_HOME/sessions/<session_id>/` (by default under `~/.barehand`), or in the `--session` directory.
 
-        > [!CAUTION]
-        > `transcript.json` contains your prompts, file contents, and command output. `.state/meta.json` can contain your system prompt text and the final summary. Paste only the lines that show the problem, and remove code and secrets first. **Do not attach whole files, and never attach `auth.json`.**
+        > **Warning:** `transcript.json` contains your prompts, file contents, and command output. `.state/meta.json` can contain your system prompt text and the final summary. Paste only the lines that show the problem, and remove code and secrets first. **Do not attach whole files, and never attach `auth.json`.**
   - type: textarea
     id: transcript
     attributes:
