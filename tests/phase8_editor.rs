@@ -416,8 +416,10 @@ async fn signals_at_the_prompt_restore_the_terminal() {
 async fn a_signal_ends_a_suspended_job() {
     for (sig, code) in [("TERM", 143), ("HUP", 129)] {
         let env = Env::new(vec![], json!({})).await;
+        // `bg`, not `kill -CONT`: dash would still take the job for stopped, and `wait` would
+        // return at once with the status of the stop.
         let term = env.spawn_as(&format!(
-            r#"run "$@"; echo STOPPED; kill -{sig} %1; kill -CONT %1; wait %1; code=$?"#
+            r#"run "$@"; echo STOPPED; kill -{sig} %1; bg %1; wait %1; code=$?"#
         ));
         term.prompt(1).await;
         term.keys("draft");
