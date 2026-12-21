@@ -5398,3 +5398,30 @@ async fn a_fork_inherits_the_clock_only_if_nothing_changed() {
         assert_eq!(state_after_call(&agent), CacheState::Unknown);
     }
 }
+
+#[tokio::test]
+async fn a_fork_logs_the_lost_cache_its_parent_already_logged() {
+    let rejected = || Reply::status(400, "rejected");
+    let env = Env::new(vec![say("a"), rejected(), rejected(), say("b")]).await;
+    let (_, parent) = run(&env, env.cfg()).await;
+    let dir = parent.session().dir.clone();
+    drop(parent);
+    let mut other = env.cfg();
+    other.model = Some("gpt-other".into());
+    let mut parent = env.reopen(&dir, other.clone());
+    parent.submit_user_message("rejected").unwrap();
+    parent.run_turn(false).await.unwrap();
+    assert_eq!(cache_expired(&parent).len(), 1);
+    assert!(parent.meta().cache_expiry_logged.is_some());
+
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    let mut fork = env.reopen(&child, other);
+    assert!(cache_expired(&fork).is_empty());
+    for prompt in ["rejected", "accepted"] {
+        fork.submit_user_message(prompt).unwrap();
+        fork.run_turn(false).await.unwrap();
+        assert_eq!(cache_expired(&fork).len(), 1, "{prompt}");
+    }
+    assert_eq!(cache_expired(&parent).len(), 1);
+}

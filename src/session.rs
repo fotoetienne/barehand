@@ -603,6 +603,8 @@ impl Session {
         meta.session_id = new_session_id.as_str().to_string();
         // The index is into the parent's call trace.
         meta.last_call_request = None;
+        // The parent logged it in its own journal; the fork's is empty.
+        meta.cache_expiry_logged = None;
         write_meta(&new_dir.join(".state").join("meta.json"), &meta)?;
 
         Ok(Self {

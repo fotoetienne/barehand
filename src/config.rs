@@ -305,7 +305,8 @@ pub struct Meta {
     #[serde(default)]
     pub last_request: Option<CachedRequest>,
     /// The `last_call_ts` whose lost cache was already logged as `cache_expired`, so that a
-    /// retry of a cold request, here or after a reopen, does not log it again.
+    /// retry of a cold request, here or after a reopen, does not log it again. A fork starts
+    /// with `None`, because it has its own journal.
     #[serde(default)]
     pub cache_expiry_logged: Option<f64>,
     pub model_latency_s: f64,
