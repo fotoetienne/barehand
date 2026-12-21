@@ -68,6 +68,15 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// The name used in `config.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::OpenaiChat => "openai-chat",
+        }
+    }
+
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "gpt-5.4",
@@ -277,6 +286,11 @@ pub struct Meta {
     /// the two files leaves no doubt about which prompt is on disk.
     #[serde(default)]
     pub prompt_pending: Option<PendingPrompt>,
+    /// The provider whose format the transcript is in, once a provider switch converted it or
+    /// was undone. It then takes precedence over `provider` in `config.json`, which a switch
+    /// leaves alone. `None` for a session that never switched.
+    #[serde(default)]
+    pub transcript_format: Option<ProviderKind>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -325,6 +339,7 @@ impl Meta {
             prompt_sha: None,
             prompt_no_tools: None,
             prompt_pending: None,
+            transcript_format: None,
             session_id,
             cache_key,
             auth,
@@ -595,6 +610,12 @@ impl Config {
 
     /// Loads the effective configuration from `$BAREHAND_HOME/config.json` and an optional
     /// session directory's `config.json`. Missing files are treated as empty overlays.
+    ///
+    /// For a session whose provider was switched, `provider` is the one it was switched to,
+    /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`,
+    /// `request_extra`, `extra_headers`) come from the files: the switch does not record new
+    /// ones. A warning names those that are set, until the `provider` in the files is the
+    /// recorded one too.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -605,7 +626,58 @@ impl Config {
             Some(dir) => read_optional_file(&dir.join("config.json"))?,
             None => None,
         };
-        Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)
+        let mut loaded =
+            Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)?;
+        if let Some(dir) = session_dir
+            && let Some(format) = crate::switch_undo::recorded_format(dir)?
+        {
+            let config = &mut loaded.config;
+            let old = std::mem::replace(&mut config.provider, format);
+            if old != format {
+                loaded.warnings.extend(config.leftover_warning(old));
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Names the settings that were configured for the provider `old` and may not fit the
+    /// recorded one, which is used instead. `None` when there are none.
+    fn leftover_warning(&self, old: ProviderKind) -> Option<String> {
+        let mut set = Vec::new();
+        if self.model.is_some() {
+            set.push("model");
+        }
+        let mut risk = "";
+        if self.auth != "none" {
+            let keys = [
+                ("api_base", self.api_base.is_some()),
+                ("api_key_env", self.api_key_env.is_some()),
+            ];
+            for (name, _) in keys.into_iter().filter(|(_, is_set)| *is_set) {
+                set.push(name);
+                risk = " (an API key could go to the wrong address)";
+            }
+        }
+        // Its fields go into the request body, over the generated ones (`model` too).
+        if !self.request_extra.is_empty() {
+            set.push("request_extra");
+        }
+        // Whatever `auth` says: a header can hold a key too.
+        if !self.extra_headers.is_empty() {
+            set.push("extra_headers");
+            risk = " (an API key could go to the wrong address)";
+        }
+        if set.is_empty() {
+            return None;
+        }
+        let new = self.provider.name();
+        Some(format!(
+            "the session's history is in the format of the provider {new}, which is used, but its \
+             configuration still has settings made for {}: {}. Check that they fit{risk}, \
+             then set provider to \"{new}\" in the session's config.json to stop this warning",
+            old.name(),
+            set.join(", ")
+        ))
     }
 
     /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
@@ -734,7 +806,7 @@ pub(crate) fn parse_config_slice(bytes: &[u8]) -> Result<Value, ConfigError> {
     Ok(value)
 }
 
-fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
+pub(crate) fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),

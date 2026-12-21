@@ -437,6 +437,33 @@ impl Session {
         Self::fork_with_id_source(parent_dir, sessions_root, generate_session_id)
     }
 
+    /// [`Self::fork`], with the configuration that `load` returns for the new directory. It is
+    /// not to be loaded from the parent, whose provider can be switched before it is copied.
+    /// If `load` fails, the fork is removed.
+    pub fn fork_and_load<T>(
+        parent_dir: &Path,
+        sessions_root: &Path,
+        load: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<(Self, T), String> {
+        let child =
+            Self::fork(parent_dir, sessions_root).map_err(|e| format!("cannot fork: {e}"))?;
+        match load(&child.dir) {
+            Ok(cfg) => Ok((child, cfg)),
+            Err(e) => {
+                Self::discard_fork(&child.dir);
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes a fork that could not be opened, so that no unused copy stays behind. One that
+    /// another process has already opened is kept.
+    pub fn discard_fork(dir: &Path) {
+        if let Ok(_lock) = SessionLock::acquire(dir) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn fork_with_id_source(
         parent_dir: &Path,
         sessions_root: &Path,

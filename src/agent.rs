@@ -47,7 +47,7 @@ use crate::session::{
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
     write_meta,
 };
-use crate::switch_undo::{mark_edits_reported, unreported_edits};
+use crate::switch_undo::{mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
 
@@ -273,6 +273,9 @@ impl AgentBuilder {
     }
 
     /// Use this configuration instead of loading `config.json` (for [`Agent::open`]).
+    ///
+    /// After [`Agent::switch_api`] the session records its provider, and [`Self::build`] fails
+    /// if `cfg` names another one. [`Config::load`] returns the recorded one.
     pub fn config(mut self, cfg: Config) -> Self {
         self.config = Some(cfg);
         self
@@ -321,6 +324,7 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         let prompt_override = match self.prompt_override {
             Some(PromptOverride::Replace(t)) if t.trim().is_empty() => {
                 return Err(AgentError::Usage("the system prompt is empty".to_string()));
@@ -353,9 +357,13 @@ impl AgentBuilder {
                     None => {
                         let loaded = Config::load(&home, Some(&dir), self.interactive)?;
                         notes.extend(loaded.warnings.iter().map(|w| format!("[harness] {w}")));
+                        warnings = loaded.warnings;
                         loaded.config
                     }
                 };
+                // Checked again under the lock. Here it comes before the provider is built, which
+                // would ask for the API key of a provider that cannot open the session.
+                check_format(recorded_format(&dir)?, cfg.provider)?;
                 (cfg, Ok(dir))
             }
         };
@@ -373,6 +381,9 @@ impl AgentBuilder {
                 let lock = SessionLock::acquire(&dir)?;
                 // Before anything reads the prompt or the metadata.
                 crate::switch_undo::recover(&dir)?;
+                let format = recorded_format(&dir)?;
+                check_format(format, cfg.provider)?;
+                check_format(format, provider.kind())?;
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
@@ -444,6 +455,7 @@ impl AgentBuilder {
             journal,
             cancel: CancellationToken::new(),
             notes,
+            warnings,
             queued: VecDeque::new(),
             observer: self.observer,
             events: self.events,
@@ -475,6 +487,21 @@ pub fn default_home() -> PathBuf {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".barehand"))
         .unwrap_or_else(|| PathBuf::from(".barehand"))
+}
+
+/// Refuses to open a session whose transcript is recorded to be in the format `format` with
+/// another provider, which would misread it. Converting it is left to an explicit switch, since
+/// that drops the reasoning.
+fn check_format(format: Option<ProviderKind>, other: ProviderKind) -> Result<(), AgentError> {
+    let Some(format) = format.filter(|format| *format != other) else {
+        return Ok(());
+    };
+    let (format, other) = (format.name(), other.name());
+    Err(AgentError::Usage(format!(
+        "the session's history is in the format of the provider {format}, so it cannot be \
+         opened with {other}; open it with {format}, or without naming a provider (only `Agent::switch_api` converts \
+         the history to another one)"
+    )))
 }
 
 fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> {
@@ -690,6 +717,7 @@ pub struct Agent {
     cancel: CancellationToken,
     /// Harness notes waiting to join the transcript as a user message.
     notes: Vec<String>,
+    warnings: Vec<String>,
     /// User messages submitted while a turn runs.
     queued: VecDeque<String>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
@@ -754,6 +782,13 @@ impl Agent {
         &self.cfg
     }
 
+    /// The warnings of [`Config::load`], if [`AgentBuilder::build`] loaded the configuration. Worth
+    /// a look before the first turn, which is when the first request is sent: after a provider
+    /// switch, an API key could go to an address that was configured for the old provider.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// The transcript items as the next request would send them.
     pub fn items(&self) -> &[Value] {
         &self.store.items
@@ -774,6 +809,12 @@ impl Agent {
     /// is converted too and becomes `last_good`. It cannot be rolled back if the new API
     /// rejects it.
     ///
+    /// The new provider is recorded in the session, and later opens use it. The configuration
+    /// is not: a model, an API base or a key variable that only fits the new provider has to be
+    /// passed again. Otherwise the new provider's key goes to the configured `api_base`, and
+    /// configured `request_extra` and `extra_headers` go to the new provider. See
+    /// [`Agent::warnings`].
+    ///
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
     /// and the session keeps its history and provider. The model is told about the edit in the
     /// next turn. Fix the file and call this again. A missing file is written anew.
@@ -782,6 +823,13 @@ impl Agent {
         dst: ProviderKind,
         provider: AnyProvider,
     ) -> Result<(), AgentError> {
+        if provider.kind() != dst {
+            return Err(AgentError::Usage(format!(
+                "cannot switch to {} with a provider object for {}",
+                dst.name(),
+                provider.kind().name()
+            )));
+        }
         let src = self.cfg.provider;
         if src != dst {
             // Recovery reads the history, and repairs it in the format of the old provider.
@@ -2952,6 +3000,7 @@ mod tests {
             cfg.auth = "none".into();
             cfg.workdir = self.root.path().to_path_buf();
             cfg.no_tools = no_tools;
+            cfg.provider = recorded_format(&self.dir)?.unwrap_or_default();
             let mut b = Agent::open(&self.dir)
                 .barehand_home(self.root.path().join("home"))
                 .config(cfg);
@@ -2990,6 +3039,7 @@ mod tests {
             agent.start().expect(at);
             let items = serde_json::to_string(agent.items()).unwrap();
             assert!(items.contains("hello"), "{at}: {items}");
+            assert_format_is_known(&agent, at);
             drop(agent);
 
             drop(self.open(false, Some("LAST")).expect(at));
@@ -3019,6 +3069,7 @@ mod tests {
 
             let mut cfg = Config::defaults(false);
             cfg.auth = "none".into();
+            cfg.provider = child.meta.transcript_format.unwrap_or_default();
             let agent = Agent::open(&child.dir)
                 .barehand_home(self.root.path().join("home"))
                 .config(cfg)
@@ -3235,6 +3286,12 @@ mod tests {
         typed > 0
     }
 
+    /// The session's provider is the one whose format its history is in.
+    fn assert_format_is_known(agent: &Agent, case: &str) {
+        let responses = agent.cfg.provider == ProviderKind::OpenaiResponses;
+        assert_eq!(is_responses_format(agent.items()), responses, "{case}");
+    }
+
     /// Forks a session at every point of what its agent does to the transcript.
     struct ForkRace {
         parent: Crashable,
@@ -3386,6 +3443,7 @@ mod tests {
             let mut cfg = Config::defaults(false);
             cfg.auth = "none".into();
             cfg.workdir = self.parent.root.path().to_path_buf();
+            cfg.provider = child.meta.transcript_format.unwrap_or_default();
             let mut agent = Agent::open(&child.dir)
                 .barehand_home(self.parent.root.path().join("home"))
                 .config(cfg)
@@ -3403,6 +3461,7 @@ mod tests {
                     );
                 }
             };
+            assert_format_is_known(&agent, case);
             let files = files.undone();
             let last_good = items_of(&files.last_good);
             assert_eq!(agent.items(), items_of(&files.transcript), "{case}");
@@ -3620,6 +3679,9 @@ mod tests {
                             .config(cfg)
                             .build()
                             .expect(&case);
+                        // None if the switch failed before it changed a file.
+                        let format = agent.meta().transcript_format.unwrap_or_default();
+                        assert_eq!(format, ProviderKind::OpenaiResponses, "{case}");
                         agent.start().expect(&case);
                         let now = Files::of(dir);
                         assert!(now.last_good == before.last_good, "{case}");
@@ -3652,6 +3714,75 @@ mod tests {
                 crash_at += 1;
             }
         }
+    }
+
+    /// The configuration is loaded when the undo record is gone, but its removal then fails and
+    /// the switch is undone. That configuration must not open the session.
+    #[tokio::test]
+    async fn a_provider_loaded_before_a_switch_was_undone_is_refused() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let (home, dir) = (session.root.path().join("home"), session.dir.clone());
+        let loaded = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let load = {
+            let (home, dir, loaded) = (home.clone(), dir.clone(), loaded.clone());
+            move || {
+                let cfg = Config::load(&home, Some(&dir), false).unwrap().config;
+                if cfg.provider == ProviderKind::Anthropic {
+                    loaded.replace(Some(cfg));
+                }
+            }
+        };
+        failpoint::watch(Some(Box::new(load)));
+        // Write 6 syncs the removal.
+        failpoint::arm(Some(6), usize::MAX);
+        let switched = switch_to_anthropic(&mut agent);
+        failpoint::disarm();
+        failpoint::watch(None);
+        assert!(switched.is_err());
+        // A later save keeps what the undo recorded.
+        agent.commit(false).unwrap();
+        drop(agent);
+
+        let mut cfg = loaded
+            .take()
+            .expect("loaded between the removal and its sync");
+        cfg.auth = "none".into();
+        let open = |cfg| Agent::open(&dir).barehand_home(&home).config(cfg).build();
+        let error = open(cfg.clone()).err().expect("refused").to_string();
+        assert!(error.contains("cannot be opened with anthropic"), "{error}");
+        cfg.provider = ProviderKind::OpenaiResponses;
+        let mut agent = open(cfg).unwrap();
+        agent.start().unwrap();
+        assert!(is_responses_format(agent.items()));
+    }
+
+    /// The parent is switched right after it was copied.
+    #[tokio::test]
+    async fn a_fork_is_opened_with_its_own_provider() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let root = session.root.path();
+        let (home, forks) = (root.join("home"), root.join("forks"));
+        let (child, mut cfg) = Session::fork_and_load(&session.dir, &forks, |dir| {
+            switch_to_anthropic(&mut agent).unwrap();
+            let loaded = Config::load(&home, Some(dir), false);
+            Ok(loaded.unwrap().config)
+        })
+        .unwrap();
+        cfg.auth = "none".into();
+        let builder = Agent::open(&child.dir).barehand_home(&home).config(cfg);
+        let mut fork = builder.build().unwrap();
+        fork.start().unwrap();
+        assert_format_is_known(&fork, "fork");
+        assert!(is_responses_format(fork.items()));
+
+        // One without a configuration does not stay.
+        let count = || std::fs::read_dir(&forks).unwrap().count();
+        let before = count();
+        let failed = Session::fork_and_load(&session.dir, &forks, |_| Err::<(), _>("bad".into()));
+        assert_eq!(failed.err().as_deref(), Some("bad"));
+        assert_eq!(count(), before);
     }
 
     /// The agent goes on after a failed switch as if it had not been tried, whatever it does

@@ -9,7 +9,7 @@ use barehand::config::Config;
 use barehand::events::{AgentEvent, JsonlWriter, UsageTotals};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, PromptOverride, Session, SessionLock, SessionStatus};
+use barehand::{Agent, PromptOverride, Session, SessionStatus};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -290,8 +290,8 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
             Agent::open(dir).config(cfg)
         }
         Target::Fork(parent) => {
-            let cfg = load_resumed_config(cli, home, &parent)?;
-            let child = Session::fork(&parent, &root).map_err(|e| format!("cannot fork: {e}"))?;
+            let (child, cfg) =
+                Session::fork_and_load(&parent, &root, |dir| load_resumed_config(cli, home, dir))?;
             forked = Some(child.dir.clone());
             Agent::open(child.dir).config(cfg)
         }
@@ -310,12 +310,9 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
         builder = builder.prompt_override(change);
     }
     builder.build().map_err(|e| {
-        // A bad setup (a missing API key, say) leaves no unused copy behind. The lock keeps
-        // a copy that another process has already opened.
-        if let Some(dir) = forked
-            && let Ok(_lock) = SessionLock::acquire(&dir)
-        {
-            let _ = std::fs::remove_dir_all(dir);
+        // A bad setup: a missing API key, say.
+        if let Some(dir) = forked {
+            Session::discard_fork(&dir);
         }
         e.to_string()
     })

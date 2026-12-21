@@ -646,7 +646,8 @@ impl TranscriptStore {
     /// Converts `self.items` (see [`crate::providers::convert::convert`]), clears the edit
     /// state, both cache-anchor lists and the in-memory pending tail, removes any stale
     /// `pending_tail.json`, and saves clean with `last_good` overwritten by the converted
-    /// transcript, so a later rollback never restores the old provider's schema.
+    /// transcript, so a later rollback never restores the old provider's schema. `dst` is
+    /// recorded in [`Meta::transcript_format`].
     ///
     /// For a session that is already on disk, call [`Self::recover_on_start`] first. A new
     /// store holds no items until then, and this would save that empty list over the history.
@@ -687,6 +688,10 @@ impl TranscriptStore {
         remove_if_exists(&state_dir.join("pending_tail.json"))?;
         let converted = convert(&self.items, src, dst);
         let bytes = Self::serialize_items(&converted)?;
+        let mut original: Meta = serde_json::from_slice(&std::fs::read(meta_path)?)?;
+        // Undoing the switch records the old provider instead of none. Someone who read `dst`
+        // before that, without the lock, then finds a conflict when opening the session.
+        original.transcript_format.get_or_insert(src);
         let undo = SwitchUndo::new(
             FileUndo::new(&self.path, &bytes)?,
             FileUndo::new(&self.last_good_path, &bytes)?,
@@ -694,7 +699,7 @@ impl TranscriptStore {
                 .as_ref()
                 .map(|(text, _)| FileUndo::new(&prompt_path, text.as_bytes()))
                 .transpose()?,
-            serde_json::from_slice(&std::fs::read(meta_path)?)?,
+            original,
         );
         let old_items = std::mem::replace(&mut self.items, converted);
         let old_meta = meta.clone();
@@ -706,6 +711,7 @@ impl TranscriptStore {
         meta.set_edit_state(EditState::Clean);
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
+        meta.transcript_format = Some(dst);
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;
@@ -733,6 +739,8 @@ impl TranscriptStore {
             if !recorded && matches!(SwitchUndo::path(&state_dir).try_exists(), Ok(false)) {
                 return Err(cause);
             }
+            // As in the record: the next save must not take it back.
+            meta.transcript_format.get_or_insert(src);
             self.unfinished_switch = Some((undo, meta_path.to_path_buf()));
             return Err(match self.undo_unfinished_switch() {
                 Ok(()) => cause,

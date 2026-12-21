@@ -3947,6 +3947,80 @@ fn assert_switched(agent: &Agent, history: &[Value]) {
 }
 
 #[tokio::test]
+async fn a_reopened_session_and_its_fork_know_the_api_they_were_switched_to() {
+    use barehand::config::ProviderKind::{Anthropic, OpenaiResponses};
+    let env = Env::new(vec![call("c.1", "echo hi-from-bash"), say("all done")]).await;
+    let (mut agent, switch) = agent_to_switch(&env).await;
+    let dir = agent.session().dir.clone();
+    let history = agent.items().to_vec();
+    switch(&mut agent).unwrap();
+    drop(agent);
+
+    let fork = barehand::Session::fork(&dir, &env.root.path().join("sessions")).unwrap();
+    for dir in [&dir, &fork.dir] {
+        let open = || Agent::open(dir).barehand_home(env.home());
+        // Without a configuration, and with the one a caller loads.
+        let loaded = Config::load(&env.home(), Some(dir), false).unwrap().config;
+        assert_eq!(loaded.provider, Anthropic);
+        for builder in [open(), open().config(loaded)] {
+            let mut agent = builder.build().unwrap();
+            assert_eq!(agent.config().provider, Anthropic);
+            switch(&mut agent).unwrap();
+            agent.start().unwrap();
+            assert_switched(&agent, &history);
+        }
+
+        // With another provider nothing is changed.
+        let before = std::fs::read(dir.join(".state/meta.json")).unwrap();
+        let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+        let responses = barehand::AnyProvider::Responses(
+            barehand::providers::ResponsesProvider::new(client, None),
+        );
+        for builder in [open().config(env.cfg()), open().provider(responses)] {
+            let error = builder.build().err().unwrap().to_string();
+            assert!(error.contains("anthropic"), "{error}");
+            assert!(error.contains("openai-responses"), "{error}");
+        }
+        let after = std::fs::read(dir.join(".state/meta.json")).unwrap();
+        assert_eq!(before, after);
+    }
+
+    // A caller that leaves the configuration to `build` can ask for its warnings.
+    let path = dir.join("config.json");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let mut config: Value = serde_json::from_str(&saved).unwrap();
+    config["model"] = "gpt-5.4".into();
+    std::fs::write(&path, config.to_string()).unwrap();
+    let agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    assert_eq!(agent.warnings().len(), 1);
+    assert!(agent.warnings()[0].contains("model"));
+    drop(agent);
+    std::fs::write(&path, saved).unwrap();
+
+    // Nor is a format recorded that the provider object does not have.
+    let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let anthropic =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    assert!(agent.switch_api(OpenaiResponses, anthropic).is_err());
+    assert_eq!(agent.meta().transcript_format, Some(Anthropic));
+    drop(agent);
+
+    // Switching back is recorded too.
+    let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let responses =
+        barehand::AnyProvider::Responses(barehand::providers::ResponsesProvider::new(client, None));
+    agent.switch_api(OpenaiResponses, responses).unwrap();
+    let back = agent.items().to_vec();
+    assert_eq!(outputs(&back).len(), 1);
+    drop(agent);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert_eq!(agent.items(), back);
+}
+
+#[tokio::test]
 async fn switching_the_api_keeps_an_edit_made_after_start() {
     let env = Env::new(vec![say("all done")]).await;
     let (mut agent, switch) = agent_to_switch(&env).await;
@@ -4125,12 +4199,22 @@ async fn a_repeated_replacement_keeps_the_cache_key_while_the_prompt_is_ours() {
         .switch_api(barehand::config::ProviderKind::Anthropic, provider)
         .unwrap();
     drop(agent);
-    assert_eq!(open(&dir, false).meta().cache_key, key);
+    let open = |dir: &Path| {
+        let mut cfg = env.cfg();
+        cfg.provider = barehand::config::ProviderKind::Anthropic;
+        Agent::open(dir)
+            .barehand_home(env.home())
+            .config(cfg)
+            .prompt_override(flag.clone())
+            .build()
+            .unwrap()
+    };
+    assert_eq!(open(&dir).meta().cache_key, key);
 
     // A fork of a session whose prompt was rewritten does not pass that prompt off as ours.
     std::fs::write(dir.join("prompt.md"), "REWRITTEN").unwrap();
     let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
-    assert_ne!(open(&child, false).meta().cache_key, key);
+    assert_ne!(open(&child).meta().cache_key, key);
     assert!(prompt_md(&child).starts_with("See "));
 }
 
