@@ -1091,7 +1091,8 @@ impl Agent {
         let mut note = None;
         if self.batch_finished(&recovered.interrupted)? {
             // Nothing is lost. If an edit removed only results, the repair below fills in that
-            // the calls were interrupted, so say that they were not.
+            // the calls were interrupted, so say that they were not. The note is in the tail too,
+            // so it must stay true after a rollback restores the results.
             let open = self.provider.open_calls(&self.store.items);
             let commands: Vec<String> = recovered
                 .interrupted
@@ -1104,7 +1105,7 @@ impl Agent {
                 note = Some((
                     "finished_tool_calls",
                     format!(
-                        "[harness] these tool calls finished and were not interrupted, but an edit of transcript.json removed their results: {}",
+                        "[harness] these tool calls finished before the agent process stopped; if their results are missing above, an edit of transcript.json removed them: {}",
                         commands.join("; ")
                     ),
                 ));

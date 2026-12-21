@@ -2796,21 +2796,31 @@ async fn an_edit_that_removes_only_the_result_of_a_finished_call_is_named() {
     let env = Env::new(vec![http_error(400, BAD_HISTORY), say("ok")]).await;
     let c1 = bash_item("c1", "make deploy", "completed");
     let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task"), c1]));
-    let mut agent = env.reopen(&dir, env.cfg());
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |e| sink.lock().unwrap().push(serde_json::to_value(e).unwrap()))
+        .build()
+        .unwrap();
     agent.start().unwrap();
+    let started = events.lock().unwrap().clone();
+    let actions: Vec<&str> = recoveries(&started).iter().map(|(a, _)| *a).collect();
+    assert_eq!(actions, ["resume", "finished_tool_calls"]);
     let text = flat(agent.items());
     assert!(outputs(agent.items())[0].contains("interrupted before it produced a result"));
-    assert!(
-        text.contains("removed their results: bash: make deploy"),
-        "{text}"
-    );
+    let note = "if their results are missing above, an edit of transcript.json removed them: bash: make deploy";
+    assert!(text.contains(note), "{text}");
     assert!(!text.contains("results are lost"), "{text}");
     assert_eq!(agent.meta().crashes, 0);
 
-    // Stage 1 restores the call once, with its real result.
+    // Stage 1 restores the call once, with its real result, and keeps the note.
     agent.run_turn(false).await.unwrap();
     let sent = env.server.requests()[1].json();
-    assert_eq!(outputs(sent["input"].as_array().unwrap()), ["deployed"]);
+    let sent = sent["input"].as_array().unwrap();
+    assert_eq!(outputs(sent), ["deployed"]);
+    assert!(flat(sent).contains(note));
 }
 
 #[tokio::test]
