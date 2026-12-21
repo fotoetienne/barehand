@@ -364,7 +364,7 @@ impl Meta {
             last_call_ts: self.last_call_ts,
             ttl_s,
             // OpenAI's in-memory retention has no published TTL.
-            ttl_documented: cfg.provider == ProviderKind::Anthropic || ttl_s > IN_MEMORY_TTL_S,
+            ttl_documented: cfg.sends_cache_ttl() || ttl_s > IN_MEMORY_TTL_S,
             same_version: self.version == env!("CARGO_PKG_VERSION"),
         }
         .state(now)
@@ -739,10 +739,20 @@ impl Config {
             .unwrap_or_else(|| self.provider.default_model())
     }
 
+    /// Whether requests carry Anthropic cache markers with `cache_ttl`: on the Anthropic API,
+    /// and for Claude models on OpenRouter.
+    pub(crate) fn sends_cache_ttl(&self) -> bool {
+        match self.provider {
+            ProviderKind::Anthropic => true,
+            ProviderKind::OpenaiChat => crate::providers::chat::sends_cache_markers(self),
+            ProviderKind::OpenaiResponses => false,
+        }
+    }
+
     /// How long the prompt cache lives after a request made with this configuration, in
     /// seconds. `request_extra` replaces the configured retention in the body.
     pub(crate) fn configured_cache_ttl_s(&self) -> u64 {
-        if self.provider == ProviderKind::Anthropic {
+        if self.sends_cache_ttl() {
             return cache_ttl_secs(self.cache_ttl);
         }
         let retention = match self.request_extra.get("prompt_cache_retention") {

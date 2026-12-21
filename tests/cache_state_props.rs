@@ -60,6 +60,16 @@ fn config(provider: ProviderKind) -> Config {
 
 #[test]
 fn anthropic_calls_record_the_ttl_they_wrote() {
+    // Claude on OpenRouter gets the same cache markers.
+    let mut openrouter = config(ProviderKind::OpenaiChat);
+    openrouter.api_base = Some("https://openrouter.ai/api/v1".into());
+    openrouter.model = Some("anthropic/claude-sonnet-5.5".into());
+    for base in [config(ProviderKind::Anthropic), openrouter] {
+        records_the_ttl_it_wrote(&base);
+    }
+}
+
+fn records_the_ttl_it_wrote(base: &Config) {
     let wrote = |write_5m, write_1h| Usage {
         cache_write_5m_tokens: write_5m,
         cache_write_1h_tokens: write_1h,
@@ -77,7 +87,7 @@ fn anthropic_calls_record_the_ttl_they_wrote() {
         (CacheTtl::FiveMin, wrote(0, 0), 300),
         (CacheTtl::OneHour, wrote(0, 0), 3_600),
     ] {
-        let mut cfg = config(ProviderKind::Anthropic);
+        let mut cfg = base.clone();
         cfg.cache_ttl = configured;
         let meta = after_call(&cfg, &usage);
         assert_eq!(meta.last_cache_ttl_s, Some(ttl), "{configured:?} {usage:?}");

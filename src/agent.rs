@@ -2093,7 +2093,8 @@ impl Agent {
         self.session.meta.usage_pending = true;
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
-        self.journal_cache_expiry();
+        let sent_at = now_ts();
+        self.journal_cache_expiry(sent_at);
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
@@ -2123,6 +2124,10 @@ impl Agent {
         self.session
             .meta
             .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
+        // The cache may have expired while the provider waited to retry.
+        if retried.result.is_ok() {
+            self.journal_cache_expiry(sent_at + retried.retry_sleep.as_secs_f64());
+        }
         Ok(retried)
     }
 
@@ -2331,20 +2336,27 @@ impl Agent {
         Ok(adopted)
     }
 
-    /// Logs `cache_expired`, once per expiry, if the request about to be sent finds the
+    /// Logs `cache_expired`, once per expiry, if a request sent at `sent_at` finds the
     /// session's prompt cache cold. The first request of a session has none to lose.
-    fn journal_cache_expiry(&mut self) {
+    fn journal_cache_expiry(&mut self, sent_at: f64) {
         let meta = &self.session.meta;
         let last_call_ts = meta.last_call_ts;
-        let now = now_ts();
         if last_call_ts <= 0.0
             || self.cache_expiry_logged == Some(last_call_ts)
-            || !matches!(meta.cache_state(&self.cfg, now), CacheState::Cold { .. })
+            || !matches!(
+                meta.cache_state(&self.cfg, sent_at),
+                CacheState::Cold { .. }
+            )
         {
             return;
         }
         self.cache_expiry_logged = Some(last_call_ts);
-        let tokens = self.store.context_est.unwrap_or(meta.last_context_tokens);
+        // After an edit made while the session was closed, the last call says nothing.
+        let tokens = match self.store.context_est {
+            Some(tokens) => tokens,
+            None if meta.transcript_edit_pending => self.store.estimate_tokens(),
+            None => meta.last_context_tokens,
+        };
         let ttl_s = meta
             .last_cache_ttl_s
             .unwrap_or_else(|| self.cfg.configured_cache_ttl_s());
@@ -2352,7 +2364,7 @@ impl Agent {
             meta.turn,
             "cache_expired",
             json!({
-                "gap_s": (now - last_call_ts).max(0.0),
+                "gap_s": (sent_at - last_call_ts).max(0.0),
                 "ttl_s": ttl_s,
                 "rewrite_tokens": tokens,
                 "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),

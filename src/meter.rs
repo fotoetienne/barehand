@@ -1,6 +1,6 @@
 //! The per-turn telemetry meter and per-call accounting.
 
-use crate::config::{CacheTtl, Config, Meta, ProviderKind, cache_ttl_secs, estimate_call_cost};
+use crate::config::{CacheTtl, Config, Meta, cache_ttl_secs, estimate_call_cost};
 use crate::providers::Usage;
 use barehand_core::pricing::UsageTokens;
 
@@ -88,7 +88,7 @@ pub fn account(
 /// How long the cache that a call with `usage` left behind lives, in seconds.
 fn written_cache_ttl_s(cfg: &Config, usage: &Usage) -> u64 {
     // Elsewhere the 5m/1h split only repeats `cache_ttl`, which those requests do not send.
-    if cfg.provider == ProviderKind::Anthropic {
+    if cfg.sends_cache_ttl() {
         // A request that wrote both ends in the 5m part, because 1h breakpoints come first.
         if usage.cache_write_5m_tokens > 0 {
             return cache_ttl_secs(CacheTtl::FiveMin);
@@ -108,8 +108,8 @@ pub fn rewrite_cost(cfg: &Config, tokens: u64) -> Option<f64> {
         cache_write_tokens: tokens,
         ..UsageTokens::default()
     };
-    // Without a split, writes are billed for `cache_ttl`, an Anthropic setting.
-    if cfg.provider != ProviderKind::Anthropic {
+    // Without a split, writes are billed for `cache_ttl`, which not every request sends.
+    if !cfg.sends_cache_ttl() {
         usage.cache_write_5m_tokens = tokens;
     }
     estimate_call_cost(cfg, cfg.request_model(), &usage)
