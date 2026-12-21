@@ -745,10 +745,14 @@ impl Config {
 const REDACTED: &str = "<redacted>";
 
 /// Replaces the strings in `value` with [`REDACTED`]: all of them with `secret`, otherwise
-/// those below a key that names a credential or a set of headers.
+/// those below a key that names a credential or a set of headers. URLs elsewhere lose the parts
+/// that can hold one.
 fn redact_strings(value: &mut Value, secret: bool) {
     match value {
         Value::String(s) if secret => *s = REDACTED.to_string(),
+        Value::String(s) if reqwest::Url::parse(s).is_ok_and(|u| u.has_host()) => {
+            *s = redact_url(s);
+        }
         Value::Array(items) => items.iter_mut().for_each(|v| redact_strings(v, secret)),
         Value::Object(map) => {
             for (key, v) in map {
@@ -759,7 +763,8 @@ fn redact_strings(value: &mut Value, secret: bool) {
                         "secret",
                         "token",
                         "auth",
-                        "password",
+                        "passw",
+                        "cookie",
                         "credential",
                         "header",
                     ]
@@ -1682,6 +1687,8 @@ mod tests {
         cfg.request_extra = serde_json::from_value(serde_json::json!({
             "tools": [{"type": "mcp", "server_url": "https://m", "headers": {"X-A": "S3CRET"}}],
             "api_key": ["S3CRET"],
+            "mcp": ["https://me:S3CRET@m/x?api_key=S3CRET"],
+            "cookie": "S3CRET",
             "max_tokens": 5,
             "prompt_cache_key": "k",
         }))
@@ -1695,6 +1702,7 @@ mod tests {
         assert_eq!(v["api_base"], "https://host/v1");
         assert_eq!(v["extra_headers"]["x-a"], REDACTED);
         assert_eq!(v["request_extra"]["tools"][0]["server_url"], "https://m");
+        assert_eq!(v["request_extra"]["mcp"][0], "https://m/x");
         assert_eq!(v["request_extra"]["max_tokens"], 5);
         assert_eq!(v["request_extra"]["prompt_cache_key"], "k");
         assert_eq!(v["shell_environment_policy"]["inherit"], "core");

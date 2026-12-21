@@ -147,7 +147,7 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 
 A queued message goes out with the next model call of the running turn. If there is none, a turn that ended with a reply is followed by another turn before `idle`. When the turn ends in any other way, the queued messages are saved in the transcript and the next turn sees them, except that messages sent after a `cancel` are answered in a turn of their own.
 
-`state` has no credentials from the configuration: header values, `shell_environment_policy.set`, strings in `request_extra` below keys such as `authorization` or `api_key`, and credentials in `api_base` are redacted or dropped, and the user-level keys (`hooks`, `mcp_servers`, `projects`) are left out. `items` is the history as it is, including whatever commands printed.
+`state` has no credentials from the configuration: header values, `shell_environment_policy.set`, strings in `request_extra` below keys such as `authorization` or `api_key`, and the user info and query of URLs there and in `api_base` are redacted or dropped, and the user-level keys (`hooks`, `mcp_servers`, `projects`) are left out. `items` is the history as it is, including whatever commands printed.
 
 **End of the process.** `session_end` is last, and the session's lock is released before it is sent, so its reader can resume the session at once. The exit code says how the process ended, not how the last turn did:
 
@@ -158,7 +158,7 @@ A queued message goes out with the next model call of the running turn. If there
 | `shutdown` during a turn, `SIGTERM` at any time | `interrupted`, with `log/result.md` | `143` |
 | Startup failure, `SessionBusy` included | unchanged | `1` |
 
-`SIGINT` cancels a running turn and does nothing between turns. A second signal during the same turn ends the process at once with `128 + signal`. At the end the process waits for unread output until nothing was read for 10 seconds.
+`SIGINT` cancels a running turn and does nothing between turns. A second signal during the same turn ends the process at once with `128 + signal`. A turn that goes on after a disconnect keeps its usual limits only: during a network outage it retries until the network is back, unless `retry_budget_s` is set or `unbounded_connection_retries` is off, and holds the lock until then. Send `SIGTERM` to stop it. At the end the process waits for unread output until nothing was read for 10 seconds.
 
 Process exit codes in headless mode:
 

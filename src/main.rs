@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -188,6 +188,12 @@ fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T
         .map_err(|_| format!("invalid value for --{flag}: {raw}"))
 }
 
+/// Prints a configuration warning. Not with `eprintln!`, which panics when nobody reads stderr
+/// any more: a program that runs `--rpc` may have closed it.
+fn warn(message: &str) {
+    let _ = writeln!(std::io::stderr(), "barehand: warning: {message}");
+}
+
 /// Applies the runtime-override flags on top of the loaded configuration.
 fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if let Some(p) = &cli.provider {
@@ -226,7 +232,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         cfg.no_tools = true;
     }
     for key in cfg.ignored_tool_keys() {
-        eprintln!("barehand: warning: ignored request_extra.{key}: tools are disabled (no_tools)");
+        warn(&format!(
+            "ignored request_extra.{key}: tools are disabled (no_tools)"
+        ));
     }
     cfg.validate().map_err(|e| e.to_string())
 }
@@ -578,7 +586,7 @@ fn run_interactive(cli: Cli) -> i32 {
         load_config: Box::new(move |dir| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
-                eprintln!("barehand: warning: {w}");
+                warn(w);
             }
             let mut cfg = loaded.config;
             apply_overrides(&mut cfg, &cli)?;

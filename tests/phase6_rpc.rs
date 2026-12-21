@@ -587,6 +587,31 @@ async fn shutdown_and_sigterm_during_a_turn_exit_143() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sigint_during_a_turn_cancels_it() {
+    let env = Env::new(vec![call(WAIT_FOR_GO), say("next")]).await;
+    let mut p = env.ready(&[]).await;
+    p.submit("first");
+    env.bash_started().await;
+    p.signal(libc::SIGINT);
+    assert_eq!(p.idle(1).await["status"], "interrupted");
+    p.submit("go on");
+    assert_eq!(p.idle(2).await["text"], "next");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_warning_does_not_need_a_stderr_reader() {
+    let env = Env::new(vec![]).await;
+    env.configure(json!({"request_extra": {"tools": []}}));
+    let mut cmd = env.command(&["--rpc", "--no-tools"]);
+    // A pipe whose reader is gone before the process starts.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = cmd.stdin(Stdio::null()).stderr(writer).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout).unwrap().contains("\"ready\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sigterm_between_turns_exits_143() {
     let env = Env::new(vec![say("one")]).await;
     let mut p = env.ready(&[]).await;
@@ -729,6 +754,22 @@ async fn the_process_can_end_at_the_trust_question() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trust_decision_that_cannot_be_saved_can_be_sent_again() {
+    let env = Env::untrusted(vec![]).await;
+    let mut p = env.spawn(&[]);
+    p.wait("trust_required").await;
+    let path = env.home().join("config.json");
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "{broken").unwrap();
+    let trust = json!({"type": "trust", "trusted": true});
+    assert_eq!(p.ask("a", trust.clone()).await["ok"], false);
+    assert_eq!(p.count("session_start"), 0);
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(p.ask("b", trust).await["ok"], true);
+    p.wait("ready").await;
+}
+
 // ----- disconnects, locking, and resuming -----
 
 /// Opens the only session in a new process and returns its history.
@@ -760,7 +801,10 @@ async fn eof_during_a_turn_finishes_it_and_the_queued_message() {
     p.submit("first");
     env.bash_started().await;
     refused(&env).await;
-    p.submit("second");
+    let r = p
+        .ask("q", json!({"type": "submit", "text": "second"}))
+        .await;
+    assert_eq!(r["result"], json!({"queued": true}));
     p.stdin = None;
     env.go();
     let end = p.ended(0).await;

@@ -100,7 +100,7 @@ A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the l
 
 - **Locking.** The `--rpc` process holds `SessionLock` until just before it sends `session_end`, so one frontend has the session at a time. To hand a session over, the first process has to end. If spawning fails with `SessionBusy`, the supervisor falls back to the read-only view.
 - **Disconnect.** Stdin EOF, a stdout that cannot be written, and a reader that fell too far behind are handled alike:
-  - The running turn is not cancelled. It finishes, messages already queued included, within its usual limits (`--max-turns`, `--max-cost`). No further commands are read.
+  - The running turn is not cancelled. It finishes, messages already queued included, within its usual limits (`--max-turns`, `--max-cost`, `retry_budget_s`). By default nothing bounds the retries during a network outage, so a supervisor that wants the session back then sends `SIGTERM`, which saves it as `interrupted`. No further commands are read.
   - The session is saved as after any turn, then `set_idle` runs, which keeps an `error` or `stopped_*` status. The process exits 0.
   - `session_end` is sent if stdout still works. The process waits for unread output only until nothing was read for 10 seconds, so a stuck reader cannot keep the session locked.
   - Nothing depends on the client having received `session_end`. A client that did not get it resumes the session and sends `state`, which has the result of the turn. Until the old process has finished, this fails with `SessionBusy`, so the client tries again.
