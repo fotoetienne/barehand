@@ -1028,7 +1028,8 @@ impl Agent {
     /// `TranscriptStore::recover_on_start` classifies and saves the files (falling back to
     /// `last_good` and clearing a pending rollback state). The items of `inflight.json`, the
     /// tool calls of a batch the previous process started, are merged into the transcript
-    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them,
+    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them
+    /// (except calls whose result `last_good` holds, see [`Self::finished_calls`]),
     /// then one `commit(false)` saves the repairs and the harness note and removes
     /// `inflight.json`.
     pub fn start(&mut self) -> Result<(), AgentError> {
@@ -1089,12 +1090,16 @@ impl Agent {
         let mut changed = false;
         let mut note = None;
         if !recovered.interrupted.is_empty() {
+            let finished = self.finished_calls(&recovered.interrupted)?;
+            // Calls not to merge: the transcript holds them, or an edit removed them after
+            // they finished.
             let known_calls: HashSet<String> = self
                 .store
                 .items
                 .iter()
                 .flat_map(calls_of)
                 .map(|(id, _)| id.to_string())
+                .chain(finished.iter().cloned())
                 .collect();
             let known_ids: HashSet<String> = self
                 .store
@@ -1112,7 +1117,7 @@ impl Agent {
                     .interrupted
                     .iter()
                     .flat_map(calls_of)
-                    .filter(|(id, _)| keep(id))
+                    .filter(|(id, _)| !finished.contains(*id) && keep(id))
                     .map(|(_, described)| described)
                     .collect()
             };
@@ -1123,7 +1128,7 @@ impl Agent {
             commands.extend(batch_calls(&|id| unanswered.contains(id)));
             // Unless `transcript.json` is exactly what the last save wrote, a result in it
             // may come from an edit made while the command ran, which proves nothing about
-            // whether it finished: report every call of the batch.
+            // whether it finished: report every call of the batch that is not `finished`.
             if recovered.branch != StartRecovery::Consistent || report_all {
                 let reported: HashSet<String> = commands.iter().cloned().collect();
                 let rest = batch_calls(&|id| known_calls.contains(id) && !unanswered.contains(id));
@@ -1192,6 +1197,22 @@ impl Agent {
         let _ = std::fs::remove_file(&marker);
         self.started = true;
         Ok(())
+    }
+
+    /// The ids of the calls in `batch` whose result `last_good` holds. Their turn's save
+    /// wrote `last_good`, then died before it removed `inflight.json`, so they are ordinary
+    /// history: nothing is lost, an edit may remove them, and a rollback restores them with
+    /// their results. The command must match too, since some servers reuse call ids.
+    fn finished_calls(&self, batch: &[Value]) -> Result<HashSet<String>, AgentError> {
+        let good = self.store.read_last_good()?.unwrap_or_default();
+        let open = self.provider.open_calls(&good);
+        let held: Vec<(&str, String)> = good.iter().flat_map(calls_of).collect();
+        Ok(batch
+            .iter()
+            .flat_map(calls_of)
+            .filter(|call| held.contains(call) && !open.iter().any(|id| id == call.0))
+            .map(|(id, _)| id.to_string())
+            .collect())
     }
 
     /// Repairs open calls and saves if that changed anything.
