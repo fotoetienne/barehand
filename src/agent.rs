@@ -752,7 +752,12 @@ impl Agent {
     }
 
     /// Switches to another API mid-session: converts the transcript to `dst`'s schema, saves
-    /// it over `last_good` at once, installs `provider`, and queues a note for the model.
+    /// it over `last_good` at once, installs `provider`, and queues a note for the model. Runs
+    /// [`Agent::start`] first if the API changes: before it, the history is only on disk.
+    ///
+    /// An edit of `transcript.json` that no API has accepted yet, such as one that `start`
+    /// adopts, is converted too and becomes `last_good`. It cannot be rolled back if the new
+    /// API rejects it.
     pub fn switch_api(
         &mut self,
         dst: ProviderKind,
@@ -760,6 +765,8 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let src = self.cfg.provider;
         if src != dst {
+            // Recovery reads the history, and repairs it in the format of the old provider.
+            self.start()?;
             // Everything fallible runs before any in-memory state moves. The store changes the
             // files as one step: it undoes all of them, `prompt.md` included, if it fails.
             let path_str = self
