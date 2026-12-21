@@ -754,6 +754,10 @@ impl Agent {
     /// Switches to another API mid-session: converts the transcript to `dst`'s schema, saves
     /// it over `last_good` at once, installs `provider`, and queues a note for the model. Runs
     /// [`Agent::start`] first if the API changes: before it, the history is only on disk.
+    ///
+    /// An edit of `transcript.json` that no API has accepted yet, such as one that `start`
+    /// adopts, is converted too and becomes `last_good`. It cannot be rolled back if the new
+    /// API rejects it.
     pub fn switch_api(
         &mut self,
         dst: ProviderKind,

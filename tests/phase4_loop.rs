@@ -3913,6 +3913,52 @@ async fn switching_the_api_of_a_reopened_session_keeps_its_history() {
 }
 
 #[tokio::test]
+async fn switching_the_api_first_recovers_interrupted_calls_in_the_old_format() {
+    use barehand::config::ProviderKind;
+    let env = Env::new(vec![]).await;
+    let crashed = || {
+        let dir = saved_session(&env, &[user_text("task")]);
+        write_inflight(&dir, &[bash_item("c.1", "make deploy", "completed")]);
+        dir
+    };
+    // What recovery alone makes of the same session.
+    let mut agent = env.reopen(&crashed(), env.cfg());
+    agent.start().unwrap();
+    let recovered = agent.items().to_vec();
+    assert_eq!(outputs(&recovered).len(), 1);
+
+    let dir = crashed();
+    let mut agent = env.reopen(&dir, env.cfg());
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    agent.switch_api(ProviderKind::Anthropic, provider).unwrap();
+
+    let converted = barehand::providers::convert::convert(
+        &recovered,
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
+    );
+    let text = flat(&converted);
+    for kept in [
+        "tool_use",
+        "tool_result",
+        "make deploy",
+        "they may have run",
+    ] {
+        assert!(text.contains(kept), "missing {kept}: {text}");
+    }
+    assert_eq!(agent.items(), converted);
+    assert_eq!(disk_items(&dir.join("transcript.json")), converted);
+    assert_eq!(
+        disk_items(&dir.join(".state/transcript.last_good.json")),
+        converted
+    );
+    assert_eq!(agent.meta().crashes, 1);
+    assert!(!dir.join(".state/inflight.json").exists());
+}
+
+#[tokio::test]
 async fn a_blank_prompt_override_is_refused_or_ignored() {
     let env = Env::new(vec![]).await;
     let sessions = env.root.path().join("sessions");

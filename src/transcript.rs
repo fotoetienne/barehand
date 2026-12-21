@@ -640,6 +640,9 @@ impl TranscriptStore {
     /// `pending_tail.json`, and saves clean with `last_good` overwritten by the converted
     /// transcript, so a later rollback never restores the old provider's schema.
     ///
+    /// For a session that is already on disk, call [`Self::recover_on_start`] first. A new
+    /// store holds no items until then, and this would save that empty list over the history.
+    ///
     /// The write order is `switch_undo.json` (the original files and their metadata),
     /// `transcript.json`, `last_good`, `meta.json`. Then `switch_undo.json` is removed, which
     /// completes the switch. Until that, the files on disk count as not switched, wherever
