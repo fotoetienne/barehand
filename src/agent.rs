@@ -1260,6 +1260,9 @@ impl Agent {
             });
         }
 
+        // Only an earlier attempt of this agent, whose save failed after it replaced
+        // `transcript.json`, leaves a tail here. The file then holds the calls and their note.
+        let already_merged = !self.store.pending_tail().is_empty();
         let mut changed = false;
         let mut note = None;
         if self.batch_finished(&recovered.interrupted)? {
@@ -1283,7 +1286,7 @@ impl Agent {
                     ),
                 ));
             }
-        } else if !recovered.interrupted.is_empty() {
+        } else if !recovered.interrupted.is_empty() && !already_merged {
             let known_calls: HashSet<String> = self
                 .store
                 .items
@@ -4004,7 +4007,7 @@ mod tests {
     }
 
     /// Adopts a bad edit and rolls it back. The recovered call must then be there once, with
-    /// one result and its note.
+    /// one result and one note.
     fn assert_a_rollback_keeps_c1_once(agent: &mut Agent, case: &str) {
         append_to_file(agent, "BADEDIT");
         assert!(agent.sync_transcript("between turns").unwrap(), "{case}");
@@ -4014,10 +4017,8 @@ mod tests {
         assert_eq!(of_type("function_call"), 1, "{case}");
         assert_eq!(of_type("function_call_output"), 1, "{case}");
         let text = json!(agent.items()).to_string();
-        assert!(
-            text.contains("results are lost: bash: make deploy"),
-            "{case}"
-        );
+        let notes = text.matches("results are lost: bash: make deploy").count();
+        assert_eq!(notes, 1, "{case}");
         assert!(!text.contains("BADEDIT"), "{case}");
     }
 
