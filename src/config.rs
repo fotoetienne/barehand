@@ -613,7 +613,8 @@ impl Config {
     ///
     /// For a session whose provider was switched, `provider` is the one it was switched to,
     /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`) come
-    /// from the files: the switch does not record new ones.
+    /// from the files: the switch does not record new ones. There is a warning if that sends an
+    /// API key to an address, or under a name, that was configured for the old provider.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -629,7 +630,20 @@ impl Config {
         if let Some(dir) = session_dir
             && let Some(format) = crate::switch_undo::recorded_format(dir)?
         {
-            loaded.config.provider = format;
+            let config = &mut loaded.config;
+            let old = std::mem::replace(&mut config.provider, format);
+            if old != format
+                && config.auth != "none"
+                && (config.api_base.is_some() || config.api_key_env.is_some())
+            {
+                loaded.warnings.push(format!(
+                    "the session was switched to the provider {}, but api_base and api_key_env \
+                     are still the ones configured for {}: check that they fit, since the API \
+                     key is sent there",
+                    format.name(),
+                    old.name()
+                ));
+            }
         }
         Ok(loaded)
     }

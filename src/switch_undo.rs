@@ -353,8 +353,15 @@ pub(crate) fn recover(dir: &Path) -> Result<Option<SwitchUndo>, SessionError> {
 /// [`Meta::transcript_format`] of the session in `dir`, as it is once an unfinished switch is
 /// undone. Takes no lock and changes nothing, so a caller without the lock has to check again.
 pub(crate) fn recorded_format(dir: &Path) -> Result<Option<ProviderKind>, ConfigError> {
+    recorded_format_with(dir, read_optional_file)
+}
+
+fn recorded_format_with(
+    dir: &Path,
+    mut read: impl FnMut(&Path) -> Result<Option<String>, ConfigError>,
+) -> Result<Option<ProviderKind>, ConfigError> {
     /// The only field needed here, of `meta.json` and of the metadata in the record.
-    #[derive(Deserialize)]
+    #[derive(Default, Deserialize)]
     struct Format {
         #[serde(default)]
         transcript_format: Option<ProviderKind>,
@@ -363,23 +370,32 @@ pub(crate) fn recorded_format(dir: &Path) -> Result<Option<ProviderKind>, Config
     struct Record {
         meta: Format,
     }
-    fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, ConfigError> {
-        let Some(raw) = read_optional_file(path)? else {
-            return Ok(None);
-        };
-        serde_json::from_str(&raw).map(Some).map_err(|e| {
+    fn parse<T: serde::de::DeserializeOwned>(path: &Path, raw: &str) -> Result<T, ConfigError> {
+        serde_json::from_str(raw).map_err(|e| {
             let message = format!("{}: {e}", path.display());
             std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
         })
     }
     let state_dir = dir.join(".state");
-    // The record is read last: it is there before `meta.json` changes.
-    let saved: Option<Format> = read(&state_dir.join("meta.json"))?;
-    let record: Option<Record> = read(&SwitchUndo::path(&state_dir))?;
-    Ok(record
-        .map(|r| r.meta)
-        .or(saved)
-        .and_then(|m| m.transcript_format))
+    let meta_path = state_dir.join("meta.json");
+    let record_path = SwitchUndo::path(&state_dir);
+    let mut meta = read(&meta_path)?;
+    loop {
+        // A switch saves the record before `meta.json`, and an undo removes it after that. So
+        // without a record, `meta.json` counts if it did not change meanwhile.
+        if let Some(raw) = read(&record_path)? {
+            return Ok(parse::<Record>(&record_path, &raw)?.meta.transcript_format);
+        }
+        let now = read(&meta_path)?;
+        if now == meta {
+            let format = match now {
+                Some(raw) => parse(&meta_path, &raw)?,
+                None => Format::default(),
+            };
+            return Ok(format.transcript_format);
+        }
+        meta = now;
+    }
 }
 
 /// The whole document of a transcript, with a bare array in the form `{"items": [..]}`. `None`
@@ -494,6 +510,25 @@ mod tests {
         std::fs::write(&meta_path, "{").unwrap();
         let error = recorded_format(dir).unwrap_err().to_string();
         assert!(error.contains("meta.json"), "{error}");
+    }
+
+    #[test]
+    fn a_format_read_while_the_switch_is_undone_is_the_original_one() {
+        let session = Stopped::new(Some(&bytes(&history())), b"switched");
+        let (dir, meta_path) = (session.root.path(), session.state().join("meta.json"));
+        let mut meta: Meta = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta.transcript_format = Some(Anthropic);
+        write_meta(&meta_path, &meta).unwrap();
+        let mut undone = false;
+        let format = recorded_format_with(dir, |path| {
+            // Between the first read of `meta.json` and the one of the record.
+            if path.ends_with("switch_undo.json") && !std::mem::replace(&mut undone, true) {
+                session.undo().unwrap();
+            }
+            read_optional_file(path)
+        });
+        assert!(undone);
+        assert_eq!(format.unwrap(), None);
     }
 
     #[test]

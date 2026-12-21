@@ -3985,6 +3985,15 @@ async fn a_reopened_session_and_its_fork_know_the_api_they_were_switched_to() {
         assert_eq!(before, after);
     }
 
+    // Nor is a format recorded that the provider object does not have.
+    let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let anthropic =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    assert!(agent.switch_api(OpenaiResponses, anthropic).is_err());
+    assert_eq!(agent.meta().transcript_format, Some(Anthropic));
+    drop(agent);
+
     // Switching back is recorded too.
     let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
     let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();

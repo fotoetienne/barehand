@@ -500,7 +500,8 @@ fn check_format(
     let (format, other) = (format.name(), other.name());
     Err(AgentError::Usage(format!(
         "the session was switched to the provider {format}, so it cannot be opened with {other}; \
-         open it with {format} (to change the provider, call `Agent::switch_api` after that)"
+         open it with {format}, or without naming a provider (only `Agent::switch_api` converts \
+         the history to another one)"
     )))
 }
 
@@ -802,7 +803,8 @@ impl Agent {
     /// rejects it.
     ///
     /// The new provider is recorded in the session, and later opens use it. The configuration
-    /// is not: a model or an API base that only fits the new provider has to be passed again.
+    /// is not: a model, an API base or a key variable that only fits the new provider has to be
+    /// passed again. Otherwise the new provider's key goes to the configured `api_base`.
     ///
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
     /// and the session keeps its history and provider. The model is told about the edit in the
@@ -812,6 +814,13 @@ impl Agent {
         dst: ProviderKind,
         provider: AnyProvider,
     ) -> Result<(), AgentError> {
+        if provider.kind() != dst {
+            return Err(AgentError::Usage(format!(
+                "cannot switch to {} with a provider object for {}",
+                dst.name(),
+                provider.kind().name()
+            )));
+        }
         let src = self.cfg.provider;
         if src != dst {
             // Recovery reads the history, and repairs it in the format of the old provider.

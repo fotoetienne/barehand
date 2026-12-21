@@ -587,6 +587,47 @@ async fn headless_fork_leaves_the_parent_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn headless_resume_refuses_another_provider_after_a_switch() {
+    use barehand::config::ProviderKind::Anthropic;
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let dir = env.new_headless(&env.work(), "first prompt").await;
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    let mut cfg = Config::load(&env.home(), Some(&dir), false).unwrap().config;
+    cfg.auth = "none".into();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(cfg)
+        .build()
+        .unwrap();
+    agent.switch_api(Anthropic, provider).unwrap();
+    drop(agent);
+    let before = transcript_text(&dir);
+
+    let id = id_of(&dir);
+    for fork in [&[][..], &["--fork"]] {
+        let args = [
+            &["--resume", &id, "-p", "x", "--provider", "openai-responses"],
+            fork,
+        ]
+        .concat();
+        let (code, _, err) = env.run_to_exit(&env.work(), &args).await;
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains("was switched to the provider anthropic"),
+            "{err}"
+        );
+        // The session's `api_base` was set for the old provider.
+        assert!(err.contains("the API key is sent there"), "{err}");
+        assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
+        assert_eq!(transcript_text(&dir), before);
+    }
+    assert_eq!(env.server.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn headless_continue_picks_the_latest_session_of_the_cwd() {
     let env = Env::new(vec![say("one"), say("two"), say("three"), say("four")]).await;
     env.write_home_config(true);
