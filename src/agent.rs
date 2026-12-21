@@ -3982,6 +3982,110 @@ mod tests {
         agent
     }
 
+    /// A session whose process died while it ran the call `c1`.
+    fn session_with_an_interrupted_call() -> Crashable {
+        let mut session = session_with_two_turns();
+        session.restore();
+        write_c1_inflight(&session.dir);
+        session.save();
+        session
+    }
+
+    fn write_c1_inflight(dir: &Path) {
+        let c1 = json!([{"type": "function_call", "call_id": "c1", "name": "bash",
+            "arguments": "{\"command\":\"make deploy\"}", "status": "completed"}]);
+        std::fs::write(dir.join(".state/inflight.json"), c1.to_string()).unwrap();
+    }
+
+    fn append_to_file(agent: &Agent, text: &str) {
+        let mut items = items_of(&std::fs::read(&agent.store.path).unwrap());
+        items.push(agent.provider.user_message(&[text]));
+        std::fs::write(&agent.store.path, json!({"items": items}).to_string()).unwrap();
+    }
+
+    /// Adopts a bad edit and rolls it back. The recovered call must then be there once, with
+    /// one result and its note.
+    fn assert_a_rollback_keeps_c1_once(agent: &mut Agent, case: &str) {
+        append_to_file(agent, "BADEDIT");
+        assert!(agent.sync_transcript("between turns").unwrap(), "{case}");
+        let meta = &mut agent.session.meta;
+        agent.store.rollback_pending(meta).unwrap();
+        let of_type = |kind: &str| agent.items().iter().filter(|i| i["type"] == kind).count();
+        assert_eq!(of_type("function_call"), 1, "{case}");
+        assert_eq!(of_type("function_call_output"), 1, "{case}");
+        let text = json!(agent.items()).to_string();
+        assert!(
+            text.contains("results are lost: bash: make deploy"),
+            "{case}"
+        );
+        assert!(!text.contains("BADEDIT"), "{case}");
+    }
+
+    #[tokio::test]
+    async fn a_start_repeated_after_a_failed_write_keeps_the_recovered_call_for_a_rollback() {
+        let session = session_with_an_interrupted_call();
+        for (edited, renamed) in [(false, false), (false, true), (true, false), (true, true)] {
+            for fail_at in 0.. {
+                let case = format!("edited {edited}, failed write {fail_at} (renamed: {renamed})");
+                session.restore();
+                let mut agent = session.open(false, None).unwrap();
+                if edited {
+                    append_to_file(&agent, "edited before the restart");
+                }
+                arm_switch(fail_at, renamed, usize::MAX);
+                let started = agent.start();
+                let writes = failpoint::disarm();
+                if writes <= fail_at {
+                    started.unwrap();
+                    assert!(fail_at >= 3, "{case}");
+                    break;
+                }
+                started.unwrap_err();
+                agent.start().unwrap();
+                assert_a_rollback_keeps_c1_once(&mut agent, &case);
+            }
+        }
+
+        // Everything was saved, but `inflight.json` could not be removed.
+        session.restore();
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        write_c1_inflight(&session.dir);
+        agent.started = false;
+        agent.start().unwrap();
+        assert_a_rollback_keeps_c1_once(&mut agent, "inflight.json not removed");
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_that_fails_at_any_write_never_restores_the_recovered_call_twice() {
+        let session = session_with_an_interrupted_call();
+        for (edited, renamed) in [(false, false), (false, true), (true, false), (true, true)] {
+            for fail_at in 0.. {
+                let case = format!("edited {edited}, failed write {fail_at} (renamed: {renamed})");
+                session.restore();
+                let mut agent = session.open(false, None).unwrap();
+                if edited {
+                    append_to_file(&agent, "edited before the restart");
+                }
+                agent.start().unwrap();
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                let meta_path = agent.session.meta_path();
+                arm_switch(fail_at, renamed, usize::MAX);
+                let meta = &mut agent.session.meta;
+                let accepted = agent.store.confirm_accepted(meta, &meta_path);
+                let writes = failpoint::disarm();
+                if writes <= fail_at {
+                    accepted.unwrap();
+                    assert!(fail_at >= 3, "{case}");
+                    break;
+                }
+                accepted.unwrap_err();
+                agent.commit(false).unwrap();
+                assert_a_rollback_keeps_c1_once(&mut agent, &case);
+            }
+        }
+    }
+
     /// The transcripts that undoing a switch saved instead of keeping them.
     fn edits_set_aside(dir: &Path) -> Vec<Vec<Value>> {
         std::fs::read_dir(dir.join(".state"))

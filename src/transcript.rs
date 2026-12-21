@@ -342,10 +342,13 @@ impl TranscriptStore {
                 meta.transcript_sha.clear();
                 self.save_meta(meta, meta_path)?;
             }
-            write_bytes_atomic(&self.last_good_path, &bytes)?;
-            // `last_good` holds the tail's items now. Should the rest of this save fail, a
-            // later Stage 1 must not add them again.
-            self.tail.clear();
+            let written = write_bytes_atomic(&self.last_good_path, &bytes);
+            // Once `last_good` holds the tail's items, a later Stage 1 must not add them
+            // again, also if this save fails: here after the rename, or further on.
+            if written.is_ok() || std::fs::read(&self.last_good_path).is_ok_and(|b| b == bytes) {
+                self.tail.clear();
+            }
+            written?;
             self.checkpoint(CrashPoint::LastGood)?;
         }
         meta.transcript_sha = sha256_hex(&bytes);
@@ -903,6 +906,10 @@ impl TranscriptStore {
     /// `inflight.json` is returned in [`Recovered::interrupted`], not merged. It is left in
     /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
     /// caller's note about those calls. `last_good` is never written here.
+    ///
+    /// The tail starts empty, except when this store recovers again after a failed save and
+    /// `transcript.json` holds exactly its items: what it added before is then already in the
+    /// file, so the caller does not add it again, and the tail is kept.
     pub fn recover_on_start(
         &mut self,
         meta: &mut Meta,
@@ -981,11 +988,13 @@ impl TranscriptStore {
                 (branch, live)
             }
         };
+        if live != self.items || last_good.as_ref() == Some(&live) {
+            self.tail.clear();
+        }
         snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
 
         self.saved_len = live.len();
         self.items = live;
-        self.tail.clear();
         self.tail_recorded = 0;
         self.context_est = None;
         // Growth of a later edit is judged against the accepted transcript.
