@@ -1433,6 +1433,17 @@ fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
         "{warnings:?}"
     );
     assert!(warnings[0].contains("API key"), "{warnings:?}");
+    // A header can hold a key without `auth`. Its value is not shown.
+    let headers = serde_json::json!({"x-api-key": "SECRET"});
+    let warnings = load(serde_json::json!({"auth": "none", "extra_headers": headers}));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("openai-responses: extra_headers."),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("API key"), "{warnings:?}");
+    assert!(!warnings[0].contains("SECRET"), "{warnings:?}");
+
     // What the warning says ends it.
     assert!(
         warnings[0].contains(r#"set provider to "anthropic""#),

@@ -286,7 +286,8 @@ pub struct Meta {
     /// the two files leaves no doubt about which prompt is on disk.
     #[serde(default)]
     pub prompt_pending: Option<PendingPrompt>,
-    /// The provider whose format the transcript is in, once a provider switch converted it.
+    /// The provider whose format the transcript is in, once a provider switch converted it or
+    /// was undone.
     /// It then takes precedence over `provider` in `config.json`, which a switch leaves alone.
     /// `None` for a session that never switched.
     #[serde(default)]
@@ -612,8 +613,8 @@ impl Config {
     /// session directory's `config.json`. Missing files are treated as empty overlays.
     ///
     /// For a session whose provider was switched, `provider` is the one it was switched to,
-    /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`) come
-    /// from the files: the switch does not record new ones. A warning names those
+    /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`,
+    /// `extra_headers`) come from the files: the switch does not record new ones. A warning names those
     /// that are set, until the `provider` in the files is the recorded one too.
     pub fn load(
         barehand_home: &Path,
@@ -656,6 +657,11 @@ impl Config {
                 set.push(name);
                 risk = " (an API key could go to the wrong address)";
             }
+        }
+        // Whatever `auth` says: a header can hold a key too.
+        if !self.extra_headers.is_empty() {
+            set.push("extra_headers");
+            risk = " (an API key could go to the wrong address)";
         }
         if set.is_empty() {
             return None;

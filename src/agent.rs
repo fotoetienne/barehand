@@ -324,6 +324,7 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         let prompt_override = match self.prompt_override {
             Some(PromptOverride::Replace(t)) if t.trim().is_empty() => {
                 return Err(AgentError::Usage("the system prompt is empty".to_string()));
@@ -356,6 +357,7 @@ impl AgentBuilder {
                     None => {
                         let loaded = Config::load(&home, Some(&dir), self.interactive)?;
                         notes.extend(loaded.warnings.iter().map(|w| format!("[harness] {w}")));
+                        warnings = loaded.warnings;
                         loaded.config
                     }
                 };
@@ -453,6 +455,7 @@ impl AgentBuilder {
             journal,
             cancel: CancellationToken::new(),
             notes,
+            warnings,
             queued: VecDeque::new(),
             observer: self.observer,
             events: self.events,
@@ -714,6 +717,7 @@ pub struct Agent {
     cancel: CancellationToken,
     /// Harness notes waiting to join the transcript as a user message.
     notes: Vec<String>,
+    warnings: Vec<String>,
     /// User messages submitted while a turn runs.
     queued: VecDeque<String>,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
@@ -778,6 +782,13 @@ impl Agent {
         &self.cfg
     }
 
+    /// The warnings of [`Config::load`], if [`AgentBuilder::build`] loaded the configuration. Worth
+    /// a look before the first turn, which is when the first request is sent: after a provider
+    /// switch, an API key could go to an address that was configured for the old provider.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// The transcript items as the next request would send them.
     pub fn items(&self) -> &[Value] {
         &self.store.items
@@ -800,7 +811,8 @@ impl Agent {
     ///
     /// The new provider is recorded in the session, and later opens use it. The configuration
     /// is not: a model, an API base or a key variable that only fits the new provider has to be
-    /// passed again. Otherwise the new provider's key goes to the configured `api_base`.
+    /// passed again. Otherwise the new provider's key goes to the configured `api_base`, and
+    /// configured `extra_headers` go to the new provider. See [`Agent::warnings`].
     ///
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
     /// and the session keeps its history and provider. The model is told about the edit in the
@@ -3666,7 +3678,9 @@ mod tests {
                             .config(cfg)
                             .build()
                             .expect(&case);
-                        assert_eq!(agent.meta().transcript_format, None, "{case}");
+                        // None if the switch failed before it changed a file.
+                        let format = agent.meta().transcript_format.unwrap_or_default();
+                        assert_eq!(format, ProviderKind::OpenaiResponses, "{case}");
                         agent.start().expect(&case);
                         let now = Files::of(dir);
                         assert!(now.last_good == before.last_good, "{case}");
@@ -3699,6 +3713,75 @@ mod tests {
                 crash_at += 1;
             }
         }
+    }
+
+    /// The configuration is loaded when the undo record is gone, but its removal then fails and
+    /// the switch is undone. That configuration must not open the session.
+    #[tokio::test]
+    async fn a_provider_loaded_before_a_switch_was_undone_is_refused() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let (home, dir) = (session.root.path().join("home"), session.dir.clone());
+        let loaded = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let load = {
+            let (home, dir, loaded) = (home.clone(), dir.clone(), loaded.clone());
+            move || {
+                let cfg = Config::load(&home, Some(&dir), false).unwrap().config;
+                if cfg.provider == ProviderKind::Anthropic {
+                    loaded.replace(Some(cfg));
+                }
+            }
+        };
+        failpoint::watch(Some(Box::new(load)));
+        // Write 6 syncs the removal.
+        failpoint::arm(Some(6), usize::MAX);
+        let switched = switch_to_anthropic(&mut agent);
+        failpoint::disarm();
+        failpoint::watch(None);
+        assert!(switched.is_err());
+        // A later save keeps what the undo recorded.
+        agent.commit(false).unwrap();
+        drop(agent);
+
+        let mut cfg = loaded
+            .take()
+            .expect("loaded between the removal and its sync");
+        cfg.auth = "none".into();
+        let open = |cfg| Agent::open(&dir).barehand_home(&home).config(cfg).build();
+        let error = open(cfg.clone()).err().expect("refused").to_string();
+        assert!(error.contains("cannot be opened with anthropic"), "{error}");
+        cfg.provider = ProviderKind::OpenaiResponses;
+        let mut agent = open(cfg).unwrap();
+        agent.start().unwrap();
+        assert!(is_responses_format(agent.items()));
+    }
+
+    /// The parent is switched right after it was copied.
+    #[tokio::test]
+    async fn a_fork_is_opened_with_its_own_provider() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let root = session.root.path();
+        let (home, forks) = (root.join("home"), root.join("forks"));
+        let (child, mut cfg) = Session::fork_and_load(&session.dir, &forks, |dir| {
+            switch_to_anthropic(&mut agent).unwrap();
+            let loaded = Config::load(&home, Some(dir), false);
+            Ok(loaded.unwrap().config)
+        })
+        .unwrap();
+        cfg.auth = "none".into();
+        let builder = Agent::open(&child.dir).barehand_home(&home).config(cfg);
+        let mut fork = builder.build().unwrap();
+        fork.start().unwrap();
+        assert_format_is_known(&fork, "fork");
+        assert!(is_responses_format(fork.items()));
+
+        // One without a configuration does not stay.
+        let count = || std::fs::read_dir(&forks).unwrap().count();
+        let before = count();
+        let failed = Session::fork_and_load(&session.dir, &forks, |_| Err::<(), _>("bad".into()));
+        assert_eq!(failed.err().as_deref(), Some("bad"));
+        assert_eq!(count(), before);
     }
 
     /// The agent goes on after a failed switch as if it had not been tried, whatever it does

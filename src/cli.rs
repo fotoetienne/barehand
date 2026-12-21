@@ -680,20 +680,16 @@ async fn switch(
         Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
     };
-    // A decision just recorded must be in the configuration the agent runs with.
-    let cfg = match (ui.load_config)(source) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("barehand: {e}");
-            return Switch::Failed;
-        }
-    };
+    // Loaded again: a decision just recorded must be in the configuration the agent runs with.
+    let load = |dir: Option<&Path>| (ui.load_config)(dir);
     let opened = match target {
-        Target::New => ui.create(cfg),
-        Target::Dir(dir) => ui.open(&dir, cfg, override_prompt),
-        Target::Fork(parent) => Session::fork(&parent, &ui.root)
-            .map_err(|e| format!("cannot fork: {e}"))
-            .and_then(|child| ui.open(&child.dir, cfg, override_prompt)),
+        Target::New => load(None).and_then(|cfg| ui.create(cfg)),
+        Target::Dir(dir) => load(Some(&dir)).and_then(|cfg| ui.open(&dir, cfg, override_prompt)),
+        Target::Fork(parent) => Session::fork_and_load(&parent, &ui.root, |dir| load(Some(dir)))
+            .and_then(|(child, cfg)| {
+                ui.open(&child.dir, cfg, override_prompt)
+                    .inspect_err(|_| Session::discard_fork(&child.dir))
+            }),
     };
     match opened {
         Ok(agent) => {

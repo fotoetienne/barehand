@@ -3985,6 +3985,18 @@ async fn a_reopened_session_and_its_fork_know_the_api_they_were_switched_to() {
         assert_eq!(before, after);
     }
 
+    // A caller that leaves the configuration to `build` can ask for its warnings.
+    let path = dir.join("config.json");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let mut config: Value = serde_json::from_str(&saved).unwrap();
+    config["model"] = "gpt-5.4".into();
+    std::fs::write(&path, config.to_string()).unwrap();
+    let agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    assert_eq!(agent.warnings().len(), 1);
+    assert!(agent.warnings()[0].contains("model"));
+    drop(agent);
+    std::fs::write(&path, saved).unwrap();
+
     // Nor is a format recorded that the provider object does not have.
     let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
     let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
