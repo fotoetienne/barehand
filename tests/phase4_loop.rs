@@ -5967,6 +5967,21 @@ mod provider_switch {
             .unwrap_err();
         assert!(error.to_string().contains("BH_TEST_UNSET_KEY"), "{error}");
 
+        // A server that needed no key still gets none at another address.
+        let keyless = |port: u16| ModelSwitch {
+            api_base: Some(format!("http://localhost:{port}/v1")),
+            ..to(&env, OpenaiChat, "local")
+        };
+        let mut local = agent.config().clone();
+        local.auth = "none".into();
+        let mut other = env.agent(local);
+        other.switch(keyless(1)).unwrap();
+        assert_eq!(other.config().auth, "none");
+        other.switch_model(Some(OpenaiResponses), None).unwrap();
+        assert_eq!(other.config().auth, "api_key");
+        other.switch(keyless(2)).unwrap();
+        assert_eq!(other.config().auth, "none");
+
         // Back, with everything as it was.
         agent.switch_model(Some(OpenaiResponses), None).unwrap();
         assert_eq!(serde_json::to_value(agent.config()).unwrap(), first);

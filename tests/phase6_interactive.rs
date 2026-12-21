@@ -1638,6 +1638,8 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
         say_anthropic("second reply"),
         say_anthropic("third reply"),
         say_anthropic("fourth reply"),
+        say_anthropic("fifth reply"),
+        say_anthropic("sixth reply"),
     ])
     .await;
     env.write_home_config(true);
@@ -1672,19 +1674,45 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
 
     // Without any flags for the provider.
     let id = env.session_dirs()[0].file_name().unwrap().to_owned();
-    let out = Command::new(env!("CARGO_BIN_EXE_barehand"))
-        .args(["--resume", id.to_str().unwrap(), "-p", "again"])
-        .current_dir(env.work())
-        .env("BAREHAND_HOME", env.home())
-        .env("BH_TEST_API_KEY", API_KEY)
-        .env_remove("BAREHAND_SESSION")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(out.stdout, b"fourth reply\n");
+    let resume = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .args(["--resume", id.to_str().unwrap(), "-p", "again"])
+            .args(flags)
+            .current_dir(env.work())
+            .env("BAREHAND_HOME", env.home())
+            .env("BH_TEST_API_KEY", API_KEY)
+            .env("BH_TEST_OTHER_KEY", API_KEY)
+            .env_remove("BAREHAND_SESSION")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("SECRET"), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let (stdout, stderr) = resume(&[]);
+    assert_eq!(stdout, "fourth reply\n");
+    assert!(!stderr.contains("was switched"), "{stderr}");
+    // Flags that may still be the ones for the old provider are named, and a confirmed header
+    // is not.
+    let flags = [
+        "-H",
+        "X-Gate: HEADER-SECRET",
+        "-H",
+        "x-new: HEADER-SECRET",
+        "--api-key-env",
+        "BH_TEST_OTHER_KEY",
+    ];
+    let (_, stderr) = resume(&flags);
+    assert!(
+        stderr.contains("which is used with --api-key-env, --header x-new ("),
+        "{stderr}"
+    );
+    let (_, stderr) = resume(&[&flags[..], &["--provider", "anthropic"]].concat());
+    assert!(!stderr.contains("was switched"), "{stderr}");
 
     let requests = env.server.requests();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 7);
     for (i, request) in requests.iter().enumerate().skip(2) {
         let body = request.json();
         assert_eq!(body["model"], "claude-new", "request {i}");
@@ -1693,7 +1721,48 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
         for part in ["the question", "tool_use", "tool_result", "ran-it"] {
             assert!(messages.contains(part), "request {i}: {part} in {messages}");
         }
-        let header = (i < 4).then_some("HEADER-SECRET");
+        let header = (i != 4).then_some("HEADER-SECRET");
         assert_eq!(request.header("x-gate"), header, "request {i}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_after_switching_back_keeps_confirmed_headers() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["-H", "x-gate: HEADER-SECRET"]);
+    p.send("the question");
+    p.wait_for("first reply", 1).await;
+    let id = env.session_dirs()[0].file_name().unwrap().to_owned();
+    let command = format!(
+        "/model anthropic claude --api-base {} --api-key-env BH_TEST_API_KEY --send-headers",
+        env.server.root()
+    );
+    p.send(&command);
+    p.wait_for("model is now claude (anthropic)", 1).await;
+    p.send("/model claude-other");
+    p.wait_for("claude-other for this run; pass --model to keep it", 1)
+        .await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+
+    // The flags of this process are for Anthropic, the first provider it uses.
+    let mut p = env.spawn(&[
+        "--resume",
+        id.to_str().unwrap(),
+        "-H",
+        "x-gate: HEADER-SECRET",
+    ]);
+    p.send("/model openai-responses gpt-back --send-headers");
+    p.wait_for("model is now gpt-back (openai-responses)", 1)
+        .await;
+    p.wait_for("a resumed session or a fork uses the model", 1)
+        .await;
+    p.send("/fork");
+    p.send("in the fork");
+    p.wait_for("second reply", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    let requests = env.server.requests();
+    assert_eq!(requests[1].header("x-gate"), Some("HEADER-SECRET"));
 }

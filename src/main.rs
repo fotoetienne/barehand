@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
-use barehand::config::Config;
+use barehand::config::{Config, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
@@ -246,6 +246,42 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())
 }
 
+/// Names the flags that may have been meant for the provider a session had before it was
+/// switched, and could send its key to the new one or the other way round. `None` if there are
+/// none, or if `--provider` says which provider they are for.
+fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
+    let old = loaded.switched_from.filter(|_| cli.provider.is_none())?;
+    let cfg = &loaded.config;
+    let mut flags: Vec<String> = Vec::new();
+    // Both together are a key and the address it is for.
+    match (&cli.api_base, &cli.api_key_env) {
+        (Some(base), None) if base != cfg.effective_api_base() => flags.push("--api-base".into()),
+        (None, Some(var)) if var != cfg.effective_api_key_env() => {
+            flags.push("--api-key-env".into());
+        }
+        _ => {}
+    }
+    for raw in &cli.headers {
+        // An invalid one is reported when it is applied.
+        if let Ok((name, _)) = parse_header(raw)
+            && !loaded
+                .confirmed_headers
+                .contains(&name.to_ascii_lowercase())
+        {
+            flags.push(format!("--header {name}"));
+        }
+    }
+    (!flags.is_empty()).then(|| {
+        format!(
+            "the session was switched from the provider {} to {}, which is used with {} (an API \
+             key could go to the wrong address; if this is intended, add --provider {1})",
+            old.name(),
+            cfg.provider.name(),
+            flags.join(", ")
+        )
+    })
+}
+
 impl Cli {
     /// The flags without those that belong to one provider. Of the headers, those named in
     /// `confirmed` stay.
@@ -282,6 +318,9 @@ impl Cli {
 fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Config, String> {
     let loaded = Config::load(home, dir, false).map_err(|e| e.to_string())?;
     for w in &loaded.warnings {
+        eprintln!("barehand: warning: {w}");
+    }
+    if let Some(w) = switched_flags_warning(&loaded, cli) {
         eprintln!("barehand: warning: {w}");
     }
     let mut cfg = loaded.config;
@@ -618,18 +657,21 @@ fn run_interactive(cli: Cli) -> i32 {
             for w in &loaded.warnings {
                 warn(w);
             }
-            let mut cfg = loaded.config;
             let mut flags = Cow::Borrowed(&cli);
             // Later sessions, and forks of one whose provider was switched, can use another
             // provider than the flags were written for. It must not get their key or address.
             let named = cli.provider.as_deref().filter(|_| dir.is_none());
             let provider = match named {
                 Some(name) => parse_enum("provider", name)?,
-                None => cfg.provider,
+                None => loaded.config.provider,
             };
             if first_provider.is_some_and(|first| first != provider) {
                 flags = Cow::Owned(cli.for_another_provider(&loaded.confirmed_headers));
             }
+            if let Some(w) = switched_flags_warning(&loaded, &flags) {
+                warn(&w);
+            }
+            let mut cfg = loaded.config;
             apply_overrides(&mut cfg, &flags)?;
             Ok(cfg)
         }),

@@ -865,8 +865,9 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
         }
     };
     let old = agent.config().clone();
+    let known: Vec<_> = agent.meta().provider_settings.keys().copied().collect();
     match agent.switch(to) {
-        Ok(()) => printer.line(&switched_report(&old, agent.config())),
+        Ok(()) => printer.line(&switched_report(&old, agent.config(), &known)),
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
             eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }
@@ -875,12 +876,17 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
 }
 
 /// What `/model` changed. Nothing was sent to a new provider yet, so the user can still go back.
-fn switched_report(old: &Config, new: &Config) -> String {
+/// `known` are the providers the session had settings of before.
+fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String {
     let model = new.effective_model();
     if old.provider == new.provider {
-        return format!(
-            "model is now {model} for this run; pass --model or set it in config.json to keep it"
-        );
+        // The settings recorded for a switched session go before those in `config.json`.
+        let keep = if known.is_empty() {
+            "pass --model or set it in config.json to keep it"
+        } else {
+            "pass --model to keep it"
+        };
+        return format!("model is now {model} for this run; {keep}");
     }
     let key = if new.auth == "none" {
         "without a key".to_string()
@@ -905,6 +911,12 @@ fn switched_report(old: &Config, new: &Config) -> String {
             old.provider.name(),
             unused.join(", ")
         ));
+    }
+    if known.contains(&new.provider) {
+        report.push_str(
+            "\nif config.json names this provider, a resumed session or a fork uses the model, \
+             address, and key set there",
+        );
     }
     report
 }

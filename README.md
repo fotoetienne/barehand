@@ -81,11 +81,11 @@ The new provider does not get the settings of the old one: `api_base`, `api_key_
 /model anthropic claude-sonnet-4-6 --api-base https://gateway.example.com --api-key-env GATEWAY_KEY
 ```
 
-With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` is `"none"`.
+With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` was `"none"` when the session last used that provider (if it never did: if `auth` is `"none"` now).
 
 Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well.
 
-The session remembers the provider, model, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. If its `config.json` names the provider in use, as after switching back, the settings there apply.
+The session remembers the provider, model, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. barehand warns if a flag may have been meant for the old provider; add `--provider` to say that it is not. If its `config.json` names the provider in use, as after switching back, the settings there apply.
 
 ## Configuration and gateways
 

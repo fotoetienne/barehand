@@ -1279,6 +1279,7 @@ impl Agent {
         to: &ModelSwitch,
     ) -> Result<ProviderSettings, AgentError> {
         let known = self.session.meta.provider_settings.get(&dst).cloned();
+        let first_use = known.is_none();
         let mut settings = known.unwrap_or_else(|| ProviderSettings::fresh(&self.cfg, dst));
         if let Some(base) = &to.api_base {
             // Not echoed: it can hold a password.
@@ -1290,10 +1291,12 @@ impl Agent {
                 ));
             }
             settings.api_base = Some(base.clone());
-            // A key named for another address is not for this one. A server without a key is
-            // assumed to be the same as before.
+            // A key named for another address is not for this one.
             settings.api_key_env = None;
-            settings.auth.clone_from(&self.cfg.auth);
+            if first_use {
+                // A gateway that needs no key for one provider needs none for the other.
+                settings.auth.clone_from(&self.cfg.auth);
+            }
         }
         if let Some(var) = &to.api_key_env {
             settings.api_key_env = Some(var.clone());

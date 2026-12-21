@@ -58,8 +58,10 @@ pub enum ConfigError {
 pub struct LoadedConfig {
     pub config: Config,
     pub warnings: Vec<String>,
-    /// Lowercase names of the custom headers the user let go to `config.provider` when the
-    /// session was switched to it.
+    /// The provider the files name, if the session was switched to another one.
+    pub switched_from: Option<ProviderKind>,
+    /// Lowercase names of the custom headers that may go to `config.provider`, as recorded when
+    /// the session's provider was switched. Empty for a session that never switched.
     pub confirmed_headers: Vec<String>,
 }
 
@@ -778,6 +780,7 @@ impl Config {
         Ok(LoadedConfig {
             config,
             warnings,
+            switched_from: None,
             confirmed_headers: Vec::new(),
         })
     }
@@ -810,10 +813,13 @@ impl Config {
         {
             let config = &mut loaded.config;
             let old = std::mem::replace(&mut config.provider, format);
+            let settings = recorded.provider_settings.get(&format).cloned();
+            if let Some(settings) = &settings {
+                loaded.confirmed_headers.clone_from(&settings.headers);
+            }
             if old != format {
-                let settings = recorded.provider_settings.get(&format).cloned();
+                loaded.switched_from = Some(old);
                 if let Some(settings) = settings {
-                    loaded.confirmed_headers = settings.headers.clone();
                     settings.apply_to(config);
                     let warning = config.unconfirmed_headers(old, &loaded.confirmed_headers);
                     loaded.warnings.extend(warning);

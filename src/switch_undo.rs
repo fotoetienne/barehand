@@ -527,11 +527,15 @@ mod tests {
         let (dir, meta_path) = (session.root.path(), session.state().join("meta.json"));
         let mut meta: Meta = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         meta.transcript_format = Some(Anthropic);
+        let settings = ProviderSettings::of(&crate::Config::default());
+        meta.provider_settings.insert(Anthropic, settings);
         write_meta(&meta_path, &meta).unwrap();
         // The last save of the switch is done, but its record is still there.
         assert_eq!(recorded_format(dir).unwrap(), None);
+        assert!(recorded(dir).unwrap().provider_settings.is_empty());
         session.undo().unwrap();
         assert_eq!(recorded_format(dir).unwrap(), None);
+        assert!(recorded(dir).unwrap().provider_settings.is_empty());
 
         write_meta(&meta_path, &meta).unwrap();
         assert_eq!(recorded_format(dir).unwrap(), Some(Anthropic));
