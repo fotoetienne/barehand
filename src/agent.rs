@@ -2187,10 +2187,12 @@ impl Agent {
         // Still pending: the previous call was dropped before it returned.
         self.session.meta.settle_usage(false);
         self.session.meta.usage_pending = true;
-        // Before the save, which records that it was logged.
-        self.journal_cache_expiry(now_ts());
+        let expired = self.mark_cache_expiry(now_ts());
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
+        if let Some(event) = expired {
+            self.journal_cache_expiry(event);
+        }
         let sent_at = now_ts();
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
@@ -2216,15 +2218,24 @@ impl Agent {
             cancel: self.cancel.clone(),
         };
         let retried = self.provider.send(&mut ctx).await;
+        // The cache may have expired before the attempt that succeeded. The mark is saved while
+        // the call is still pending, since its usage is not counted yet. A failed save only
+        // leaves out the event: the response is paid for and must not be lost.
+        if retried.result.is_ok()
+            && let Some(event) =
+                self.mark_cache_expiry(sent_at + retried.last_attempt_after.as_secs_f64())
+            && self
+                .store
+                .persist_meta(&self.session.meta, &self.session.meta_path())
+                .is_ok()
+        {
+            self.journal_cache_expiry(event);
+        }
         // A cancelled request may be billed even if no response had begun.
         let cancelled = matches!(&retried.result, Err(e) if e.is_cancelled());
         self.session
             .meta
             .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
-        // The cache may have expired before the attempt that succeeded.
-        if retried.result.is_ok() {
-            self.journal_cache_expiry(sent_at + retried.last_attempt_after.as_secs_f64());
-        }
         Ok(retried)
     }
 
@@ -2453,16 +2464,19 @@ impl Agent {
         Ok(adopted)
     }
 
-    /// Logs `cache_expired`, once per expiry, if a request sent at `sent_at` finds the
+    /// The `cache_expired` event, once per expiry, if a request sent at `sent_at` finds the
     /// session's prompt cache cold. The first request of a session has none to lose.
-    fn journal_cache_expiry(&mut self, sent_at: f64) {
+    ///
+    /// Only marks it as logged in `meta`. The caller saves that before it writes the event, so
+    /// a crash in between loses the event instead of repeating it.
+    fn mark_cache_expiry(&mut self, sent_at: f64) -> Option<Value> {
         let meta = &self.session.meta;
         let last_call_ts = meta.last_call_ts;
         if last_call_ts <= 0.0
             || meta.cache_expiry_logged == Some(last_call_ts)
             || !matches!(self.cache_state(sent_at), CacheState::Cold { .. })
         {
-            return;
+            return None;
         }
         // After an edit made while the session was closed, the last call says nothing.
         let tokens = match self.store.context_est {
@@ -2470,18 +2484,20 @@ impl Agent {
             None if meta.transcript_edit_pending => self.store.estimate_tokens(),
             None => meta.last_context_tokens,
         };
-        let ttl_s = meta.cache_ttl_s(&self.cfg);
-        self.journal.emit(
-            meta.turn,
-            "cache_expired",
-            json!({
-                "gap_s": (sent_at - last_call_ts).max(0.0),
-                "ttl_s": ttl_s,
-                "rewrite_tokens": tokens,
-                "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
-            }),
-        );
+        let event = json!({
+            "gap_s": (sent_at - last_call_ts).max(0.0),
+            "ttl_s": meta.cache_ttl_s(&self.cfg),
+            "rewrite_tokens": tokens,
+            "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
+        });
         self.session.meta.cache_expiry_logged = Some(last_call_ts);
+        Some(event)
+    }
+
+    /// Writes the event of [`Agent::mark_cache_expiry`], once its mark is saved.
+    fn journal_cache_expiry(&mut self, event: Value) {
+        self.journal
+            .emit(self.session.meta.turn, "cache_expired", event);
     }
 
     fn journal_model_call(
@@ -4487,5 +4503,116 @@ mod tests {
         let agent = parent.open(false, None).unwrap();
         let child = Session::fork(&parent.dir, &parent.root.path().join("forks")).unwrap();
         assert_eq!(child.meta.cache_key, agent.meta().cache_key);
+    }
+
+    /// An agent on `session` that talks to `api_base` and retries once, with the clock of a
+    /// last call `secs_ago` whose cache lives for a day.
+    fn agent_with_clock(session: &Crashable, api_base: &str, secs_ago: f64) -> Agent {
+        session.restore();
+        let mut agent = session.open(false, None).unwrap();
+        agent.cfg.api_base = Some(api_base.to_string());
+        agent.cfg.prompt_cache_retention = Some("24h".into());
+        agent.cfg.request_max_retries = 1;
+        agent.cfg.stream_max_retries = 1;
+        agent.cfg.unbounded_connection_retries = false;
+        agent.provider = build_provider(&agent.cfg, &agent.home).unwrap();
+        agent.start().unwrap();
+        let last = CachedRequest::new(&agent.cfg, &agent.system_prompt);
+        let meta = &mut agent.session.meta;
+        meta.last_call_ts = now_ts() - secs_ago;
+        meta.last_cache_ttl_s = Some(86_400);
+        meta.last_request = Some(last);
+        agent.commit(false).unwrap();
+        agent
+    }
+
+    fn expiries_logged(dir: &Path) -> usize {
+        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap_or_default();
+        journal.matches("\"cache_expired\"").count()
+    }
+
+    fn saved_meta(dir: &Path) -> Meta {
+        serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap()
+    }
+
+    /// Fails if an event is in the journal at a write that comes before its mark is saved.
+    fn watch_for_unmarked_expiry(dir: &Path) {
+        let dir = dir.to_path_buf();
+        failpoint::watch(Some(Box::new(move || {
+            let marked = saved_meta(&dir).cache_expiry_logged.is_some();
+            assert!(marked || expiries_logged(&dir) == 0);
+        })));
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_expiry_mark_is_saved_logs_nothing() {
+        let session = Crashable::new(None, None);
+        let mut agent = agent_with_clock(&session, "http://127.0.0.1:1", 100_000.0);
+        watch_for_unmarked_expiry(&session.dir);
+        failpoint::arm(None, 0);
+        let result = agent.call_model().await;
+        failpoint::disarm();
+        assert!(result.is_err());
+        assert_eq!(expiries_logged(&session.dir), 0);
+        assert_eq!(saved_meta(&session.dir).cache_expiry_logged, None);
+        let cfg = agent.cfg.clone();
+        drop(agent);
+
+        // The next processes log it once, although no request gets through.
+        for _ in 0..2 {
+            let mut agent = Agent::open(&session.dir)
+                .barehand_home(session.root.path().join("home"))
+                .config(cfg.clone())
+                .build()
+                .unwrap();
+            agent.start().unwrap();
+            assert!(agent.call_model().await.unwrap().result.is_err());
+            assert_eq!(expiries_logged(&session.dir), 1);
+        }
+        failpoint::watch(None);
+    }
+
+    /// The cache expires while the call waits for its retry, so the mark needs its own save.
+    #[tokio::test]
+    async fn an_expiry_during_a_retry_is_marked_before_it_is_logged() {
+        use axum::http::StatusCode;
+        const REPLY: &str = include_str!("../tests/fixtures/responses_text.sse");
+        for crash in [false, true] {
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = sent.clone();
+            let app = axum::Router::new().fallback(move || {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "3")], "")
+                    } else {
+                        let sse = [("content-type", "text/event-stream")];
+                        (StatusCode::OK, sse, REPLY)
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+            let session = Crashable::new(None, None);
+            let mut agent = agent_with_clock(&session, &api_base, 86_400.0 - 2.0);
+            watch_for_unmarked_expiry(&session.dir);
+            // Set again, so that slow saves so far do not use up the two seconds.
+            agent.session.meta.last_call_ts = now_ts() - (86_400.0 - 2.0);
+            // Write 0 says that a call is pending, and write 1 saves the mark.
+            failpoint::arm(None, if crash { 1 } else { usize::MAX });
+            let retried = agent.call_model().await;
+            let writes = failpoint::disarm();
+            failpoint::watch(None);
+            server.abort();
+            assert!(retried.unwrap().result.is_ok(), "the response is kept");
+            assert_eq!(sent.load(Ordering::SeqCst), 2);
+            assert_eq!(writes, 2);
+            assert_eq!(expiries_logged(&session.dir), usize::from(!crash));
+            let saved = saved_meta(&session.dir);
+            assert_eq!(saved.cache_expiry_logged.is_some(), !crash);
+            assert!(saved.usage_pending, "the usage is not counted yet");
+        }
     }
 }
