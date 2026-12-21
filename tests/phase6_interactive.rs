@@ -532,6 +532,16 @@ async fn session_command_and_resume_marker_follow_the_open_session() {
     p.send("/resume");
     p.wait_for(&format!("* {}  ", id_of(&first)), 1).await;
 
+    // The open session is listed even when ten others are more recent.
+    for i in 0..10 {
+        let state = env.sessions().join(format!("newer-{i}")).join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("meta.json"), r#"{"status": "idle", "turn": 0}"#).unwrap();
+    }
+    p.send("/resume");
+    p.wait_for(&format!("* {}  ", id_of(&first)), 2).await;
+    assert_eq!(p.stdout().matches("  newer-").count(), 10);
+
     // The reports go to stdout, and the loop is still running.
     assert_eq!(p.stdout().matches("\ncache    ").count(), 4);
     p.send("/exit");

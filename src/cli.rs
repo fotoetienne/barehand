@@ -714,6 +714,13 @@ enum Command {
     Switch(Target),
 }
 
+/// Whether `entry` is the session `agent` has open. Compares directory names: the listed path
+/// is relative when `BAREHAND_HOME` is, and a copied directory keeps the original's
+/// `session_id`.
+fn is_open(agent: &Agent, entry: &SessionEntry) -> bool {
+    agent.session().dir.file_name() == entry.dir.file_name()
+}
+
 async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -> Command {
     let mut parts = cmd.split_whitespace();
     let name = parts.next().unwrap_or("");
@@ -758,17 +765,19 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                 if sessions.is_empty() {
                     ui.printer.line("no sessions yet");
                 }
-                // By id, not path: the root may be relative while the open session's is not.
-                let current = &agent.meta().session_id;
-                for s in sessions.iter().take(10) {
-                    let mark = if s.id == *current { '*' } else { ' ' };
-                    ui.printer
-                        .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
+                // Opening a session does not make it recent, so the open one may be further down.
+                for (i, s) in sessions.iter().enumerate() {
+                    let current = is_open(agent, s);
+                    if i < 10 || current {
+                        let mark = if current { '*' } else { ' ' };
+                        ui.printer
+                                .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
+                    }
                 }
                 Command::Continue
             }
             Some(prefix) => match find_by_prefix(&ui.sessions.root, prefix) {
-                Ok(s) if s.dir == agent.session().dir => {
+                Ok(s) if is_open(agent, &s) => {
                     ui.printer.line(&format!("already in session {}", s.id));
                     Command::Continue
                 }
