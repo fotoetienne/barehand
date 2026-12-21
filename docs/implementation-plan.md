@@ -492,7 +492,7 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 ### Phase 6: Interactive CLI, bare-container TLS test, gated live smoke, and benchmarks
 
-- **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `tests/library_api.rs`, `tests/live_smoke.rs`, `contrib/harbor/barehand_agent.py`, `bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`.
+- **Create:** `src/cli.rs`, `tests/phase6_interactive.rs`, `src/rpc.rs` and `tests/phase6_rpc.rs` (`--rpc`, added after v1, see [rpc-and-frontends.md](rpc-and-frontends.md)), `tests/library_api.rs`, `tests/live_smoke.rs`, `contrib/harbor/barehand_agent.py`, `bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`.
 - **Build:**
   - Interactive terminal loop behind `#[cfg(feature = "cli")]` (including any future interactive terminal crates under the `cli` feature) with streaming output (handling `StreamEvent::Reset` cleanly on retries), `Ctrl-C` (`SIGINT`) wired to `CancellationToken` calling `agent.interrupted()` and returning to the prompt, `SIGTERM` calling `agent.interrupted()`, setting `status = SessionStatus::Interrupted`, saving state, and exiting `143`, slash commands (`/model`, `/new`, `/resume`, `/fork`, `/context`, `/cost`), folder trust prompt, and lock-guarded `sync(&mut self, &SessionLock)`.
   - `tests/library_api.rs`: external-consumer smoke test proving a caller compiling with `--no-default-features` can create and open an `Agent` via the top-level `barehand` facade, drive a multi-turn session against a local mock server, subscribe to `StreamEvent`, and inspect `Meta` without pulling `clap` or the CLI binary.
@@ -522,7 +522,7 @@ Implement behind modular structs so core headless runs stay untouched:
 Keep all Phase 8 crates and modules behind `#[cfg(feature = "cli")]` so library consumers (`--no-default-features`) and headless benchmark runs stay untouched:
 
 1. **Multiline prompt editor and persistent history:** Replace basic line input in `src/cli.rs` with a multiline editor supporting bracketed paste, `Shift+Enter` or `Ctrl+J` newlines, and persistent cross-session prompt history (using `reedline`, `rustyline`, or a lightweight `ratatui` input bar).
-2. **Concurrent type-ahead message queueing:** Read terminal input concurrently while streaming or running `bash`, feeding queued messages into the core loop's Step 2 drain (and pending-tail preservation through `append_pending_tail` when an edit is pending) so users can steer mid-turn without interrupting.
+2. **Concurrent type-ahead message queueing:** Read terminal input concurrently while streaming or running `bash`, feeding queued messages into the core loop's Step 2 drain through `Agent::message_queue`, as `--rpc` does (and pending-tail preservation through `append_pending_tail` when an edit is pending) so users can steer mid-turn without interrupting.
 3. **Interactive image attachment:** Support attaching local images via `@path/to/image.png` (or dropped paths) and clipboard paste (`Ctrl+V` or `/paste`) wired directly into `InputPart::Image` and `.state/images/` snapshotting.
 4. **Compact tool output and terminal rendering:** Render a single-line tool header (`$ cmd`, exit code, and duration) with a collapsed output preview and expand toggle, plus readable terminal Markdown rendering for assistant replies.
 5. **Model aliases and presets:** Support user-defined presets in `$BAREHAND_HOME/config.json` (for example `barehand -m sonnet` or `/model opus` expanding to `provider`, `model`, and `reasoning_effort`).

@@ -14,6 +14,8 @@ pub mod images;
 pub mod journal;
 pub mod meter;
 pub mod providers;
+#[cfg(feature = "cli")]
+pub mod rpc;
 pub mod session;
 pub mod shellenv;
 mod switch_undo;

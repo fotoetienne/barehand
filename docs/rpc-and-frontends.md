@@ -1,8 +1,8 @@
 # RPC mode and multi-session frontends
 
-Status: `--rpc` accepted, 2026-12-20, not yet built. The supervisor and UI are deferred until it works. Not yet reflected in [design-spec.md](design-spec.md) or [implementation-plan.md](implementation-plan.md).
+Status: `--rpc` accepted 2026-12-20 and built (#95). [design-spec.md](design-spec.md#rpc-mode---rpc) has the exact protocol; this document has the reasons. The supervisor and UI are deferred.
 
-**Summary.** Add a machine-readable `barehand --rpc` mode that speaks JSON lines over stdio: commands in, events out. The events are those of `--json`, plus a few for commands and session state. On top of that protocol, a separate supervisor process (a web UI, a desktop app, or `barehand daemon`) lists sessions from disk and spawns one `barehand --rpc` child per active session, so one UI manages many sessions. The core runtime gains no web server, no multi-session state, and no new dependencies. `--rpc` is useful on its own for scripting and tests, whichever frontend comes later.
+**Summary.** `barehand --rpc` is a machine-readable mode that speaks JSON lines over stdio: commands in, events out. The events are those of `--json`, plus a few for commands and session state. On top of that protocol, a separate supervisor process (a web UI, a desktop app, or `barehand daemon`) lists sessions from disk and spawns one `barehand --rpc` child per active session, so one UI manages many sessions. The core runtime gains no web server, no multi-session state, and no new dependencies. `--rpc` is useful on its own for scripting and tests, whichever frontend comes later.
 
 ## What exists today
 
@@ -10,7 +10,7 @@ Status: `--rpc` accepted, 2026-12-20, not yet built. The supervisor and UI are d
 - **Live events.** `AgentBuilder::on_event` delivers `AgentEvent`s: streamed text and reasoning, tool calls and results, usage, errors, and recoveries. `barehand --json` writes them to stdout as JSON lines in the format documented in [design-spec.md](design-spec.md#headless-jsonl-events---json). The terminal CLI still uses the narrower `on_stream` and does not show tool calls live.
 - **Journal.** `Journal::emit` appends `{"ts", "turn", "kind", ...fields}` lines to `log/journal.jsonl` (mode 0600). Kinds emitted today include `user`, `model_call`, `assistant`, `tool_call`, `tool_result`, `tool_error`, `tool_result_repair`, `model_error`, `recovery`, `refusal`, `transcript_edit`, `interrupt`, and `finish`. The spec already describes the journal as being "for replay, export, UI".
 - **Locking and sync.** An `Agent` holds the exclusive `.state/session.lock` from the moment it is created or opened until it is dropped. The interactive CLI therefore keeps it between turns, and a second process that opens the session gets `SessionBusy`. `Agent::sync_with_disk` reloads changes made to the files before a turn.
-- **Input.** Messages are text only. `run_turn` borrows the `Agent` mutably, so nothing can call `queue_user_message` while a turn runs.
+- **Input.** Messages are text only. `run_turn` borrows the `Agent` mutably; `Agent::message_queue` returns a shared handle that adds messages while a turn runs.
 - **Process-global state.** The runtime does not call `set_current_dir`, `set_var`, or `remove_var`, and keeps no global mutable statics. Signal handling is opt-in (`Agent::handle_signals`, and `cli.rs` installs its own handlers). The bash tool's working directory comes from each session's config. Several `Agent`s can therefore coexist in one process, which keeps option C below open.
 
 ## Options considered
@@ -57,7 +57,7 @@ B delivers most of what a daemon offers (one endpoint, sessions outliving the UI
 
 ## Protocol
 
-JSON lines, one object per line, UTF-8, `\n` terminated. Stdout carries only protocol lines; diagnostics go to stderr and `log/harness.log`. The version is the `protocol` field of `ready`. Unknown fields are ignored and unknown `type` values are skipped, so either side can add fields without a version bump.
+JSON lines, one object per line, UTF-8, `\n` terminated. Stdout carries only protocol lines; diagnostics go to stderr and `log/harness.log`. The version is the `protocol` field of `ready`. Clients ignore unknown fields and event types, and barehand ignores unknown fields, so either side can add them without a version bump. An unknown command gets an error response.
 
 ### Events (barehand to client)
 
@@ -67,10 +67,10 @@ Every `--json` event is sent with the same `type`, fields, and meaning. That for
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `ready` | `protocol` (`1`), `workdir`, `status` | Sent once after `session_start`: the session accepts commands. |
-| `idle` | `status`, `text` | A turn ended and the session accepts commands. |
+| `ready` | `protocol` (`1`), `workdir`, `status` | Sent once after `session_start` and any recovery: the session accepts commands. |
+| `idle` | `status`, `text` | A turn ended, no message is queued, and the session accepts commands. |
 | `trust_required` | `workdir` | Folder trust is undecided. Sent before `session_start`; only `trust` and `shutdown` are accepted until it is answered. |
-| `response` | `id`, `ok`, `result` or `error` | Reply to a command carrying `id`. |
+| `response` | `id`, `ok`, `result` or `error` | Reply to a command carrying `id`, to `state`, and to anything invalid (`id` is `null` if there was none). |
 
 Events are queued as for `--json`, so a slow reader never blocks a turn. If the reader falls too far behind or stdout cannot be written, no more events are sent, and the client counts as disconnected (see [Lifecycle](#lifecycle)). This differs from `--json`, where the run goes on without events: an `--rpc` process without a client has nothing left to do after its turn, and would keep the session locked.
 
@@ -87,7 +87,7 @@ Events are queued as for `--json`, so a slow reader never blocks a turn. If the 
 
 Commands may carry an `id`; the matching `response` echoes it. Commands that are invalid for the current state (for example `model` mid-turn) get `ok: false` rather than being queued.
 
-Queuing a `submit` mid-turn needs a way to add messages while `run_turn` holds the agent, such as a shared queue that the loop drains. Type-ahead in the CLI (Phase 8 item 2) needs the same. Image attachments wait until the library accepts them in messages.
+A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the loop drains before each model call. Type-ahead in the CLI (Phase 8 item 2) can use the same. A cancelled or failed turn saves the messages that were waiting without answering them; a `submit` after the `cancel` starts a new turn. Image attachments wait until the library accepts them in messages.
 
 ### Startup and reconnecting
 
@@ -98,12 +98,12 @@ Queuing a `submit` mid-turn needs a way to add messages while `run_turn` holds t
 
 ## Lifecycle
 
-- **Locking.** The `--rpc` process holds `SessionLock` until it exits, like the interactive CLI, so one frontend has the session at a time. To hand a session over, the first process has to exit. If spawning fails with `SessionBusy`, the supervisor falls back to the read-only view.
+- **Locking.** The `--rpc` process holds `SessionLock` until just before it sends `session_end`, so one frontend has the session at a time. To hand a session over, the first process has to end. If spawning fails with `SessionBusy`, the supervisor falls back to the read-only view.
 - **Disconnect.** Stdin EOF, a stdout that cannot be written, and a reader that fell too far behind are handled alike:
   - The running turn is not cancelled. It finishes, messages already queued included, within its usual limits (`--max-turns`, `--max-cost`). No further commands are read.
   - The session is saved as after any turn, then `set_idle` runs, which keeps an `error` or `stopped_*` status. The process exits 0.
   - `session_end` is sent if stdout still works. The process waits for unread output only until nothing was read for 10 seconds, so a stuck reader cannot keep the session locked.
-  - Nothing depends on the client having received `session_end`. A client that did not get it resumes the session and sends `state`, which has the result of the turn. Until the old process exits, this fails with `SessionBusy`, so the client tries again.
+  - Nothing depends on the client having received `session_end`. A client that did not get it resumes the session and sends `state`, which has the result of the turn. Until the old process has finished, this fails with `SessionBusy`, so the client tries again.
 
   Losing the supervisor therefore never truncates a turn.
 - **Signals.** `SIGTERM` behaves as in the interactive CLI: `interrupted()`, `write_final`, and exit 143, also between turns. A supervisor that wants a clean end sends `shutdown`.
@@ -123,9 +123,9 @@ The bash tool executes arbitrary commands, so any endpoint that reaches `submit`
 ## Phases
 
 1. **Event fan-out**: done (#57).
-2. **`--rpc` mode** in the binary (behind `cli`, sharing `cli.rs`'s session open, trust, and turn logic; factor `run_one_turn` so its cancellation source is a signal or a command).
+2. **`--rpc` mode**: done (#95), in `src/rpc.rs` behind `cli`. It shares `cli.rs`'s session open, trust, and turn logic; `drive_turn` takes its cancellation from a signal or a command.
 
-Deferred until `--rpc` works:
+Deferred:
 
 3. **Read-only viewer**: a supervisor that lists sessions and tails journals. Standalone value: watching benchmark and CLI sessions.
 4. **Interactive supervisor UI**: spawns `--rpc` children, multiplexes, submit, cancel, model switch, trust. Reuses Phase 8's rendering decisions (collapsed tool output, Markdown).
@@ -135,7 +135,7 @@ The supervisor lives outside the core binary: a separate workspace crate (for ex
 
 ## Verification
 
-- **Protocol golden tests** (`tests/phase*_rpc.rs`): scripted command sequences against the mock provider, asserting the exact event stream, including `stream_reset` on retries, queued `submit` mid-turn, `cancel`, and `shutdown` exit codes.
+- **Protocol golden tests** (`tests/phase6_rpc.rs`): scripted command sequences against the mock provider, asserting the exact event stream, including `stream_reset` on retries, queued `submit` mid-turn, `cancel`, and `shutdown` exit codes.
 - **Event parity**: for the same scripted turn, `--rpc` and `--json` send the same events apart from the ones `--rpc` adds.
 - **Reconnecting**: after the process ends, a new one with `--resume` reports the full history through `state`.
 - **Locking**: a second process on the same session gets `SessionBusy`, and can open it once the first has exited, including after stdin EOF mid-turn (verify-transcript-and-recovery).
@@ -145,7 +145,7 @@ The supervisor lives outside the core binary: a separate workspace crate (for ex
 - `--rpc` reuses the `--json` events instead of sending journal lines.
 - Stdin and stdout are the only transport. There is no per-session socket.
 
-## Deferred until `--rpc` works
+## Deferred
 
 - Browser UI served by the supervisor, or a desktop shell (Tauri), which avoids the network surface entirely.
 - Environment for new sessions spawned by a long-running supervisor: inherit the supervisor's, or capture it from the requesting client.

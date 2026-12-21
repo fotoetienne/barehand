@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use barehand_core::truncate::middle_truncate_utf8;
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
+use crate::agent::Agent;
 use crate::config::{Meta, ProviderKind, SessionStatus};
 use crate::journal::now_ts;
 use crate::providers::StreamEvent;
@@ -169,6 +171,32 @@ pub enum AgentEvent {
 }
 
 impl AgentEvent {
+    pub fn session_start(agent: &Agent) -> Self {
+        Self::SessionStart {
+            session_id: agent.meta().session_id.clone(),
+            session_dir: agent.session().dir.to_string_lossy().into_owned(),
+            provider: agent.config().provider,
+            model: agent.config().request_model().to_string(),
+        }
+    }
+
+    /// `agent` is `None` when no session could be created or opened.
+    pub fn session_end(
+        agent: Option<&Agent>,
+        status: SessionStatus,
+        summary: &str,
+        exit_code: i32,
+    ) -> Self {
+        Self::SessionEnd {
+            session_id: agent.map(|a| a.meta().session_id.clone()),
+            status,
+            summary: summary.to_string(),
+            exit_code,
+            turns: agent.map_or(0, |a| a.meta().turn),
+            usage: agent.map_or_else(UsageTotals::default, |a| a.meta().into()),
+        }
+    }
+
     /// The event for a streamed piece of the response of `turn`.
     pub fn from_stream(turn: u64, ev: &StreamEvent) -> Self {
         match ev {
@@ -198,10 +226,10 @@ pub(crate) fn summarize_output(text: &str) -> String {
 }
 
 #[derive(Serialize)]
-struct Line<'a> {
+struct Line<'a, E> {
     ts: f64,
     #[serde(flatten)]
-    event: &'a AgentEvent,
+    event: &'a E,
 }
 
 /// Bytes of events that may wait for a reader that is behind.
@@ -228,6 +256,8 @@ struct Shared {
     state: Mutex<QueueState>,
     /// Signalled whenever bytes were written or the writer gave up.
     progress: Condvar,
+    /// Cancelled once `closed` is set.
+    gave_up: CancellationToken,
 }
 
 #[derive(Default)]
@@ -277,6 +307,7 @@ impl JsonlWriter {
                     st.closed = true;
                     st.pending = 0;
                     drop(st);
+                    state.gave_up.cancel();
                     state.progress.notify_all();
                     return;
                 }
@@ -289,8 +320,14 @@ impl JsonlWriter {
         }
     }
 
-    /// Queues `event`. Never waits for the reader.
-    pub fn write(&self, event: &AgentEvent) {
+    /// Returns once events are no longer accepted: a write failed or the reader fell too far
+    /// behind. Cancel-safe.
+    pub async fn closed(&self) {
+        self.shared.gave_up.cancelled().await;
+    }
+
+    /// Queues `event`, which must serialize to an object. Never waits for the reader.
+    pub fn write(&self, event: &impl Serialize) {
         let line = Line {
             ts: now_ts(),
             event,
@@ -307,6 +344,7 @@ impl JsonlWriter {
         if st.pending > 0 && st.pending + bytes.len() > self.limit {
             st.closed = true;
             drop(st);
+            self.shared.gave_up.cancel();
             warn("the reader of stdout is too far behind; no more events are written");
             return;
         }

@@ -74,6 +74,10 @@ tokio-stream = "0.1"
 name = "phase6_interactive"
 required-features = ["cli"]
 
+[[test]]
+name = "phase6_rpc"
+required-features = ["cli"]
+
 [profile.release]
 lto = "thin"
 strip = true

@@ -622,6 +622,26 @@ impl Config {
         Ok(value)
     }
 
+    /// The configuration for display by another program: [`Self::to_session_json`] plus the
+    /// names of `extra_headers`, with every value that may be a credential replaced by
+    /// `<redacted>`.
+    pub fn to_redacted_json(&self) -> Result<Value, ConfigError> {
+        let mut value = self.to_session_json()?;
+        let headers = self.extra_headers.keys();
+        value["extra_headers"] = headers
+            .map(|name| (name.clone(), Value::from(REDACTED)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        if let Some(base) = &self.api_base {
+            value["api_base"] = redact_url(base).into();
+        }
+        redact_strings(&mut value["request_extra"], false);
+        if let Some(set) = value.pointer_mut("/shell_environment_policy/set") {
+            redact_strings(set, true);
+        }
+        Ok(value)
+    }
+
     fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
         check_header_types(&overlay)?;
@@ -720,6 +740,56 @@ impl Config {
             .as_deref()
             .unwrap_or_else(|| self.provider.default_api_key_env())
     }
+}
+
+const REDACTED: &str = "<redacted>";
+
+/// Replaces the strings in `value` with [`REDACTED`]: all of them with `secret`, otherwise
+/// those below a key that names a credential or a set of headers.
+fn redact_strings(value: &mut Value, secret: bool) {
+    match value {
+        Value::String(s) if secret => *s = REDACTED.to_string(),
+        Value::Array(items) => items.iter_mut().for_each(|v| redact_strings(v, secret)),
+        Value::Object(map) => {
+            for (key, v) in map {
+                let key = key.to_ascii_lowercase();
+                let names_secret = key != "prompt_cache_key"
+                    && [
+                        "key",
+                        "secret",
+                        "token",
+                        "auth",
+                        "password",
+                        "credential",
+                        "header",
+                    ]
+                    .iter()
+                    .any(|word| key.contains(word));
+                redact_strings(v, secret || names_secret);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `url` without the places that can hold a credential: user info, query, and fragment.
+fn redact_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return REDACTED.to_string();
+    };
+    if parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+    {
+        return url.to_string();
+    }
+    // These fail only for a URL without a host, which has no user info.
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
 }
 
 fn parse_config_object(raw: &str) -> Result<Value, ConfigError> {
@@ -1602,6 +1672,40 @@ fn single_pass_substitute(template: &str, transcript_path: &str, image_part: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_json_keeps_settings_and_hides_credentials() {
+        let mut cfg = Config::defaults(true);
+        cfg.api_base = Some("https://me:S3CRET@host/v1?key=S3CRET".into());
+        cfg.extra_headers.insert("x-a".into(), "S3CRET".into());
+        cfg.mcp_servers.insert("m".into(), "S3CRET".into());
+        cfg.request_extra = serde_json::from_value(serde_json::json!({
+            "tools": [{"type": "mcp", "server_url": "https://m", "headers": {"X-A": "S3CRET"}}],
+            "api_key": ["S3CRET"],
+            "max_tokens": 5,
+            "prompt_cache_key": "k",
+        }))
+        .unwrap();
+        cfg.shell_environment_policy = serde_json::from_value(serde_json::json!({
+            "inherit": "core", "set": {"A": "S3CRET"},
+        }))
+        .unwrap();
+        let v = cfg.to_redacted_json().unwrap();
+        assert!(!v.to_string().contains("S3CRET"), "{v}");
+        assert_eq!(v["api_base"], "https://host/v1");
+        assert_eq!(v["extra_headers"]["x-a"], REDACTED);
+        assert_eq!(v["request_extra"]["tools"][0]["server_url"], "https://m");
+        assert_eq!(v["request_extra"]["max_tokens"], 5);
+        assert_eq!(v["request_extra"]["prompt_cache_key"], "k");
+        assert_eq!(v["shell_environment_policy"]["inherit"], "core");
+
+        // An ordinary URL is shown as it was written.
+        cfg.api_base = Some("http://127.0.0.1:1".into());
+        assert_eq!(
+            cfg.to_redacted_json().unwrap()["api_base"],
+            "http://127.0.0.1:1"
+        );
+    }
 
     #[test]
     fn appended_text_is_literal_and_follows_the_notes() {
