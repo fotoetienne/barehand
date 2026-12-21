@@ -413,11 +413,11 @@ CrashMidTurn ==
 
 \* An edit between a crash and the restart: someone, or a job the dead process left behind,
 \* replaces transcript.json. The new file keeps or drops the call and the note, or equals
-\* last_good, or is unusable.
+\* last_good or the transcript that meta.json describes, or is unusable.
 EditAfterCrash ==
     /\ phase = "crashed"
     /\ d_tr' \in {T("e_crash", c, n) : c \in 0..d_tr.calls, n \in {0, d_tr.note}}
-                   \cup {d_lg, Corrupt}
+                   \cup {d_lg, Corrupt} \cup ({d_meta_sha} \ {BlankSha})
     /\ mem_tr' = d_tr'
     \* Recovery removes inflight.json only once its save is finished, with the call and the
     \* note. What an edit does to them afterwards is an edit of ordinary history.

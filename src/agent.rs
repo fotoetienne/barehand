@@ -1202,7 +1202,8 @@ impl Agent {
     /// The ids of the calls in `batch` whose result `last_good` holds. Their turn's save
     /// wrote `last_good`, then died before it removed `inflight.json`, so they are ordinary
     /// history: nothing is lost, an edit may remove them, and a rollback restores them with
-    /// their results. The command must match too, since some servers reuse call ids.
+    /// their results. The command must match too, so a call id that a server reuses hides a
+    /// lost call only if the command is the same (`known_calls` matches by id alone).
     fn finished_calls(&self, batch: &[Value]) -> Result<HashSet<String>, AgentError> {
         let good = self.store.read_last_good()?.unwrap_or_default();
         let open = self.provider.open_calls(&good);

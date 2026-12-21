@@ -2743,6 +2743,55 @@ async fn a_finished_save_cut_short_reports_no_lost_results() {
 }
 
 #[tokio::test]
+async fn an_edit_after_a_crash_does_not_bring_back_finished_calls_of_other_apis() {
+    use barehand::config::ProviderKind;
+    let tool_use = |id: &str, command: &str| json!({"type": "tool_use", "id": id, "name": "bash", "input": {"command": command}});
+    let tool_result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": id});
+    let anthropic = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+        json!({"role": "assistant", "content": [tool_use("a", "ls"), tool_use("b", "make")]}),
+        json!({"role": "user", "content": [tool_result("a"), tool_result("b")]}),
+    ];
+    let chat = vec![
+        json!({"role": "user", "content": "task"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            chat_call("a", r#"{"command":"ls"}"#), chat_call("b", r#"{"command":"make"}"#)]}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "a"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "b"}),
+    ];
+    for (provider, saved) in [
+        (ProviderKind::Anthropic, anthropic),
+        (ProviderKind::OpenaiChat, chat),
+    ] {
+        let env = Env::new(vec![]).await;
+        let dir = saved_session(&env, &saved);
+        change_meta(&dir, |meta| meta["transcript_sha"] = json!("stale"));
+        write_inflight(&dir, &saved[1..2]);
+        let edited = &saved[..1];
+        let mut bytes = TranscriptStore::serialize_items(edited).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        let mut cfg = env.cfg();
+        cfg.provider = provider;
+        let mut agent = env.reopen(&dir, cfg.clone());
+        agent.start().unwrap();
+        assert_eq!(agent.items(), edited, "{provider:?}");
+        drop(agent);
+
+        // Without a readable `last_good`, nothing shows that the calls finished.
+        std::fs::write(dir.join(".state/transcript.last_good.json"), "not json").unwrap();
+        write_inflight(&dir, &saved[1..2]);
+        bytes.push(b'\n');
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        let mut agent = env.reopen(&dir, cfg);
+        agent.start().unwrap();
+        assert!(
+            flat(agent.items()).contains("results are lost: bash: ls; bash: make"),
+            "{provider:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_reused_call_id_with_another_command_is_still_reported() {
     let env = Env::new(vec![]).await;
     let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task")]));
