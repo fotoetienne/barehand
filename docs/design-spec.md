@@ -182,6 +182,68 @@ Process exit codes in headless mode:
 | `error`, `stopped_usage_limit`, `SessionBusy`, invalid CLI or config | `1` |
 | `interrupted` (`SIGINT` or `SIGTERM`) | `130` (`SIGINT`) or `143` (`SIGTERM`) after cancelling, running `interrupted()`, setting `status = "interrupted"`, and saving `transcript.json`, `meta.json`, and `log/result.md` |
 
+#### Headless delegation
+
+What a program or agent that calls `barehand -p` (or `--session <dir>`) can rely on. Bugs that break these rules, or make them surprising, are linked where they apply.
+
+```sh
+printf '%s' "$task" | barehand -p - --max-cost 1 --max-turns 50 >reply.txt 2>status.txt
+```
+
+**Prompts and stdin.** A headless run never asks anything and reads stdin only for `-p -`, so an open stdin does not block it. Without `-p`, `--session`, or `--rpc`, `barehand` starts the interactive mode, which reads stdin until EOF.
+
+- *Folder trust* is not asked for. A new `-p` session in a folder without a decision, or with a declined one, runs without the folder's `AGENTS.md`, `CLAUDE.md`, and project skills, and does not say so ([#128](https://github.com/fotoetienne/barehand/issues/128)). Nothing is recorded. To load them, trust the folder first, in an interactive run or as `{"projects": {"/abs/path": true}}` in `$BAREHAND_HOME/config.json`. The first message fixes the choice: trusting the folder later does not change an existing session. A container run that takes its first message from `task.md` never loads them. Commands are never confirmed, trusted folder or not.
+- `-p -` reads until EOF, so close the pipe. The text must be UTF-8 and is kept verbatim. `barehand` sets no size limit; the model's context does (`context_full`, exit `2`). An empty or blank prompt exits `1` and creates no session. Prefer it to `-p "<text>"` for generated tasks: it avoids the operating system's argument limits, and `-p` rejects a text that starts with `-` ([#127](https://github.com/fotoetienne/barehand/issues/127); `--prompt="- text"` works).
+
+**Output.**
+
+| | stdout | stderr |
+|---|---|---|
+| `-p`, status `done` | The final reply plus one newline, nothing else | `barehand: session <dir>`, `barehand: done`, warnings |
+| `-p`, any other status | Empty | The session line, `barehand: <status>`, `barehand: <reason>` |
+| `-p`, startup failure | Empty | `barehand: <reason>`, no session line |
+| `--json` | Only JSON lines, ending with `session_end` | As above |
+| Arguments the parser rejects, also with `--json` | Empty | Usage message |
+
+Text and tool output from before the final reply appear only with `--json` and in the session's `log/`. Check the exit code before using stdout, and keep reading both streams until the process ends: a closed stdout or stderr currently ends a run without `--json` with a panic and exit code `101` ([#126](https://github.com/fotoetienne/barehand/issues/126)).
+
+**Exit codes.** The table above maps every `SessionStatus`. By cause:
+
+| Cause | Exit code | Status |
+|---|---|---|
+| The model gave its final reply | `0` | `done` |
+| `--max-turns` or `--max-cost` reached, context full, refusal, or a reply cut off 5 times | `2` | `stopped_max_turns`, `stopped_max_cost`, `context_full`, `stopped_refusal`, `stopped_incomplete` |
+| HTTP 401, or another provider error left after retries | `1` | `error` |
+| Quota exhausted | `1`, after needless retries ([#125](https://github.com/fotoetienne/barehand/issues/125)) | `stopped_usage_limit` |
+| `--max-cost` with a model of unknown price | `1`, after the first response | `error` |
+| Bad arguments or configuration, missing API key, blank prompt, unknown session, session in use | `1` | None recorded |
+| `SIGINT`, `SIGTERM` | `130`, `143` | `interrupted` |
+| `SIGINT` or `SIGTERM` before the session line, for example while `-p -` waits for input | Killed by the signal (a shell also shows `130` or `143`) | None recorded |
+| `SIGHUP` | Killed by the signal; a running command goes on ([#130](https://github.com/fotoetienne/barehand/issues/130)) | Stays `running` |
+
+Exit `0` means that the model stopped calling tools, not that the task succeeded.
+
+**Limits.** `--max-turns` counts the model turns of this run. `--max-cost` counts the whole session, earlier runs and a fork's parent included, and is checked before each turn: a run can overshoot it by one turn, and a final reply that crosses it still exits `0`. Both are saved in a new session and apply when it is resumed; flags given on resume hold for that run only. So continuing after `stopped_max_cost` takes a higher `--max-cost` each time.
+
+There is no overall time limit. While the network is down, or when the API host name does not resolve, a run retries forever and, without `--json`, silently ([#129](https://github.com/fotoetienne/barehand/issues/129)). Set `retry_budget_s`, or `unbounded_connection_retries: false`, in `$BAREHAND_HOME/config.json`, or end the run with `SIGTERM` after a time of your choice.
+
+**Concurrency.** The lock is per session, not per directory:
+
+- Each plain `-p` run creates its own session, so runs in the same directory go in parallel. Nothing coordinates their file changes; give them separate worktrees if they write.
+- Opening a session that is in use (`--resume`, `-c`, or the same `--session <dir>`) is rejected at once with exit `1` and `session is currently locked by another barehand process`. It does not wait, and the session does not change.
+- `--resume <id> --fork` works while the session is in use, and copies its last saved state.
+- `-c` opens the session with this working directory whose state was *saved* last, whether headless or interactive. After parallel runs that is usually the one that finished last, and while one is still running it may be that one, which is then rejected. Use the id instead.
+
+**Finding the session again.** The session line on stderr, `barehand: session <dir>`, is written before the first model call. The last component of `<dir>` is the id. With `--json`, take `session_id` from `session_start` or `session_end` (there it is `null` if startup failed).
+
+```sh
+id=$(sed -n 's|^barehand: session .*/||p' status.txt)
+barehand --resume "$id" -p "Now add a test."         # same session
+barehand --resume "$id" --fork -p "Try another way." # copy, original unchanged
+```
+
+Resuming works from any directory; commands run in the session's own `workdir`. A `--session <dir>` container is not listed under `$BAREHAND_HOME/sessions`, so `--resume` and `-c` do not find it. Continue it with `--session <dir> -p "<prompt>"`.
+
 ### Configuration schema (`config.json`)
 
 Load defaults first and overlay keys from `config.json`. If `config.json` is invalid JSON during startup, keep the previous settings and queue a harness note explaining the parse error. Core v1 supports API keys via environment variables and `0600` `$BAREHAND_HOME/auth.json` (`auth`: `"api_key"` or `"none"`); OAuth and Google ADC cloud auth are deferred to Phase 7.

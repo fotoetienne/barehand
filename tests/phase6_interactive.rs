@@ -859,6 +859,81 @@ async fn headless_resume_of_an_interactive_session_has_a_turn_cap() {
     assert!(err.contains("reached max_turns (2)"), "{err}");
 }
 
+/// The session id a caller reads from the `barehand: session <dir>` line on stderr.
+fn id_on_stderr(err: &str) -> String {
+    let dir = err
+        .lines()
+        .find_map(|l| l.strip_prefix("barehand: session "))
+        .unwrap_or_else(|| panic!("no session line in {err}"));
+    id_of(Path::new(dir))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_run_in_an_undecided_folder_neither_asks_nor_waits() {
+    let env = Env::new(vec![say("ok")]).await;
+    env.write_home_config(false);
+    let config = std::fs::read(env.home().join("config.json")).unwrap();
+    std::fs::write(env.work().join("AGENTS.md"), "FOLDER RULES").unwrap();
+    // `spawn` keeps stdin open, so a question would block the run.
+    let mut p = env.spawn(&["-p", "go"]);
+    assert_eq!(p.exit_code().await, Some(0));
+    p.wait_for("barehand: done", 1).await;
+    p.wait_for("ok\n", 1).await;
+    assert_eq!(p.stdout(), "ok\n");
+    assert!(!p.stderr().contains("trust "), "{}", p.stderr());
+    assert!(!first_request_text(&env).contains("FOLDER RULES"));
+    assert_eq!(
+        std::fs::read(env.home().join("config.json")).unwrap(),
+        config
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_runs_lock_the_session_but_not_the_directory() {
+    let env = Env::new(vec![
+        say("never arrives").delay(Duration::from_secs(120)),
+        say("parallel"),
+        say("forked"),
+        say("continued"),
+    ])
+    .await;
+    env.write_home_config(true);
+    let mut running = env.spawn(&["-p", "first task"]);
+    env.wait_for_request(1).await;
+    running.wait_for("barehand: session ", 1).await;
+    let id = id_on_stderr(&running.stderr());
+
+    // It is the only session here, so `-c` picks it as well.
+    for select in [&["--resume", &id][..], &["-c"]] {
+        let args = [select, &["-p", "second task"]].concat();
+        let (code, out, err) = env.run_to_exit(&env.work(), &args).await;
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+        assert!(err.contains("locked by another barehand process"), "{err}");
+    }
+    assert_eq!(env.server.request_count(), 1);
+
+    let (code, out, err) = env.run_to_exit(&env.work(), &["-p", "other task"]).await;
+    assert_eq!((code, out.as_str()), (Some(0), "parallel\n"), "{err}");
+    let parallel = id_on_stderr(&err);
+    assert_ne!(parallel, id);
+
+    let (code, out, err) = env
+        .run_to_exit(&env.work(), &["--resume", &id, "--fork", "-p", "variant"])
+        .await;
+    assert_eq!((code, out.as_str()), (Some(0), "forked\n"), "{err}");
+    let fork = id_on_stderr(&err);
+    assert!(fork != id && fork != parallel);
+
+    // The first session started first but is saved last.
+    running.signal(libc::SIGTERM);
+    assert_eq!(running.exit_code().await, Some(143));
+    let (code, out, err) = env.run_to_exit(&env.work(), &["-c", "-p", "go on"]).await;
+    assert_eq!((code, out.as_str()), (Some(0), "continued\n"), "{err}");
+    assert_eq!(id_on_stderr(&err), id);
+    let kept = transcript_text(&env.sessions().join(&id));
+    assert!(kept.contains("go on") && !kept.contains("second task"));
+}
+
 // ----- folder trust -----
 
 fn first_request_text(env: &Env) -> String {
