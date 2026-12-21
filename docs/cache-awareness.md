@@ -1,6 +1,6 @@
 # Cache timing: savepoint before expiry, resume fresh when cold
 
-Status: accepted, 2026-12-20, not yet built (keep-alive is deferred). Not yet reflected in [design-spec.md](design-spec.md) or [implementation-plan.md](implementation-plan.md).
+Status: accepted, 2026-12-20. The cache clock and the `cache_expired` event are built and described in [design-spec.md](design-spec.md); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md).
 
 **Summary.** Barehand tracks when each session's prompt cache expires and makes two decisions with it. Shortly before an idle session's cache expires, it decides whether to ask the model for a savepoint. When the user prompts into a session whose cache has expired, it decides whether to resend the session as usual or continue in a fresh session that reads the old transcript with `bash`. Both decisions are plain code over numbers barehand already records. The only model call they add is the savepoint turn itself.
 

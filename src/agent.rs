@@ -48,6 +48,7 @@ use crate::session::{
     write_meta,
 };
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
+use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
 
 /// Recovery retries allowed per turn, so contradictory server errors cannot spin forever.
@@ -445,6 +446,7 @@ impl AgentBuilder {
             unreadable_sha: None,
             result_error: None,
             turn_had_recovery: false,
+            cache_expiry_logged: None,
             recoveries: 0,
             stripped_images: false,
             stripped_reasoning: false,
@@ -694,6 +696,9 @@ pub struct Agent {
     result_error: Option<String>,
     /// A recovery step changed the history during this turn (`turn_had_recovery`).
     turn_had_recovery: bool,
+    /// The `last_call_ts` whose expired cache was already logged, so that retries of a cold
+    /// request do not log it again.
+    cache_expiry_logged: Option<f64>,
     /// Recovery retries in this turn, at most [`MAX_INNER_ITERATIONS`].
     recoveries: u32,
     /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
@@ -2088,6 +2093,7 @@ impl Agent {
         self.session.meta.usage_pending = true;
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
+        self.journal_cache_expiry();
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
@@ -2323,6 +2329,35 @@ impl Agent {
             }
         }
         Ok(adopted)
+    }
+
+    /// Logs `cache_expired`, once per expiry, if the request about to be sent finds the
+    /// session's prompt cache cold. The first request of a session has none to lose.
+    fn journal_cache_expiry(&mut self) {
+        let meta = &self.session.meta;
+        let last_call_ts = meta.last_call_ts;
+        let now = now_ts();
+        if last_call_ts <= 0.0
+            || self.cache_expiry_logged == Some(last_call_ts)
+            || !matches!(meta.cache_state(&self.cfg, now), CacheState::Cold { .. })
+        {
+            return;
+        }
+        self.cache_expiry_logged = Some(last_call_ts);
+        let tokens = self.store.context_est.unwrap_or(meta.last_context_tokens);
+        let ttl_s = meta
+            .last_cache_ttl_s
+            .unwrap_or_else(|| self.cfg.configured_cache_ttl_s());
+        self.journal.emit(
+            meta.turn,
+            "cache_expired",
+            json!({
+                "gap_s": (now - last_call_ts).max(0.0),
+                "ttl_s": ttl_s,
+                "rewrite_tokens": tokens,
+                "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
+            }),
+        );
     }
 
     fn journal_model_call(
