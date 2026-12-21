@@ -5,7 +5,7 @@
 //! normal mode, so `Ctrl-C` arrives as `SIGINT` and `bash` commands find it unchanged.
 
 use std::borrow::Cow;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +29,9 @@ const HISTORY_LIMIT: usize = 10_000;
 /// 2 s each.
 const EDITOR_STOP: Duration = Duration::from_secs(5);
 
+/// How often to look whether the terminal is gone. Only matters when `SIGHUP` is ignored.
+const HANGUP_CHECK: Duration = Duration::from_secs(1);
+
 /// How waiting for input ended.
 pub(crate) enum Read {
     Text(String),
@@ -50,7 +53,8 @@ impl Input {
     /// The editor needs a terminal on both ends: it reads keys from stdin and draws on stdout.
     pub(crate) fn new(home: &Path) -> Self {
         let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
-        if dumb || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if dumb || !terminal || stdin_cannot_be_polled() {
             return Self::Lines(spawn_stdin_reader());
         }
         Self::Editor(Box::new(Editor {
@@ -96,7 +100,13 @@ impl Input {
     async fn read(&mut self, prompt: &str, message: bool, signals: &mut Signals) -> Read {
         if let Self::Editor(e) = self {
             match e.read(prompt, message, signals).await {
-                Ok(read) => return read,
+                Ok(read) => {
+                    if matches!(read, Read::Eof) {
+                        // As with a pipe, every later read finds the end again.
+                        *self = Self::Lines(tokio::sync::mpsc::unbounded_channel().1);
+                    }
+                    return read;
+                }
                 Err(err) => {
                     eprintln!("barehand: the prompt editor failed ({err}); reading plain lines");
                     *self = Self::Lines(spawn_stdin_reader());
@@ -118,6 +128,39 @@ impl Input {
         }
         read
     }
+}
+
+/// Whether stdin was opened as `/dev/tty` where that device cannot be watched for input. The
+/// macOS event queue refuses it, and `crossterm` then waits forever.
+fn stdin_cannot_be_polled() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    // SAFETY: fstat fills a zeroed stat.
+    let mut stdin: libc::stat = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::fstat(0, &mut stdin) } == 0;
+    // `st_rdev` is signed on macOS.
+    ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() == stdin.st_rdev as u64)
+}
+
+/// Whether the terminal on stdin is gone. The editor would never notice.
+fn hung_up() -> bool {
+    let mut fd = libc::pollfd {
+        fd: 0,
+        // macOS reports a hangup only along with an event that was asked for.
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and no waiting.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLHUP != 0 }
+}
+
+/// Whether this process may change the terminal. From the background, that would stop it.
+/// Async-signal-safe.
+fn in_foreground() -> bool {
+    // SAFETY: neither call has preconditions.
+    unsafe { libc::tcgetpgrp(0) == libc::getpgrp() }
 }
 
 /// Lines from stdin, read on a thread so the loop can keep watching signals.
@@ -177,10 +220,9 @@ impl Editor {
         // Not `spawn_blocking`: the runtime would wait for a thread that is stuck at exit.
         std::thread::spawn(move || {
             let history = history.as_deref();
-            let mut editor = editor.unwrap_or_else(|| {
-                build_editor(history, if message { HISTORY_LIMIT } else { 0 }, stop)
-            });
-            let read = read_with(&mut editor, history, &prompt);
+            let limit = if message { HISTORY_LIMIT } else { 0 };
+            let mut editor = editor.unwrap_or_else(|| build_editor(history, limit, stop.clone()));
+            let read = read_with(&mut editor, history, &prompt, &stop);
             let _ = tx.send((editor, read));
         });
 
@@ -189,12 +231,19 @@ impl Editor {
         let mut caught: Option<bool> = None;
         let deadline = tokio::time::sleep(Duration::MAX);
         tokio::pin!(deadline);
+        let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
         let done = loop {
             let term = tokio::select! {
                 done = &mut rx => break Some(done),
                 _ = signals.int.recv() => false,
                 _ = signals.term.recv() => true,
                 () = &mut deadline => break None,
+                _ = hangup_check.tick() => {
+                    if caught.is_none() && hung_up() {
+                        return Ok(Read::Eof);
+                    }
+                    continue;
+                }
             };
             if caught.is_none() {
                 deadline
@@ -260,6 +309,7 @@ fn read_with(
     editor: &mut Reedline,
     history: Option<&Path>,
     prompt: &PlainPrompt,
+    stop: &AtomicBool,
 ) -> std::io::Result<Read> {
     // Picks up what other sessions added.
     sync_history(editor, history);
@@ -273,26 +323,37 @@ fn read_with(
             Signal::CtrlD => Read::Eof,
             Signal::HostCommand(_) => {
                 println!();
-                suspend();
-                continue;
+                suspend(stop);
+                if !stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                editor.run_edit_commands(&[EditCommand::Clear]);
+                Read::Interrupted
             }
             Signal::ExternalBreak(_) => {
                 editor.run_edit_commands(&[EditCommand::Clear]);
                 println!();
                 Read::Interrupted
             }
-            // `CtrlC`; the enum is open.
-            _ => Read::Interrupted,
+            // `CtrlC`; the enum is open. During a history search the draft is still there.
+            _ => {
+                editor.run_edit_commands(&[EditCommand::Clear]);
+                Read::Interrupted
+            }
         });
     }
 }
 
-/// Stops the process group as `Ctrl-Z` does, and returns once it is continued.
-fn suspend() {
+/// Stops the process group as `Ctrl-Z` does. Returns once it is back in the foreground, or
+/// `stop` is set: a signal sent to a stopped job arrives when it is continued.
+fn suspend(stop: &AtomicBool) {
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
     // Another thread may take the signal, so the stop can come a moment after `kill` returns.
     std::thread::sleep(Duration::from_millis(50));
+    while !in_foreground() && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// `> ` in front of the first line and an indent of the same width in front of the others.
@@ -322,27 +383,39 @@ impl Prompt for PlainPrompt {
 
 // ----- history file -----
 
-/// Makes sure the history file exists and only its owner can read it. `reedline` would create
-/// it with the default permissions.
-fn secure_history(path: &Path) -> std::io::Result<()> {
+/// Makes sure the history file exists, is UTF-8, and only its owner can read it. `reedline`
+/// would create it with the default permissions, and refuse to use it over one bad byte.
+fn prepare_history(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .mode(0o600)
         .open(path)?;
     let meta = file.metadata()?;
-    // Not a device: the file may be a link to `/dev/null`.
-    if meta.is_file() && meta.permissions().mode() & 0o777 != 0o600 {
+    if !meta.is_file() {
+        // The file may be a link to `/dev/null`.
+        return Ok(());
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // The lock `reedline` takes, held until `file` is dropped.
+    file.lock()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    if let Cow::Owned(repaired) = String::from_utf8_lossy(&raw) {
+        file.set_len(0)?;
+        file.write_all(repaired.as_bytes())?;
     }
     Ok(())
 }
 
 fn open_history(path: &Path) -> std::io::Result<FileBackedHistory> {
-    secure_history(path)?;
+    prepare_history(path)?;
     FileBackedHistory::with_file(HISTORY_LIMIT, path.to_path_buf()).map_err(std::io::Error::other)
 }
 
@@ -356,7 +429,7 @@ fn append_history(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn sync_history(editor: &mut Reedline, path: Option<&Path>) {
     if let Some(path) = path
-        && let Err(e) = secure_history(path).and_then(|()| editor.sync_history())
+        && let Err(e) = prepare_history(path).and_then(|()| editor.sync_history())
     {
         warn_history(path, &e);
     }
@@ -418,7 +491,9 @@ impl Drop for TerminalGuard {
 /// a hidden cursor. Async-signal-safe.
 fn restore_terminal() {
     const RESET: &[u8] = b"\x1b[?2004l\x1b[<1u\x1b[?25h\r\n";
-    if let Some(t) = NORMAL_MODE.get() {
+    if let Some(t) = NORMAL_MODE.get()
+        && in_foreground()
+    {
         // SAFETY: `t` is a valid termios and `RESET` a valid buffer.
         unsafe {
             libc::tcsetattr(0, libc::TCSANOW, t);
@@ -473,6 +548,16 @@ mod tests {
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), HISTORY_LIMIT);
         assert_eq!((lines[0], lines[HISTORY_LIMIT - 1]), ("p1", "newest"));
+    }
+
+    #[test]
+    fn a_bad_byte_does_not_disable_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        std::fs::write(&path, b"old\nbad\xff\n").unwrap();
+        append_history(&path, "new").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw, "old\nbad\u{fffd}\nnew\n");
     }
 
     #[test]

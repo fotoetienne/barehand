@@ -85,6 +85,11 @@ impl Env {
     /// Starts `barehand` on a new terminal, under a shell that records the terminal settings
     /// before and after it, its pid, and its exit code.
     fn spawn(&self) -> Term {
+        self.spawn_as(r#"run "$@"; code=$?"#)
+    }
+
+    /// Like [`Env::spawn`], with the shell commands that call `run "$@"` and set `code`.
+    fn spawn_as(&self, run: &str) -> Term {
         for name in ["pid", "before", "after", "code"] {
             let _ = std::fs::remove_file(self.path(name));
         }
@@ -113,11 +118,16 @@ impl Env {
             (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
         };
         // `trap` keeps the shell alive on Ctrl-C without changing what its child does.
-        let script = r#"trap : INT; stty -a > "$OUT/before"
-            sh -c 'echo $$ > "$OUT/pid.tmp"; mv "$OUT/pid.tmp" "$OUT/pid"; exec "$@"' sh "$@"
-            code=$?; stty -a > "$OUT/after"; echo $code > "$OUT/code""#;
+        let script = format!(
+            r#"trap : INT; stty -a > "$OUT/before"
+            run() {{ sh -c 'echo $$ > "$OUT/pid.tmp"; mv "$OUT/pid.tmp" "$OUT/pid"; exec "$@"' sh "$@"; }}
+            {run}
+            stty -a > "$OUT/after"; echo $code > "$OUT/code""#
+        );
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "sh", env!("CARGO_BIN_EXE_barehand")])
+        // Only an interactive shell notices that a job stopped.
+        let flags = if run.contains("%1") { "-ic" } else { "-c" };
+        cmd.args([flags, &script, "sh", env!("CARGO_BIN_EXE_barehand")])
             .args(["--api-base", &self.server.api_base()])
             .args(["--api-key-env", "BH_TEST_API_KEY"])
             .current_dir(self.path("work"))
@@ -129,9 +139,13 @@ impl Env {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
-        // SAFETY: setsid and ioctl are async-signal-safe.
+        // SAFETY: signal, setsid, and ioctl are async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
+                // A test run started in the background may have inherited these as ignored.
+                for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -163,11 +177,11 @@ impl Env {
         wait_until("the exit code", term, || self.read("code").ends_with('\n')).await;
         assert!(self.read("before").contains("icanon"));
         assert_eq!(self.read("after"), self.read("before"), "terminal settings");
-        let out = term.output();
-        assert!(
-            out.rfind(PASTE_OFF) > out.rfind(PASTE_ON),
-            "bracketed paste stayed on: {out:?}"
-        );
+        wait_until("bracketed paste to be off", term, || {
+            let out = term.output();
+            out.rfind(PASTE_OFF) >= out.rfind(PASTE_ON)
+        })
+        .await;
         self.read("code").trim().parse().unwrap()
     }
 
@@ -387,4 +401,55 @@ async fn signals_at_the_prompt_restore_the_terminal() {
     );
     assert_eq!((term, trust), (143, 143));
     assert_eq!((hup, quit), (128 + libc::SIGHUP, 128 + libc::SIGQUIT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_ends_a_suspended_job() {
+    for (sig, code) in [("TERM", 143), ("HUP", 129)] {
+        let env = Env::new(vec![], json!({})).await;
+        let term = env.spawn_as(&format!(
+            r#"run "$@"; echo STOPPED; kill -{sig} %1; kill -CONT %1; wait %1; code=$?"#
+        ));
+        term.prompt(1).await;
+        term.keys("draft");
+        term.shows("draft").await;
+        term.keys("\x1a");
+        term.shows("STOPPED").await;
+        assert_eq!(env.finish(&term).await, code, "SIG{sig}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_draft_can_be_continued() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    let term = env.spawn_as(r#"run "$@"; echo STOPPED; fg %1; code=$?"#);
+    term.prompt(1).await;
+    term.keys("dra");
+    term.shows("dra").await;
+    term.keys("\x1a");
+    term.shows("STOPPED").await;
+    term.prompt(2).await;
+    term.keys("ft\r");
+    term.prompt(3).await;
+    assert!(env.user_text(0).ends_with("draft"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_from_dev_tty_works() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn_as(r#"run "$@" < /dev/tty; code=$?"#);
+    term.shows("> ").await;
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_d_at_the_trust_prompt_ends_the_session() {
+    let env = Env::new(vec![], json!({"projects": {}})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
 }
