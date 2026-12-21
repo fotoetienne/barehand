@@ -319,7 +319,8 @@ impl TranscriptStore {
     /// with a blank SHA goes between `transcript.json` and `last_good`, so `last_good`
     /// never changes while `meta.json` on disk is pending. Without `write_live`,
     /// `transcript.json` is left as it is and `meta.json` records the SHA of `self.items`,
-    /// which then no longer describes the file.
+    /// which then no longer describes the file. Without `good`, the tail keeps what crash
+    /// recovery added, since `last_good` still lacks it.
     fn commit_clean(
         &mut self,
         good: bool,
@@ -342,15 +343,13 @@ impl TranscriptStore {
                 self.save_meta(meta, meta_path)?;
             }
             write_bytes_atomic(&self.last_good_path, &bytes)?;
+            // `last_good` holds the tail's items now. Should the rest of this save fail, a
+            // later Stage 1 must not add them again.
+            self.tail.clear();
             self.checkpoint(CrashPoint::LastGood)?;
         }
         meta.transcript_sha = sha256_hex(&bytes);
-        self.save_meta(meta, meta_path)?;
-        // A save that is not accepted keeps what crash recovery added: `last_good` lacks it.
-        if good {
-            self.tail.clear();
-        }
-        Ok(())
+        self.save_meta(meta, meta_path)
     }
 
     /// Replaces the in-memory history with `transcript.json` after another process saved a

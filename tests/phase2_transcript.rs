@@ -744,6 +744,33 @@ fn acceptance_retry_after_its_own_rename_is_not_an_edit() {
 }
 
 #[test]
+fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
+    for pending in [false, true] {
+        let mut env = Env::standard();
+        if pending {
+            env.external_write(&[user("a"), user("edited")]);
+            adopted(env.load("between turns"));
+        }
+        // What crash recovery adds, or turn output while an edit is pending.
+        env.store.append_pending_tail(&assistant("recovered"));
+        env.commit(false).unwrap();
+        assert_eq!(env.tail(), [assistant("recovered")], "pending={pending}");
+        let sent = env.store.items.clone();
+
+        env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+        env.accept().unwrap_err();
+        env.store.clear_crash_hook();
+        assert_eq!(env.last_good(), sent, "pending={pending}");
+        // The process goes on, and the next edit is rejected.
+        env.commit(false).unwrap();
+        env.external_write(&[user("bad")]);
+        adopted(env.load("between turns"));
+        env.store.rollback_pending(&mut env.meta).unwrap();
+        assert_eq!(env.store.items, sent, "pending={pending}");
+    }
+}
+
+#[test]
 fn a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted() {
     let (mut dry, _, _) = edited_during_request();
     let log = install_hook(&mut dry, None);
