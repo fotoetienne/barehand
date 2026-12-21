@@ -971,7 +971,11 @@ impl Agent {
             &meta_path,
             &self.cfg.workdir,
             max_image_bytes,
-        )?;
+        );
+        // Before a failure of the recovery ends this: a saved edit may be all that is left of
+        // the history then.
+        self.report_edits_set_aside();
+        let recovered = recovered?;
         let turn = self.session.meta.turn;
         self.journal.emit(
             turn,
@@ -993,7 +997,6 @@ impl Agent {
                 message: message.to_string(),
             });
         }
-        self.report_edits_set_aside();
 
         let mut changed = false;
         let mut note = None;
@@ -3916,6 +3919,46 @@ mod tests {
                 assert_eq!(reports.count(), expected, "{events:?}");
             }
         }
+    }
+
+    /// Without an original and a `last_good`, the edit is all that is left of the history.
+    #[tokio::test]
+    async fn an_edit_that_is_set_aside_is_reported_when_recovery_fails() {
+        let session = Crashable::new(None, None);
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        std::fs::remove_file(&agent.store.last_good_path).unwrap();
+        let path = agent.store.path.clone();
+        std::fs::remove_file(&path).unwrap();
+        // Write 3 is `last_good`, after the converted transcript.
+        failpoint::arm(Some(3), 4);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        drop(agent);
+        let mut live = items_of(&std::fs::read(&path).unwrap());
+        live[0]["content"][0]["text"] = json!("edited");
+        std::fs::write(&path, TranscriptStore::serialize_items(&live).unwrap()).unwrap();
+
+        let mut agent = session.open(false, None).unwrap();
+        let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = reports.clone();
+        agent.events = Some(Arc::new(move |event| {
+            if let AgentEvent::Recovery {
+                action: "undo_switch",
+                message,
+                ..
+            } = event
+            {
+                sink.lock().unwrap().push(message);
+            }
+        }));
+        let error = agent.start().unwrap_err();
+        assert!(error.to_string().contains("unusable"), "{error}");
+        assert!(!path.exists());
+        assert_eq!(edits_set_aside(&session.dir), [live]);
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains("switch_edit."), "{reports:?}");
     }
 
     #[tokio::test]
