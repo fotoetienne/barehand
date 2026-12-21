@@ -2,8 +2,9 @@
 (*
  * Models barehand's SessionLock mutual exclusion, atomic persistence of
  * meta.json, transcript.json and transcript.last_good.json, the inflight.json
- * checkpoint and its merge into the transcript on restart, crashes during bash or
- * between any two file writes (also during recovery itself, any number of times),
+ * checkpoint and its merge into the transcript on restart, crashes during bash,
+ * during a model call or between any two file writes of a turn's save or of recovery
+ * itself (any number of times),
  * two-stage rollback with an in-memory tail, cache anchor snapshotting/pruning,
  * and lock-guarded cross-process sync.
  *
@@ -327,7 +328,8 @@ ClearInflight ==
     /\ lock_holder = "procA"
     /\ phase \in {"saving_good_clear", "saving_pend_clear"}
     /\ d_inflight' = FALSE
-    /\ call_started' = FALSE
+    \* Only a finished save settles the call, so removing the file too early would show.
+    /\ call_started' = (call_started /\ ~(d_tr.calls > 0 /\ d_meta_sha = d_tr))
     /\ phase' = IF phase = "saving_good_clear" THEN "committed" ELSE "ready_api"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_report_all, metaVars, memVars,
                    call_in_doubt, sideFxVars, procBVars, accepted>>
@@ -384,7 +386,9 @@ CorruptTranscriptBeforeCrash ==
                    s1_restored_side_fx, procBVars, accepted>>
 
 \* ---------------------------------------------------------------------------
-\* Branch D: Crash during bash or between any two file writes.
+\* Branch D: Crash during bash, during a model call, or between any two file writes of
+\* a turn's save or of recovery. (ApiAccept, RollbackStage1 and RollbackStage2 each fold
+\* their save into one step; the verify skill maps the crash states inside those saves.)
 \* OS releases the advisory SessionLock automatically on process death.
 \* ---------------------------------------------------------------------------
 
@@ -392,7 +396,8 @@ CrashMidTurn ==
     /\ lock_holder = "procA"
     /\ phase \in {"bash_running", "saving_good_tr", "saving_good_lg",
                   "saving_good_meta", "saving_good_clear", "saving_pend_meta",
-                  "saving_pend_tr", "saving_pend_sha", "saving_pend_clear"}
+                  "saving_pend_tr", "saving_pend_sha", "saving_pend_clear",
+                  "ready_api"}
                  \cup ResumePhases
     /\ LoseProcess(d_tr)
     /\ UNCHANGED <<d_tr, d_lg, d_inflight, d_report_all, metaVars, call_started,
@@ -759,7 +764,14 @@ StartedCallsStayOnDisk ==
 RecoveredTranscriptHoldsStartedCalls ==
     (phase = "resume_finish" /\ call_started) => (d_tr.calls > 0 /\ mem_tr.calls > 0)
 
-\* 11. No transcript ever holds a started call twice.
+\* 11. What recovery adds to a pending edit is also in the tail, so Stage 1 restores it.
+RecoveryTailHoldsMerge ==
+    (phase = "resume_commit_meta") =>
+        /\ (mem_tr.calls > d_tr.calls => "call" \in mem_pt)
+        /\ (mem_tr.note # d_tr.note => "note" \in mem_pt)
+
+\* 12. No transcript ever holds a started call twice. The model has no edit between a crash
+\*     and the restart, which can break this (issue #99).
 StartedCallsNeverDuplicated ==
     d_tr.calls <= 1 /\ d_lg.calls <= 1 /\ mem_tr.calls <= 1
 
