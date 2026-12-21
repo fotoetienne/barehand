@@ -60,6 +60,11 @@ impl FileUndo {
         now.is_some_and(|raw| sha256_hex(raw) == self.switched_sha)
     }
 
+    /// Whether the switch replaced the original by something else, and `now` is that.
+    fn is_changed(&self, now: Option<&[u8]>) -> bool {
+        self.is_switched(now) && self.original.as_deref().map(str::as_bytes) != now
+    }
+
     /// The content `now` of the file, or the original if the switch wrote that.
     pub(crate) fn undone(&self, now: Option<Vec<u8>>) -> Option<Vec<u8>> {
         if self.is_switched(now.as_deref()) {
@@ -207,12 +212,12 @@ impl SwitchUndo {
             let transcript = read_if_exists(&transcript_path)?;
             let last_good = read_if_exists(&last_good_path)?;
             let prompt = read_if_exists(&prompt_path)?;
-            let switched = self.last_good.is_switched(last_good.as_deref())
+            let switched = self.last_good.is_changed(last_good.as_deref())
                 || self
                     .prompt
                     .as_ref()
-                    .is_some_and(|p| p.is_switched(prompt.as_deref()))
-                || self.transcript.is_switched(transcript.as_deref());
+                    .is_some_and(|p| p.is_changed(prompt.as_deref()))
+                || self.transcript.is_changed(transcript.as_deref());
             if !switched {
                 // Nothing was changed yet, or an earlier attempt got this far.
                 return Ok(());
@@ -240,8 +245,9 @@ impl SwitchUndo {
         self.restore_meta(&mut meta);
         write_meta(meta_path, &meta)?;
         match remove_record(&state_dir) {
-            // Gone, but a power loss may bring it back. That does no harm: the files are the
-            // original ones, and the next save of `meta.json` syncs the directory.
+            // Gone, but a power loss may bring it back until the next save of `meta.json` syncs
+            // the directory. The files are the original ones, so undoing it again changes
+            // nothing, unless a new transcript was saved just before: that is then set aside.
             Err(_) if matches!(Self::path(&state_dir).try_exists(), Ok(false)) => {}
             result => result?,
         }
@@ -439,6 +445,18 @@ mod tests {
         stopped.undo().unwrap();
         assert_eq!(std::fs::read(stopped.live()).unwrap(), bytes(&[]));
         assert_eq!(stopped.saved(), [edit]);
+    }
+
+    /// The record could not be saved, so the switch changed nothing, although the files hold
+    /// what it would have written.
+    #[test]
+    fn a_switch_that_did_not_start_is_not_undone() {
+        let stopped = Stopped::new(Some(&bytes(&[])), &bytes(&[]));
+        remove_record(&stopped.state()).unwrap();
+        failpoint::arm(None, 0);
+        let undone = stopped.undo();
+        assert_eq!(failpoint::disarm(), 0);
+        undone.unwrap();
     }
 
     #[test]

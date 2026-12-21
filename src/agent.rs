@@ -993,7 +993,7 @@ impl Agent {
                 message: message.to_string(),
             });
         }
-        self.report_edits_set_aside()?;
+        self.report_edits_set_aside();
 
         let mut changed = false;
         let mut note = None;
@@ -2233,13 +2233,14 @@ impl Agent {
     }
 
     /// Says where the edits went that undoing a provider switch replaced, if anyone listens.
-    /// Otherwise that is left to a later process.
-    fn report_edits_set_aside(&self) -> Result<(), AgentError> {
+    /// Otherwise that is left to a later process. So is a list that cannot be read: a report
+    /// must not stop the caller from handling what it loaded.
+    fn report_edits_set_aside(&self) {
         if self.events.is_none() {
-            return Ok(());
+            return;
         }
         let state = self.session.state_dir();
-        let edits = unreported_edits(&state)?;
+        let edits = unreported_edits(&state).unwrap_or_default();
         for path in &edits {
             self.event(AgentEvent::Recovery {
                 turn: self.session.meta.turn,
@@ -2252,9 +2253,9 @@ impl Agent {
             });
         }
         if !edits.is_empty() {
-            mark_edits_reported(&state)?;
+            // If this fails, they are reported again.
+            let _ = mark_edits_reported(&state);
         }
-        Ok(())
     }
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
@@ -2264,7 +2265,7 @@ impl Agent {
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
-        self.report_edits_set_aside()?;
+        self.report_edits_set_aside();
         let turn = self.session.meta.turn;
         let adopted = matches!(outcome, EditOutcome::Adopted { .. });
         match outcome {
@@ -3736,7 +3737,8 @@ mod tests {
         assert!(converted.len() < bytes.len() && bytes.len() < original.len());
         std::fs::write(&agent.store.path, &bytes).unwrap();
 
-        // It was made before the switch was undone. The agent goes on with its own history, and measures the edit when it is made again.
+        // It was made before the switch was undone. The agent goes on with its own history, and
+        // measures the edit when it is made again.
         let before = agent.items().to_vec();
         let workdir = agent.cfg.workdir.clone();
         let meta = &mut agent.session.meta;
@@ -3914,6 +3916,18 @@ mod tests {
                 assert_eq!(reports.count(), expected, "{events:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_report_does_not_hide_a_malformed_edit() {
+        let session = session_with_two_turns();
+        std::fs::create_dir(session.dir.join(".state/switch_edits.unreported")).unwrap();
+        let mut agent = session.open(false, None).unwrap();
+        agent.events = Some(Arc::new(|_| {}));
+        agent.start().unwrap();
+        std::fs::write(&agent.store.path, "{broken").unwrap();
+        agent.sync_transcript("between turns").unwrap();
+        assert_eq!(agent.unreadable_sha, Some(sha256_hex(b"{broken")));
     }
 
     /// The undo record may have been left by another store or process.

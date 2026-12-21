@@ -647,8 +647,9 @@ impl TranscriptStore {
     ///
     /// If a step fails, `self` and `meta` are put back and the files are restored from the
     /// record. An edit of `transcript.json` made meanwhile is saved in a file of its own, as
-    /// `.state/switch_edit.<hash>.json`. If restoring fails too, the error is [`SessionError::SwitchNotUndone`], and every
-    /// later operation on the history finishes the undo first or fails.
+    /// `.state/switch_edit.<hash>.json`. If restoring fails too, the error is
+    /// [`SessionError::SwitchNotUndone`], and every later operation on the history finishes
+    /// the undo first or fails.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
