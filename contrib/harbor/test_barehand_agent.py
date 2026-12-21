@@ -173,8 +173,10 @@ class ContainerTest(unittest.TestCase):
         asyncio.run(agent.setup(self.env))
         self.assertEqual(agent.root, str(self.env.home / ".barehand/session"))
         self.assertEqual(agent.version(), "9.9.9")
-        preferred = self.agent(binary=self.fake_binary(), session_root=str(self.tmp / "own"))
+        preferred = self.agent(binary=self.fake_binary("echo 'barehand 9.9.9 (d68f734 2026-12-20)'"),
+                               session_root=str(self.tmp / "own"))
         asyncio.run(preferred.setup(self.env))
+        self.assertEqual(preferred.version(), "9.9.9 (d68f734 2026-12-20)")
         self.assertEqual(preferred.root, str(self.tmp / "own"))
 
     def test_setup_fails_without_a_writable_root(self):

@@ -84,6 +84,10 @@ required-features = ["cli"]
 name = "phase8_editor"
 required-features = ["cli"]
 
+[[test]]
+name = "version"
+required-features = ["cli"]
+
 [profile.release]
 lto = "thin"
 strip = true
