@@ -489,17 +489,17 @@ pub fn default_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".barehand"))
 }
 
-/// Refuses to open a switched session, whose transcript is in the format `format`, with another
-/// provider, which would misread it. Converting it is left to an explicit switch, since that
-/// drops the reasoning.
+/// Refuses to open a session whose transcript is recorded to be in the format `format` with
+/// another provider, which would misread it. Converting it is left to an explicit switch, since
+/// that drops the reasoning.
 fn check_format(format: Option<ProviderKind>, other: ProviderKind) -> Result<(), AgentError> {
     let Some(format) = format.filter(|format| *format != other) else {
         return Ok(());
     };
     let (format, other) = (format.name(), other.name());
     Err(AgentError::Usage(format!(
-        "the session was switched to the provider {format}, so it cannot be opened with {other}; \
-         open it with {format}, or without naming a provider (only `Agent::switch_api` converts \
+        "the session's history is in the format of the provider {format}, so it cannot be \
+         opened with {other}; open it with {format}, or without naming a provider (only `Agent::switch_api` converts \
          the history to another one)"
     )))
 }
@@ -812,7 +812,8 @@ impl Agent {
     /// The new provider is recorded in the session, and later opens use it. The configuration
     /// is not: a model, an API base or a key variable that only fits the new provider has to be
     /// passed again. Otherwise the new provider's key goes to the configured `api_base`, and
-    /// configured `extra_headers` go to the new provider. See [`Agent::warnings`].
+    /// configured `request_extra` and `extra_headers` go to the new provider. See
+    /// [`Agent::warnings`].
     ///
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
     /// and the session keeps its history and provider. The model is told about the edit in the

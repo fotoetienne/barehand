@@ -287,9 +287,8 @@ pub struct Meta {
     #[serde(default)]
     pub prompt_pending: Option<PendingPrompt>,
     /// The provider whose format the transcript is in, once a provider switch converted it or
-    /// was undone.
-    /// It then takes precedence over `provider` in `config.json`, which a switch leaves alone.
-    /// `None` for a session that never switched.
+    /// was undone. It then takes precedence over `provider` in `config.json`, which a switch
+    /// leaves alone. `None` for a session that never switched.
     #[serde(default)]
     pub transcript_format: Option<ProviderKind>,
     pub session_id: String,
@@ -614,8 +613,9 @@ impl Config {
     ///
     /// For a session whose provider was switched, `provider` is the one it was switched to,
     /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`,
-    /// `extra_headers`) come from the files: the switch does not record new ones. A warning names those
-    /// that are set, until the `provider` in the files is the recorded one too.
+    /// `request_extra`, `extra_headers`) come from the files: the switch does not record new
+    /// ones. A warning names those that are set, until the `provider` in the files is the
+    /// recorded one too.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -640,8 +640,8 @@ impl Config {
         Ok(loaded)
     }
 
-    /// Names the settings that were configured for the provider `old` and may not fit the one
-    /// the session was switched to since. `None` when there are none.
+    /// Names the settings that were configured for the provider `old` and may not fit the
+    /// recorded one, which is used instead. `None` when there are none.
     fn leftover_warning(&self, old: ProviderKind) -> Option<String> {
         let mut set = Vec::new();
         if self.model.is_some() {
@@ -658,6 +658,10 @@ impl Config {
                 risk = " (an API key could go to the wrong address)";
             }
         }
+        // Its fields go into the request body, over the generated ones (`model` too).
+        if !self.request_extra.is_empty() {
+            set.push("request_extra");
+        }
         // Whatever `auth` says: a header can hold a key too.
         if !self.extra_headers.is_empty() {
             set.push("extra_headers");
@@ -668,9 +672,9 @@ impl Config {
         }
         let new = self.provider.name();
         Some(format!(
-            "the session was switched to the provider {new}, but its configuration still has \
-             settings made for {}: {}. Check that they fit{risk}, then set provider to \"{new}\" \
-             in the session's config.json to stop this warning",
+            "the session's history is in the format of the provider {new}, which is used, but its \
+             configuration still has settings made for {}: {}. Check that they fit{risk}, \
+             then set provider to \"{new}\" in the session's config.json to stop this warning",
             old.name(),
             set.join(", ")
         ))

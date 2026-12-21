@@ -1433,6 +1433,16 @@ fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
         "{warnings:?}"
     );
     assert!(warnings[0].contains("API key"), "{warnings:?}");
+    // It is merged into the request body, over the generated fields.
+    let extra = serde_json::json!({"model": "gpt-5.4"});
+    let warnings = load(serde_json::json!({"auth": "none", "request_extra": extra}));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("openai-responses: request_extra."),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains("API key"), "{warnings:?}");
+
     // A header can hold a key without `auth`. Its value is not shown.
     let headers = serde_json::json!({"x-api-key": "SECRET"});
     let warnings = load(serde_json::json!({"auth": "none", "extra_headers": headers}));

@@ -616,7 +616,7 @@ async fn headless_resume_refuses_another_provider_after_a_switch() {
         let (code, _, err) = env.run_to_exit(&env.work(), &args).await;
         assert_eq!(code, Some(1), "{err}");
         assert!(
-            err.contains("was switched to the provider anthropic"),
+            err.contains("in the format of the provider anthropic"),
             "{err}"
         );
         // The session's `api_base` was set for the old provider.
@@ -626,7 +626,7 @@ async fn headless_resume_refuses_another_provider_after_a_switch() {
         let (code, _, err) = env.run_to_exit(&env.work(), &no_key).await;
         assert_eq!(code, Some(1), "{err}");
         assert!(
-            err.contains("was switched to the provider anthropic"),
+            err.contains("in the format of the provider anthropic"),
             "{err}"
         );
         assert!(!err.contains("BH_TEST_UNSET_KEY"), "{err}");
