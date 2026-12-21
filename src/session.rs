@@ -18,6 +18,7 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
+use crate::resume::{PriorSession, update_session_json};
 use crate::switch_undo::{SwitchUndo, listed_edits, set_edit_aside, unreported_path};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -308,6 +309,12 @@ fn utc_civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     (year, month, day, hour, minute, second)
 }
 
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn utc_timestamp(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = utc_civil(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 /// Generates a 32-hex UUID v4 cache routing key.
 pub fn generate_cache_key() -> CacheKey {
     CacheKey(Uuid::new_v4().simple().to_string())
@@ -350,6 +357,11 @@ impl Session {
         self.state_dir().join("meta.json")
     }
 
+    /// The `<prior_session>` section for the first message, in a session that continues another.
+    pub(crate) fn prior_session_path(&self) -> PathBuf {
+        self.state_dir().join("prior_session.txt")
+    }
+
     /// Creates a new session directory with distinct `session_id` and `cache_key`,
     /// writing `config.json`, `prompt.md`, initial `transcript.json`, atomic
     /// `.state/transcript.last_good.json`, and `.state/meta.json`.
@@ -368,7 +380,30 @@ impl Session {
         cfg: &Config,
         interactive: bool,
     ) -> Result<(Self, SessionLock), SessionError> {
-        Self::create_locked_with_id_source(sessions_root, cfg, interactive, generate_session_id)
+        Self::create_locked_with_id_source(
+            sessions_root,
+            cfg,
+            interactive,
+            None,
+            generate_session_id,
+        )
+    }
+
+    /// [`Self::create_locked`] for a session that continues `prior`. What it takes over is saved
+    /// before `meta.json`, so a session that can be found has all of it.
+    pub(crate) fn create_locked_continuing(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+        prior: Option<&PriorSession>,
+    ) -> Result<(Self, SessionLock), SessionError> {
+        Self::create_locked_with_id_source(
+            sessions_root,
+            cfg,
+            interactive,
+            prior,
+            generate_session_id,
+        )
     }
 
     fn create_with_id_source(
@@ -377,7 +412,7 @@ impl Session {
         interactive: bool,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<Self, SessionError> {
-        Self::create_locked_with_id_source(sessions_root, cfg, interactive, next_id)
+        Self::create_locked_with_id_source(sessions_root, cfg, interactive, None, next_id)
             .map(|(session, _lock)| session)
     }
 
@@ -385,6 +420,7 @@ impl Session {
         sessions_root: &Path,
         cfg: &Config,
         interactive: bool,
+        prior: Option<&PriorSession>,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<(Self, SessionLock), SessionError> {
         let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
@@ -420,7 +456,21 @@ impl Session {
             render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive);
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
-        let session_config = cfg.to_session_json()?;
+        let mut session_config = cfg.to_session_json()?;
+        if let Some(prior) = prior {
+            if let Some(headers) = &prior.extra_headers {
+                session_config["extra_headers"] = headers.clone();
+            }
+            meta.prior_cost_usd = prior.cost_usd;
+            meta.prior_cost_known = prior.cost_known;
+            write_bytes_atomic(
+                &dir.join(".state").join("prior_session.txt"),
+                prior.section.as_bytes(),
+            )?;
+            update_session_json(&dir, |map| {
+                map.insert("resumed_from".into(), prior.name.clone().into());
+            })?;
+        }
         write_json_atomic(&dir.join("config.json"), &session_config)?;
 
         let initial_transcript = b"{\n \"items\": []\n}\n";

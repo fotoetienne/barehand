@@ -1,6 +1,6 @@
 # Cache timing: savepoint before expiry, resume fresh when cold
 
-Status: accepted, 2026-12-20. The cache clock and the `cache_expired` event are built and described in [design-spec.md](design-spec.md); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md).
+Status: accepted, 2026-12-20. The cache clock, the `cache_expired` event, decision 2 (without `transcript digest` and `trace body`), and the interactive 1h TTL are built and described in [design-spec.md](design-spec.md#cold-sessions); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md).
 
 **Summary.** Barehand tracks when each session's prompt cache expires and makes two decisions with it. Shortly before an idle session's cache expires, it decides whether to ask the model for a savepoint. When the user prompts into a session whose cache has expired, it decides whether to resend the session as usual or continue in a fresh session that reads the old transcript with `bash`. Both decisions are plain code over numbers barehand already records. The only model call they add is the savepoint turn itself.
 
@@ -61,13 +61,13 @@ This is a model turn the user did not type, which design constraint 4 limits. It
 The check runs when the user submits a prompt to a session whose `cache_state` is `Cold`: an interactive session left open overnight, `barehand -c`, or `barehand --resume <prefix>`. It compares two estimates:
 
 - **Reopen:** `w * C`. Exact, since the model sees everything it saw before.
-- **Fresh:** `w * (S + R)`, where `R` is what the model reads from the old session before it can act. With a savepoint, the Claude Code version of this measured `R` at about 18k tokens; without one it is larger.
+- **Fresh:** `w * (S + R)`, where `R` is what the model reads from the old session before it can act. With a savepoint, the Claude Code version of this measured `R` at about 18k tokens; without one it is larger, and the estimate assumes 40k.
 
 Fresh wins when `C` is above a limit that depends on whether the old session has a savepoint: `resume_fresh_tokens_with_savepoint` (default 100,000) or `resume_fresh_tokens` (default 150,000). Without a savepoint, a fresh session reads more and can miss detail, so the saving has to be larger. Both defaults are assumptions to tune from the `resume_decision` events below.
 
 When reopen wins, the prompt goes to the old session as usual.
 
-When fresh wins, barehand swaps sessions in place (unless the old session is already at `max_cost_usd` with status `stopped_max_cost`, in which case it stays stopped):
+When fresh wins, barehand swaps sessions in place (unless the old session has already reached `max_cost_usd`, in which case it stays stopped):
 
 1. It creates a new session whose first-message `<context>` block gains one section, fixed at creation so the prefix stays immutable:
 

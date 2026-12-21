@@ -15,6 +15,7 @@ use crate::input::{Input, Read};
 use crate::journal::status_name;
 use crate::markdown::sanitize;
 use crate::output::{Printer, SessionPrinter, Shown};
+use crate::resume::{ColdPolicy, ResumeDecision, continued_in, end_of_chain};
 use crate::session::{Session, write_json_atomic};
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
@@ -41,6 +42,9 @@ pub struct Options {
     pub prompt_override: Option<PromptOverride>,
     /// Sent as the first message, before anything is read from stdin. Never a slash command.
     pub initial_prompt: Option<String>,
+    /// What to do with a prompt to a session whose prompt cache has expired.
+    /// [`ColdPolicy::Fresh`] is for the first prompt to the session started in.
+    pub cold: ColdPolicy,
 }
 
 const HELP: &str = "\
@@ -48,6 +52,7 @@ const HELP: &str = "\
 /new                      start a new session
 /resume [prefix]          list sessions, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
+/reopen                   go back to the session that a fresh one was started for
 /session                  show this session's id, directory, and cache key
 /context                  show context size and cache state
 /cost                     show tokens and cost so far
@@ -185,6 +190,8 @@ pub struct SessionEntry {
     pub turn: u64,
     pub modified: std::time::SystemTime,
     pub workdir: Option<PathBuf>,
+    /// The session that continues this one, if its cache had expired.
+    pub continued_in: Option<String>,
 }
 
 /// Every session directory under `root`, newest first.
@@ -212,6 +219,7 @@ pub fn list_sessions(root: &Path) -> Vec<SessionEntry> {
                     .unwrap_or("?")
                     .to_string(),
                 turn: meta.get("turn").and_then(Value::as_u64).unwrap_or(0),
+                continued_in: continued_in(&dir),
                 dir,
                 modified,
                 workdir,
@@ -260,7 +268,8 @@ pub enum Target {
     Fork(PathBuf),
 }
 
-/// Finds the session `start` names under `root`. `cwd` is only called for
+/// Finds the session `start` names under `root`. [`Start::Continue`] goes on to the last of the
+/// sessions that continue the most recent one. `cwd` is only called for
 /// [`Start::Continue`].
 pub fn resolve_start(
     start: &Start,
@@ -272,7 +281,7 @@ pub fn resolve_start(
         Start::Continue => {
             let cwd = cwd()?;
             latest_in(root, &cwd)
-                .map(|s| Target::Dir(s.dir))
+                .map(|s| Target::Dir(end_of_chain(s.dir)))
                 .ok_or_else(|| format!("no session to continue in {}", cwd.display()))
         }
         Start::Resume { prefix, fork } => {
@@ -350,6 +359,70 @@ impl Sessions {
     }
 }
 
+/// Decides for each prompt whether it goes to the open session.
+pub(crate) struct Resuming {
+    policy: ColdPolicy,
+    /// The user wants the whole history of the open session, so it is resent until the API has
+    /// accepted a request after this one (`last_call_ts`).
+    whole_since: Option<f64>,
+}
+
+impl Resuming {
+    /// For the session started in, which is a fork if `forked`.
+    pub fn new(policy: ColdPolicy, agent: &Agent, forked: bool) -> Self {
+        let mut this = Self {
+            policy,
+            whole_since: None,
+        };
+        if forked {
+            this.keep_whole(agent);
+        }
+        this
+    }
+
+    fn keep_whole(&mut self, agent: &Agent) {
+        self.whole_since = Some(agent.meta().last_call_ts);
+    }
+
+    /// The user switched to another session.
+    fn opened(&mut self, agent: &Agent, forked: bool) {
+        *self = Self::new(self.policy_after_first(), agent, forked);
+    }
+
+    /// `--fresh` is about one prompt.
+    fn policy_after_first(&self) -> ColdPolicy {
+        match self.policy {
+            ColdPolicy::Fresh => ColdPolicy::Auto,
+            other => other,
+        }
+    }
+
+    /// Called before a prompt is given to `agent`. Returns the fresh session it belongs in
+    /// instead, if any.
+    pub fn route(
+        &mut self,
+        agent: &mut Agent,
+        customize: impl FnOnce(AgentBuilder) -> AgentBuilder,
+    ) -> Result<Option<(Agent, ResumeDecision)>, AgentError> {
+        let policy = if self.whole_since == Some(agent.meta().last_call_ts) {
+            ColdPolicy::Reopen
+        } else {
+            self.policy
+        };
+        let routed = agent.continue_if_cold(policy, customize)?;
+        self.policy = self.policy_after_first();
+        Ok(routed)
+    }
+}
+
+/// What `/reopen` needs to go back.
+struct Undo {
+    old: PathBuf,
+    decision: ResumeDecision,
+    /// What the user sent to the fresh session.
+    prompts: Vec<String>,
+}
+
 struct Ui {
     sessions: Sessions,
     printer: Arc<Printer>,
@@ -418,6 +491,7 @@ async fn run_async(opts: Options) -> i32 {
         start,
         prompt_override,
         initial_prompt: mut initial,
+        cold,
     } = opts;
     let mut signals = match Signals::new() {
         Ok(s) => s,
@@ -447,6 +521,7 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
+    let forked = matches!(target, Target::Fork(_));
     let (mut agent, mut pending) = match switch(&ui, target, true, &mut input, &mut signals).await {
         Switch::Opened(a, line, interrupted) => {
             if interrupted {
@@ -457,6 +532,8 @@ async fn run_async(opts: Options) -> i32 {
         Switch::Failed => return 1,
         Switch::Terminate => return 143,
     };
+    let mut resuming = Resuming::new(cold, &agent, forked);
+    let mut undo: Option<Undo> = None;
     loop {
         let is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
@@ -501,12 +578,40 @@ async fn run_async(opts: Options) -> i32 {
                     let _ = agent.set_idle();
                     return 0;
                 }
+                Command::Reopen => {
+                    let old = match reopen(&ui, &mut agent, undo.as_ref()) {
+                        Ok(old) => old,
+                        Err(e) => {
+                            eprintln!("barehand: {e}");
+                            continue;
+                        }
+                    };
+                    agent = old;
+                    resuming.keep_whole(&agent);
+                    let prompts = undo.take().map(|u| u.prompts).unwrap_or_default();
+                    let mut submitted = false;
+                    for prompt in &prompts {
+                        match agent.submit_user_message(prompt) {
+                            Ok(()) => submitted = true,
+                            Err(e) => eprintln!("barehand: {e}"),
+                        }
+                    }
+                    if submitted {
+                        match run_one_turn(&ui, &mut agent, &mut signals).await {
+                            TurnEnd::Finished => {}
+                            TurnEnd::Terminated => return 143,
+                        }
+                    }
+                }
                 Command::Switch(target) => {
+                    let forked = matches!(target, Target::Fork(_));
                     match switch(&ui, target, false, &mut input, &mut signals).await {
                         Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
                             let _ = agent.set_idle();
                             agent = *next;
+                            resuming.opened(&agent, forked);
+                            undo = None;
                         }
                         Switch::Failed => {}
                         Switch::Terminate => return terminate(&mut agent),
@@ -520,15 +625,80 @@ async fn run_async(opts: Options) -> i32 {
             Ok(false) => {}
             Err(e) => eprintln!("barehand: cannot sync with disk: {e}"),
         }
+        match resuming.route(&mut agent, |b| ui.observe(b)) {
+            Ok(None) => {}
+            Ok(Some((fresh, decision))) => {
+                eprintln!("{}", decision.report());
+                eprintln!("barehand: /reopen goes back, until a command has run here");
+                let _ = agent.set_idle();
+                undo = Some(Undo {
+                    old: agent.session().dir.clone(),
+                    decision,
+                    prompts: Vec::new(),
+                });
+                agent = fresh;
+                banner(&agent);
+            }
+            Err(e) => {
+                eprintln!("barehand: {e}");
+                continue;
+            }
+        }
         if let Err(e) = agent.submit_user_message(line) {
             eprintln!("barehand: {e}");
             continue;
+        }
+        if let Some(undo) = &mut undo {
+            undo.prompts.push(line.to_string());
         }
         match run_one_turn(&ui, &mut agent, &mut signals).await {
             TurnEnd::Finished => {}
             TurnEnd::Terminated => return 143,
         }
     }
+}
+
+impl Ui {
+    /// Shows the events of the agent being built.
+    fn observe(&self, builder: AgentBuilder) -> AgentBuilder {
+        let printer = Arc::new(SessionPrinter::new(self.printer.clone()));
+        let reported = printer.clone();
+        builder
+            .on_event(move |ev| printer.event(ev))
+            .confirm_events(move || reported.delivered())
+    }
+}
+
+/// Opens the session that `fresh` was started for, and moves the cost of `fresh` to it.
+/// Fails once a command has run in `fresh`: the old history does not have it, so the model could
+/// run it again.
+fn reopen(ui: &Ui, fresh: &mut Agent, undo: Option<&Undo>) -> Result<Agent, String> {
+    let Some(undo) = undo else {
+        return Err(
+            "nothing to go back to: this session was not started for an expired cache in this run"
+                .to_string(),
+        );
+    };
+    let id = undo.old.file_name().unwrap_or_default().to_string_lossy();
+    if fresh.meta().tool_calls > 0 {
+        return Err(format!(
+            "cannot go back: this session has run a tool call, which the old one knows nothing \
+             about; to open that one anyway, use: barehand --resume {id} --full"
+        ));
+    }
+    // With the settings of this run, such as a model chosen with /model.
+    let builder = Agent::open(&undo.old)
+        .config(fresh.config().clone())
+        .barehand_home(&ui.sessions.home)
+        .interactive(true);
+    let mut old = ui.observe(builder).build().map_err(|e| e.to_string())?;
+    // Before the old session is saved, so that that is the latest one.
+    let _ = fresh.set_idle();
+    old.take_back(fresh, &undo.decision)
+        .map_err(|e| e.to_string())?;
+    banner(&old);
+    old.report_edits_set_aside();
+    Ok(old)
 }
 
 enum Switch {
@@ -562,13 +732,7 @@ async fn switch(
         Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
     };
-    let printer = Arc::new(SessionPrinter::new(ui.printer.clone()));
-    let reported = printer.clone();
-    let opened = ui.sessions.open(target, override_prompt, |b| {
-        b.on_event(move |ev| printer.event(ev))
-            .confirm_events(move || reported.delivered())
-    });
-    match opened {
+    match ui.sessions.open(target, override_prompt, |b| ui.observe(b)) {
         Ok(mut agent) => {
             banner(&agent);
             // Opening it may have undone a switch. The user may leave without sending a message.
@@ -712,6 +876,7 @@ enum Command {
     /// `SIGTERM` arrived.
     Terminate,
     Switch(Target),
+    Reopen,
 }
 
 /// Whether `entry` is the session `agent` has open. Compares directory names: the listed path
@@ -759,6 +924,7 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
         }
         "new" => Command::Switch(Target::New),
         "fork" => Command::Switch(Target::Fork(agent.session().dir.clone())),
+        "reopen" => Command::Reopen,
         "resume" => match args.first() {
             None => {
                 let sessions = list_sessions(&ui.sessions.root);
@@ -770,8 +936,15 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                     let current = is_open(agent, s);
                     if i < 10 || current {
                         let mark = if current { '*' } else { ' ' };
-                        ui.printer
-                            .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
+                        let next = s
+                            .continued_in
+                            .as_ref()
+                            .map(|id| format!("  continued in {id}"))
+                            .unwrap_or_default();
+                        ui.printer.line(&format!(
+                            "{mark} {}  {}  turn {}{next}",
+                            s.id, s.status, s.turn
+                        ));
                     }
                 }
                 Command::Continue
@@ -864,8 +1037,13 @@ fn cost_report(agent: &Agent) -> String {
     } else {
         "unknown (no price for this model)".to_string()
     };
+    let prior = match (m.prior_cost_known, m.prior_cost_usd) {
+        (true, 0.0) => String::new(),
+        (true, usd) => format!(" (and ${usd:.4} in earlier sessions)"),
+        (false, _) => " (and an unknown amount in earlier sessions)".to_string(),
+    };
     format!(
-        "cost {cost}  calls {}  input {}  cached {}  output {}",
+        "cost {cost}{prior}  calls {}  input {}  cached {}  output {}",
         m.model_calls, m.input_tokens, m.cached_tokens, m.output_tokens
     )
 }

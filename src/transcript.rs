@@ -70,7 +70,7 @@ use crate::switch_undo::{self, FileUndo, SwitchUndo};
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
 /// Rough characters per token for image-stripped JSON.
-const CHARS_PER_TOKEN: u64 = 4;
+pub(crate) const CHARS_PER_TOKEN: u64 = 4;
 /// Maximum text added alongside a new image for the edit to still count as a view.
 const VIEW_LABEL_CHARS: usize = 400;
 

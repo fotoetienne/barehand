@@ -20,6 +20,7 @@ pub mod meter;
 #[cfg(feature = "cli")]
 mod output;
 pub mod providers;
+pub mod resume;
 #[cfg(feature = "cli")]
 pub mod rpc;
 pub mod session;

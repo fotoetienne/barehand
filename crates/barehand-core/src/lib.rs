@@ -9,6 +9,7 @@ pub mod cache_points;
 pub mod cache_state;
 pub mod images;
 pub mod pricing;
+pub mod resume;
 pub mod retry;
 pub mod truncate;
 pub mod types;
