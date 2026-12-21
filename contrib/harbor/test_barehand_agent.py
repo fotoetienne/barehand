@@ -173,7 +173,7 @@ class ContainerTest(unittest.TestCase):
         asyncio.run(agent.setup(self.env))
         self.assertEqual(agent.root, str(self.env.home / ".barehand/session"))
         self.assertEqual(agent.version(), "9.9.9")
-        preferred = self.agent(binary=self.fake_binary("echo 'barehand 9.9.9 (d68f734 2026-12-20)'"),
+        preferred = self.agent(binary=self.fake_binary("echo notice; echo 'barehand 9.9.9 (d68f734 2026-12-20)'"),
                                session_root=str(self.tmp / "own"))
         asyncio.run(preferred.setup(self.env))
         self.assertEqual(preferred.version(), "9.9.9 (d68f734 2026-12-20)")
