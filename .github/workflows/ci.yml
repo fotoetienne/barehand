@@ -43,8 +43,10 @@ jobs:
           cargo build --release --locked
           test -x target/release/barehand
       - name: Run the bench tests
+        timeout-minutes: 10
         run: python3 bench/test_bench.py -v
       - name: Run the Harbor adapter tests
+        timeout-minutes: 10
         run: python3 contrib/harbor/test_barehand_agent.py -v
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
