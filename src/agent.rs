@@ -31,9 +31,7 @@ use crate::config::{
     ProviderKind, SessionStatus, append_to_prompt, read_optional_file, render_overridden_prompt,
     rerender_for_tool_mode, strip_appended,
 };
-use crate::events::{
-    AgentEvent, SetAsidePrinter, UNDO_SWITCH, UsageTotals, print_diagnostic, summarize_output,
-};
+use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -43,7 +41,7 @@ use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
     ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
 };
-use crate::resume::{PriorSession, forget_continuation};
+use crate::resume::{PriorSession, end_of_chain, forget_continuation};
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
@@ -948,13 +946,29 @@ impl Agent {
         self.journal.emit(self.session.meta.turn, kind, fields);
     }
 
-    /// Counts what another session of the chain has cost, and saves that.
-    pub(crate) fn add_prior_cost(&mut self, usd: f64, known: bool) -> Result<(), AgentError> {
-        self.session.meta.prior_cost_usd += usd;
-        self.session.meta.prior_cost_known &= known;
+    /// Takes over what a chain has cost from `last`, the end of the chain this session is part
+    /// of, and saves that. `last` already counts this session, whose own cost did not change
+    /// since it was continued, so doing it twice changes nothing.
+    pub(crate) fn take_chain_cost(&mut self, last: &Meta) -> Result<(), AgentError> {
+        let meta = &mut self.session.meta;
+        meta.prior_cost_usd = meta
+            .prior_cost_usd
+            .max(last.chain_cost_usd() - meta.cost_usd);
+        meta.prior_cost_known &= last.chain_cost_known();
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
         Ok(())
+    }
+
+    /// Forgets the reported edits that were set aside, if the events that report them have been
+    /// delivered by now. For a listener that held events back.
+    pub fn confirm_edits_set_aside(&mut self) {
+        if !self.edits_told.is_empty()
+            && self.confirm_events.as_ref().is_none_or(|f| f())
+            && mark_edits_reported(&self.session.state_dir()).is_ok()
+        {
+            self.edits_told.clear();
+        }
     }
 
     fn generated_context(&self) -> String {
@@ -1171,17 +1185,23 @@ impl Agent {
                 json!({"text": text, "images": 0, "queued": false, "context_only": false}),
             );
         } else {
-            self.leave_chain();
+            self.leave_chain()?;
             self.queue_user_message(text);
         }
         Ok(())
     }
 
-    /// A session that is used again is not continued elsewhere any more, so `-c` must not skip it.
-    fn leave_chain(&self) {
-        if let Err(e) = forget_continuation(&self.session.dir) {
-            print_diagnostic(&format!("cannot update session.json: {e}"));
+    /// A session that is used again is not continued elsewhere any more, so `-c` must not skip
+    /// it. What the sessions after it have cost still counts.
+    pub(crate) fn leave_chain(&mut self) -> Result<(), AgentError> {
+        let last = end_of_chain(self.session.dir.clone());
+        if last != self.session.dir {
+            let raw = std::fs::read(last.join(".state").join("meta.json"))?;
+            let meta: Meta = serde_json::from_slice(&raw).map_err(SessionError::from)?;
+            self.take_chain_cost(&meta)?;
         }
+        forget_continuation(&self.session.dir)?;
+        Ok(())
     }
 
     /// Adopts a turn another process committed to this session directory. Holds
@@ -1613,7 +1633,7 @@ impl Agent {
                 return Err(AgentError::Usage("the task is empty".to_string()));
             }
             // Resuming with a new task: it follows the existing history.
-            self.leave_chain();
+            self.leave_chain()?;
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
@@ -2866,6 +2886,11 @@ impl Agent {
             "reply_chars": reply.chars().count(),
             "tool_calls": self.session.meta.tool_calls,
             "cost_usd": self.session.meta.cost_known.then_some(self.session.meta.cost_usd),
+            "prior_cost_usd": self
+                .session
+                .meta
+                .prior_cost_known
+                .then_some(self.session.meta.prior_cost_usd),
         });
         HookRunner::run_observational(
             &self.cfg.hooks.post_turn,

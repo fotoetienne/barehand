@@ -23,6 +23,8 @@ use crate::switch_undo::{SwitchUndo, listed_edits, set_edit_aside, unreported_pa
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
 const MAX_SESSION_ID_ATTEMPTS: usize = 8;
+/// In `.state/`, see [`Session::prior_session_path`].
+const PRIOR_SESSION_FILE: &str = "prior_session.txt";
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -359,7 +361,7 @@ impl Session {
 
     /// The `<prior_session>` section for the first message, in a session that continues another.
     pub(crate) fn prior_session_path(&self) -> PathBuf {
-        self.state_dir().join("prior_session.txt")
+        self.state_dir().join(PRIOR_SESSION_FILE)
     }
 
     /// Creates a new session directory with distinct `session_id` and `cache_key`,
@@ -458,13 +460,13 @@ impl Session {
         meta.prompt_transcript_path = Some(transcript_path_str);
         let mut session_config = cfg.to_session_json()?;
         if let Some(prior) = prior {
-            if let Some(headers) = &prior.extra_headers {
-                session_config["extra_headers"] = headers.clone();
+            for (key, value) in &prior.saved_settings {
+                session_config[key] = value.clone();
             }
             meta.prior_cost_usd = prior.cost_usd;
             meta.prior_cost_known = prior.cost_known;
             write_bytes_atomic(
-                &dir.join(".state").join("prior_session.txt"),
+                &dir.join(".state").join(PRIOR_SESSION_FILE),
                 prior.section.as_bytes(),
             )?;
             update_session_json(&dir, |map| {
@@ -586,6 +588,14 @@ impl Session {
 
         if let Some(bytes) = parent.transcript {
             write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
+        }
+        // Not in the transcript yet if the parent has no message.
+        match std::fs::read(parent_dir.join(".state").join(PRIOR_SESSION_FILE)) {
+            Ok(bytes) => {
+                write_bytes_atomic(&new_dir.join(".state").join(PRIOR_SESSION_FILE), &bytes)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(SessionError::Io(err)),
         }
         // Reported when the fork is opened. The parent keeps its own copies and reports them too.
         for edit in parent.edits_set_aside {

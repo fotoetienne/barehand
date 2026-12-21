@@ -30,6 +30,8 @@ pub enum Start {
     Resume {
         prefix: String,
         fork: bool,
+        /// Open this very session, also if another one continues it.
+        exact: bool,
     },
 }
 
@@ -268,8 +270,23 @@ pub enum Target {
     Fork(PathBuf),
 }
 
+/// The session to open for the one in `dir`, which the user named: the last one that continues
+/// it. Says so if that is another one.
+fn follow_chain(dir: PathBuf) -> PathBuf {
+    let last = end_of_chain(dir.clone());
+    if last != dir {
+        let name = |d: &Path| d.file_name().unwrap_or_default().display().to_string();
+        let (old, new) = (name(&dir), name(&last));
+        print_diagnostic(&format!(
+            "session {old} was continued in {new}, which is opened instead; to open the old one, \
+             use: barehand --resume {old} --full"
+        ));
+    }
+    last
+}
+
 /// Finds the session `start` names under `root`. [`Start::Continue`] goes on to the last of the
-/// sessions that continue the most recent one. `cwd` is only called for
+/// sessions that continue the most recent one, and so does [`Start::Resume`] without `exact`. `cwd` is only called for
 /// [`Start::Continue`].
 pub fn resolve_start(
     start: &Start,
@@ -284,12 +301,16 @@ pub fn resolve_start(
                 .map(|s| Target::Dir(end_of_chain(s.dir)))
                 .ok_or_else(|| format!("no session to continue in {}", cwd.display()))
         }
-        Start::Resume { prefix, fork } => {
+        Start::Resume {
+            prefix,
+            fork,
+            exact,
+        } => {
             let dir = find_by_prefix(root, prefix)?.dir;
-            Ok(if *fork {
-                Target::Fork(dir)
-            } else {
-                Target::Dir(dir)
+            Ok(match (fork, exact) {
+                (true, _) => Target::Fork(dir),
+                (false, true) => Target::Dir(dir),
+                (false, false) => Target::Dir(follow_chain(dir)),
             })
         }
     }
@@ -389,6 +410,11 @@ impl Resuming {
         *self = Self::new(self.policy_after_first(), agent, forked);
     }
 
+    /// Whether a session the user names is opened itself, also if another one continues it.
+    fn exact(&self) -> bool {
+        self.policy == ColdPolicy::Reopen
+    }
+
     /// `--fresh` is about one prompt.
     fn policy_after_first(&self) -> ColdPolicy {
         match self.policy {
@@ -404,6 +430,11 @@ impl Resuming {
         agent: &mut Agent,
         customize: impl FnOnce(AgentBuilder) -> AgentBuilder,
     ) -> Result<Option<(Agent, ResumeDecision)>, AgentError> {
+        if self.policy == ColdPolicy::Fresh && agent.config().no_tools {
+            // Refused below, but only once.
+            self.policy = self.policy_after_first();
+            return agent.continue_if_cold(ColdPolicy::Fresh, customize);
+        }
         let policy = if self.whole_since == Some(agent.meta().last_call_ts) {
             ColdPolicy::Reopen
         } else {
@@ -571,7 +602,7 @@ async fn run_async(opts: Options) -> i32 {
         // typed before the editor was open.
         let is_message = is_initial || line.contains('\n');
         if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_message) {
-            match command(&ui, &mut agent, cmd, &mut signals).await {
+            match command(&ui, &mut agent, cmd, resuming.exact(), &mut signals).await {
                 Command::Continue => {}
                 Command::Terminate => return terminate(&mut agent),
                 Command::Exit => {
@@ -595,6 +626,10 @@ async fn run_async(opts: Options) -> i32 {
                             Ok(()) => submitted = true,
                             Err(e) => eprintln!("barehand: {e}"),
                         }
+                    }
+                    // They must outlast a turn that stops before it reaches them.
+                    if let Err(e) = agent.save_queued_messages() {
+                        eprintln!("barehand: {e}");
                     }
                     if submitted {
                         match run_one_turn(&ui, &mut agent, &mut signals).await {
@@ -879,14 +914,21 @@ enum Command {
     Reopen,
 }
 
-/// Whether `entry` is the session `agent` has open. Compares directory names: the listed path
+/// Whether the session in `dir` is the one `agent` has open. Compares directory names: the listed path
 /// is relative when `BAREHAND_HOME` is, and a copied directory keeps the original's
 /// `session_id`.
-fn is_open(agent: &Agent, entry: &SessionEntry) -> bool {
-    agent.session().dir.file_name() == entry.dir.file_name()
+fn is_open(agent: &Agent, dir: &Path) -> bool {
+    agent.session().dir.file_name() == dir.file_name()
 }
 
-async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -> Command {
+/// `exact` is [`Start::Resume`]'s, for `/resume`.
+async fn command(
+    ui: &Ui,
+    agent: &mut Agent,
+    cmd: &str,
+    exact: bool,
+    signals: &mut Signals,
+) -> Command {
     let mut parts = cmd.split_whitespace();
     let name = parts.next().unwrap_or("");
     let args: Vec<&str> = parts.collect();
@@ -933,7 +975,7 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                 }
                 // Opening a session does not make it recent, so the open one may be further down.
                 for (i, s) in sessions.iter().enumerate() {
-                    let current = is_open(agent, s);
+                    let current = is_open(agent, &s.dir);
                     if i < 10 || current {
                         let mark = if current { '*' } else { ' ' };
                         let next = s
@@ -950,13 +992,21 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                 Command::Continue
             }
             Some(prefix) => match find_by_prefix(&ui.sessions.root, prefix) {
-                Ok(s) if is_open(agent, &s) => {
-                    ui.printer.line(&format!("already in session {}", s.id));
-                    Command::Continue
+                Ok(s) => {
+                    let dir = if exact || is_open(agent, &s.dir) {
+                        s.dir
+                    } else {
+                        follow_chain(s.dir)
+                    };
+                    if is_open(agent, &dir) {
+                        let id = dir.file_name().unwrap_or_default().display();
+                        ui.printer.line(&format!("already in session {id}"));
+                        return Command::Continue;
+                    }
+                    // The current session stays open until the new one is built, so a failure
+                    // leaves it running.
+                    Command::Switch(Target::Dir(dir))
                 }
-                // The current session stays open until the new one is built, so a failure
-                // leaves it running.
-                Ok(s) => Command::Switch(Target::Dir(s.dir)),
                 Err(e) => {
                     eprintln!("barehand: {e}");
                     Command::Continue

@@ -143,9 +143,12 @@ pub(crate) struct PriorSession {
     /// What the whole chain has cost so far.
     pub cost_usd: f64,
     pub cost_known: bool,
-    /// Headers set by hand in its `config.json`.
-    pub extra_headers: Option<Value>,
+    /// The settings of its `config.json` that the flags of one run must not replace for good,
+    /// and headers set there by hand, which no other configuration has.
+    pub saved_settings: Map<String, Value>,
 }
+
+const SAVED_SETTINGS: &[&str] = &["extra_headers", "max_turns", "max_cost_usd"];
 
 /// The latest savepoint among `items`, in any provider's format.
 fn latest_savepoint(items: &[Value]) -> Option<String> {
@@ -312,6 +315,8 @@ impl Agent {
             }
             ResumeChoice::Fresh => {}
         }
+        // If it was continued before, that is counted, and the old link gives way to a new one.
+        self.leave_chain()?;
         // A prompt that a stopped turn did not reach is in memory only, and this agent goes away.
         self.save_queued_messages()?;
         let dir = self.session().dir.clone();
@@ -334,15 +339,15 @@ impl Agent {
         Ok(Some((fresh, decision)))
     }
 
-    /// Goes on with this session after `fresh`, which was to continue it by `decision`: adds what
-    /// that has cost, and unlinks it.
+    /// Goes on with this session after `fresh`, which was to continue it by `decision`: counts
+    /// what that has cost, and unlinks it. Can be called again after an error.
     pub fn take_back(
         &mut self,
         fresh: &Agent,
         decision: &ResumeDecision,
     ) -> Result<(), AgentError> {
         self.start()?;
-        self.add_prior_cost(fresh.meta().cost_usd, fresh.meta().cost_known)?;
+        self.take_chain_cost(fresh.meta())?;
         forget_continuation(&self.session().dir)?;
         let undone = ResumeDecision {
             choice: ResumeChoice::Reopen,
@@ -376,14 +381,16 @@ impl Agent {
                 .map(|s| format!("\n\nIts latest savepoint:\n\n{s}"))
                 .unwrap_or_default(),
         );
-        let saved: Option<Value> = read_optional_file(&session.config_path())?
-            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let mut saved_settings: Map<String, Value> = read_optional_file(&session.config_path())?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        saved_settings.retain(|key, _| SAVED_SETTINGS.contains(&key.as_str()));
         Ok(PriorSession {
             name: dir_name(&session.dir),
             section,
             cost_usd: meta.chain_cost_usd(),
             cost_known: meta.chain_cost_known(),
-            extra_headers: saved.and_then(|c| c.get("extra_headers").cloned()),
+            saved_settings,
         })
     }
 }

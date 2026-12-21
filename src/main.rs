@@ -271,6 +271,8 @@ impl Cli {
             (Some(prefix), _) => Start::Resume {
                 prefix: prefix.clone(),
                 fork: self.fork,
+                exact: self.cold_policy().unwrap_or_else(|| self.default_policy())
+                    == ColdPolicy::Reopen,
             },
             (None, true) => Start::Continue,
             (None, false) => Start::New,
@@ -290,6 +292,16 @@ impl Cli {
             OnCold::Fresh => ColdPolicy::Auto,
             OnCold::Fail => ColdPolicy::Fail,
         })
+    }
+
+    /// Only an interactive session is replaced unasked: a script or another program expects the
+    /// one it names.
+    fn default_policy(&self) -> ColdPolicy {
+        if self.rpc || self.prompt.is_some() || self.session.is_some() {
+            ColdPolicy::Reopen
+        } else {
+            ColdPolicy::Auto
+        }
     }
 
     /// Why the flags cannot be combined, where clap does not say so.
@@ -583,6 +595,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     }
     if let Some(held) = held {
         held.release();
+        agent.confirm_edits_set_aside();
     }
     let result = rt.block_on(agent.run_headless());
     // Takes over from the agent's signal watcher, which is still running.
@@ -732,18 +745,12 @@ fn run_interactive(cli: Cli) -> i32 {
     let home = barehand_home();
     let start = cli.start();
     let load_home = home.clone();
-    // Another program decides for itself when a session is replaced.
-    let default = if cli.rpc {
-        ColdPolicy::Reopen
-    } else {
-        ColdPolicy::Auto
-    };
     run(barehand::cli::Options {
         home,
         start,
         prompt_override: cli.prompt_override(),
         initial_prompt: cli.initial_prompt.clone(),
-        cold: cli.cold_policy().unwrap_or(default),
+        cold: cli.cold_policy().unwrap_or_else(|| cli.default_policy()),
         load_config: Box::new(move |dir| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
