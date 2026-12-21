@@ -1,0 +1,124 @@
+name: Bug report
+description: Report something that barehand does wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!WARNING]
+        > This issue is public. Remove private code, API keys, tokens, and other secrets from everything you paste, including commands and error output. **Never attach `auth.json`**, which holds your API keys.
+
+        To report a security vulnerability, follow the [security policy](https://github.com/fotoetienne/barehand/security/policy) instead of filing this form.
+  - type: input
+    id: version
+    attributes:
+      label: barehand version
+      description: Output of `barehand --version`. If it shows no commit SHA and you built from source, add the output of `git rev-parse HEAD`.
+      placeholder: barehand 0.1.0 (commit SHA)
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and architecture
+      description: Output of `uname -srm`, or the OS name, version, and architecture.
+      placeholder: Darwin 24.6.0 arm64
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      options:
+        - anthropic
+        - openai-responses
+        - openai-chat
+        - Not applicable
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model name you passed or configured. For a gateway or compatible host, say which one. Enter "n/a" if no model was involved.
+      placeholder: claude-sonnet-4-6
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      description: Select all that apply.
+      multiple: true
+      options:
+        - Interactive
+        - Headless (-p)
+        - Container (--session)
+        - JSON events (--json)
+        - RPC (--rpc)
+        - Other (such as login)
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command
+      description: The full command line, with secrets such as `-H` header values replaced by `REDACTED`.
+      placeholder: barehand --provider anthropic --model claude-sonnet-4-6 -p "Summarize this repository."
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened, including the error message and exit code if there were any.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: The fewest steps that show the problem, starting from an empty directory or a public repository if you can.
+      placeholder: |
+        1. 
+        2. 
+        3. 
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ### Session excerpts (optional)
+
+        Session files are in `$BAREHAND_HOME/sessions/<session_id>/` (by default under `~/.barehand`), or in the `--session` directory.
+
+        > [!CAUTION]
+        > `transcript.json` contains your prompts, file contents, and command output. `.state/meta.json` can contain your system prompt text and the final summary. Paste only the lines that show the problem, and remove code and secrets first. **Do not attach whole files, and never attach `auth.json`.**
+  - type: textarea
+    id: transcript
+    attributes:
+      label: Redacted excerpt from transcript.json
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: meta
+    attributes:
+      label: Redacted excerpt from .state/meta.json
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction check
+      options:
+        - label: I removed private code and secrets from this report, and it does not include `auth.json`.
+          required: true
