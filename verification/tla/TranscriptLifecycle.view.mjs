@@ -127,7 +127,10 @@ export const step = (action, from, to) => {
     case "WritePendingMetaSha":
       return "write meta.json (new sha)";
     case "BetweenTurnEdit":
-      return from.d_meta_pending ? "second edit preserves pending tail" : "user edits between turns";
+      if (from.d_meta_pending) return "second edit preserves pending tail";
+      return from.mem_pt.length > 0
+        ? "user edits after recovery (recovered calls kept in the tail)"
+        : "user edits between turns";
     case "CorruptTranscriptBeforeCrash":
       return "transcript corrupted on disk";
     case "CrashMidTurn":
