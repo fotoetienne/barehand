@@ -235,6 +235,27 @@ fn default_true() -> bool {
     true
 }
 
+/// What a request has to share with an earlier one to reuse its prompt cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedRequest {
+    pub provider: ProviderKind,
+    /// The model the request asked for. The response may name another one.
+    pub model: String,
+    /// SHA-256 of `prompt.md`. A system prompt in `request_extra` is not looked at.
+    pub prompt_sha: String,
+}
+
+impl CachedRequest {
+    /// A request made with `cfg` and the system prompt `prompt`.
+    pub fn new(cfg: &Config, prompt: &str) -> Self {
+        Self {
+            provider: cfg.provider,
+            model: cfg.request_model().to_string(),
+            prompt_sha: sha256_hex(prompt.as_bytes()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub turn: u64,
@@ -267,6 +288,27 @@ pub struct Meta {
     /// the first call, and for sessions created before this field existed.
     #[serde(default)]
     pub last_cache_ttl_s: Option<u64>,
+    /// Call-trace index of the request behind the other `last_*` fields, if it was traced.
+    #[serde(default)]
+    pub last_call_request: Option<usize>,
+    /// Hash of the provider and endpoint that answered the last call. Another one does not
+    /// have its cache.
+    #[serde(default)]
+    pub last_call_backend: Option<String>,
+    /// The request prefix was changed on purpose (a recovery, a provider or model switch, a
+    /// new system prompt) since the last accepted call, so a cache miss is expected.
+    #[serde(default)]
+    pub prefix_changed: bool,
+    /// What the last accepted call sent. A fork copies it, so its first request is compared with
+    /// the parent's last one. `None` before the first call, and for sessions whose last call was
+    /// made before this field existed.
+    #[serde(default)]
+    pub last_request: Option<CachedRequest>,
+    /// The `last_call_ts` whose lost cache was already logged as `cache_expired`, so that a
+    /// retry of a cold request, here or after a reopen, does not log it again. A fork starts
+    /// with `None`, because it has its own journal.
+    #[serde(default)]
+    pub cache_expiry_logged: Option<f64>,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -343,6 +385,11 @@ impl Meta {
             last_cache_write_tokens: 0,
             last_call_ts: 0.0,
             last_cache_ttl_s: None,
+            last_call_request: None,
+            last_call_backend: None,
+            prefix_changed: false,
+            last_request: None,
+            cache_expiry_logged: None,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -377,8 +424,8 @@ impl Meta {
     }
 
     /// Whether the prompt cache of the last accepted call is still alive at `now`, if the
-    /// session goes on with `cfg`.
-    pub fn cache_state(&self, cfg: &Config, now: f64) -> CacheState {
+    /// session goes on with `cfg` and the system prompt `prompt` (the text of `prompt.md`).
+    pub fn cache_state(&self, cfg: &Config, prompt: &str, now: f64) -> CacheState {
         let ttl_s = self.cache_ttl_s(cfg);
         CacheClock {
             last_call_ts: self.last_call_ts,
@@ -386,6 +433,10 @@ impl Meta {
             // OpenAI's in-memory retention has no published TTL.
             ttl_documented: cfg.sends_cache_ttl() || ttl_s > IN_MEMORY_TTL_S,
             same_version: self.version == env!("CARGO_PKG_VERSION"),
+            same_request: self
+                .last_request
+                .as_ref()
+                .map(|last| *last == CachedRequest::new(cfg, prompt)),
         }
         .state(now)
     }
@@ -416,6 +467,7 @@ impl Meta {
             self.prompt_no_tools = Some(pending.no_tools);
             self.prompt_transcript_path = pending.transcript_path;
             self.cache_key = pending.cache_key;
+            self.prefix_changed = true;
         }
         true
     }
@@ -741,6 +793,26 @@ impl Config {
         Ok(value)
     }
 
+    /// The configuration for display by another program: [`Self::to_session_json`] plus the
+    /// names of `extra_headers`, with every value that may be a credential replaced by
+    /// `<redacted>`.
+    pub fn to_redacted_json(&self) -> Result<Value, ConfigError> {
+        let mut value = self.to_session_json()?;
+        let headers = self.extra_headers.keys();
+        value["extra_headers"] = headers
+            .map(|name| (name.clone(), Value::from(REDACTED)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        if let Some(base) = &self.api_base {
+            value["api_base"] = redact_url(base).into();
+        }
+        redact_values(&mut value["request_extra"], false);
+        if let Some(set) = value.pointer_mut("/shell_environment_policy/set") {
+            redact_values(set, true);
+        }
+        Ok(value)
+    }
+
     fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
         check_header_types(&overlay)?;
@@ -861,11 +933,76 @@ impl Config {
             .unwrap_or_else(|| self.provider.default_api_base())
     }
 
+    /// Identifies the provider and endpoint, whose prompt cache no other one shares. A hash,
+    /// because a URL can hold a password.
+    pub(crate) fn cache_backend(&self) -> String {
+        let base = self.effective_api_base().trim_end_matches('/');
+        sha256_hex(format!("{:?} {base}", self.provider).as_bytes())
+    }
+
     pub fn effective_api_key_env(&self) -> &str {
         self.api_key_env
             .as_deref()
             .unwrap_or_else(|| self.provider.default_api_key_env())
     }
+}
+
+const REDACTED: &str = "<redacted>";
+
+/// Replaces the strings and numbers in `value` with [`REDACTED`]: all of them with `secret`,
+/// otherwise those below a key that names a credential or a set of headers. A number below a key
+/// like `max_tokens` is a limit. URLs elsewhere are cut down to where they point.
+fn redact_values(value: &mut Value, secret: bool) {
+    match value {
+        Value::String(_) | Value::Number(_) if secret => *value = REDACTED.into(),
+        Value::String(s) if reqwest::Url::parse(s).is_ok_and(|u| u.has_host()) => {
+            *s = redact_url(s);
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| redact_values(v, secret)),
+        Value::Object(map) => {
+            for (key, v) in map {
+                let key = key.to_ascii_lowercase();
+                let names_secret = key != "prompt_cache_key"
+                    && [
+                        "key",
+                        "secret",
+                        "token",
+                        "auth",
+                        "passw",
+                        "cookie",
+                        "credential",
+                        "header",
+                    ]
+                    .iter()
+                    .any(|word| key.contains(word));
+                let is_limit = v.is_number() && key.ends_with("tokens");
+                redact_values(v, secret || (names_secret && !is_limit));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The scheme, host, and port of `url`. Everything else can hold a credential, the path too.
+fn redact_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return REDACTED.to_string();
+    };
+    if parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && matches!(parsed.path(), "" | "/")
+    {
+        return url.to_string();
+    }
+    // These fail only for a URL without a host, which has no user info.
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_path("");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
 }
 
 fn parse_config_object(raw: &str) -> Result<Value, ConfigError> {
@@ -1748,6 +1885,47 @@ fn single_pass_substitute(template: &str, transcript_path: &str, image_part: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_json_keeps_settings_and_hides_credentials() {
+        let mut cfg = Config::defaults(true);
+        cfg.api_base = Some("https://me:S3CRET@host/v1?key=S3CRET".into());
+        cfg.extra_headers.insert("x-a".into(), "S3CRET".into());
+        cfg.mcp_servers.insert("m".into(), "S3CRET".into());
+        cfg.request_extra = serde_json::from_value(serde_json::json!({
+            "tools": [{"type": "mcp", "server_url": "https://m", "headers": {"X-A": "S3CRET"}}],
+            "api_key": ["S3CRET"],
+            "mcp": ["https://me:S3CRET@m/x?api_key=S3CRET"],
+            "cookie": "S3CRET",
+            "password": 123456,
+            "webhook": "https://m:8443/S3CRET/v1",
+            "max_tokens": 5,
+            "prompt_cache_key": "k",
+        }))
+        .unwrap();
+        cfg.shell_environment_policy = serde_json::from_value(serde_json::json!({
+            "inherit": "core", "set": {"A": "S3CRET"},
+        }))
+        .unwrap();
+        let v = cfg.to_redacted_json().unwrap();
+        assert!(!v.to_string().contains("S3CRET"), "{v}");
+        assert_eq!(v["api_base"], "https://host/");
+        assert_eq!(v["extra_headers"]["x-a"], REDACTED);
+        assert_eq!(v["request_extra"]["tools"][0]["server_url"], "https://m");
+        assert_eq!(v["request_extra"]["mcp"][0], "https://m/");
+        assert_eq!(v["request_extra"]["webhook"], "https://m:8443/");
+        assert_eq!(v["request_extra"]["password"], REDACTED);
+        assert_eq!(v["request_extra"]["max_tokens"], 5);
+        assert_eq!(v["request_extra"]["prompt_cache_key"], "k");
+        assert_eq!(v["shell_environment_policy"]["inherit"], "core");
+
+        // An ordinary URL is shown as it was written.
+        cfg.api_base = Some("http://127.0.0.1:1".into());
+        assert_eq!(
+            cfg.to_redacted_json().unwrap()["api_base"],
+            "http://127.0.0.1:1"
+        );
+    }
 
     #[test]
     fn appended_text_is_literal_and_follows_the_notes() {

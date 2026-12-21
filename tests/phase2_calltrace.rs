@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::Path;
 
 use barehand::calltrace::{
-    CallTrace, CallTraceError, TraceReader, default_trace_dir, diff_without_cache_control,
-    strip_cache_control,
+    CallTrace, CallTraceError, TraceReader, default_trace_dir, diff_requests,
+    diff_without_cache_control, strip_cache_control,
 };
 use barehand::session::sha256_hex;
 use proptest::prelude::*;
@@ -1778,5 +1778,113 @@ proptest! {
         prop_assert_eq!(diff_mut.first_diff_field, None);
         prop_assert_eq!(diff_mut.first_diff_index, Some(mutate_idx));
         prop_assert!(diff_mut.first_diff_byte.is_some());
+    }
+}
+
+#[test]
+fn diff_requests_compares_only_the_cached_part_of_two_requests() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut trace = CallTrace::open(dir.path()).unwrap();
+    let body = |max: u64, tools: Value, items: Value| {
+        json!({"model": "m", "instructions": "i", "input": items, "tools": tools,
+               "max_output_tokens": max})
+    };
+    let bodies = [
+        body(1, json!([]), json!(["a", "b"])),
+        // Appended to, with another marker position.
+        body(
+            1,
+            json!([]),
+            json!(["a", "b", {"x": 1, "cache_control": {}}]),
+        ),
+        // Another field that is not cached.
+        body(2, json!([]), json!(["a", "b", {"x": 1}, "c"])),
+        // Both that and an item.
+        body(3, json!([]), json!(["a", "B", {"x": 1}, "c"])),
+        body(3, json!(["t"]), json!(["a", "B", {"x": 1}, "c"])),
+    ];
+    for b in &bodies {
+        trace.record(&serde_json::to_vec(b).unwrap()).unwrap();
+    }
+    // Not compact, so stored as raw bytes.
+    let raw = serde_json::to_vec_pretty(&bodies[4]).unwrap();
+    trace.record(&raw).unwrap();
+
+    let diff = |prev, curr| diff_requests(dir.path(), prev, curr).unwrap();
+    assert!(diff(0, 1).wire_prefix_identical);
+    assert!(diff(0, 2).wire_prefix_identical);
+    assert!(diff(4, 5).wire_prefix_identical);
+    let item = diff(2, 3);
+    assert!(!item.wire_prefix_identical);
+    assert_eq!(
+        (item.first_diff_index, item.first_diff_byte),
+        (Some(1), Some(1))
+    );
+    let tools = diff(3, 4);
+    assert_eq!(tools.first_diff_field.as_deref(), Some("tools"));
+    assert_eq!(tools.first_diff_index, None);
+    assert!(matches!(
+        diff_requests(dir.path(), 0, 6),
+        Err(CallTraceError::OutOfRange { index: 6, len: 6 })
+    ));
+}
+
+#[test]
+fn diff_last_reads_no_file_for_an_unchanged_prefix() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let body = |items: &[&str]| {
+        serde_json::to_vec(&json!({"model": "m", "input": items, "max_output_tokens": 1})).unwrap()
+    };
+    let mut trace = CallTrace::open(dir.path()).unwrap();
+    trace.record(&body(&["a", "b"])).unwrap();
+    trace.set_baseline();
+    // An attempt in between that shares less, then one that is appended to again.
+    trace.record(&body(&["a"])).unwrap();
+    trace.record(&body(&["a", "b", "c"])).unwrap();
+    assert!(trace.diff_last(0).unwrap().wire_prefix_identical);
+    trace.record(&body(&["a", "x", "c"])).unwrap();
+    assert_eq!(trace.diff_last(0).unwrap().first_diff_index, Some(1));
+    trace.set_baseline();
+    trace.record(&body(&["a", "x", "c", "d"])).unwrap();
+
+    std::fs::remove_file(dir.path().join("requests.jsonl")).unwrap();
+    assert!(trace.diff_last(3).unwrap().wire_prefix_identical);
+    assert!(trace.diff_last(2).is_err(), "not the baseline");
+}
+
+#[test]
+fn diff_requests_sees_the_parameters_that_drop_anthropics_cached_messages() {
+    let base = json!({"model": "m", "max_tokens": 9, "messages": ["a"]});
+    for (field, before, after) in [
+        (
+            "thinking",
+            json!({"type": "enabled", "budget_tokens": 1}),
+            json!({"type": "enabled", "budget_tokens": 2}),
+        ),
+        (
+            "output_config",
+            json!({"effort": "low"}),
+            json!({"effort": "high"}),
+        ),
+        (
+            "tool_choice",
+            json!({"type": "auto"}),
+            json!({"type": "any"}),
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut trace = CallTrace::open(dir.path()).unwrap();
+        for value in [Some(before), Some(after), None] {
+            let mut body = base.clone();
+            if let Some(value) = value {
+                body[field] = value;
+            }
+            trace.record(&serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        for (prev, curr) in [(0, 1), (1, 2)] {
+            let diff = diff_requests(dir.path(), prev, curr).unwrap();
+            assert!(!diff.wire_prefix_identical, "{field}");
+            assert_eq!(diff.first_diff_field.as_deref(), Some(field));
+        }
     }
 }

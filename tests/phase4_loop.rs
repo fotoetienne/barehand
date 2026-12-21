@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use barehand::agent::{Agent, HeadlessOutcome};
-use barehand::config::{Config, HookSpec, PricingRate, PromptOverride, SessionStatus};
+use barehand::config::{CacheState, Config, HookSpec, PricingRate, PromptOverride, SessionStatus};
 use barehand::session::{sha256_hex, write_bytes_atomic};
 use barehand::transcript::TranscriptStore;
 use mock_server::{MockServer, Reply};
@@ -2072,6 +2072,9 @@ async fn a_pending_report_marker_keeps_answered_calls_in_the_warning() {
     let batch = vec![bash_item("c1", "make deploy", "completed")];
     let result = json!({"type": "function_call_output", "call_id": "c1", "output": "done"});
     let dir = saved_session(&env, &[user_text("task"), batch[0].clone(), result]);
+    // Recovery never writes `last_good`, so it does not hold the call.
+    let good = TranscriptStore::serialize_items(&[user_text("task")]).unwrap();
+    write_bytes_atomic(&dir.join(".state/transcript.last_good.json"), &good).unwrap();
     write_inflight(&dir, &batch);
     // A start that died after saving the recovered transcript left this marker.
     std::fs::write(dir.join(".state/inflight.report_all"), "1").unwrap();
@@ -2658,6 +2661,235 @@ async fn a_second_crash_after_recovery_saved_keeps_the_note_and_does_not_duplica
     );
     assert_eq!(agent.items(), after_first.as_slice());
     assert!(!dir.join(".state/inflight.json").exists());
+}
+
+/// A session whose process died in the save of a finished turn: `transcript.json` and
+/// `last_good` hold the call `c1` and its result, `meta.json` does not describe them yet, and
+/// `inflight.json` is still there. `transcript.json` is then replaced by `edited`.
+fn edited_after_finished_save(env: &Env, edited: Option<&[Value]>) -> (PathBuf, Vec<Value>) {
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let saved = vec![
+        user_text("task"),
+        c1.clone(),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "deployed"}),
+    ];
+    let dir = saved_session(env, &saved);
+    change_meta(&dir, |meta| meta["transcript_sha"] = json!("stale"));
+    write_inflight(&dir, &[c1]);
+    if let Some(edited) = edited {
+        let bytes = TranscriptStore::serialize_items(edited).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+    }
+    (dir, saved)
+}
+
+#[tokio::test]
+async fn an_edit_after_a_crash_does_not_duplicate_a_call_last_good_holds() {
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let result = json!({"type": "function_call_output", "call_id": "c1", "output": "deployed"});
+    for (case, edited, queued) in [
+        ("removed", vec![user_text("task"), bad_item()], false),
+        // With a message in the tail, the first rollback is Stage 1.
+        (
+            "removed, Stage 1",
+            vec![user_text("task"), bad_item()],
+            true,
+        ),
+        (
+            "kept",
+            vec![user_text("task"), c1, result, bad_item()],
+            true,
+        ),
+    ] {
+        let env = Env::new(vec![http_error(400, BAD_HISTORY), say("ok")]).await;
+        let (dir, saved) = edited_after_finished_save(&env, Some(&edited));
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.start().unwrap();
+        // The finished call is ordinary history, so the edit stands as it was made.
+        assert_eq!(agent.items(), edited.as_slice(), "{case}");
+        assert!(agent.meta().transcript_edit_pending, "{case}");
+        assert!(!dir.join(".state/inflight.json").exists(), "{case}");
+
+        if queued {
+            agent.submit_user_message("QUEUED").unwrap();
+        }
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "{case}: {}", out.text);
+        assert_eq!(env.server.request_count(), 2, "{case}");
+        let sent = env.server.requests()[1].json();
+        let sent = sent["input"].as_array().unwrap();
+        let text = flat(sent);
+        assert_eq!(
+            text.matches("\"type\":\"function_call\"").count(),
+            1,
+            "{case}"
+        );
+        assert_eq!(outputs(sent), ["deployed"], "{case}");
+        assert_eq!(item_types(&sent[..3]), item_types(&saved), "{case}");
+        assert_eq!(text.contains("QUEUED"), queued, "{case}");
+        assert!(!text.contains("results are lost"), "{case}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_save_cut_short_reports_no_lost_results() {
+    let env = Env::new(vec![]).await;
+    let (dir, saved) = edited_after_finished_save(&env, None);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert_eq!(agent.items(), saved.as_slice());
+    assert_eq!(agent.meta().crashes, 0);
+    assert!(!dir.join(".state/inflight.json").exists());
+}
+
+#[tokio::test]
+async fn an_edit_after_a_crash_does_not_bring_back_finished_calls_of_other_apis() {
+    use barehand::config::ProviderKind;
+    let tool_use = |id: &str, command: &str| json!({"type": "tool_use", "id": id, "name": "bash", "input": {"command": command}});
+    let tool_result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": id});
+    let anthropic = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+        json!({"role": "assistant", "content": [tool_use("a", "ls"), tool_use("b", "make")]}),
+        json!({"role": "user", "content": [tool_result("a"), tool_result("b")]}),
+    ];
+    let chat = vec![
+        json!({"role": "user", "content": "task"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            chat_call("a", r#"{"command":"ls"}"#), chat_call("b", r#"{"command":"make"}"#)]}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "a"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "b"}),
+    ];
+    for (provider, saved) in [
+        (ProviderKind::Anthropic, anthropic),
+        (ProviderKind::OpenaiChat, chat),
+    ] {
+        let env = Env::new(vec![]).await;
+        let dir = saved_session(&env, &saved);
+        change_meta(&dir, |meta| meta["transcript_sha"] = json!("stale"));
+        write_inflight(&dir, &saved[1..2]);
+        let edited = &saved[..1];
+        let mut bytes = TranscriptStore::serialize_items(edited).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        let mut cfg = env.cfg();
+        cfg.provider = provider;
+        let mut agent = env.reopen(&dir, cfg.clone());
+        agent.start().unwrap();
+        assert_eq!(agent.items(), edited, "{provider:?}");
+        drop(agent);
+
+        // Without a readable `last_good`, nothing shows that the calls finished.
+        std::fs::write(dir.join(".state/transcript.last_good.json"), "not json").unwrap();
+        write_inflight(&dir, &saved[1..2]);
+        bytes.push(b'\n');
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        let mut agent = env.reopen(&dir, cfg);
+        agent.start().unwrap();
+        assert!(
+            flat(agent.items()).contains("results are lost: bash: ls; bash: make"),
+            "{provider:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_edit_that_removes_only_the_result_of_a_finished_call_is_named() {
+    let env = Env::new(vec![http_error(400, BAD_HISTORY), say("ok")]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task"), c1]));
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |e| sink.lock().unwrap().push(serde_json::to_value(e).unwrap()))
+        .build()
+        .unwrap();
+    agent.start().unwrap();
+    let started = events.lock().unwrap().clone();
+    let actions: Vec<&str> = recoveries(&started).iter().map(|(a, _)| *a).collect();
+    assert_eq!(actions, ["resume", "finished_tool_calls"]);
+    let text = flat(agent.items());
+    assert!(outputs(agent.items())[0].contains("interrupted before it produced a result"));
+    let note = "if their results are missing above, an edit of transcript.json removed them: bash: make deploy";
+    assert!(text.contains(note), "{text}");
+    assert!(!text.contains("results are lost"), "{text}");
+    assert_eq!(agent.meta().crashes, 0);
+
+    // Stage 1 restores the call once, with its real result, and keeps the note.
+    agent.run_turn(false).await.unwrap();
+    let sent = env.server.requests()[1].json();
+    let sent = sent["input"].as_array().unwrap();
+    assert_eq!(outputs(sent), ["deployed"]);
+    assert!(flat(sent).contains(note));
+}
+
+#[tokio::test]
+async fn a_repeated_call_id_and_command_is_only_finished_as_the_last_batch() {
+    let env = Env::new(vec![]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let result =
+        |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "done"});
+    let saved = [
+        user_text("task"),
+        c1.clone(),
+        result("c1"),
+        bash_item("c2", "ls", "completed"),
+        result("c2"),
+    ];
+    let dir = saved_session(&env, &saved);
+    // The server repeated `c1`, the process died while it ran, and an edit removed the old one.
+    write_inflight(&dir, &[c1]);
+    let edited = TranscriptStore::serialize_items(&saved[..1]).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(flat(agent.items()).contains("results are lost: bash: make deploy"));
+}
+
+#[tokio::test]
+async fn a_reused_call_id_with_other_calls_is_still_reported() {
+    let deploy = bash_item("c1", "make deploy", "completed");
+    // Not JSON, so the call failed; the recovery note describes it like a valid one.
+    let mut invalid = deploy.clone();
+    invalid["arguments"] = json!("make deploy");
+    let release = bash_item("c1", "make release", "completed");
+    for (case, saved, batch, lost) in [
+        (
+            "other command",
+            &deploy,
+            vec![release.clone()],
+            "bash: make release",
+        ),
+        (
+            "invalid arguments before",
+            &invalid,
+            vec![deploy.clone()],
+            "bash: make deploy",
+        ),
+        (
+            "one id twice in the batch",
+            &deploy,
+            vec![deploy.clone(), release],
+            "bash: make deploy; bash: make release",
+        ),
+    ] {
+        let env = Env::new(vec![]).await;
+        let result = json!({"type": "function_call_output", "call_id": "c1", "output": "old"});
+        let dir = saved_session(&env, &[user_text("task"), saved.clone(), result]);
+        write_inflight(&dir, &batch);
+        let edited = TranscriptStore::serialize_items(&[user_text("task")]).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.start().unwrap();
+        let text = flat(agent.items());
+        assert!(
+            text.contains(&format!("results are lost: {lost}")),
+            "{case}: {text}"
+        );
+        for call in &batch {
+            assert!(agent.items().contains(call), "{case}: {call} is merged");
+        }
+    }
 }
 
 // ----- recovery cascade -----
@@ -4895,4 +5127,533 @@ async fn a_cache_that_expires_during_a_slow_failed_attempt_is_logged_once() {
     let events = cache_expired(&agent);
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
+}
+
+// ----- unexpected_cache_miss -----
+
+/// A Responses reply that read `cached` of 5000 input tokens from the cache.
+fn cached_reply(output: Value, cached: u64) -> Reply {
+    let usage = json!({
+        "input_tokens": 5000, "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": 10, "output_tokens_details": {"reasoning_tokens": 0},
+    });
+    sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "gpt-5.4", "output": output, "usage": usage}),
+    )
+}
+
+fn say_cached(cached: u64) -> Reply {
+    cached_reply(json!([message("ok")]), cached)
+}
+
+/// The fields of every `unexpected_cache_miss` in the journal.
+fn cache_misses(agent: &Agent) -> Vec<Value> {
+    journal(agent)
+        .into_iter()
+        .filter(|e| e["kind"] == "unexpected_cache_miss")
+        .map(|e| {
+            let fields = [
+                "request",
+                "expected_prefix_tokens",
+                "actual_cached_tokens",
+                "wire_prefix_identical",
+                "first_diff_index",
+                "first_diff_byte",
+            ];
+            fields
+                .iter()
+                .map(|&f| (f.to_string(), e.get(f).expect(f).clone()))
+                .collect()
+        })
+        .collect()
+}
+
+async fn next_turn(agent: &mut Agent) {
+    let calls = agent.meta().model_calls;
+    agent.submit_user_message("go on").unwrap();
+    let out = agent.run_turn(true).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Replied, "{}", out.text);
+    assert_eq!(agent.meta().model_calls, calls + 1);
+}
+
+#[tokio::test]
+async fn a_cache_miss_with_an_identical_prefix_is_the_providers() {
+    let bash = json!([bash_item("c1", "true", "completed")]);
+    let env = Env::new(vec![
+        cached_reply(bash, 4000),
+        say_cached(1999),
+        // More than half of the 1999 expected, then nothing after a restart.
+        say_cached(1000),
+        say_cached(0),
+    ])
+    .await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    let first = json!({
+        "request": 1, "expected_prefix_tokens": 4000, "actual_cached_tokens": 1999,
+        "wire_prefix_identical": true, "first_diff_index": null, "first_diff_byte": null,
+    });
+    assert_eq!(cache_misses(&agent), std::slice::from_ref(&first));
+    next_turn(&mut agent).await;
+    assert_eq!(cache_misses(&agent).len(), 1);
+
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = env.reopen(&dir, env.cfg());
+    next_turn(&mut agent).await;
+    let second = json!({
+        "request": 3, "expected_prefix_tokens": 1000, "actual_cached_tokens": 0,
+        "wire_prefix_identical": true, "first_diff_index": null, "first_diff_byte": null,
+    });
+    assert_eq!(cache_misses(&agent), [first, second]);
+}
+
+#[tokio::test]
+async fn an_anthropic_miss_expects_the_tokens_the_last_call_wrote() {
+    let reply = |write: u64| {
+        Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": write},
+        }))
+    };
+    let env = Env::new(vec![reply(3000), reply(3100), reply(3200)]).await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.model = Some("claude-sonnet-4-6".into());
+    cfg.stream = false;
+    cfg.api_base = Some(env.server.root());
+    let (_, mut agent) = run(&env, cfg.clone()).await;
+    assert!(cache_misses(&agent).is_empty(), "nothing was cached before");
+    next_turn(&mut agent).await;
+    // The `cache_control` markers moved, which is not a change of the prefix.
+    let misses = cache_misses(&agent);
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert_eq!(misses[0]["expected_prefix_tokens"], 3000);
+    assert_eq!(misses[0]["wire_prefix_identical"], true);
+
+    // Another effort drops the cached messages, so that miss is not the provider's.
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    cfg.reasoning_effort = "off".into();
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    let misses = cache_misses(&agent);
+    assert_eq!(misses.len(), 2, "{misses:?}");
+    assert_eq!(misses[1]["wire_prefix_identical"], false);
+    assert_eq!(misses[1]["first_diff_index"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_cache_miss_with_a_changed_prefix_names_the_first_difference() {
+    // `request_extra` replaces the input, as if the harness had serialized it differently.
+    let env = Env::new(vec![say_cached(4000), say_cached(0), say_cached(0)]).await;
+    let with_input = |second: &str| {
+        let mut cfg = env.cfg();
+        let input = json!([user_text("same"), user_text(second), user_text("tail")]);
+        cfg.request_extra.insert("input".into(), input);
+        cfg
+    };
+    let (_, agent) = run(&env, with_input("abc")).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = env.reopen(&dir, with_input("abd"));
+    next_turn(&mut agent).await;
+    let byte = user_text("abc").to_string().find("abc").unwrap() + 2;
+    assert_eq!(
+        cache_misses(&agent),
+        [json!({
+            "request": 1, "expected_prefix_tokens": 4000, "actual_cached_tokens": 0,
+            "wire_prefix_identical": false, "first_diff_index": 1, "first_diff_byte": byte,
+        })]
+    );
+    drop(agent);
+
+    // A system prompt changed behind the session's back is not in any item.
+    let prompt = prompt_md(&dir);
+    std::fs::write(dir.join("prompt.md"), format!("{prompt}more")).unwrap();
+    let mut agent = env.reopen(&dir, with_input("abd"));
+    next_turn(&mut agent).await;
+    let last = cache_misses(&agent).pop().unwrap();
+    assert_eq!(last["request"], 2);
+    assert_eq!(last["wire_prefix_identical"], false);
+    assert_eq!(last["first_diff_index"], Value::Null);
+    assert!(last["first_diff_byte"].is_u64(), "{last}");
+}
+
+#[tokio::test]
+async fn an_expected_cache_miss_is_not_logged() {
+    use barehand::config::ProviderKind;
+
+    // An edit of the transcript.
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    let path = agent.session().dir.join("transcript.json");
+    let edited = json!({"items": [user_text("rewritten")]});
+    std::fs::write(&path, edited.to_string()).unwrap();
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty(), "edit");
+
+    // A recovery: the images are stripped after a rejection.
+    let env = Env::new(vec![
+        say_cached(4000),
+        Reply::status(400, r#"{"error":{"message":"invalid image"}}"#),
+        say_cached(0),
+        say_cached(0),
+    ])
+    .await;
+    let dir = saved_session(&env, &[image_message()]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.run_headless().await.unwrap();
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "recovery");
+    // Only the call right after it is excused.
+    next_turn(&mut agent).await;
+    assert_eq!(cache_misses(&agent).len(), 1, "after the recovery");
+
+    // A model switch, in the session and by resuming with another model.
+    let env = Env::new(vec![say_cached(4000), say_cached(0), say_cached(0)]).await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    agent.switch_model(None, Some("gpt-5.5".into())).unwrap();
+    next_turn(&mut agent).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut cfg = env.cfg();
+    cfg.model = Some("gpt-5.4-mini".into());
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 3);
+    assert!(cache_misses(&agent).is_empty(), "model switch");
+
+    // A provider switch.
+    let chat = json!({
+        "id": "x", "model": "gpt-5.4",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005},
+    });
+    let env = Env::new(vec![say_cached(4000), Reply::json(&chat)]).await;
+    let mut cfg = env.cfg();
+    cfg.stream = false;
+    // The scripted Responses reply is a stream, so only the second request can be plain JSON.
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider =
+        barehand::AnyProvider::Chat(barehand::providers::ChatProvider::new(client, None));
+    agent
+        .switch_api(ProviderKind::OpenaiChat, provider)
+        .unwrap();
+    drop(agent);
+    // The switch is remembered across a restart.
+    cfg.provider = ProviderKind::OpenaiChat;
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "provider switch");
+
+    // A new system prompt.
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .prompt_override(PromptOverride::Append("ROLE".into()))
+        .build()
+        .unwrap();
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty(), "prompt change");
+
+    // An expired cache.
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut meta = disk_meta(&dir);
+    meta["last_call_ts"] = json!(meta["last_call_ts"].as_f64().unwrap() - 301.0);
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty(), "expired");
+}
+
+#[tokio::test]
+async fn a_cache_miss_after_resuming_on_another_provider_or_endpoint_is_not_logged() {
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let other = MockServer::start(vec![say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut cfg = env.cfg();
+    cfg.api_base = Some(other.api_base());
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert_eq!(other.request_count(), 1);
+    assert!(cache_misses(&agent).is_empty(), "endpoint");
+    drop(agent);
+
+    // The same endpoint and model, in the other OpenAI format.
+    let chat = json!({
+        "id": "x", "model": "gpt-5.4",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005},
+    });
+    let env = Env::new(vec![say_cached(4000), Reply::json(&chat)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::OpenaiChat;
+    cfg.stream = false;
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "provider");
+}
+
+#[tokio::test]
+async fn a_lost_trace_does_not_compare_two_attempts_of_one_call() {
+    let chat = |cached: u64| {
+        Reply::json(&json!({
+            "id": "x", "model": "gpt-5.4",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005,
+                      "prompt_tokens_details": {"cached_tokens": cached}},
+        }))
+    };
+    let env = Env::new(vec![
+        chat(4000),
+        Reply::status(
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#,
+        ),
+        chat(0),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::OpenaiChat;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    assert_eq!(agent.meta().last_call_request, Some(0));
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    std::fs::remove_dir_all(env.home().join("trace")).unwrap();
+
+    // The rejected attempt takes index 0 again, and the accepted one is 1.
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 3);
+    assert_eq!(agent.meta().last_call_request, Some(1));
+    assert!(cache_misses(&agent).is_empty());
+}
+
+#[tokio::test]
+async fn the_first_call_of_a_fork_has_no_request_to_compare_with() {
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::session::Session::fork(&agent.session().dir, &sessions).unwrap();
+    let mut agent = env.reopen(&child.dir, env.cfg());
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 2);
+    assert!(cache_misses(&agent).is_empty());
+}
+
+// ----- cache clock after a switch -----
+
+/// The state a second after the last call.
+fn state_after_call(agent: &Agent) -> CacheState {
+    agent.cache_state(agent.meta().last_call_ts + 1.0)
+}
+
+fn is_warm(agent: &Agent) -> bool {
+    matches!(state_after_call(agent), CacheState::Warm { .. })
+}
+
+const COLD: CacheState = CacheState::Cold { secs_since: 0.0 };
+
+fn switch_api_to(env: &Env, agent: &mut Agent, kind: barehand::config::ProviderKind) {
+    use barehand::AnyProvider;
+    use barehand::config::ProviderKind;
+    use barehand::providers::{AnthropicProvider, ResponsesProvider};
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider = match kind {
+        ProviderKind::Anthropic => AnyProvider::Anthropic(AnthropicProvider::new(client, None)),
+        _ => AnyProvider::Responses(ResponsesProvider::new(client, None)),
+    };
+    agent.switch_api(kind, provider).unwrap();
+}
+
+#[tokio::test]
+async fn a_model_switch_is_cold_until_it_is_undone_or_a_call_is_made() {
+    let env = Env::new(vec![
+        say("a"),
+        Reply::status(400, "rejected"),
+        Reply::status(400, "rejected"),
+        say("b"),
+        say("c"),
+        say("d"),
+    ])
+    .await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    assert!(is_warm(&agent));
+    let first = agent.config().request_model().to_string();
+    let switch = |agent: &mut Agent, model: &str| {
+        agent.switch_model(None, Some(model.to_string())).unwrap();
+    };
+
+    switch(&mut agent, "gpt-other");
+    assert_eq!(state_after_call(&agent), COLD);
+    agent.submit_user_message("rejected").unwrap();
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    assert_eq!(cache_expired(&agent).len(), 1);
+    assert_eq!(state_after_call(&agent), COLD, "nothing was accepted");
+    switch(&mut agent, &first);
+    assert!(is_warm(&agent), "switched back");
+
+    // Still the cache whose loss was logged, also after a reopen.
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut other = env.cfg();
+    other.model = Some("gpt-other".into());
+    let mut agent = env.reopen(&dir, other.clone());
+    assert_eq!(state_after_call(&agent), COLD);
+    agent.submit_user_message("rejected again").unwrap();
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    assert_eq!(cache_expired(&agent).len(), 1);
+    for prompt in ["cold", "warm"] {
+        agent.submit_user_message(prompt).unwrap();
+        agent.run_turn(false).await.unwrap();
+        assert!(is_warm(&agent));
+        assert_eq!(cache_expired(&agent).len(), 1);
+    }
+
+    drop(agent);
+    assert!(is_warm(&env.reopen(&dir, other)), "reopened unchanged");
+    let mut agent = env.reopen(&dir, env.cfg());
+    assert_eq!(state_after_call(&agent), COLD, "reopened with the first");
+    agent.submit_user_message("cold").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(cache_expired(&agent).len(), 2, "another cache");
+}
+
+#[tokio::test]
+async fn a_provider_switch_is_cold_until_it_is_undone() {
+    use barehand::config::ProviderKind;
+    let env = Env::new(vec![say("a")]).await;
+    let mut cfg = env.cfg();
+    // The model stays the same, so that only the provider differs.
+    cfg.model = Some("gpt-5".into());
+    let (_, mut agent) = run(&env, cfg.clone()).await;
+    switch_api_to(&env, &mut agent, ProviderKind::Anthropic);
+    assert_eq!(state_after_call(&agent), COLD);
+    let dir = agent.session().dir.clone();
+    drop(agent);
+
+    cfg.provider = ProviderKind::Anthropic;
+    let mut agent = env.reopen(&dir, cfg);
+    assert_eq!(state_after_call(&agent), COLD, "reopened");
+    switch_api_to(&env, &mut agent, ProviderKind::OpenaiResponses);
+    assert!(is_warm(&agent), "switched back");
+}
+
+#[tokio::test]
+async fn a_fork_inherits_the_clock_only_if_nothing_changed() {
+    let env = Env::new(vec![say("a"), say("b"), say("c")]).await;
+    let sessions = env.root.path().join("sessions");
+    let fork = |dir: &Path| barehand::Session::fork(dir, &sessions).unwrap().dir;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    for dir in [fork(&dir), dir.clone()] {
+        let uncalled = env.reopen(&dir, env.cfg());
+        assert_eq!(uncalled.cache_state(1e9), CacheState::Unknown);
+    }
+
+    // A prompt that does not name the transcript is the same in the fork.
+    let mut parent = open_with(&env, &dir, PromptOverride::Replace("Be terse.".into()));
+    parent.submit_user_message("hi").unwrap();
+    parent.run_turn(false).await.unwrap();
+    assert!(is_warm(&parent));
+    let child = env.reopen(&fork(&dir), env.cfg());
+    assert_eq!(child.meta().last_call_ts, parent.meta().last_call_ts);
+    assert_eq!(state_after_call(&child), state_after_call(&parent));
+
+    let mut model = env.cfg();
+    model.model = Some("gpt-other".into());
+    assert_eq!(state_after_call(&env.reopen(&fork(&dir), model)), COLD);
+    let change = PromptOverride::Append("ROLE".into());
+    assert_eq!(
+        state_after_call(&open_with(&env, &fork(&dir), change)),
+        COLD
+    );
+    // Only the provider differs: the prompt does not depend on it.
+    let mut provider = env.cfg();
+    provider.model = Some(env.cfg().request_model().to_string());
+    let mut switched = env.reopen(&fork(&dir), provider);
+    let prompt = prompt_md(&switched.session().dir);
+    switch_api_to(
+        &env,
+        &mut switched,
+        barehand::config::ProviderKind::Anthropic,
+    );
+    assert_eq!(prompt_md(&switched.session().dir), prompt);
+    assert_eq!(state_after_call(&switched), COLD);
+
+    // The built-in prompt names the transcript, whose path is another one in the fork.
+    let (_, parent) = run(&env, env.cfg()).await;
+    let dir = parent.session().dir.clone();
+    drop(parent);
+    assert!(is_warm(&env.reopen(&dir, env.cfg())), "reopened unchanged");
+    let child = fork(&dir);
+    assert_ne!(prompt_md(&child), prompt_md(&dir));
+    assert_eq!(state_after_call(&env.reopen(&child, env.cfg())), COLD);
+
+    // The one for sessions without tools does not.
+    let mut no_tools = env.cfg();
+    no_tools.no_tools = true;
+    let (_, parent) = run(&env, no_tools.clone()).await;
+    let child = fork(&parent.session().dir);
+    assert!(is_warm(&env.reopen(&child, no_tools)));
+
+    // Nothing is known about a session from before `last_request` was recorded.
+    change_meta(&dir, |m| {
+        m.as_object_mut().unwrap().remove("last_request").unwrap();
+    });
+    for dir in [fork(&dir), dir] {
+        let agent = env.reopen(&dir, env.cfg());
+        assert_eq!(state_after_call(&agent), CacheState::Unknown);
+    }
+}
+
+#[tokio::test]
+async fn a_fork_logs_the_lost_cache_its_parent_already_logged() {
+    let rejected = || Reply::status(400, "rejected");
+    let env = Env::new(vec![say("a"), rejected(), rejected(), say("b")]).await;
+    let (_, parent) = run(&env, env.cfg()).await;
+    let dir = parent.session().dir.clone();
+    drop(parent);
+    let mut other = env.cfg();
+    other.model = Some("gpt-other".into());
+    let mut parent = env.reopen(&dir, other.clone());
+    parent.submit_user_message("rejected").unwrap();
+    parent.run_turn(false).await.unwrap();
+    assert_eq!(cache_expired(&parent).len(), 1);
+    assert!(parent.meta().cache_expiry_logged.is_some());
+
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    let mut fork = env.reopen(&child, other);
+    assert!(cache_expired(&fork).is_empty());
+    for prompt in ["rejected", "accepted"] {
+        fork.submit_user_message(prompt).unwrap();
+        fork.run_turn(false).await.unwrap();
+        assert_eq!(cache_expired(&fork).len(), 1, "{prompt}");
+    }
+    assert_eq!(cache_expired(&parent).len(), 1);
 }

@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::AgentEvent;
 use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
 use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
+use crate::events::print_diagnostic;
 use crate::input::{Input, Read};
 use crate::journal::status_name;
 use crate::markdown::sanitize;
@@ -54,6 +54,26 @@ const HELP: &str = "\
 /exit                     leave (Ctrl-D also works)
 Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
 Ctrl-C interrupts the running turn; the session stays resumable.";
+
+// ----- signals at the end -----
+
+/// Makes `SIGINT` and `SIGTERM` end the process at once with `128 + signal`. Called when the
+/// run is over and saved: there is nothing left to cancel, and writing the result may block
+/// on a reader that stopped draining stdout.
+#[cfg(unix)]
+pub fn exit_on_signals() {
+    extern "C" fn exit_now(sig: libc::c_int) {
+        // SAFETY: `_exit` is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) }
+    }
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only calls `_exit`.
+        unsafe { libc::signal(sig, exit_now as *const () as libc::sighandler_t) };
+    }
+}
+
+#[cfg(not(unix))]
+pub fn exit_on_signals() {}
 
 // ----- folder trust -----
 
@@ -267,38 +287,71 @@ pub fn resolve_start(
 
 // ----- the loop -----
 
-struct Ui {
-    home: PathBuf,
-    root: PathBuf,
-    load_config: ConfigLoader,
-    prompt_override: Option<PromptOverride>,
-    printer: Arc<Printer>,
+/// Where sessions live and how they are configured.
+pub(crate) struct Sessions {
+    pub home: PathBuf,
+    pub root: PathBuf,
+    pub load_config: ConfigLoader,
+    pub prompt_override: Option<PromptOverride>,
 }
 
-impl Ui {
-    fn observer(&self) -> impl Fn(AgentEvent) + Send + Sync + 'static + use<> {
-        let printer = self.printer.clone();
-        move |ev| printer.event(ev)
+impl Sessions {
+    /// The configuration `target` will run with.
+    pub fn config(&self, target: &Target) -> Result<Config, String> {
+        (self.load_config)(match target {
+            Target::New => None,
+            Target::Dir(d) | Target::Fork(d) => Some(d),
+        })
     }
 
-    fn create(&self, cfg: Config) -> Result<Agent, String> {
-        self.build(Agent::create(&self.root, cfg), true)
+    /// The session `start` names.
+    pub fn resolve(&self, start: &Start) -> Result<Target, String> {
+        resolve_start(start, &self.root, || {
+            (self.load_config)(None).map(|c| c.workdir)
+        })
     }
 
-    fn open(&self, dir: &Path, cfg: Config, override_prompt: bool) -> Result<Agent, String> {
-        self.build(Agent::open(dir).config(cfg), override_prompt)
-    }
-
-    fn build(&self, mut b: AgentBuilder, override_prompt: bool) -> Result<Agent, String> {
+    /// Opens `target`, with observers added by `observe`. Reads the configuration again, so a
+    /// trust decision just recorded is in it. An existing session gets the command line's
+    /// system prompt only with `override_prompt`.
+    pub fn open(
+        &self,
+        target: Target,
+        override_prompt: bool,
+        observe: impl FnOnce(AgentBuilder) -> AgentBuilder,
+    ) -> Result<Agent, String> {
+        let mut forked = None;
+        let (mut builder, override_prompt) = match target {
+            Target::New => (Agent::create(&self.root, (self.load_config)(None)?), true),
+            Target::Dir(dir) => {
+                let cfg = (self.load_config)(Some(&dir))?;
+                (Agent::open(dir).config(cfg), override_prompt)
+            }
+            Target::Fork(parent) => {
+                let (child, cfg) = Session::fork_and_load(&parent, &self.root, |dir| {
+                    (self.load_config)(Some(dir))
+                })?;
+                forked = Some(child.dir.clone());
+                (Agent::open(child.dir).config(cfg), override_prompt)
+            }
+        };
         if let Some(change) = self.prompt_override.as_ref().filter(|_| override_prompt) {
-            b = b.prompt_override(change.clone());
+            builder = builder.prompt_override(change.clone());
         }
-        b.barehand_home(&self.home)
-            .interactive(true)
-            .on_event(self.observer())
+        observe(builder.barehand_home(&self.home).interactive(true))
             .build()
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                if let Some(dir) = forked {
+                    Session::discard_fork(&dir);
+                }
+                e.to_string()
+            })
     }
+}
+
+struct Ui {
+    sessions: Sessions,
+    printer: Arc<Printer>,
 }
 
 fn banner(agent: &Agent) {
@@ -333,18 +386,26 @@ pub(crate) struct Signals {
 
 #[cfg(unix)]
 impl Signals {
-    pub(crate) fn new() -> std::io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             int: signal(SignalKind::interrupt())?,
             term: signal(SignalKind::terminate())?,
         })
     }
+
+    /// Cancel-safe.
+    pub async fn next(&mut self) -> Sig {
+        tokio::select! {
+            _ = self.int.recv() => Sig::Int,
+            _ = self.term.recv() => Sig::Term,
+        }
+    }
 }
 
-/// Which signal arrived.
+/// Which signal arrived, or which one a command stands for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Sig {
+pub(crate) enum Sig {
     Int,
     Term,
 }
@@ -366,18 +427,19 @@ async fn run_async(opts: Options) -> i32 {
     };
     let mut input = Input::new(&home);
 
-    let root = home.join("sessions");
     let ui = Ui {
-        home: home.clone(),
-        root: root.clone(),
-        load_config,
-        prompt_override,
+        sessions: Sessions {
+            root: home.join("sessions"),
+            home,
+            load_config,
+            prompt_override,
+        },
         printer: Arc::new(Printer::stdout()),
     };
 
     // The session to start in, found first so trust is asked about the folder it will
     // really work in, which for a resumed session is its recorded workdir.
-    let target = match resolve_start(&start, &root, || (ui.load_config)(None).map(|c| c.workdir)) {
+    let target = match ui.sessions.resolve(&start) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("barehand: {e}");
@@ -478,8 +540,8 @@ enum Switch {
     Terminate,
 }
 
-/// Opens `target` after the trust question for its working directory has been settled. An
-/// existing session gets the command line's system prompt only with `override_prompt`.
+/// [`Sessions::open`] after the trust question for the target's working directory has been
+/// settled.
 async fn switch(
     ui: &Ui,
     target: Target,
@@ -487,33 +549,22 @@ async fn switch(
     input: &mut Input,
     signals: &mut Signals,
 ) -> Switch {
-    let source = match &target {
-        Target::New => None,
-        Target::Dir(d) | Target::Fork(d) => Some(d.as_path()),
-    };
-    let cfg = match (ui.load_config)(source) {
+    let cfg = match ui.sessions.config(&target) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("barehand: {e}");
             return Switch::Failed;
         }
     };
-    let (line, interrupted) = match ensure_trust(&ui.home, &cfg, input, signals).await {
+    let (line, interrupted) = match ensure_trust(&ui.sessions.home, &cfg, input, signals).await {
         Trust::Go(line) => (line, false),
         Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
     };
-    // Loaded again: a decision just recorded must be in the configuration the agent runs with.
-    let load = |dir: Option<&Path>| (ui.load_config)(dir);
-    let opened = match target {
-        Target::New => load(None).and_then(|cfg| ui.create(cfg)),
-        Target::Dir(dir) => load(Some(&dir)).and_then(|cfg| ui.open(&dir, cfg, override_prompt)),
-        Target::Fork(parent) => Session::fork_and_load(&parent, &ui.root, |dir| load(Some(dir)))
-            .and_then(|(child, cfg)| {
-                ui.open(&child.dir, cfg, override_prompt)
-                    .inspect_err(|_| Session::discard_fork(&child.dir))
-            }),
-    };
+    let printer = ui.printer.clone();
+    let opened = ui.sessions.open(target, override_prompt, |b| {
+        b.on_event(move |ev| printer.event(ev))
+    });
     match opened {
         Ok(agent) => {
             banner(&agent);
@@ -533,74 +584,96 @@ enum TurnEnd {
     Terminated,
 }
 
-/// Runs one turn while watching signals. `SIGINT` cancels the turn and returns to the prompt;
-/// `SIGTERM` cancels it and ends the process; a second signal while the first is still being
-/// handled ends the process at once with `128 + signal`.
-async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> TurnEnd {
+/// How a turn driven by [`drive_turn`] ended.
+pub(crate) struct Driven {
+    pub result: Result<TurnOutcome, AgentError>,
+    /// What was asked for while it ran, whether or not it still had an effect.
+    pub stopped: Option<Sig>,
+}
+
+/// Runs one turn while watching signals and `commands`, whose future must be cancel-safe and
+/// resolves when a command asks for the same as a signal. `Int` cancels the turn, and the
+/// agent can run another; `Term` cancels it and saves the final record, and the caller ends
+/// the process with `143`. A second signal while the first is still being handled ends the
+/// process at once with `128 + signal`.
+pub(crate) async fn drive_turn(
+    agent: &mut Agent,
+    signals: &mut Signals,
+    mut commands: impl AsyncFnMut() -> Sig,
+) -> Driven {
     let cancel = agent.cancel_token();
-    let mut caught: Option<Sig> = None;
+    let mut signalled = false;
+    let mut stopped: Option<Sig> = None;
     let result = {
         let turn = agent.run_turn(true);
         tokio::pin!(turn);
         loop {
-            tokio::select! {
+            let sig = tokio::select! {
                 r = &mut turn => break r,
-                _ = signals.int.recv() => {
-                    if caught.is_some() {
-                        std::process::exit(128 + libc::SIGINT);
+                sig = signals.next() => {
+                    if signalled {
+                        std::process::exit(128 + match sig {
+                            Sig::Int => libc::SIGINT,
+                            Sig::Term => libc::SIGTERM,
+                        });
                     }
-                    caught = Some(Sig::Int);
-                    cancel.cancel();
+                    signalled = true;
+                    sig
                 }
-                _ = signals.term.recv() => {
-                    if caught.is_some() {
-                        std::process::exit(128 + libc::SIGTERM);
-                    }
-                    caught = Some(Sig::Term);
-                    cancel.cancel();
-                }
+                sig = commands() => sig,
+            };
+            if stopped != Some(Sig::Term) {
+                stopped = Some(sig);
             }
+            cancel.cancel();
         }
     };
+    match &result {
+        // A signal that lands as the turn ends on its own changes nothing: only a turn that
+        // ran `interrupted()` is rewritten.
+        Ok(outcome) if outcome.status == SessionStatus::Interrupted => match stopped {
+            Some(Sig::Term) => {
+                let _ = agent.write_final(outcome);
+            }
+            Some(Sig::Int) => {
+                let _ = agent.set_idle();
+            }
+            None => {}
+        },
+        // The turn failed instead of reporting the cancellation; the exit is still an
+        // interrupt, so record it as one.
+        Err(_) if stopped == Some(Sig::Term) => {
+            if let Ok(outcome) = agent.interrupted() {
+                let _ = agent.write_final(&outcome);
+            }
+        }
+        _ => {}
+    }
+    if stopped == Some(Sig::Int) {
+        // A cancelled token stays cancelled.
+        agent.rearm();
+    }
+    Driven { result, stopped }
+}
+
+/// Runs one turn and prints how it ended.
+async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> TurnEnd {
+    let Driven { result, stopped } = drive_turn(agent, signals, std::future::pending).await;
     ui.printer.end_turn();
     match result {
         Ok(outcome) => {
             report(&outcome);
-            // A signal that lands as the turn ends on its own changes nothing: only a turn
-            // that ran `interrupted()` is rewritten.
-            if outcome.status == SessionStatus::Interrupted {
-                match caught {
-                    Some(Sig::Term) => {
-                        let _ = agent.write_final(&outcome);
-                    }
-                    Some(Sig::Int) => {
-                        let _ = agent.set_idle();
-                        eprintln!("barehand: interrupted; the session can be resumed");
-                    }
-                    None => {}
-                }
-            }
-            if caught == Some(Sig::Term) {
-                return TurnEnd::Terminated;
+            if outcome.status == SessionStatus::Interrupted && stopped == Some(Sig::Int) {
+                eprintln!("barehand: interrupted; the session can be resumed");
             }
         }
-        Err(e) => {
-            eprintln!("barehand: {e}");
-            if caught == Some(Sig::Term) {
-                // The turn failed instead of reporting the cancellation; the exit is still
-                // an interrupt, so record it as one.
-                if let Ok(outcome) = agent.interrupted() {
-                    let _ = agent.write_final(&outcome);
-                }
-                return TurnEnd::Terminated;
-            }
-        }
+        Err(e) => eprintln!("barehand: {e}"),
     }
-    if caught.is_some() {
-        // A cancelled token stays cancelled.
-        agent.rearm();
+    if stopped == Some(Sig::Term) {
+        TurnEnd::Terminated
+    } else {
+        TurnEnd::Finished
     }
-    TurnEnd::Finished
 }
 
 /// Shows why a turn ended early. The printer has shown a reply already.
@@ -616,12 +689,12 @@ fn report(outcome: &TurnOutcome) {
 }
 
 /// `SIGTERM` at the prompt: `interrupted()`, final record, exit `143`.
-fn terminate(agent: &mut Agent) -> i32 {
+pub(crate) fn terminate(agent: &mut Agent) -> i32 {
     match agent.interrupted() {
         Ok(outcome) => {
             let _ = agent.write_final(&outcome);
         }
-        Err(e) => eprintln!("barehand: {e}"),
+        Err(e) => print_diagnostic(&e.to_string()),
     }
     143
 }
@@ -672,7 +745,7 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
         "fork" => Command::Switch(Target::Fork(agent.session().dir.clone())),
         "resume" => match args.first() {
             None => {
-                let sessions = list_sessions(&ui.root);
+                let sessions = list_sessions(&ui.sessions.root);
                 if sessions.is_empty() {
                     println!("no sessions yet");
                 }
@@ -681,7 +754,7 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                 }
                 Command::Continue
             }
-            Some(prefix) => match find_by_prefix(&ui.root, prefix) {
+            Some(prefix) => match find_by_prefix(&ui.sessions.root, prefix) {
                 Ok(s) if s.dir == agent.session().dir => {
                     println!("already in session {}", s.id);
                     Command::Continue

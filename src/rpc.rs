@@ -1,0 +1,542 @@
+//! `barehand --rpc`: one session driven by another program, with commands on stdin and events
+//! on stdout. Compiled only with the `cli` feature.
+//!
+//! The protocol is documented in `docs/design-spec.md` ("RPC mode"). Sessions, folder trust,
+//! and turns work as in the terminal loop and share its code in `cli.rs`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::agent::{Agent, AgentError, trust_decision};
+use crate::cli::{
+    Driven, Options, Sessions, Sig, Signals, drive_turn, exit_on_signals, record_trust, terminate,
+};
+use crate::config::{ProviderKind, SessionStatus};
+use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
+use crate::input::spawn_stdin_reader;
+
+/// The `protocol` field of `ready`. New fields and types do not change it.
+const PROTOCOL: u32 = 1;
+
+/// How long a client may read nothing while the process waits for it: at the end, and with more
+/// than the queue holds still unread.
+const STALL: Duration = Duration::from_secs(10);
+
+/// What `--rpc` sends in addition to [`AgentEvent`]s.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RpcEvent<'a> {
+    Ready {
+        protocol: u32,
+        workdir: &'a str,
+        status: SessionStatus,
+    },
+    Idle {
+        status: SessionStatus,
+        text: &'a str,
+    },
+    TrustRequired {
+        workdir: &'a str,
+    },
+    Response {
+        /// `null` when the command had none.
+        id: Value,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Command {
+    Submit {
+        text: String,
+    },
+    Cancel,
+    Model {
+        model: String,
+        provider: Option<ProviderKind>,
+        effort: Option<String>,
+    },
+    Trust {
+        trusted: bool,
+    },
+    State,
+    Shutdown,
+}
+
+/// The command on one line and its `id`, or why there is none.
+fn parse(line: &[u8]) -> (Option<Value>, Result<Command, String>) {
+    let value: Value = match serde_json::from_slice(line) {
+        Ok(v) => v,
+        Err(e) => return (None, Err(format!("invalid JSON: {e}"))),
+    };
+    if !value.is_object() {
+        return (None, Err("a command is a JSON object".to_string()));
+    }
+    let id = value.get("id").cloned();
+    let command = serde_json::from_value(value).map_err(|e| format!("invalid command: {e}"));
+    (id, command)
+}
+
+/// The program on the other end of stdin and stdout.
+struct Client {
+    lines: UnboundedReceiver<Vec<u8>>,
+    out: Arc<JsonlWriter>,
+    /// It disconnected: stdin ended, or stdout takes no more events.
+    gone: bool,
+}
+
+impl Client {
+    /// The next valid command and its `id`, or `None` once the client is gone. Lines that are
+    /// not a command are answered here. Cancel-safe.
+    async fn next(&mut self) -> Option<(Option<Value>, Command)> {
+        while !self.gone {
+            let line = tokio::select! {
+                biased;
+                () = self.out.closed() => None,
+                line = self.lines.recv() => line,
+            };
+            let Some(line) = line else {
+                self.gone = true;
+                break;
+            };
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match parse(&line) {
+                (id, Ok(command)) => return Some((id, command)),
+                (id, Err(e)) => self.respond(id, Err(e)),
+            }
+        }
+        None
+    }
+
+    fn respond(&self, id: Option<Value>, reply: Result<Value, String>) {
+        let ok = reply.is_ok();
+        let (result, error) = match reply {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(e)),
+        };
+        self.out.write(&RpcEvent::Response {
+            id: id.unwrap_or_default(),
+            ok,
+            result,
+            error,
+        });
+    }
+
+    /// Confirms a command, if its sender asked for that with an `id`.
+    fn confirm(&self, id: Option<Value>, result: Value) {
+        if id.is_some() {
+            self.respond(id, Ok(result));
+        }
+    }
+}
+
+/// How the process ends, for `session_end`.
+struct End {
+    /// `None` when no session was opened.
+    agent: Option<Box<Agent>>,
+    status: SessionStatus,
+    summary: String,
+    exit_code: i32,
+}
+
+impl End {
+    /// Without a session.
+    fn early(status: SessionStatus, exit_code: i32) -> Self {
+        Self {
+            agent: None,
+            status,
+            summary: String::new(),
+            exit_code,
+        }
+    }
+
+    /// With the status the session was saved with. Queued messages that cannot be saved, though
+    /// they were accepted, make it a failure.
+    fn saved(client: &Client, mut agent: Box<Agent>, exit_code: i32) -> Self {
+        if let Err(e) = agent.save_queued_messages() {
+            return Self::failed(client, Some(agent), unsaved(&e));
+        }
+        let meta = agent.meta();
+        Self {
+            status: meta.status,
+            summary: meta.finish_summary.clone().unwrap_or_default(),
+            agent: Some(agent),
+            exit_code,
+        }
+    }
+
+    /// Reports a failure outside a turn.
+    fn failed(client: &Client, agent: Option<Box<Agent>>, message: String) -> Self {
+        print_diagnostic(&message);
+        client.out.write(&AgentEvent::Error {
+            turn: agent.as_ref().map_or(0, |a| a.meta().turn),
+            message: message.clone(),
+        });
+        Self {
+            agent,
+            status: SessionStatus::Error,
+            summary: message,
+            exit_code: 1,
+        }
+    }
+}
+
+/// Runs the session until the client ends it or disconnects, and returns the process exit
+/// code. `opts.initial_prompt` is not used: messages come from the client.
+pub fn run(opts: Options) -> i32 {
+    let out = Arc::new(JsonlWriter::new(std::io::stdout()).give_up_after(STALL));
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            print_diagnostic(&format!("runtime error: {e}"));
+            return 1;
+        }
+    };
+    let end = rt.block_on(run_async(opts, out.clone()));
+    // Everything is saved, and only a slow reader can keep the process from ending.
+    exit_on_signals();
+    let last = AgentEvent::session_end(
+        end.agent.as_deref(),
+        end.status,
+        &end.summary,
+        end.exit_code,
+    );
+    // Releases the session first, so whoever reads `session_end` can open it at once, and a
+    // stuck reader cannot keep it locked.
+    drop(end.agent);
+    out.write(&last);
+    out.drain(Some(STALL));
+    end.exit_code
+}
+
+async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
+    let mut client = Client {
+        lines: spawn_stdin_reader(Some),
+        out,
+        gone: false,
+    };
+    let mut signals = match Signals::new() {
+        Ok(s) => s,
+        Err(e) => {
+            return End::failed(
+                &client,
+                None,
+                format!("cannot install signal handlers: {e}"),
+            );
+        }
+    };
+    let sessions = Sessions {
+        root: opts.home.join("sessions"),
+        home: opts.home,
+        load_config: opts.load_config,
+        prompt_override: opts.prompt_override,
+    };
+    // Trust is asked about the folder the session will really work in.
+    let target = match sessions.resolve(&opts.start) {
+        Ok(t) => t,
+        Err(e) => return End::failed(&client, None, e),
+    };
+    let cfg = match sessions.config(&target) {
+        Ok(c) => c,
+        Err(e) => return End::failed(&client, None, e),
+    };
+    if trust_decision(&cfg.projects, &cfg.workdir).is_none() {
+        let workdir = cfg.workdir.to_string_lossy();
+        client
+            .out
+            .write(&RpcEvent::TrustRequired { workdir: &workdir });
+        loop {
+            let input = tokio::select! {
+                sig = signals.next() => match sig {
+                    Sig::Int => continue,
+                    Sig::Term => return End::early(SessionStatus::Interrupted, 143),
+                },
+                input = client.next() => input,
+            };
+            match input {
+                None => return End::early(SessionStatus::Idle, 0),
+                Some((id, Command::Shutdown)) => {
+                    client.confirm(id, json!({}));
+                    return End::early(SessionStatus::Idle, 0);
+                }
+                Some((id, Command::Trust { trusted })) => {
+                    match record_trust(&sessions.home, &cfg.workdir, trusted) {
+                        Ok(()) => {
+                            client.confirm(id, json!({}));
+                            break;
+                        }
+                        Err(e) => {
+                            client.respond(id, Err(format!("cannot save the trust decision: {e}")))
+                        }
+                    }
+                }
+                Some((id, _)) => client.respond(
+                    id,
+                    Err("answer trust_required first, with trust or shutdown".to_string()),
+                ),
+            }
+        }
+    }
+
+    let sink = client.out.clone();
+    let mut agent = match sessions.open(target, true, |b| b.on_event(move |e| sink.write(&e))) {
+        Ok(a) => Box::new(a),
+        Err(e) => return End::failed(&client, None, e),
+    };
+    client.out.write(&AgentEvent::session_start(&agent));
+    // Loads the history for `state`, and recovers it if the last process died.
+    if let Err(e) = agent.start() {
+        return End::failed(&client, Some(agent), e.to_string());
+    }
+    if agent.meta().status == SessionStatus::Running {
+        // That process died during a turn, which nobody is running now.
+        let _ = agent.set_idle();
+    }
+    client.out.write(&RpcEvent::Ready {
+        protocol: PROTOCOL,
+        workdir: &agent.config().workdir.to_string_lossy(),
+        status: agent.meta().status,
+    });
+
+    loop {
+        let input = tokio::select! {
+            sig = signals.next() => match sig {
+                // No turn to cancel.
+                Sig::Int => continue,
+                Sig::Term => {
+                    let exit_code = terminate(&mut agent);
+                    return End::saved(&client, agent, exit_code);
+                }
+            },
+            input = client.next() => input,
+        };
+        let Some((id, command)) = input else {
+            break;
+        };
+        match command {
+            Command::Submit { text } => {
+                // Changes another process made to the files come first.
+                let submitted = agent
+                    .sync_with_disk()
+                    .and_then(|_| agent.submit_user_message(&text));
+                if let Err(e) = submitted {
+                    client.respond(id, Err(e.to_string()));
+                    continue;
+                }
+                client.confirm(id, json!({"queued": false}));
+                if run_turns(&mut agent, &mut signals, &mut client).await == Next::Exit {
+                    return End::saved(&client, agent, 143);
+                }
+            }
+            Command::Model {
+                model,
+                provider,
+                effort,
+            } => match switch_model(&mut agent, model, provider, effort) {
+                Ok(result) => client.confirm(id, result),
+                Err(e) => client.respond(id, Err(e)),
+            },
+            Command::State => client.respond(id, state(&agent)),
+            Command::Shutdown => {
+                client.confirm(id, json!({}));
+                break;
+            }
+            Command::Cancel => client.respond(id, Err("no turn is running".to_string())),
+            Command::Trust { .. } => client.respond(id, Err(TRUST_SETTLED.to_string())),
+        }
+    }
+    let _ = agent.set_idle();
+    End::saved(&client, agent, 0)
+}
+
+fn unsaved(e: &AgentError) -> String {
+    format!("queued messages could not be saved: {e}")
+}
+
+const TRUST_SETTLED: &str = "no trust_required is waiting for an answer";
+
+#[derive(PartialEq)]
+enum Next {
+    Commands,
+    /// `shutdown` or `SIGTERM`: the turn is saved, exit `143`.
+    Exit,
+}
+
+/// Runs a turn for the message just submitted, and more while queued messages wait for an
+/// answer. Then sends `idle`, unless the session does not accept commands any more.
+async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client) -> Next {
+    loop {
+        let queue = agent.message_queue();
+        let cancel = agent.cancel_token();
+        let mut submitted_after_cancel = false;
+        let mut closing = false;
+        let Driven { result, stopped } = drive_turn(agent, signals, async || {
+            loop {
+                let Some((id, command)) = client.next().await else {
+                    // The turn goes on without the client.
+                    return std::future::pending().await;
+                };
+                match command {
+                    Command::Submit { .. } if closing => {
+                        client.respond(id, Err("the session is shutting down".to_string()));
+                    }
+                    Command::Submit { text } if text.trim().is_empty() => {
+                        client.respond(id, Err("the message is empty".to_string()));
+                    }
+                    Command::Submit { text } => {
+                        queue.push(text);
+                        submitted_after_cancel |= cancel.is_cancelled();
+                        client.confirm(id, json!({"queued": true}));
+                    }
+                    Command::Cancel => {
+                        // Also covers what was sent after an earlier one.
+                        submitted_after_cancel = false;
+                        client.confirm(id, json!({}));
+                        return Sig::Int;
+                    }
+                    Command::Shutdown => {
+                        closing = true;
+                        client.confirm(id, json!({}));
+                        return Sig::Term;
+                    }
+                    Command::Model { .. } | Command::State => {
+                        client.respond(
+                            id,
+                            Err("not possible while a turn runs; wait for idle".to_string()),
+                        );
+                    }
+                    Command::Trust { .. } => client.respond(id, Err(TRUST_SETTLED.to_string())),
+                }
+            }
+        })
+        .await;
+        let (status, text) = match result {
+            Ok(outcome) => (outcome.status, outcome.text),
+            Err(e) => (SessionStatus::Error, e.to_string()),
+        };
+        let exiting = stopped == Some(Sig::Term);
+        // A message sent after a cancellation is meant to be answered; one that was already
+        // waiting is part of what was cancelled, also when the turn ended just before.
+        let answer = match stopped {
+            None => status == SessionStatus::Replied,
+            Some(_) => {
+                submitted_after_cancel
+                    && matches!(status, SessionStatus::Replied | SessionStatus::Interrupted)
+            }
+        };
+        if answer && !exiting && !queue.is_empty() {
+            continue;
+        }
+        // `End::saved` saves what is still queued.
+        if exiting {
+            return Next::Exit;
+        }
+        if !client.gone {
+            // Not answered here, but the next turn sees them. If this fails they stay in memory,
+            // and it is tried again at the end.
+            if let Err(e) = agent.save_queued_messages() {
+                client.out.write(&AgentEvent::Error {
+                    turn: agent.meta().turn,
+                    message: unsaved(&e),
+                });
+            }
+            client.out.write(&RpcEvent::Idle {
+                status,
+                text: &text,
+            });
+        }
+        return Next::Commands;
+    }
+}
+
+fn switch_model(
+    agent: &mut Agent,
+    model: String,
+    provider: Option<ProviderKind>,
+    effort: Option<String>,
+) -> Result<Value, String> {
+    if model.trim().is_empty() {
+        return Err("the model is empty".to_string());
+    }
+    agent
+        .switch_model_and_effort(provider, Some(model), effort)
+        .map_err(|e| e.to_string())?;
+    let cfg = agent.config();
+    Ok(json!({
+        "provider": cfg.provider,
+        "model": cfg.request_model(),
+        "effort": cfg.reasoning_effort,
+    }))
+}
+
+/// Everything a client needs to draw the session, without credentials from the configuration.
+fn state(agent: &Agent) -> Result<Value, String> {
+    let config = agent.config().to_redacted_json();
+    Ok(json!({
+        "items": agent.items(),
+        "meta": agent.meta(),
+        "config": config.map_err(|e| e.to_string())?,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_line_keeps_the_id_it_has() {
+        for (line, id, error) in [
+            (&b"{oops"[..], json!(null), "invalid JSON"),
+            (b"\xff", json!(null), "invalid JSON"),
+            (b"[1]", json!(null), "a command is a JSON object"),
+            (br#"{"id":1}"#, json!(1), "missing field `type`"),
+            (br#"{"id":"a","type":"x"}"#, json!("a"), "unknown variant"),
+            (
+                br#"{"id":2,"type":"submit"}"#,
+                json!(2),
+                "missing field `text`",
+            ),
+            (
+                br#"{"id":3,"type":"model","model":"m","provider":"x"}"#,
+                json!(3),
+                "unknown variant",
+            ),
+        ] {
+            let (got, command) = parse(line);
+            assert_eq!(got.unwrap_or_default(), id);
+            let e = command.unwrap_err();
+            assert!(e.contains(error), "{e}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let (id, command) = parse(br#"{"type":"cancel","later":true}"#);
+        assert_eq!((id, command), (None, Ok(Command::Cancel)));
+        let (id, _) = parse(br#"{"type":"cancel","id":null}"#);
+        assert_eq!(id, Some(Value::Null), "an id like any other");
+        let (_, command) = parse(br#"{"type":"model","model":"m","later":1}"#);
+        assert_eq!(
+            command,
+            Ok(Command::Model {
+                model: "m".into(),
+                provider: None,
+                effort: None
+            })
+        );
+    }
+}

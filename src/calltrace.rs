@@ -23,6 +23,10 @@ const REQUESTS_FILE: &str = "requests.jsonl";
 const LOCK_FILE: &str = "trace.lock";
 const CACHE_CONTROL_KEY: &str = "cache_control";
 const PRIMARY_PREFIX_FIELDS: [&str; 4] = ["model", "system", "instructions", "tools"];
+const ITEMS_KEYS: [&str; 2] = ["messages", "input"];
+/// Anthropic parameters that are not part of the prefix, but a change of one drops the cached
+/// messages.
+const CACHE_PARAMETERS: [&str; 3] = ["thinking", "output_config", "tool_choice"];
 
 /// Returns the default external trace directory (`<barehand_home>/trace/<session_id>`),
 /// outside `$BAREHAND_SESSION`.
@@ -152,6 +156,15 @@ pub struct PrefixDiff {
     pub first_diff_index: Option<usize>,
     /// First differing byte offset within the diverging component, or `None` when identical.
     pub first_diff_byte: Option<usize>,
+}
+
+impl PrefixDiff {
+    const IDENTICAL: Self = Self {
+        wire_prefix_identical: true,
+        first_diff_field: None,
+        first_diff_index: None,
+        first_diff_byte: None,
+    };
 }
 
 #[derive(Serialize)]
@@ -291,6 +304,18 @@ struct CachedItem {
     value: Option<Value>,
 }
 
+/// The request later ones are compared with, see [`CallTrace::set_baseline`].
+#[derive(Debug, Clone)]
+struct Baseline {
+    request: usize,
+    frame_sha: String,
+    /// `items_key` and `items_index` of its [`RequestRecord`].
+    items_at: (Option<String>, Option<usize>),
+    item_count: usize,
+    /// How many of its leading items every request since has kept.
+    kept: usize,
+}
+
 /// Append-only external call trace writer storing deduplicated blobs in `blobs.jsonl`
 /// and prefix-delta request records in `requests.jsonl`.
 ///
@@ -309,6 +334,9 @@ pub struct CallTrace {
     raw_blobs: BTreeSet<String>,
     prev_frame: Option<(String, Value)>,
     prev_items: Vec<CachedItem>,
+    /// `items_key` and `items_index` of the last request recorded here, unless it is raw.
+    prev_items_at: Option<(Option<String>, Option<usize>)>,
+    baseline: Option<Baseline>,
     request_count: usize,
     last_items_hashed: usize,
 }
@@ -406,6 +434,8 @@ impl CallTrace {
             raw_blobs,
             prev_frame: None,
             prev_items,
+            prev_items_at: None,
+            baseline: None,
             request_count,
             last_items_hashed: 0,
         })
@@ -590,6 +620,7 @@ impl CallTrace {
             None => (0, Vec::new()),
         };
 
+        let items_at = (items_key.clone(), items_index);
         let record = RequestRecord {
             keep,
             add,
@@ -622,6 +653,10 @@ impl CallTrace {
         self.prev_items.truncate(keep);
         self.prev_items.extend(next_suffix);
         self.prev_frame = Some((frame_sha, frame_value));
+        self.prev_items_at = Some(items_at);
+        if let Some(baseline) = &mut self.baseline {
+            baseline.kept = baseline.kept.min(keep);
+        }
         self.last_items_hashed = items_hashed;
         let idx = self.request_count;
         self.request_count += 1;
@@ -660,10 +695,41 @@ impl CallTrace {
         serialize_jsonl_line(&mut req_buf, &record)?;
         write_all_or_rollback(&mut self.requests_file, &req_buf, false)?;
         self.prev_items.clear();
+        self.prev_items_at = None;
+        self.baseline = None;
         self.last_items_hashed = 0;
         let idx = self.request_count;
         self.request_count += 1;
         Ok(idx)
+    }
+
+    /// Makes the last recorded request the one that [`Self::diff_last`] can compare with later
+    /// ones from memory.
+    pub fn set_baseline(&mut self) {
+        self.baseline = match (&self.prev_frame, &self.prev_items_at) {
+            (Some((frame_sha, _)), Some(items_at)) => Some(Baseline {
+                request: self.request_count - 1,
+                frame_sha: frame_sha.clone(),
+                items_at: items_at.clone(),
+                item_count: self.prev_items.len(),
+                kept: self.prev_items.len(),
+            }),
+            _ => None,
+        };
+    }
+
+    /// [`diff_requests`] of request `prev` and the last one. Reads no file when `prev` is the
+    /// baseline and its prefix is unchanged, whatever the length of the trace.
+    pub fn diff_last(&self, prev: usize) -> Result<PrefixDiff, CallTraceError> {
+        if let Some(b) = &self.baseline
+            && b.request == prev
+            && b.kept == b.item_count
+            && self.prev_items_at.as_ref() == Some(&b.items_at)
+            && self.prev_frame.as_ref().map(|(sha, _)| sha) == Some(&b.frame_sha)
+        {
+            return Ok(PrefixDiff::IDENTICAL);
+        }
+        diff_requests(&self.dir, prev, self.request_count.saturating_sub(1))
     }
 
     /// Returns `false` if `sha` names a raw blob that `TraceReader` could not parse back
@@ -676,6 +742,59 @@ impl CallTrace {
         let bytes = serde_json::to_vec(value)?;
         Ok(serde_json::from_slice::<Value>(&bytes).is_ok())
     }
+}
+
+/// Compares requests `prev` and `curr` of the trace in `dir` like
+/// [`diff_without_cache_control`], but only what decides whether the cache is hit: the model,
+/// the system prompt, the tools, the items, and Anthropic's `thinking`, `output_config` and
+/// `tool_choice`. A field such as `max_output_tokens` is not a difference.
+/// Safe while a [`CallTrace`] has the trace open.
+///
+/// The trace stores content hashes of the requests without `cache_control`, so an identical
+/// prefix is recognised from `requests.jsonl` alone. Only a real difference loads the blobs.
+pub fn diff_requests(
+    dir: impl AsRef<Path>,
+    prev: usize,
+    curr: usize,
+) -> Result<PrefixDiff, CallTraceError> {
+    let dir = dir.as_ref();
+    let mut records: Vec<RequestRecord> = Vec::new();
+    read_jsonl_stream::<RequestRecord>(&dir.join(REQUESTS_FILE), REQUESTS_FILE, |rec| {
+        records.push(rec);
+        Ok(())
+    })?;
+    let items_of = |n: usize| -> Result<Vec<&str>, CallTraceError> {
+        let mut shas = Vec::new();
+        for (idx, rec) in records.iter().enumerate().take(n + 1) {
+            apply_delta_borrowed(&mut shas, rec, idx)?;
+        }
+        Ok(shas)
+    };
+    if let (Some(p), Some(c)) = (records.get(prev), records.get(curr))
+        && p.raw.is_none()
+        && c.raw.is_none()
+        && (&p.frame, &p.items_key, p.items_index) == (&c.frame, &c.items_key, c.items_index)
+        && items_of(curr)?.starts_with(&items_of(prev)?)
+    {
+        return Ok(PrefixDiff::IDENTICAL);
+    }
+    let reader = TraceReader::open(dir)?;
+    let cached_part = |n: usize| -> Result<Value, CallTraceError> {
+        let mut body = reader.body_value(n)?;
+        if let Value::Object(map) = &mut body {
+            map.retain(|key, _| {
+                let key = key.as_str();
+                PRIMARY_PREFIX_FIELDS.contains(&key)
+                    || ITEMS_KEYS.contains(&key)
+                    || CACHE_PARAMETERS.contains(&key)
+            });
+        }
+        Ok(body)
+    };
+    Ok(diff_without_cache_control(
+        &cached_part(prev)?,
+        &cached_part(curr)?,
+    ))
 }
 
 /// Reader and verifier for an external call trace directory.
@@ -1143,7 +1262,7 @@ fn first_diff_byte_opt(a: Option<&[u8]>, b: Option<&[u8]>) -> usize {
 }
 
 fn find_items_key(map: &Map<String, Value>) -> Option<(&'static str, usize)> {
-    for candidate in ["messages", "input"] {
+    for candidate in ITEMS_KEYS {
         if let Some(idx) = map.keys().position(|k| k == candidate)
             && map.get(candidate).is_some_and(Value::is_array)
         {

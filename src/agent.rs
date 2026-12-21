@@ -1,7 +1,6 @@
 //! The agent loop: `Agent::start`, `Agent::run_turn`, and the headless runner.
 //!
-//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6, minus the
-//! `unexpected_cache_miss` wire diff (step 5 only snapshots the `prev_*` counters it needs).
+//! `run_turn` follows the eleven steps of `docs/design-spec.md` §6.
 //! A `ModelError` that survives the retry loop goes through the 8-step recovery cascade:
 //! [`cascade_step`] picks the step and [`Agent::recover_model_error`] runs it. Step 2 does not
 //! compact yet (there is no compaction), so an overflow other than a growth-edit rollback
@@ -28,9 +27,9 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
-    SessionStatus, append_to_prompt, render_overridden_prompt, rerender_for_tool_mode,
-    strip_appended,
+    CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
+    ProviderKind, SessionStatus, append_to_prompt, render_overridden_prompt,
+    rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{AgentEvent, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
@@ -40,7 +39,7 @@ use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
-    ResponsesProvider, SendContext, StreamEvent, first_tool_item,
+    ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
 };
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
@@ -457,7 +456,8 @@ impl AgentBuilder {
             cancel: CancellationToken::new(),
             notes,
             warnings,
-            queued: VecDeque::new(),
+            queued: MessageQueue::default(),
+            unsaved_messages: false,
             observer: self.observer,
             events: self.events,
             confirm_events: self.confirm_events,
@@ -469,8 +469,6 @@ impl AgentBuilder {
             failure_recorded: false,
             unreadable_sha: None,
             result_error: None,
-            turn_had_recovery: false,
-            cache_expiry_logged: None,
             recoveries: 0,
             stripped_images: false,
             stripped_reasoning: false,
@@ -704,6 +702,33 @@ fn apply_prompt_override(
     Ok(())
 }
 
+/// User messages waiting for the loop, shared with whoever adds them while
+/// [`Agent::run_turn`] borrows the agent. Clones refer to the same queue.
+#[derive(Clone, Default)]
+pub struct MessageQueue(Arc<std::sync::Mutex<VecDeque<String>>>);
+
+impl MessageQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds a message. The running turn sends it with its next model call. If the turn ends
+    /// without another call, the message stays here for the next one.
+    pub fn push(&self, text: impl Into<String>) {
+        self.lock().push_back(text.into());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn pop(&self) -> Option<String> {
+        self.lock().pop_front()
+    }
+}
+
 /// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
 pub struct Agent {
     session: Session,
@@ -721,7 +746,9 @@ pub struct Agent {
     notes: Vec<String>,
     warnings: Vec<String>,
     /// User messages submitted while a turn runs.
-    queued: VecDeque<String>,
+    queued: MessageQueue,
+    /// [`Agent::save_queued_messages`] moved messages into the transcript but could not save it.
+    unsaved_messages: bool,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
@@ -737,11 +764,6 @@ pub struct Agent {
     /// bytes, saves leave it alone and write only `meta.json`.
     unreadable_sha: Option<String>,
     result_error: Option<String>,
-    /// A recovery step changed the history during this turn (`turn_had_recovery`).
-    turn_had_recovery: bool,
-    /// The `last_call_ts` whose expired cache was already logged, so that retries of a cold
-    /// request do not log it again.
-    cache_expiry_logged: Option<f64>,
     /// Recovery retries in this turn, at most [`MAX_INNER_ITERATIONS`].
     recoveries: u32,
     /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
@@ -785,6 +807,13 @@ impl Agent {
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// The state of the prompt cache for a request sent at `now` (Unix seconds).
+    pub fn cache_state(&self, now: f64) -> CacheState {
+        self.session
+            .meta
+            .cache_state(&self.cfg, &self.system_prompt, now)
     }
 
     /// The warnings of [`Config::load`], if [`AgentBuilder::build`] loaded the configuration. Worth
@@ -895,7 +924,6 @@ impl Agent {
                  (reasoning was dropped and tool call ids may have been renamed)."
                     .to_string(),
             );
-            self.turn_had_recovery = true;
             // `last_good` is now the converted live transcript, with the strips in it.
             self.stripped_images = false;
             self.stripped_reasoning = false;
@@ -906,7 +934,36 @@ impl Agent {
 
     /// Queues a user message; the next iteration of the loop appends it.
     pub fn queue_user_message(&mut self, text: impl Into<String>) {
-        self.queued.push_back(text.into());
+        self.queued.push(text);
+    }
+
+    /// The queue behind [`Agent::queue_user_message`], for adding messages during a turn.
+    pub fn message_queue(&self) -> MessageQueue {
+        self.queued.clone()
+    }
+
+    /// Moves queued messages into the transcript and saves it, without calling the model. For
+    /// a turn that stopped before it reached them: the next turn answers them.
+    ///
+    /// After an error they are kept in memory only, and calling this again tries again. That
+    /// includes a `transcript.json` with an unusable edit, which is never overwritten.
+    pub fn save_queued_messages(&mut self) -> Result<(), AgentError> {
+        if self.queued.is_empty() && !self.unsaved_messages {
+            return Ok(());
+        }
+        self.start()?;
+        self.sync_transcript("between turns")?;
+        // `commit` would save only `meta.json` and report success.
+        if self.holding_unreadable_edit() {
+            return Err(AgentError::Other(
+                "transcript.json was edited and cannot be read; repair it first".to_string(),
+            ));
+        }
+        self.unsaved_messages = true;
+        self.drain_queue();
+        self.commit(false)?;
+        self.unsaved_messages = false;
+        Ok(())
     }
 
     /// Replaces the cancelled token so the next turn can run after an interrupt. Interactive
@@ -919,6 +976,7 @@ impl Agent {
 
     /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
     /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
+    /// After an error the message is not part of the session.
     pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
         if text.trim().is_empty() {
             return Err(AgentError::Usage("the message is empty".to_string()));
@@ -932,15 +990,22 @@ impl Agent {
                 trusted_root(&self.cfg).as_deref(),
                 &self.cfg,
             );
+            let item = self.provider.user_message(&[&context, text]);
+            self.push_item(item);
+            if let Err(e) = self.commit(false) {
+                // Take the message back, so the caller can submit it again. Also from the
+                // file, in case only `meta.json` could not be saved.
+                self.store
+                    .rewrite_items(&mut self.session.meta, |items| items.clear());
+                let _ = self.commit(false);
+                return Err(e);
+            }
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
                 "user",
                 json!({"text": text, "images": 0, "queued": false, "context_only": false}),
             );
-            let item = self.provider.user_message(&[&context, text]);
-            self.push_item(item);
-            self.commit(false)?;
         } else {
             self.queue_user_message(text);
         }
@@ -997,7 +1062,20 @@ impl Agent {
         provider: Option<ProviderKind>,
         model: Option<String>,
     ) -> Result<(), AgentError> {
+        self.switch_model_and_effort(provider, model, None)
+    }
+
+    /// [`Agent::switch_model`] that also sets the reasoning effort. `None` keeps a setting.
+    pub fn switch_model_and_effort(
+        &mut self,
+        provider: Option<ProviderKind>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(), AgentError> {
         let mut cfg = self.cfg.clone();
+        if let Some(e) = effort {
+            cfg.reasoning_effort = e;
+        }
         let switching_provider = provider.is_some_and(|p| p != cfg.provider);
         if let Some(p) = provider {
             cfg.provider = p;
@@ -1016,8 +1094,8 @@ impl Agent {
         }
         self.provider = build_provider(&cfg, &self.home)?;
         self.cfg = cfg;
-        // A switch changes the request prefix on purpose, like a recovery step does.
-        self.turn_had_recovery = true;
+        // Another model does not share the cache of this one.
+        self.session.meta.prefix_changed = true;
         Ok(())
     }
 
@@ -1028,7 +1106,8 @@ impl Agent {
     /// `TranscriptStore::recover_on_start` classifies and saves the files (falling back to
     /// `last_good` and clearing a pending rollback state). The items of `inflight.json`, the
     /// tool calls of a batch the previous process started, are merged into the transcript
-    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them,
+    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them
+    /// (except a batch whose results `last_good` holds, see [`Self::batch_finished`]),
     /// then one `commit(false)` saves the repairs and the harness note and removes
     /// `inflight.json`.
     pub fn start(&mut self) -> Result<(), AgentError> {
@@ -1088,7 +1167,28 @@ impl Agent {
 
         let mut changed = false;
         let mut note = None;
-        if !recovered.interrupted.is_empty() {
+        if self.batch_finished(&recovered.interrupted)? {
+            // Nothing is lost. If an edit removed only results, the repair below fills in that
+            // the calls were interrupted, so say that they were not. The note is in the tail too,
+            // so it must stay true after a rollback restores the results.
+            let open = self.provider.open_calls(&self.store.items);
+            let commands: Vec<String> = recovered
+                .interrupted
+                .iter()
+                .flat_map(calls_of)
+                .filter(|(id, _)| open.iter().any(|o| o == id))
+                .map(|(_, described)| described)
+                .collect();
+            if !commands.is_empty() {
+                note = Some((
+                    "finished_tool_calls",
+                    format!(
+                        "[harness] these tool calls finished before the agent process stopped; if their results are missing above, an edit of transcript.json removed them: {}",
+                        commands.join("; ")
+                    ),
+                ));
+            }
+        } else if !recovered.interrupted.is_empty() {
             let known_calls: HashSet<String> = self
                 .store
                 .items
@@ -1166,9 +1266,12 @@ impl Agent {
                         }
                     }
                 }
-                note = Some(format!(
-                    "[harness] the agent process stopped while these tool calls were running; they may have run, and their results are lost: {}",
-                    commands.join("; ")
+                note = Some((
+                    "interrupted_tool_calls",
+                    format!(
+                        "[harness] the agent process stopped while these tool calls were running; they may have run, and their results are lost: {}",
+                        commands.join("; ")
+                    ),
                 ));
                 changed = true;
             }
@@ -1176,10 +1279,10 @@ impl Agent {
         if self.repair_tool_pairs() {
             changed = true;
         }
-        if let Some(note) = note {
+        if let Some((action, note)) = note {
             self.event(AgentEvent::Recovery {
                 turn,
-                action: "interrupted_tool_calls",
+                action,
                 message: note.clone(),
             });
             let item = self.provider.user_message(&[&note]);
@@ -1192,6 +1295,28 @@ impl Agent {
         let _ = std::fs::remove_file(&marker);
         self.started = true;
         Ok(())
+    }
+
+    /// Whether `last_good` holds the calls of `batch` (the items of `inflight.json`) with
+    /// their results. Their turn's save wrote `last_good`, then died before it removed
+    /// `inflight.json`, so they are ordinary history: nothing is lost, an edit may remove
+    /// them, and a rollback restores them with their results. Such a save leaves the batch as
+    /// the last calls of `last_good`, unchanged, so an earlier call that a server repeats, or
+    /// one with the same id and other arguments, does not count; only an exact repeat of the
+    /// last batch cannot be told apart.
+    fn batch_finished(&self, batch: &[Value]) -> Result<bool, AgentError> {
+        let calls: Vec<&Value> = batch.iter().flat_map(raw_calls_of).collect();
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        let good = self.store.read_last_good()?.unwrap_or_default();
+        let held: Vec<&Value> = good.iter().flat_map(raw_calls_of).collect();
+        let open = self.provider.open_calls(&good);
+        let answered = !batch
+            .iter()
+            .flat_map(calls_of)
+            .any(|(id, _)| open.iter().any(|o| o == id));
+        Ok(answered && held.ends_with(&calls))
     }
 
     /// Repairs open calls and saves if that changed anything.
@@ -1476,7 +1601,6 @@ impl Agent {
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
-            self.turn_had_recovery = false;
 
             // Steps 4 to 8: the bounded inner loop around the model call.
             let mut empty_replies = 0u32;
@@ -1513,19 +1637,13 @@ impl Agent {
                 };
 
                 // Step 5: accept and account.
-                // TODO(unexpected_cache_miss follow-up, blocked on the cache-timing decisions
-                // in PR #20): `prev_*` feed that diagnostic and must be read before `account`
-                // overwrites them. Unused until the wire diff lands.
-                // `was_mutated_turn` gates that diagnostic too: an edit, rollback or strip
-                // changes the prefix on purpose.
-                let _was_mutated_turn =
-                    self.session.meta.transcript_edit_pending || self.turn_had_recovery;
-                let _prev = (
-                    self.session.meta.last_call_ts,
-                    self.session.meta.last_context_tokens,
-                    self.session.meta.last_cached_tokens,
-                    self.session.meta.last_cache_write_tokens,
-                );
+                // All are about the previous call, so they are read before `account`.
+                let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed)
+                    || self.session.meta.transcript_edit_pending;
+                let prev = meter::PrevCall::of(&self.session.meta);
+                let backend = Some(self.cfg.cache_backend());
+                let same_backend = self.session.meta.last_call_backend == backend;
+                self.session.meta.last_call_backend = backend;
                 let meta_path = self.session.meta_path();
                 let model = resp
                     .model
@@ -1540,12 +1658,29 @@ impl Agent {
                     retried.retry_sleep.as_secs_f64(),
                     now_ts(),
                 );
+                self.session.meta.last_request =
+                    Some(CachedRequest::new(&self.cfg, &self.system_prompt));
                 let request = self
                     .trace
                     .as_ref()
                     .filter(|t| t.len() > trace_before)
                     .map(|t| t.len() - 1);
+                self.session.meta.last_call_request = request;
                 self.journal_model_call(&resp, &model, request, &account);
+                // A trace that lost its end, or was deleted, numbers its requests anew: then
+                // the index of the previous call may name an attempt of this one.
+                if !prefix_changed
+                    && same_backend
+                    && let Some(request) = request
+                    && let Some(prev_request) = prev.request.filter(|&n| n < trace_before)
+                {
+                    self.journal_cache_miss(&prev, prev_request, &resp.usage, request);
+                }
+                if let Some(trace) = &mut self.trace
+                    && request.is_some()
+                {
+                    trace.set_baseline();
+                }
                 self.store.context_est = Some(resp.usage.input_tokens);
                 // The call is paid for once the response arrived: persist its counters
                 // before the fallible acceptance writes and before any tool side effect, so
@@ -1914,6 +2049,11 @@ impl Agent {
         }
         let mut kept_tail = false;
         if step == CascadeStep::RollbackEdit {
+            // On disk before the restored transcript is: after a crash in between, that file
+            // looks clean and the edit is no longer pending.
+            self.session.meta.prefix_changed = true;
+            self.store
+                .persist_meta(&self.session.meta, &self.session.meta_path())?;
             match self.store.rollback_pending(&mut self.session.meta) {
                 Ok(kept) => kept_tail = kept,
                 Err(_) => {
@@ -2049,7 +2189,7 @@ impl Agent {
         action: &'static str,
         note: &str,
     ) -> Result<Recovery, AgentError> {
-        self.turn_had_recovery = true;
+        self.session.meta.prefix_changed = true;
         self.recoveries += 1;
         let turn = self.session.meta.turn;
         self.journal
@@ -2174,10 +2314,13 @@ impl Agent {
         // Still pending: the previous call was dropped before it returned.
         self.session.meta.settle_usage(false);
         self.session.meta.usage_pending = true;
+        let expired = self.mark_cache_expiry(now_ts());
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
+        if let Some(event) = expired {
+            self.journal_cache_expiry(event);
+        }
         let sent_at = now_ts();
-        self.journal_cache_expiry(sent_at);
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
@@ -2202,15 +2345,24 @@ impl Agent {
             cancel: self.cancel.clone(),
         };
         let retried = self.provider.send(&mut ctx).await;
+        // The cache may have expired before the attempt that succeeded. The mark is saved while
+        // the call is still pending, since its usage is not counted yet. A failed save only
+        // leaves out the event: the response is paid for and must not be lost.
+        if retried.result.is_ok()
+            && let Some(event) =
+                self.mark_cache_expiry(sent_at + retried.last_attempt_after.as_secs_f64())
+            && self
+                .store
+                .persist_meta(&self.session.meta, &self.session.meta_path())
+                .is_ok()
+        {
+            self.journal_cache_expiry(event);
+        }
         // A cancelled request may be billed even if no response had begun.
         let cancelled = matches!(&retried.result, Err(e) if e.is_cancelled());
         self.session
             .meta
             .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
-        // The cache may have expired before the attempt that succeeded.
-        if retried.result.is_ok() {
-            self.journal_cache_expiry(sent_at + retried.last_attempt_after.as_secs_f64());
-        }
         Ok(retried)
     }
 
@@ -2311,7 +2463,7 @@ impl Agent {
     }
 
     fn drain_queue(&mut self) {
-        while let Some(text) = self.queued.pop_front() {
+        while let Some(text) = self.queued.pop() {
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
@@ -2439,38 +2591,40 @@ impl Agent {
         Ok(adopted)
     }
 
-    /// Logs `cache_expired`, once per expiry, if a request sent at `sent_at` finds the
+    /// The `cache_expired` event, once per expiry, if a request sent at `sent_at` finds the
     /// session's prompt cache cold. The first request of a session has none to lose.
-    fn journal_cache_expiry(&mut self, sent_at: f64) {
+    ///
+    /// Only marks it as logged in `meta`. The caller saves that before it writes the event, so
+    /// a crash in between loses the event instead of repeating it.
+    fn mark_cache_expiry(&mut self, sent_at: f64) -> Option<Value> {
         let meta = &self.session.meta;
         let last_call_ts = meta.last_call_ts;
         if last_call_ts <= 0.0
-            || self.cache_expiry_logged == Some(last_call_ts)
-            || !matches!(
-                meta.cache_state(&self.cfg, sent_at),
-                CacheState::Cold { .. }
-            )
+            || meta.cache_expiry_logged == Some(last_call_ts)
+            || !matches!(self.cache_state(sent_at), CacheState::Cold { .. })
         {
-            return;
+            return None;
         }
-        self.cache_expiry_logged = Some(last_call_ts);
         // After an edit made while the session was closed, the last call says nothing.
         let tokens = match self.store.context_est {
             Some(tokens) => tokens,
             None if meta.transcript_edit_pending => self.store.estimate_tokens(),
             None => meta.last_context_tokens,
         };
-        let ttl_s = meta.cache_ttl_s(&self.cfg);
-        self.journal.emit(
-            meta.turn,
-            "cache_expired",
-            json!({
-                "gap_s": (sent_at - last_call_ts).max(0.0),
-                "ttl_s": ttl_s,
-                "rewrite_tokens": tokens,
-                "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
-            }),
-        );
+        let event = json!({
+            "gap_s": (sent_at - last_call_ts).max(0.0),
+            "ttl_s": meta.cache_ttl_s(&self.cfg),
+            "rewrite_tokens": tokens,
+            "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
+        });
+        self.session.meta.cache_expiry_logged = Some(last_call_ts);
+        Some(event)
+    }
+
+    /// Writes the event of [`Agent::mark_cache_expiry`], once its mark is saved.
+    fn journal_cache_expiry(&mut self, event: Value) {
+        self.journal
+            .emit(self.session.meta.turn, "cache_expired", event);
     }
 
     fn journal_model_call(
@@ -2503,6 +2657,42 @@ impl Agent {
                 "cost_usd": account.cost_usd,
                 "latency_s": account.latency_s,
                 "incomplete": resp.status == ResponseStatus::Incomplete,
+            }),
+        );
+    }
+
+    /// Logs `unexpected_cache_miss` when the call missed the cache that `prev` left, with
+    /// whether the request prefix changed (by a bug here, or by another configuration on
+    /// resume) or not (the provider dropped the entry).
+    /// Only a diagnostic: without a readable trace there is nothing to log.
+    fn journal_cache_miss(
+        &mut self,
+        prev: &meter::PrevCall,
+        prev_request: usize,
+        usage: &Usage,
+        request: usize,
+    ) {
+        if !prev.is_missed_by(&self.cfg, usage, self.session.meta.last_call_ts) {
+            return;
+        }
+        let Some(Ok(diff)) = self.trace.as_ref().map(|t| t.diff_last(prev_request)) else {
+            return;
+        };
+        // A session resumed with another model: the request names a model only because the
+        // configuration does.
+        if diff.first_diff_field.as_deref() == Some("model") {
+            return;
+        }
+        self.journal.emit(
+            self.session.meta.turn,
+            "unexpected_cache_miss",
+            json!({
+                "request": request,
+                "expected_prefix_tokens": prev.expected_prefix_tokens(),
+                "actual_cached_tokens": usage.cached_tokens,
+                "wire_prefix_identical": diff.wire_prefix_identical,
+                "first_diff_index": diff.first_diff_index,
+                "first_diff_byte": diff.first_diff_byte,
             }),
         );
     }
@@ -2594,6 +2784,27 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
                 .map(str::to_string);
             Some((id, describe(&name_of(b), command, &input.to_string())))
         })
+        .collect()
+}
+
+/// The tool calls one transcript item holds, as they were saved: the item itself, or the call
+/// entries of an `assistant` message. [`calls_of`] only describes them, so calls that differ
+/// can read the same there.
+fn raw_calls_of(item: &Value) -> Vec<&Value> {
+    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+        return vec![item];
+    }
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+        return calls.iter().collect();
+    }
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
         .collect()
 }
 
@@ -2815,6 +3026,56 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_any_write_of_a_rollback_still_excuses_a_cache_miss() {
+        let mut session = Crashable::new(None, None);
+        // `hello` was accepted, then the transcript was edited.
+        let state = session.dir.join(".state");
+        let transcript = session.dir.join("transcript.json");
+        std::fs::copy(&transcript, state.join("transcript.last_good.json")).unwrap();
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        let mut items = agent.items().to_vec();
+        items.push(agent.provider.user_message(&["edit"]));
+        std::fs::write(&transcript, json!({"items": items}).to_string()).unwrap();
+        assert!(agent.sync_transcript("between turns").unwrap());
+        agent.commit(false).unwrap();
+        assert!(agent.meta().transcript_edit_pending);
+        drop(agent);
+        session.save();
+
+        let err = ModelError::new(ModelErrorKind::HttpStatus {
+            status: 400,
+            body: "Invalid 'input[1].content'".into(),
+            retry_after: None,
+        });
+        for crash_at in 0.. {
+            session.restore();
+            let mut agent = session.open(false, None).unwrap();
+            agent.start().unwrap();
+            assert!(agent.meta().transcript_edit_pending);
+            failpoint::arm(None, crash_at);
+            let result = agent.recover_model_error(&err);
+            let writes = failpoint::disarm();
+            drop(agent);
+
+            let mut agent = session.open(false, None).unwrap();
+            agent.start().unwrap();
+            let meta = agent.meta();
+            assert!(
+                meta.prefix_changed || meta.transcript_edit_pending,
+                "write {crash_at}"
+            );
+            if writes <= crash_at {
+                assert_eq!(result.unwrap(), Recovery::Retry);
+                assert!(!meta.transcript_edit_pending, "rolled back");
+                assert!(crash_at >= 4, "{crash_at}");
+                break;
+            }
+            assert!(result.is_err(), "write {crash_at}");
+        }
     }
 
     /// A failed start ends in bookkeeping that may block; signals must work until the host
@@ -4390,5 +4651,116 @@ mod tests {
         let agent = parent.open(false, None).unwrap();
         let child = Session::fork(&parent.dir, &parent.root.path().join("forks")).unwrap();
         assert_eq!(child.meta.cache_key, agent.meta().cache_key);
+    }
+
+    /// An agent on `session` that talks to `api_base` and retries once, with the clock of a
+    /// last call `secs_ago` whose cache lives for a day.
+    fn agent_with_clock(session: &Crashable, api_base: &str, secs_ago: f64) -> Agent {
+        session.restore();
+        let mut agent = session.open(false, None).unwrap();
+        agent.cfg.api_base = Some(api_base.to_string());
+        agent.cfg.prompt_cache_retention = Some("24h".into());
+        agent.cfg.request_max_retries = 1;
+        agent.cfg.stream_max_retries = 1;
+        agent.cfg.unbounded_connection_retries = false;
+        agent.provider = build_provider(&agent.cfg, &agent.home).unwrap();
+        agent.start().unwrap();
+        let last = CachedRequest::new(&agent.cfg, &agent.system_prompt);
+        let meta = &mut agent.session.meta;
+        meta.last_call_ts = now_ts() - secs_ago;
+        meta.last_cache_ttl_s = Some(86_400);
+        meta.last_request = Some(last);
+        agent.commit(false).unwrap();
+        agent
+    }
+
+    fn expiries_logged(dir: &Path) -> usize {
+        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap_or_default();
+        journal.matches("\"cache_expired\"").count()
+    }
+
+    fn saved_meta(dir: &Path) -> Meta {
+        serde_json::from_slice(&std::fs::read(dir.join(".state/meta.json")).unwrap()).unwrap()
+    }
+
+    /// Fails if an event is in the journal at a write that comes before its mark is saved.
+    fn watch_for_unmarked_expiry(dir: &Path) {
+        let dir = dir.to_path_buf();
+        failpoint::watch(Some(Box::new(move || {
+            let marked = saved_meta(&dir).cache_expiry_logged.is_some();
+            assert!(marked || expiries_logged(&dir) == 0);
+        })));
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_expiry_mark_is_saved_logs_nothing() {
+        let session = Crashable::new(None, None);
+        let mut agent = agent_with_clock(&session, "http://127.0.0.1:1", 100_000.0);
+        watch_for_unmarked_expiry(&session.dir);
+        failpoint::arm(None, 0);
+        let result = agent.call_model().await;
+        failpoint::disarm();
+        assert!(result.is_err());
+        assert_eq!(expiries_logged(&session.dir), 0);
+        assert_eq!(saved_meta(&session.dir).cache_expiry_logged, None);
+        let cfg = agent.cfg.clone();
+        drop(agent);
+
+        // The next processes log it once, although no request gets through.
+        for _ in 0..2 {
+            let mut agent = Agent::open(&session.dir)
+                .barehand_home(session.root.path().join("home"))
+                .config(cfg.clone())
+                .build()
+                .unwrap();
+            agent.start().unwrap();
+            assert!(agent.call_model().await.unwrap().result.is_err());
+            assert_eq!(expiries_logged(&session.dir), 1);
+        }
+        failpoint::watch(None);
+    }
+
+    /// The cache expires while the call waits for its retry, so the mark needs its own save.
+    #[tokio::test]
+    async fn an_expiry_during_a_retry_is_marked_before_it_is_logged() {
+        use axum::http::StatusCode;
+        const REPLY: &str = include_str!("../tests/fixtures/responses_text.sse");
+        for crash in [false, true] {
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = sent.clone();
+            let app = axum::Router::new().fallback(move || {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "3")], "")
+                    } else {
+                        let sse = [("content-type", "text/event-stream")];
+                        (StatusCode::OK, sse, REPLY)
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+            let session = Crashable::new(None, None);
+            let mut agent = agent_with_clock(&session, &api_base, 86_400.0 - 2.0);
+            watch_for_unmarked_expiry(&session.dir);
+            // Set again, so that slow saves so far do not use up the two seconds.
+            agent.session.meta.last_call_ts = now_ts() - (86_400.0 - 2.0);
+            // Write 0 says that a call is pending, and write 1 saves the mark.
+            failpoint::arm(None, if crash { 1 } else { usize::MAX });
+            let retried = agent.call_model().await;
+            let writes = failpoint::disarm();
+            failpoint::watch(None);
+            server.abort();
+            assert!(retried.unwrap().result.is_ok(), "the response is kept");
+            assert_eq!(sent.load(Ordering::SeqCst), 2);
+            assert_eq!(writes, 2);
+            assert_eq!(expiries_logged(&session.dir), usize::from(!crash));
+            let saved = saved_meta(&session.dir);
+            assert_eq!(saved.cache_expiry_logged.is_some(), !crash);
+            assert!(saved.usage_pending, "the usage is not counted yet");
+        }
     }
 }
