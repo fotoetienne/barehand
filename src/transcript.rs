@@ -46,8 +46,9 @@
 //! [`TranscriptStore::append_pending_tail`]). The store itself does not merge `inflight.json`:
 //! recovery returns the calls it records, and `Agent::start` then merges those the transcript
 //! lacks into the transcript and the tail, with their synthetic results and a harness note
-//! telling the model they may have run. While an edit is pending, these form its new tail, so
-//! a rejected edit rolls back to `last_good` plus them (Stage 1), not to bare `last_good`.
+//! telling the model they may have run. The tail keeps them until a request is accepted, also
+//! when no edit is pending, so a rejected edit rolls back to `last_good` plus them (Stage 1),
+//! not to bare `last_good`.
 //! The file stays until the caller's next commit, which saves that note.
 //!
 //! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
@@ -157,8 +158,9 @@ pub enum StartRecovery {
 pub struct Recovered {
     pub branch: StartRecovery,
     /// The items of `inflight.json`: tool calls of a batch the previous process started and
-    /// may not have finished. They are not merged into the transcript; the caller should
-    /// tell the model these commands may have run.
+    /// may not have finished. The store does not merge them into the transcript;
+    /// `Agent::start` merges the items the transcript lacks into the transcript and the
+    /// pending tail and adds a harness note telling the model these commands may have run.
     pub interrupted: Vec<Value>,
 }
 
@@ -965,7 +967,8 @@ impl TranscriptStore {
     ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
     ///
     /// `inflight.json` is returned in [`Recovered::interrupted`], not merged here (the caller,
-    /// `Agent::start`, merges it into the items and the tail). It is left in
+    /// `Agent::start`, merges the batch items the transcript lacks into the items and the tail,
+    /// unless `last_good` already holds the batch with its results). It is left in
     /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
     /// caller's note about those calls. `last_good` is never written here.
     ///
