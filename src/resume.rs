@@ -28,7 +28,7 @@ pub enum ColdPolicy {
     Fresh,
     /// Resend the session.
     Reopen,
-    /// Refuse the prompt where [`Self::Auto`] would continue in a fresh session.
+    /// Refuse the prompt if the cache has expired and the context is over its limit.
     Fail,
 }
 
@@ -232,7 +232,8 @@ impl Agent {
     /// `policy` does not force a fresh session.
     ///
     /// A session that has reached its cost cap is never continued: it stays stopped. Neither is
-    /// one without tools, whose model could not read the old session.
+    /// one without tools, whose model could not read the old session, but [`ColdPolicy::Fail`]
+    /// still refuses to resend it.
     pub fn decide_resume(
         &mut self,
         policy: ColdPolicy,
@@ -262,11 +263,12 @@ impl Agent {
         let has_savepoint = latest_savepoint(self.items()).is_some();
         let context_tokens = self.context_tokens();
         let wins = resumes_fresh(cache, context_tokens, has_savepoint, limits);
-        let possible = !cfg.no_tools && self.cost_stop().is_none();
         let choice = match policy {
-            _ if !possible => ResumeChoice::Reopen,
+            // Sends nothing: the turn stops at the cap.
+            _ if self.cost_stop().is_some() => ResumeChoice::Reopen,
             ColdPolicy::Fresh => ResumeChoice::Fresh,
-            ColdPolicy::Auto if wins => ResumeChoice::Fresh,
+            ColdPolicy::Auto if wins && !cfg.no_tools => ResumeChoice::Fresh,
+            // Also where no fresh session is possible: it is the resend that is refused.
             ColdPolicy::Fail if wins => ResumeChoice::Fail,
             ColdPolicy::Auto | ColdPolicy::Fail | ColdPolicy::Reopen => ResumeChoice::Reopen,
         };
@@ -291,7 +293,9 @@ impl Agent {
 
     /// If [`Self::decide_resume`] chooses a fresh session, creates it with the configuration this
     /// agent runs with, links the two, and returns it. The prompt is still to be given to it.
-    /// `customize` adds observers to the new agent.
+    /// `customize` adds observers to the new agent, which does not take over those of this one. Nor
+    /// does it take over a provider set with [`AgentBuilder::provider`]: unless `customize` sets
+    /// it again, the new agent builds its provider from the configuration.
     ///
     /// An error means that the prompt must not be sent; this agent can go on.
     pub fn continue_if_cold(
@@ -305,9 +309,14 @@ impl Agent {
         match decision.choice {
             ResumeChoice::Reopen => return Ok(None),
             ResumeChoice::Fail => {
+                let or_fresh = if self.config().no_tools {
+                    ""
+                } else {
+                    ", or --fresh to continue in a fresh session"
+                };
                 return Err(AgentError::Usage(format!(
                     "the session's {}, and its context of ~{} tokens is over the limit of {}; \
-                     pass --full to resend it, or --fresh to continue in a fresh session",
+                     pass --full to resend it{or_fresh}",
                     decision.cache_text().unwrap_or_default(),
                     format_tokens(decision.context_tokens),
                     decision.limit_tokens,

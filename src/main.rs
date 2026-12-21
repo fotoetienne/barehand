@@ -123,7 +123,7 @@ struct Cli {
     full: bool,
     /// With -p or --rpc, what to do with a large session whose prompt cache has expired: resend
     /// it, continue in a fresh session, or fail [default: reopen].
-    #[arg(long, value_name = "ACTION", conflicts_with = "session")]
+    #[arg(long, value_name = "ACTION", conflicts_with_all = ["fork", "session"])]
     on_cold: Option<OnCold>,
     /// openai-responses, anthropic, or openai-chat.
     #[arg(long)]

@@ -286,8 +286,8 @@ fn follow_chain(dir: PathBuf) -> PathBuf {
 }
 
 /// Finds the session `start` names under `root`. [`Start::Continue`] goes on to the last of the
-/// sessions that continue the most recent one, and so does [`Start::Resume`] without `exact`. `cwd` is only called for
-/// [`Start::Continue`].
+/// sessions that continue the most recent one, and so does [`Start::Resume`] without `exact`.
+/// `cwd` is only called for [`Start::Continue`].
 pub fn resolve_start(
     start: &Start,
     root: &Path,

@@ -670,6 +670,12 @@ async fn a_session_without_tools_is_not_replaced() {
     let (code, _, err) = env.run(&["-c", "-p", "x", "--fresh", "--no-tools"]).await;
     assert_eq!(code, Some(1));
     assert!(err.contains("a session without tools"), "{err}");
+    // It cannot be continued elsewhere, but resending it can still be refused.
+    let args = ["-c", "-p", "x", "--on-cold", "fail", "--no-tools"];
+    let (code, _, err) = env.run(&args).await;
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("--full") && !err.contains("--fresh"), "{err}");
+    assert_eq!(env.server.request_count(), 1);
     let args = ["-c", "-p", "x", "--on-cold", "fresh", "--no-tools"];
     let (code, _, err) = env.run(&args).await;
     assert_eq!(code, Some(0), "{err}");
@@ -711,6 +717,7 @@ async fn flags_that_make_no_sense_together_are_refused() {
         &["-p", "x", "--fresh"],
         &["-c", "--fresh", "--full"],
         &["--resume", "x", "--fork", "--fresh"],
+        &["--resume", "x", "--fork", "-p", "x", "--on-cold", "fail"],
         &["-c", "--on-cold", "fresh"],
         &["-c", "-p", "x", "--on-cold", "never"],
         &["--session", ".", "--full"],
