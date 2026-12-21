@@ -23,6 +23,7 @@ const REQUESTS_FILE: &str = "requests.jsonl";
 const LOCK_FILE: &str = "trace.lock";
 const CACHE_CONTROL_KEY: &str = "cache_control";
 const PRIMARY_PREFIX_FIELDS: [&str; 4] = ["model", "system", "instructions", "tools"];
+const ITEMS_KEYS: [&str; 2] = ["messages", "input"];
 
 /// Returns the default external trace directory (`<barehand_home>/trace/<session_id>`),
 /// outside `$BAREHAND_SESSION`.
@@ -679,7 +680,9 @@ impl CallTrace {
 }
 
 /// Compares requests `prev` and `curr` of the trace in `dir` like
-/// [`diff_without_cache_control`]. Safe while a [`CallTrace`] has the trace open.
+/// [`diff_without_cache_control`], but only what a provider caches: the model, the system
+/// prompt, the tools and the items. A field such as `max_output_tokens` is not a difference.
+/// Safe while a [`CallTrace`] has the trace open.
 ///
 /// The trace stores content hashes of the requests without `cache_control`, so an identical
 /// prefix is recognised from `requests.jsonl` alone. Only a real difference loads the blobs.
@@ -715,9 +718,18 @@ pub fn diff_requests(
         });
     }
     let reader = TraceReader::open(dir)?;
+    let cached_part = |n: usize| -> Result<Value, CallTraceError> {
+        let mut body = reader.body_value(n)?;
+        if let Value::Object(map) = &mut body {
+            map.retain(|key, _| {
+                PRIMARY_PREFIX_FIELDS.contains(&key.as_str()) || ITEMS_KEYS.contains(&key.as_str())
+            });
+        }
+        Ok(body)
+    };
     Ok(diff_without_cache_control(
-        &reader.body_value(prev)?,
-        &reader.body_value(curr)?,
+        &cached_part(prev)?,
+        &cached_part(curr)?,
     ))
 }
 
@@ -1186,7 +1198,7 @@ fn first_diff_byte_opt(a: Option<&[u8]>, b: Option<&[u8]>) -> usize {
 }
 
 fn find_items_key(map: &Map<String, Value>) -> Option<(&'static str, usize)> {
-    for candidate in ["messages", "input"] {
+    for candidate in ITEMS_KEYS {
         if let Some(idx) = map.keys().position(|k| k == candidate)
             && map.get(candidate).is_some_and(Value::is_array)
         {

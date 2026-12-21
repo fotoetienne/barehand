@@ -4961,7 +4961,7 @@ async fn a_cache_miss_with_an_identical_prefix_is_the_providers() {
         "request": 1, "expected_prefix_tokens": 4000, "actual_cached_tokens": 1999,
         "wire_prefix_identical": true, "first_diff_index": null, "first_diff_byte": null,
     });
-    assert_eq!(cache_misses(&agent), [first.clone()]);
+    assert_eq!(cache_misses(&agent), std::slice::from_ref(&first));
     next_turn(&mut agent).await;
     assert_eq!(cache_misses(&agent).len(), 1);
 

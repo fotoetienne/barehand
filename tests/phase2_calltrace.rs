@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::Path;
 
 use barehand::calltrace::{
-    CallTrace, CallTraceError, TraceReader, default_trace_dir, diff_without_cache_control,
-    strip_cache_control,
+    CallTrace, CallTraceError, TraceReader, default_trace_dir, diff_requests,
+    diff_without_cache_control, strip_cache_control,
 };
 use barehand::session::sha256_hex;
 use proptest::prelude::*;
@@ -1779,4 +1779,52 @@ proptest! {
         prop_assert_eq!(diff_mut.first_diff_index, Some(mutate_idx));
         prop_assert!(diff_mut.first_diff_byte.is_some());
     }
+}
+
+#[test]
+fn diff_requests_compares_only_the_cached_part_of_two_requests() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut trace = CallTrace::open(dir.path()).unwrap();
+    let body = |max: u64, tools: Value, items: Value| {
+        json!({"model": "m", "instructions": "i", "input": items, "tools": tools,
+               "max_output_tokens": max})
+    };
+    let bodies = [
+        body(1, json!([]), json!(["a", "b"])),
+        // Appended to, with another marker position.
+        body(
+            1,
+            json!([]),
+            json!(["a", "b", {"x": 1, "cache_control": {}}]),
+        ),
+        // Another field that is not cached.
+        body(2, json!([]), json!(["a", "b", {"x": 1}, "c"])),
+        // Both that and an item.
+        body(3, json!([]), json!(["a", "B", {"x": 1}, "c"])),
+        body(3, json!(["t"]), json!(["a", "B", {"x": 1}, "c"])),
+    ];
+    for b in &bodies {
+        trace.record(&serde_json::to_vec(b).unwrap()).unwrap();
+    }
+    // Not compact, so stored as raw bytes.
+    let raw = serde_json::to_vec_pretty(&bodies[4]).unwrap();
+    trace.record(&raw).unwrap();
+
+    let diff = |prev, curr| diff_requests(dir.path(), prev, curr).unwrap();
+    assert!(diff(0, 1).wire_prefix_identical);
+    assert!(diff(0, 2).wire_prefix_identical);
+    assert!(diff(4, 5).wire_prefix_identical);
+    let item = diff(2, 3);
+    assert!(!item.wire_prefix_identical);
+    assert_eq!(
+        (item.first_diff_index, item.first_diff_byte),
+        (Some(1), Some(1))
+    );
+    let tools = diff(3, 4);
+    assert_eq!(tools.first_diff_field.as_deref(), Some("tools"));
+    assert_eq!(tools.first_diff_index, None);
+    assert!(matches!(
+        diff_requests(dir.path(), 0, 6),
+        Err(CallTraceError::OutOfRange { index: 6, len: 6 })
+    ));
 }

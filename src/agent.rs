@@ -2497,7 +2497,8 @@ impl Agent {
     }
 
     /// Logs `unexpected_cache_miss` when the call missed the cache that `prev` left, with
-    /// whether the request prefix changed (a bug here) or not (the provider dropped the entry).
+    /// whether the request prefix changed (by a bug here, or by another configuration on
+    /// resume) or not (the provider dropped the entry).
     /// Only a diagnostic: without a readable trace there is nothing to log.
     fn journal_cache_miss(
         &mut self,
@@ -2512,6 +2513,10 @@ impl Agent {
         else {
             return;
         };
+        // A trace that lost its end, or was deleted, numbers its requests anew.
+        if prev_request >= request {
+            return;
+        }
         let Ok(diff) = diff_requests(trace.dir(), prev_request, request) else {
             return;
         };
