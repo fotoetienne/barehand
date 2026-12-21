@@ -90,6 +90,12 @@ impl Env {
 
     /// Like [`Env::spawn`], with the shell commands that call `run "$@"` and set `code`.
     fn spawn_as(&self, run: &str) -> Term {
+        self.spawn_on(run, true)
+    }
+
+    /// Like [`Env::spawn_as`]. Without `controlling`, the terminal is not the session's
+    /// controlling terminal, so it has no job control and sends no signals.
+    fn spawn_on(&self, run: &str, controlling: bool) -> Term {
         for name in ["pid", "before", "after", "code"] {
             let _ = std::fs::remove_file(self.path(name));
         }
@@ -107,7 +113,8 @@ impl Env {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                // `*const` on Linux, `*mut` on macOS.
+                &raw mut size,
             )
         };
         assert_eq!(ok, 0);
@@ -141,12 +148,14 @@ impl Env {
             .stderr(slave);
         // SAFETY: signal, setsid, and ioctl are async-signal-safe.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 // A test run started in the background may have inherited these as ignored.
                 for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
                     libc::signal(sig, libc::SIG_DFL);
                 }
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                if libc::setsid() < 0
+                    || (controlling && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0)
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -452,4 +461,51 @@ async fn ctrl_d_at_the_trust_prompt_ends_the_session() {
     term.prompt(1).await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_is_not_the_controlling_one_works() {
+    let run = r#"run "$@"; code=$?"#;
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn_on(run, false);
+    term.prompt(1).await;
+    // Nothing can suspend the process here, so it goes on with the draft.
+    term.keys("/ex\x1a");
+    term.prompt(2).await;
+    term.keys("it\r");
+    assert_eq!(env.finish(&term).await, 0);
+
+    let term = env.spawn_on(run, false);
+    term.prompt(1).await;
+    term.keys("draft");
+    term.shows("draft").await;
+    env.kill(libc::SIGHUP);
+    assert_eq!(env.finish(&term).await, 128 + libc::SIGHUP);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dumb_terminal_gets_plain_lines() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    let term = env.spawn_as(r#"export TERM=dumb; run "$@"; code=$?"#);
+    term.shows("> ").await;
+    term.keys("hello\r");
+    wait_until("the turn", &term, || env.server.request_count() == 1).await;
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(env.user_text(0).ends_with("hello"));
+    assert!(!term.output().contains('\x1b'), "{:?}", term.output());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_history_file_is_reported_once() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    std::fs::create_dir(env.path("home/history")).unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+    let out = term.output();
+    assert_eq!(out.matches("cannot use the prompt history").count(), 1);
 }

@@ -160,7 +160,9 @@ fn hung_up() -> bool {
 /// Async-signal-safe.
 fn in_foreground() -> bool {
     // SAFETY: neither call has preconditions.
-    unsafe { libc::tcgetpgrp(0) == libc::getpgrp() }
+    let (foreground, own) = unsafe { (libc::tcgetpgrp(0), libc::getpgrp()) };
+    // -1: stdin is not the controlling terminal, so there is no job control to respect.
+    foreground == -1 || foreground == own
 }
 
 /// Lines from stdin, read on a thread so the loop can keep watching signals.
@@ -435,11 +437,15 @@ fn sync_history(editor: &mut Reedline, path: Option<&Path>) {
     }
 }
 
+/// Warns once per run: a file that cannot be used would fail around every prompt.
 fn warn_history(path: &Path, e: &std::io::Error) {
-    eprintln!(
-        "barehand: warning: cannot use the prompt history {}: {e}",
-        path.display()
-    );
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "barehand: warning: cannot use the prompt history {}: {e}",
+            path.display()
+        );
+    }
 }
 
 // ----- terminal state -----
