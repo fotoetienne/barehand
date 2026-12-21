@@ -205,7 +205,12 @@ printf '%s' "$task" | barehand -p - --max-cost 1 --max-turns 50 >reply.txt 2>sta
 | `--json` | Only JSON lines, ending with `session_end` | As above |
 | Arguments the parser rejects, also with `--json` | Empty | Usage message |
 
-Text and tool output from before the final reply appear only with `--json` and in the session's `log/`. Check the exit code before using stdout, and keep reading both streams until the process ends: a closed stderr currently ends any run with a panic and exit code `101`, and so does a closed stdout without `--json` ([#126](https://github.com/fotoetienne/barehand/issues/126)).
+Text and tool output from before the final reply appear only with `--json` and in the session's `log/`. Check the exit code before using stdout, and keep reading both streams until the process ends. A closed stream can currently end the run with a panic and exit code `101` ([#126](https://github.com/fotoetienne/barehand/issues/126)):
+
+- *stderr*, with or without `--json`: at the next line written there. If it was closed from the start, that is the session line, before the first model call. If it was closed later, it can be the final status line, after the work is finished and saved.
+- *stdout*, without `--json`: only when a `done` run prints its reply, after the session was saved. Other statuses print nothing there and keep their exit code.
+
+So `101` does not mean that nothing ran: look at the session's status before you retry, because a retry may repeat finished work.
 
 **Exit codes.** The table above maps every `SessionStatus`. By cause:
 
@@ -223,7 +228,7 @@ Text and tool output from before the final reply appear only with `--json` and i
 
 Exit `0` means that the model stopped calling tools, not that the task succeeded.
 
-**Limits.** `--max-turns` counts the model turns of this run. `--max-cost` counts the whole session, earlier runs and a fork's parent included, and is checked before each turn: a run can overshoot it by one turn, and a final reply that crosses it still exits `0`. A session created by `-p` saves both, and they apply when it is resumed; flags given on resume hold for that run only. So continuing after `stopped_max_cost` takes a higher `--max-cost` each time. A `--session <dir>` container does not save them: pass them on every run, or put `max_turns` and `max_cost_usd` in its `config.json`.
+**Limits.** Without flags or configuration, a headless run stops after 1000 turns and has no cost limit. `--max-turns` counts the model turns of this run. `--max-cost` counts the whole session, earlier runs and a fork's parent included, and is checked before each turn: a run can overshoot it by one turn, and a final reply that crosses it still exits `0`. A session created by `-p` saves both, and they apply when it is resumed; flags given on resume hold for that run only. So continuing after `stopped_max_cost` takes a higher `--max-cost` each time. A `--session <dir>` container does not save them: pass them on every run, or put `max_turns` and `max_cost_usd` in its `config.json`.
 
 There is no overall time limit. While the network is down, or when the API host name does not resolve, a run retries forever and, without `--json`, silently ([#129](https://github.com/fotoetienne/barehand/issues/129)). Set `retry_budget_s`, or `unbounded_connection_retries: false`, in `$BAREHAND_HOME/config.json` before the session is created (an existing session keeps the values in its own `config.json`), or end the run with `SIGTERM` after a time of your choice.
 
