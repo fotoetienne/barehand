@@ -131,6 +131,6 @@ The result is an estimate, like the clock: early eviction and the lookback windo
 
 ## Decisions (2026-12-20)
 
-1. **Automatic savepoints** are built but off by default (`auto_savepoint: false`). A turn the user did not start needs their consent.
+1. **Automatic savepoints** will be built, off by default (`auto_savepoint: false`). A turn the user did not start needs their consent.
 2. **Fresh-resume limits** are 100,000 tokens with a savepoint and 150,000 without.
 3. **Keep-alive** is deferred until logged `cache_expired` events show a need for it.

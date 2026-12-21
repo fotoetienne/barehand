@@ -61,7 +61,7 @@ JSON lines, one object per line, UTF-8, `\n` terminated. Stdout carries only pro
 
 ### Events (barehand to client)
 
-Every `--json` event is sent with the same `type`, fields, and meaning. That format is the only one to document and test; journal lines stay internal. As with `--json`, `session_start` comes first and `session_end` last.
+Every `--json` event is sent with the same `type`, fields, and meaning. That format is the only one to document and test; journal lines stay internal. Their order is that of `--json`: `session_start` is the first of them and `session_end` the last. Only `trust_required`, and the `response` to a command that answers it, can come before `session_start`.
 
 `--rpc` adds these:
 
@@ -72,7 +72,7 @@ Every `--json` event is sent with the same `type`, fields, and meaning. That for
 | `trust_required` | `workdir` | Folder trust is undecided. Sent before `session_start`; only `trust` and `shutdown` are accepted until it is answered. |
 | `response` | `id`, `ok`, `result` or `error` | Reply to a command carrying `id`. |
 
-Events are queued as for `--json`, so a slow reader never blocks a turn. If the reader falls too far behind or stdout cannot be written, no more events are sent, and the process ends as it does on stdin EOF.
+Events are queued as for `--json`, so a slow reader never blocks a turn. If the reader falls too far behind or stdout cannot be written, no more events are sent, and the client counts as disconnected (see [Lifecycle](#lifecycle)). This differs from `--json`, where the run goes on without events: an `--rpc` process without a client has nothing left to do after its turn, and would keep the session locked.
 
 ### Commands (client to barehand)
 
@@ -83,7 +83,7 @@ Events are queued as for `--json`, so a slow reader never blocks a turn. If the 
 | `model` | `model`, optional `provider`, `effort` | Switches between turns. Changing the provider works once `Agent::switch_model` supports it (#88). |
 | `trust` | `trusted` (bool) | Answers `trust_required`; records it via `record_trust`. |
 | `state` | | Responds with `items()`, `meta()`, and `config()` for a full redraw. Between turns only. |
-| `shutdown` | | Same as `SIGTERM`: cancel, `write_final`, exit with code 143 if a turn was running, else exit 0. |
+| `shutdown` | | During a turn, same as `SIGTERM`: cancel it, `write_final` with status `interrupted`, exit 143. Between turns, same as `/exit`: `set_idle`, exit 0. |
 
 Commands may carry an `id`; the matching `response` echoes it. Commands that are invalid for the current state (for example `model` mid-turn) get `ok: false` rather than being queued.
 
@@ -99,8 +99,15 @@ Queuing a `submit` mid-turn needs a way to add messages while `run_turn` holds t
 ## Lifecycle
 
 - **Locking.** The `--rpc` process holds `SessionLock` until it exits, like the interactive CLI, so one frontend has the session at a time. To hand a session over, the first process has to exit. If spawning fails with `SessionBusy`, the supervisor falls back to the read-only view.
-- **Stdin EOF.** Let the running turn finish, `set_idle`, emit `session_end`, and exit 0. Killing the supervisor therefore never truncates a turn.
-- **Idle reaping.** All state is on disk, so the supervisor may `shutdown` children idle past a threshold and respawn on the next `submit`. Respawning loses nothing but the process; the prompt cache is server-side and keyed by `cache_key`. The threshold should come from the cache clock in [cache-awareness.md](cache-awareness.md): reaping is free while the cache is warm and the savepoint decision belongs to the session, not the supervisor.
+- **Disconnect.** Stdin EOF, a stdout that cannot be written, and a reader that fell too far behind are handled alike:
+  - The running turn is not cancelled. It finishes, messages already queued included, within its usual limits (`--max-turns`, `--max-cost`). No further commands are read.
+  - The session is saved as after any turn, then `set_idle` runs, which keeps an `error` or `stopped_*` status. The process exits 0.
+  - `session_end` is sent if stdout still works. The process waits for unread output only until nothing was read for 10 seconds, so a stuck reader cannot keep the session locked.
+  - Nothing depends on the client having received `session_end`. A client that did not get it resumes the session and sends `state`, which has the result of the turn. Until the old process exits, this fails with `SessionBusy`, so the client tries again.
+
+  Losing the supervisor therefore never truncates a turn.
+- **Signals.** `SIGTERM` behaves as in the interactive CLI: `interrupted()`, `write_final`, and exit 143, also between turns. A supervisor that wants a clean end sends `shutdown`.
+- **Idle reaping.** All state is on disk, so the supervisor may `shutdown` children idle past a threshold and respawn on the next `submit`. Respawning loses nothing but the process. The prompt cache is on the provider's side, so a new process can still hit it if it sends the same prefix before the cache expires. That is likely but not guaranteed: Anthropic matches the prefix up to its cache breakpoints, OpenAI also uses `cache_key` for routing unless `prompt_cache_key` is off, and any provider can evict early. A miss costs more but loses no data. The threshold should come from the cache clock in [cache-awareness.md](cache-awareness.md): reaping usually costs nothing while the cache is warm and the savepoint decision belongs to the session, not the supervisor.
 - **Read-only view.** Sessions started from a terminal, headless benchmark runs, and sessions held by another process are shown by tailing `log/journal.jsonl` and reading `transcript.json` and `.state/meta.json`, without taking the lock. Readers tolerate a partial last journal line.
 - **Session list.** Read the sessions root as `cli::list_sessions` does, plus `session.json` titles; no child is needed.
 
