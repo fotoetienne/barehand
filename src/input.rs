@@ -5,7 +5,7 @@
 //! normal mode, so `Ctrl-C` arrives as `SIGINT` and `bash` commands find it unchanged.
 
 use std::borrow::Cow;
-use std::io::{IsTerminal, Read as _, Write};
+use std::io::{BufRead, IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,7 +61,7 @@ impl Input {
         let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
         let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         if dumb || !terminal || stdin_cannot_be_polled() {
-            return Self::Lines(spawn_stdin_reader());
+            return Self::Lines(spawn_text_reader());
         }
         Self::Editor(Box::new(Editor {
             history: home.join("history"),
@@ -130,7 +130,7 @@ impl Input {
                 }
                 Err(err) => {
                     eprintln!("barehand: the prompt editor failed ({err}); reading plain lines");
-                    *self = Self::Lines(spawn_stdin_reader());
+                    *self = Self::Lines(spawn_text_reader());
                 }
             }
         }
@@ -185,18 +185,23 @@ fn in_foreground() -> bool {
     foreground == -1 || foreground == own
 }
 
-/// Lines from stdin, read on a thread so the loop can keep watching signals.
-fn spawn_stdin_reader() -> UnboundedReceiver<String> {
+/// Lines from stdin without their line ending, read on a thread so the loop can keep watching
+/// signals. The channel closes at EOF, or when `parse` returns `None`.
+pub(crate) fn spawn_stdin_reader<T: Send + 'static>(
+    parse: impl Fn(Vec<u8>) -> Option<T> + Send + 'static,
+) -> UnboundedReceiver<T> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        let stdin = std::io::stdin();
+        let mut stdin = std::io::stdin().lock();
         loop {
-            let mut line = String::new();
-            match stdin.read_line(&mut line) {
+            let mut line = Vec::new();
+            match stdin.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\n', '\r']).to_string();
-                    if tx.send(trimmed).is_err() {
+                    while matches!(line.last(), Some(b'\n' | b'\r')) {
+                        line.pop();
+                    }
+                    if parse(line).is_none_or(|l| tx.send(l).is_err()) {
                         break;
                     }
                 }
@@ -204,6 +209,11 @@ fn spawn_stdin_reader() -> UnboundedReceiver<String> {
         }
     });
     rx
+}
+
+/// [`spawn_stdin_reader`] for text. Ends at a line that is not UTF-8.
+fn spawn_text_reader() -> UnboundedReceiver<String> {
+    spawn_stdin_reader(|line| String::from_utf8(line).ok())
 }
 
 // ----- editor -----

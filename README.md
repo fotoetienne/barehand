@@ -45,6 +45,8 @@ To run a single task headless and print the final reply to stdout, pass `-p`:
 
 Add `--json` to stream events (text, tool calls, usage, errors, and the final status) to stdout as JSON lines while the task runs. The schema is in [docs/design-spec.md](docs/design-spec.md#headless-jsonl-events---json).
 
+To drive a session from another program, such as an editor or a UI, run `barehand --rpc`: it reads commands from stdin and writes the same events to stdout. The protocol is in [docs/design-spec.md](docs/design-spec.md#rpc-mode---rpc).
+
 In interactive mode, use these slash commands:
 
 - `/model <name>`: switch models for the current run.

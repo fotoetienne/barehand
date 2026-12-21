@@ -456,7 +456,8 @@ impl AgentBuilder {
             cancel: CancellationToken::new(),
             notes,
             warnings,
-            queued: VecDeque::new(),
+            queued: MessageQueue::default(),
+            unsaved_messages: false,
             observer: self.observer,
             events: self.events,
             confirm_events: self.confirm_events,
@@ -702,6 +703,33 @@ fn apply_prompt_override(
     Ok(())
 }
 
+/// User messages waiting for the loop, shared with whoever adds them while
+/// [`Agent::run_turn`] borrows the agent. Clones refer to the same queue.
+#[derive(Clone, Default)]
+pub struct MessageQueue(Arc<std::sync::Mutex<VecDeque<String>>>);
+
+impl MessageQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds a message. The running turn sends it with its next model call. If the turn ends
+    /// without another call, the message stays here for the next one.
+    pub fn push(&self, text: impl Into<String>) {
+        self.lock().push_back(text.into());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn pop(&self) -> Option<String> {
+        self.lock().pop_front()
+    }
+}
+
 /// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
 pub struct Agent {
     session: Session,
@@ -719,7 +747,9 @@ pub struct Agent {
     notes: Vec<String>,
     warnings: Vec<String>,
     /// User messages submitted while a turn runs.
-    queued: VecDeque<String>,
+    queued: MessageQueue,
+    /// [`Agent::save_queued_messages`] moved messages into the transcript but could not save it.
+    unsaved_messages: bool,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
@@ -901,7 +931,36 @@ impl Agent {
 
     /// Queues a user message; the next iteration of the loop appends it.
     pub fn queue_user_message(&mut self, text: impl Into<String>) {
-        self.queued.push_back(text.into());
+        self.queued.push(text);
+    }
+
+    /// The queue behind [`Agent::queue_user_message`], for adding messages during a turn.
+    pub fn message_queue(&self) -> MessageQueue {
+        self.queued.clone()
+    }
+
+    /// Moves queued messages into the transcript and saves it, without calling the model. For
+    /// a turn that stopped before it reached them: the next turn answers them.
+    ///
+    /// After an error they are kept in memory only, and calling this again tries again. That
+    /// includes a `transcript.json` with an unusable edit, which is never overwritten.
+    pub fn save_queued_messages(&mut self) -> Result<(), AgentError> {
+        if self.queued.is_empty() && !self.unsaved_messages {
+            return Ok(());
+        }
+        self.start()?;
+        self.sync_transcript("between turns")?;
+        // `commit` would save only `meta.json` and report success.
+        if self.holding_unreadable_edit() {
+            return Err(AgentError::Other(
+                "transcript.json was edited and cannot be read; repair it first".to_string(),
+            ));
+        }
+        self.unsaved_messages = true;
+        self.drain_queue();
+        self.commit(false)?;
+        self.unsaved_messages = false;
+        Ok(())
     }
 
     /// Replaces the cancelled token so the next turn can run after an interrupt. Interactive
@@ -914,6 +973,7 @@ impl Agent {
 
     /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
     /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
+    /// After an error the message is not part of the session.
     pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
         if text.trim().is_empty() {
             return Err(AgentError::Usage("the message is empty".to_string()));
@@ -927,15 +987,22 @@ impl Agent {
                 trusted_root(&self.cfg).as_deref(),
                 &self.cfg,
             );
+            let item = self.provider.user_message(&[&context, text]);
+            self.push_item(item);
+            if let Err(e) = self.commit(false) {
+                // Take the message back, so the caller can submit it again. Also from the
+                // file, in case only `meta.json` could not be saved.
+                self.store
+                    .rewrite_items(&mut self.session.meta, |items| items.clear());
+                let _ = self.commit(false);
+                return Err(e);
+            }
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
                 "user",
                 json!({"text": text, "images": 0, "queued": false, "context_only": false}),
             );
-            let item = self.provider.user_message(&[&context, text]);
-            self.push_item(item);
-            self.commit(false)?;
         } else {
             self.queue_user_message(text);
         }
@@ -992,7 +1059,20 @@ impl Agent {
         provider: Option<ProviderKind>,
         model: Option<String>,
     ) -> Result<(), AgentError> {
+        self.switch_model_and_effort(provider, model, None)
+    }
+
+    /// [`Agent::switch_model`] that also sets the reasoning effort. `None` keeps a setting.
+    pub fn switch_model_and_effort(
+        &mut self,
+        provider: Option<ProviderKind>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(), AgentError> {
         let mut cfg = self.cfg.clone();
+        if let Some(e) = effort {
+            cfg.reasoning_effort = e;
+        }
         let switching_provider = provider.is_some_and(|p| p != cfg.provider);
         if let Some(p) = provider {
             cfg.provider = p;
@@ -2319,7 +2399,7 @@ impl Agent {
     }
 
     fn drain_queue(&mut self) {
-        while let Some(text) = self.queued.pop_front() {
+        while let Some(text) = self.queued.pop() {
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,

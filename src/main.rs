@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
-use barehand::cli::{Start, Target, resolve_start};
+use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
 use barehand::config::Config;
-use barehand::events::{AgentEvent, JsonlWriter, UsageTotals};
+use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::{Agent, PromptOverride, Session, SessionStatus};
@@ -96,6 +96,10 @@ struct Cli {
     /// reply.
     #[arg(long)]
     json: bool,
+    /// Drive one session from another program: read commands from stdin and write events to
+    /// stdout, both as JSON lines.
+    #[arg(long, conflicts_with_all = ["prompt", "session", "json", "initial_prompt"])]
+    rpc: bool,
     /// Continue the most recent session in the current directory.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     continue_session: bool,
@@ -184,6 +188,11 @@ fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T
         .map_err(|_| format!("invalid value for --{flag}: {raw}"))
 }
 
+/// Prints a configuration warning.
+fn warn(message: &str) {
+    print_diagnostic(&format!("warning: {message}"));
+}
+
 /// Applies the runtime-override flags on top of the loaded configuration.
 fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if let Some(p) = &cli.provider {
@@ -222,7 +231,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         cfg.no_tools = true;
     }
     for key in cfg.ignored_tool_keys() {
-        eprintln!("barehand: warning: ignored request_extra.{key}: tools are disabled (no_tools)");
+        warn(&format!(
+            "ignored request_extra.{key}: tools are disabled (no_tools)"
+        ));
     }
     cfg.validate().map_err(|e| e.to_string())
 }
@@ -374,14 +385,7 @@ fn emit_end(
     exit_code: i32,
 ) {
     if let Some(w) = events {
-        w.write(&AgentEvent::SessionEnd {
-            session_id: agent.map(|a| a.meta().session_id.clone()),
-            status,
-            summary: summary.to_string(),
-            exit_code,
-            turns: agent.map_or(0, |a| a.meta().turn),
-            usage: agent.map_or_else(UsageTotals::default, |a| a.meta().into()),
-        });
+        w.write(&AgentEvent::session_end(agent, status, summary, exit_code));
         drain_events(w, || {
             let cancelled = agent.is_some_and(|a| a.cancel_token().is_cancelled());
             stall_limit(status, cancelled)
@@ -401,24 +405,6 @@ fn fail_headless(events: &Events, agent: Option<&Agent>, message: &str) -> i32 {
     emit_end(events, agent, SessionStatus::Error, message, 1);
     1
 }
-
-/// Makes `SIGINT` and `SIGTERM` end the process at once with `128 + signal`. Called when the
-/// run is over and saved: there is nothing left to cancel, and writing the result may block
-/// on a reader that stopped draining stdout.
-#[cfg(unix)]
-fn exit_on_signals() {
-    extern "C" fn exit_now(sig: libc::c_int) {
-        // SAFETY: `_exit` is async-signal-safe.
-        unsafe { libc::_exit(128 + sig) }
-    }
-    for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler only calls `_exit`.
-        unsafe { libc::signal(sig, exit_now as *const () as libc::sighandler_t) };
-    }
-}
-
-#[cfg(not(unix))]
-fn exit_on_signals() {}
 
 /// Runs a headless session and returns the process exit code.
 fn run_headless(cli: &Cli, events: &Events) -> i32 {
@@ -445,12 +431,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         return fail_headless(events, Some(&agent), &e.to_string());
     }
     if let Some(w) = events {
-        w.write(&AgentEvent::SessionStart {
-            session_id: agent.meta().session_id.clone(),
-            session_dir: agent.session().dir.to_string_lossy().into_owned(),
-            provider: agent.config().provider,
-            model: agent.config().request_model().to_string(),
-        });
+        w.write(&AgentEvent::session_start(&agent));
     }
     let result = rt.block_on(agent.run_headless());
     // Takes over from the agent's signal watcher, which is still running.
@@ -589,12 +570,18 @@ fn login(service: &str) -> i32 {
     }
 }
 
-/// Runs the interactive loop (`barehand`, `-c`, `--resume <prefix> [--fork]`).
+/// Runs the interactive loop (`barehand`, `-c`, `--resume <prefix> [--fork]`), or with
+/// `--rpc` the same session driven over stdin and stdout.
 fn run_interactive(cli: Cli) -> i32 {
+    let run = if cli.rpc {
+        barehand::rpc::run
+    } else {
+        barehand::cli::run
+    };
     let home = barehand_home();
     let start = cli.start();
     let load_home = home.clone();
-    barehand::cli::run(barehand::cli::Options {
+    run(barehand::cli::Options {
         home,
         start,
         prompt_override: cli.prompt_override(),
@@ -602,7 +589,7 @@ fn run_interactive(cli: Cli) -> i32 {
         load_config: Box::new(move |dir| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
-                eprintln!("barehand: warning: {w}");
+                warn(w);
             }
             let mut cfg = loaded.config;
             apply_overrides(&mut cfg, &cli)?;
@@ -629,8 +616,16 @@ fn main() {
         eprintln!("barehand: --json needs -p or --session");
         std::process::exit(1);
     }
+    if cli.rpc && cli.command.is_some() {
+        eprintln!("barehand: --rpc cannot be combined with a subcommand");
+        std::process::exit(1);
+    }
     if let Some(Cmd::Login { service }) = &cli.command {
         std::process::exit(login(service));
+    }
+    if cli.rpc && std::io::stdin().is_terminal() {
+        eprintln!("barehand: --rpc reads commands from another program, but stdin is a terminal");
+        std::process::exit(1);
     }
     if cli.prompt.is_none() && cli.session.is_none() {
         std::process::exit(run_interactive(cli));

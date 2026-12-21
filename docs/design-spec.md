@@ -108,6 +108,7 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 - `barehand -p "<prompt>"` (headless run: status logs on stderr, final reply on stdout). Combine with `-c` or `--resume <prefix> [--fork]` to append the prompt to an existing session; a missing or ambiguous prefix exits `1`. When the session's recorded `max_turns` is `null` (it was interactive), the user-level or default headless cap applies.
 - `barehand -p -` (headless run with the prompt read from stdin until EOF; also works with `--session <dir>`, where it overrides `task.md`, and with `-c` or `--resume`. An empty or whitespace-only prompt exits `1`).
 - `--json` (with `-p` or `--session`): stream events to stdout as JSON lines instead of the final reply (see below).
+- `barehand --rpc` (one session driven by another program over stdin and stdout; see [RPC mode](#rpc-mode---rpc)). Combine with `-c` or `--resume <prefix>`.
 - `barehand --session <dir>` (container mode: read `task.md`, `config.json`, and `prompt.md` from `<dir>`). Cannot be combined with `-c` or `--resume`.
 - Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`), `--no-tools`.
 - System prompt: `--append-system-prompt <text>` adds literal text after the rendered prompt (or after a container's own `prompt.md`); `--system-prompt <text>` replaces the base template, with the same placeholders and the interactive and cache notes still appended; with `--session` it overwrites the container's `prompt.md`. The two are mutually exclusive. The change is written to `prompt.md` and recorded in `meta.json` (`prompt_override`), so resumes, forks, and provider switches keep it without the flag. Passing a different value on resume rewrites `prompt.md` and gives the session a new `cache_key`; passing the same value changes nothing, unless someone else wrote `prompt.md` since (its hash is no longer `prompt_sha`). Then `--system-prompt` overwrites it again, and `--append-system-prompt` adds its text to the new file unless the file already ends with it. A prompt written by someone else is never cut or dropped by an append. In a running REPL, `/new` uses the flags, while `/resume` and `/fork` keep that session's own prompt.
@@ -130,6 +131,44 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 - `session_end` (always last, also when startup fails; a stream that ends without it, possibly in a partial line, means that the process died, a signal cut the output off, or the reader fell too far behind): `session_id` (or `null`), `status` (`SessionStatus`), `summary`, `exit_code`, `turns`, `usage`.
 
 `total` and `session_end.usage` hold `model_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `complete` (`false` once the usage of any response is unknown, because the call did not report it, was cut short by a failure, a cancellation, or a crash, or sent a request that got no answer; the counts may then be too low), and `cost_usd`, accumulated over the whole session, including earlier runs of a resumed one. A `cost_usd` is `null` when a price is unknown, and in the totals also when `complete` is `false`; `--max-cost` then keeps counting the known cost. Arguments the parser rejects exit 1 with a message on stderr and no events. If stdout cannot be written, the run continues without events. Events are written by a separate thread, so a slow reader never blocks the run. If more than 16 MiB of events wait to be read, no more are sent (with a warning on stderr), so keep draining stdout until EOF. At the end of the run the process waits until stdout has taken every queued event; a run that got a signal stops waiting once nothing was read for 10 seconds. A second signal, or any signal once the run is over and only the final output remains, ends the process at once with `128 + signal`.
+
+#### RPC mode (`--rpc`)
+
+`barehand --rpc [--resume <prefix> | --continue] [--model ...]` lets another program drive one session: it writes commands to stdin and reads events from stdout, both as JSON lines in UTF-8. The other runtime overrides and the system prompt flags work too. It conflicts with `-p`, `--session`, `--json`, and a first message after `--`, and it exits `1` if stdin is a terminal, which it never reads. Stdout carries nothing but protocol lines. The design and its reasons are in [rpc-and-frontends.md](rpc-and-frontends.md).
+
+**Events** are those of `--json`, with the same fields, order, and queueing, and these. Like the others they have `ts`, but no `turn`:
+
+- `trust_required`: `workdir`. The folder has no trust decision. Comes before `session_start`, only `trust` and `shutdown` are accepted until it is answered, and no session is created or opened before.
+- `ready`: `protocol` (`1`), `workdir`, `status`. Follows `session_start` and any `recovery` of a session whose last process died: commands are accepted from now on.
+- `idle`: `status`, `text`. The turn ended, nothing is queued, and commands are accepted. `status` is how the turn ended (`replied`, `interrupted`, `error`, ...) and `text` its reply or the reason. Not sent when the process ends instead.
+- `response`: `id`, `ok`, and `result` or `error` (a string).
+
+**Commands** are objects with a `type` and an optional `id` of any JSON type, which the `response` repeats. A command without the field gets a response (with `id: null`) only when it fails, or for `state`. A line that is not valid JSON, an unknown `type`, a missing field, and a command that the current state does not allow all get `ok: false`, change nothing, and do not end the process. Unknown fields and blank lines are ignored.
+
+| `type` | Fields | When | Effect and `result` |
+|---|---|---|---|
+| `submit` | `text` | after `ready` | Starts a turn (`{"queued": false}`), or queues the message during one (`{"queued": true}`). |
+| `cancel` | | during a turn | Cancels it, as `SIGINT` does. |
+| `model` | `model`, optional `provider`, `effort` | between turns | Switches for this run. Returns `provider`, `model`, `effort`. Another provider is refused for now. |
+| `trust` | `trusted` (bool) | after `trust_required` | Records the decision in `$BAREHAND_HOME/config.json` and goes on, in an untrusted folder without its instructions. |
+| `state` | | between turns | Returns `items`, `meta`, and `config`. |
+| `shutdown` | | always | During a turn cancels it and exits `143`; otherwise saves the session as `idle` and exits `0`. |
+
+A queued message goes out with the next model call of the running turn. If there is none, a turn that ended with a reply is followed by another turn before `idle`. When the turn ends in any other way, the queued messages are saved in the transcript and the next turn sees them, except that messages sent after the last `cancel` are answered in a turn of their own. If saving fails, for example because `transcript.json` holds an edit that cannot be read, an `error` event says so before `idle`, and it is tried again when the process ends.
+
+`state` has no credentials from the configuration: header values, `shell_environment_policy.set`, and strings and numbers in `request_extra` below keys such as `authorization` or `api_key` are redacted, URLs there and in `api_base` show only their scheme, host, and port, and the user-level keys (`hooks`, `mcp_servers`, `projects`) are left out. `items` is the history as it is, including whatever commands printed.
+
+**End of the process.** `session_end` is last, and the session's lock is released before it is sent, so its reader can resume the session at once. The exit code says how the process ended, not how the last turn did:
+
+| Cause | Session | Exit code |
+|---|---|---|
+| `shutdown` between turns | `idle` (an `error` or `stopped_*` status stays) | `0` |
+| Disconnect: stdin EOF, a failed write to stdout, or a reader more than 16 MiB behind (a single event larger than that, such as a `state` response, does not count, but some output has to be read every 10 seconds while it waits) | A running turn finishes first, queued messages included; then as above | `0` |
+| `shutdown` during a turn, `SIGTERM` at any time | `interrupted`, with `log/result.md` | `143` |
+| Startup failure, `SessionBusy` included | unchanged | `1` |
+| Queued messages could not be saved at the end, by any of the causes above | without these messages | `1`, with an `error` event and `session_end.status` `error` |
+
+`SIGINT` cancels a running turn and does nothing between turns. A second signal during the same turn ends the process at once with `128 + signal`. A turn that goes on after a disconnect keeps its usual limits only: during a network outage it retries until the network is back, unless `retry_budget_s` is set or `unbounded_connection_retries` is off, and holds the lock until then. Send `SIGTERM` to stop it. At the end the process waits for unread output until nothing was read for 10 seconds.
 
 Process exit codes in headless mode:
 
