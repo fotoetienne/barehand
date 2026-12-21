@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use barehand::agent::{Agent, HeadlessOutcome};
-use barehand::config::{Config, HookSpec, PricingRate, PromptOverride, SessionStatus};
+use barehand::config::{CacheState, Config, HookSpec, PricingRate, PromptOverride, SessionStatus};
 use barehand::session::{sha256_hex, write_bytes_atomic};
 use barehand::transcript::TranscriptStore;
 use mock_server::{MockServer, Reply};
@@ -5230,4 +5230,198 @@ async fn the_first_call_of_a_fork_has_no_request_to_compare_with() {
     next_turn(&mut agent).await;
     assert_eq!(env.server.request_count(), 2);
     assert!(cache_misses(&agent).is_empty());
+}
+
+// ----- cache clock after a switch -----
+
+/// The state a second after the last call.
+fn state_after_call(agent: &Agent) -> CacheState {
+    agent.cache_state(agent.meta().last_call_ts + 1.0)
+}
+
+fn is_warm(agent: &Agent) -> bool {
+    matches!(state_after_call(agent), CacheState::Warm { .. })
+}
+
+const COLD: CacheState = CacheState::Cold { secs_since: 0.0 };
+
+fn switch_api_to(env: &Env, agent: &mut Agent, kind: barehand::config::ProviderKind) {
+    use barehand::AnyProvider;
+    use barehand::config::ProviderKind;
+    use barehand::providers::{AnthropicProvider, ResponsesProvider};
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let provider = match kind {
+        ProviderKind::Anthropic => AnyProvider::Anthropic(AnthropicProvider::new(client, None)),
+        _ => AnyProvider::Responses(ResponsesProvider::new(client, None)),
+    };
+    agent.switch_api(kind, provider).unwrap();
+}
+
+#[tokio::test]
+async fn a_model_switch_is_cold_until_it_is_undone_or_a_call_is_made() {
+    let env = Env::new(vec![
+        say("a"),
+        Reply::status(400, "rejected"),
+        Reply::status(400, "rejected"),
+        say("b"),
+        say("c"),
+        say("d"),
+    ])
+    .await;
+    let (_, mut agent) = run(&env, env.cfg()).await;
+    assert!(is_warm(&agent));
+    let first = agent.config().request_model().to_string();
+    let switch = |agent: &mut Agent, model: &str| {
+        agent.switch_model(None, Some(model.to_string())).unwrap();
+    };
+
+    switch(&mut agent, "gpt-other");
+    assert_eq!(state_after_call(&agent), COLD);
+    agent.submit_user_message("rejected").unwrap();
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    assert_eq!(cache_expired(&agent).len(), 1);
+    assert_eq!(state_after_call(&agent), COLD, "nothing was accepted");
+    switch(&mut agent, &first);
+    assert!(is_warm(&agent), "switched back");
+
+    // Still the cache whose loss was logged, also after a reopen.
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut other = env.cfg();
+    other.model = Some("gpt-other".into());
+    let mut agent = env.reopen(&dir, other.clone());
+    assert_eq!(state_after_call(&agent), COLD);
+    agent.submit_user_message("rejected again").unwrap();
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    assert_eq!(cache_expired(&agent).len(), 1);
+    for prompt in ["cold", "warm"] {
+        agent.submit_user_message(prompt).unwrap();
+        agent.run_turn(false).await.unwrap();
+        assert!(is_warm(&agent));
+        assert_eq!(cache_expired(&agent).len(), 1);
+    }
+
+    drop(agent);
+    assert!(is_warm(&env.reopen(&dir, other)), "reopened unchanged");
+    let mut agent = env.reopen(&dir, env.cfg());
+    assert_eq!(state_after_call(&agent), COLD, "reopened with the first");
+    agent.submit_user_message("cold").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(cache_expired(&agent).len(), 2, "another cache");
+}
+
+#[tokio::test]
+async fn a_provider_switch_is_cold_until_it_is_undone() {
+    use barehand::config::ProviderKind;
+    let env = Env::new(vec![say("a")]).await;
+    let mut cfg = env.cfg();
+    // The model stays the same, so that only the provider differs.
+    cfg.model = Some("gpt-5".into());
+    let (_, mut agent) = run(&env, cfg.clone()).await;
+    switch_api_to(&env, &mut agent, ProviderKind::Anthropic);
+    assert_eq!(state_after_call(&agent), COLD);
+    let dir = agent.session().dir.clone();
+    drop(agent);
+
+    cfg.provider = ProviderKind::Anthropic;
+    let mut agent = env.reopen(&dir, cfg);
+    assert_eq!(state_after_call(&agent), COLD, "reopened");
+    switch_api_to(&env, &mut agent, ProviderKind::OpenaiResponses);
+    assert!(is_warm(&agent), "switched back");
+}
+
+#[tokio::test]
+async fn a_fork_inherits_the_clock_only_if_nothing_changed() {
+    let env = Env::new(vec![say("a"), say("b"), say("c")]).await;
+    let sessions = env.root.path().join("sessions");
+    let fork = |dir: &Path| barehand::Session::fork(dir, &sessions).unwrap().dir;
+    let dir = env.agent(env.cfg()).session().dir.clone();
+    for dir in [fork(&dir), dir.clone()] {
+        let uncalled = env.reopen(&dir, env.cfg());
+        assert_eq!(uncalled.cache_state(1e9), CacheState::Unknown);
+    }
+
+    // A prompt that does not name the transcript is the same in the fork.
+    let mut parent = open_with(&env, &dir, PromptOverride::Replace("Be terse.".into()));
+    parent.submit_user_message("hi").unwrap();
+    parent.run_turn(false).await.unwrap();
+    assert!(is_warm(&parent));
+    let child = env.reopen(&fork(&dir), env.cfg());
+    assert_eq!(child.meta().last_call_ts, parent.meta().last_call_ts);
+    assert_eq!(state_after_call(&child), state_after_call(&parent));
+
+    let mut model = env.cfg();
+    model.model = Some("gpt-other".into());
+    assert_eq!(state_after_call(&env.reopen(&fork(&dir), model)), COLD);
+    let change = PromptOverride::Append("ROLE".into());
+    assert_eq!(
+        state_after_call(&open_with(&env, &fork(&dir), change)),
+        COLD
+    );
+    // Only the provider differs: the prompt does not depend on it.
+    let mut provider = env.cfg();
+    provider.model = Some(env.cfg().request_model().to_string());
+    let mut switched = env.reopen(&fork(&dir), provider);
+    let prompt = prompt_md(&switched.session().dir);
+    switch_api_to(
+        &env,
+        &mut switched,
+        barehand::config::ProviderKind::Anthropic,
+    );
+    assert_eq!(prompt_md(&switched.session().dir), prompt);
+    assert_eq!(state_after_call(&switched), COLD);
+
+    // The built-in prompt names the transcript, whose path is another one in the fork.
+    let (_, parent) = run(&env, env.cfg()).await;
+    let dir = parent.session().dir.clone();
+    drop(parent);
+    assert!(is_warm(&env.reopen(&dir, env.cfg())), "reopened unchanged");
+    let child = fork(&dir);
+    assert_ne!(prompt_md(&child), prompt_md(&dir));
+    assert_eq!(state_after_call(&env.reopen(&child, env.cfg())), COLD);
+
+    // The one for sessions without tools does not.
+    let mut no_tools = env.cfg();
+    no_tools.no_tools = true;
+    let (_, parent) = run(&env, no_tools.clone()).await;
+    let child = fork(&parent.session().dir);
+    assert!(is_warm(&env.reopen(&child, no_tools)));
+
+    // Nothing is known about a session from before `last_request` was recorded.
+    change_meta(&dir, |m| {
+        m.as_object_mut().unwrap().remove("last_request").unwrap();
+    });
+    for dir in [fork(&dir), dir] {
+        let agent = env.reopen(&dir, env.cfg());
+        assert_eq!(state_after_call(&agent), CacheState::Unknown);
+    }
+}
+
+#[tokio::test]
+async fn a_fork_logs_the_lost_cache_its_parent_already_logged() {
+    let rejected = || Reply::status(400, "rejected");
+    let env = Env::new(vec![say("a"), rejected(), rejected(), say("b")]).await;
+    let (_, parent) = run(&env, env.cfg()).await;
+    let dir = parent.session().dir.clone();
+    drop(parent);
+    let mut other = env.cfg();
+    other.model = Some("gpt-other".into());
+    let mut parent = env.reopen(&dir, other.clone());
+    parent.submit_user_message("rejected").unwrap();
+    parent.run_turn(false).await.unwrap();
+    assert_eq!(cache_expired(&parent).len(), 1);
+    assert!(parent.meta().cache_expiry_logged.is_some());
+
+    let sessions = env.root.path().join("sessions");
+    let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+    let mut fork = env.reopen(&child, other);
+    assert!(cache_expired(&fork).is_empty());
+    for prompt in ["rejected", "accepted"] {
+        fork.submit_user_message(prompt).unwrap();
+        fork.run_turn(false).await.unwrap();
+        assert_eq!(cache_expired(&fork).len(), 1, "{prompt}");
+    }
+    assert_eq!(cache_expired(&parent).len(), 1);
 }

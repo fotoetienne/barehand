@@ -23,7 +23,8 @@ Both decisions read one estimate.
 - Add `last_cache_ttl_s` to `.state/meta.json`, set after each accepted call from the TTL the request wrote (the `usage.cache_creation` breakdown on Anthropic, `prompt_cache_retention` on OpenAI), falling back to the configured TTL when the call wrote nothing.
 - Every cache read resets the provider's timer, so expiry is `last_call_ts + last_cache_ttl_s`. A running turn keeps the cache warm, so the clock only matters while the session is idle.
 - A pure function in `barehand-core`, `cache_state(now, last_call_ts, ttl_s) -> Warm { secs_left } | Cold { secs_since } | Unknown`.
-- `cache_state` returns `Cold` when `meta.version` differs from the running binary, because a changed tool schema or `prompt.md` template breaks the byte match regardless of time.
+- The clock returns `Cold` when the next request would use another provider, model, or `prompt.md` than the last accepted call, which `.state/meta.json` records as `last_request`. Without that record it is `Unknown`. A fork copies the clock and the record, so the same rule decides whether it can use the parent's cache.
+- The clock returns `Cold` when `meta.version` differs from the running binary, because a changed tool schema or `prompt.md` template breaks the byte match regardless of time.
 - OpenAI's in-memory retention has no published TTL, so OpenAI sessions without `24h` retention report `Unknown` once a few minutes pass. Both decisions do nothing on `Unknown`.
 
 One clock is enough for an idle session. Anthropic keeps one cache entry per breakpoint, each with its own timer that resets only when a request reads that entry. But every breakpoint in the last request (the end of the conversation, `msg[0]`, the stride milestone, the previous-turn anchor) was read or written at `last_call_ts`, so every entry that matters expires at the same moment. Older entries that the last request did not touch expire sooner and cannot help a return anyway. Per-entry timing matters only for edits during a session (see "Live cache entries for edits").
@@ -84,7 +85,7 @@ The model reads the old session with `bash`, the same way it reads its own trans
 
 To keep reads small on large transcripts, the binary adds `barehand transcript digest <session> [--from <idx>]`. It prints user prompts, assistant text capped at 2,000 characters, tool calls as command lines, and tool errors, each prefixed with its item index, and is built at read time, never stored. In the Claude Code version, the digest came to 2 to 4% of the transcript.
 
-In headless runs, `--on-cold <reopen|fresh|fail>` makes this decision, defaulting to `reopen` so existing scripts behave the same. `--fresh` and `--full` force either path in any mode. This differs from `--fork`, which copies the transcript and so pays the full write.
+In headless runs, `--on-cold <reopen|fresh|fail>` makes this decision, defaulting to `reopen` so existing scripts behave the same. `--fresh` and `--full` force either path in any mode. This differs from `--fork`, which copies the whole transcript. A fork reads the parent's cache while that is warm if its provider, model, and `prompt.md` are unchanged, and pays the full write otherwise. The built-in prompt (with tools) and the `prompt_cache_hint` note contain the path of `transcript.json`, which differs in a fork, so with either a fork always pays the full write.
 
 ## How the decisions fit together
 
@@ -108,7 +109,7 @@ The result is an estimate, like the clock: early eviction and the lookback windo
 - **1h TTL by default in interactive mode.** Headless stays at `"5m"` for FreeHand parity. This removes the 5-minute to 1-hour group of misses and widens the window for decision 1.
 - **Idle countdown in the interactive prompt** for sessions over their fresh-resume limit, such as `cache warm 12 min | context 310k`. UI only, no model call.
 - **Journal events.** `cache_expired` (`gap_s`, `ttl_s`, `rewrite_tokens`, `rewrite_usd`), `savepoint_check` (which condition stopped it, or that it ran), and `resume_decision` (both estimates, the choice, and whether `/reopen` overrode it). Together they let the thresholds be tuned from real use.
-- **`barehand sessions [--json]`** lists each session's status, context size, `cache_state`, and both estimates, reading only `meta.json` and `session.json`.
+- **`barehand sessions [--json]`** lists each session's status, context size, `cache_state`, and both estimates, reading only `meta.json`, `session.json`, and what `cache_state` compares with the last call: the configuration and `prompt.md`.
 
 ## Phases
 
@@ -122,7 +123,7 @@ The result is an estimate, like the clock: early eviction and the lookback windo
 
 ## Verification
 
-- `cache_state`: proptests that `Warm` becomes `Cold` exactly at `last_call_ts + ttl_s`, that `secs_left` never increases as `now` advances, and that a version mismatch is always `Cold`.
+- `cache_state`: proptests that `Warm` becomes `Cold` exactly at `last_call_ts + ttl_s`, that `secs_left` never increases as `now` advances, and that a version mismatch is always `Cold`. Tests for another model, provider, or prompt, for switching back, and for forks.
 - Decision functions as pure code in `barehand-core`, with table tests over `(C, S, w, cache_state, status, turns since the last savepoint attempt)`.
 - `live_entries`: unit tests over recorded traces, and one live staged rollback on Anthropic to confirm the assumption above: run 30 turns on the 5m TTL, wait past the TTL of the early turn-level entries while staying active, roll back to item 23, and check that the request hits the stride milestone at 20 and misses the turn-level entry at 23.
 - Savepoint turn: one request, `cached_tokens` near `C`, and no tool calls.

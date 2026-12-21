@@ -235,6 +235,27 @@ fn default_true() -> bool {
     true
 }
 
+/// What a request has to share with an earlier one to reuse its prompt cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedRequest {
+    pub provider: ProviderKind,
+    /// The model the request asked for. The response may name another one.
+    pub model: String,
+    /// SHA-256 of `prompt.md`. A system prompt in `request_extra` is not looked at.
+    pub prompt_sha: String,
+}
+
+impl CachedRequest {
+    /// A request made with `cfg` and the system prompt `prompt`.
+    pub fn new(cfg: &Config, prompt: &str) -> Self {
+        Self {
+            provider: cfg.provider,
+            model: cfg.request_model().to_string(),
+            prompt_sha: sha256_hex(prompt.as_bytes()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub turn: u64,
@@ -278,6 +299,16 @@ pub struct Meta {
     /// new system prompt) since the last accepted call, so a cache miss is expected.
     #[serde(default)]
     pub prefix_changed: bool,
+    /// What the last accepted call sent. A fork copies it, so its first request is compared with
+    /// the parent's last one. `None` before the first call, and for sessions whose last call was
+    /// made before this field existed.
+    #[serde(default)]
+    pub last_request: Option<CachedRequest>,
+    /// The `last_call_ts` whose lost cache was already logged as `cache_expired`, so that a
+    /// retry of a cold request, here or after a reopen, does not log it again. A fork starts
+    /// with `None`, because it has its own journal.
+    #[serde(default)]
+    pub cache_expiry_logged: Option<f64>,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -357,6 +388,8 @@ impl Meta {
             last_call_request: None,
             last_call_backend: None,
             prefix_changed: false,
+            last_request: None,
+            cache_expiry_logged: None,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -391,8 +424,8 @@ impl Meta {
     }
 
     /// Whether the prompt cache of the last accepted call is still alive at `now`, if the
-    /// session goes on with `cfg`.
-    pub fn cache_state(&self, cfg: &Config, now: f64) -> CacheState {
+    /// session goes on with `cfg` and the system prompt `prompt` (the text of `prompt.md`).
+    pub fn cache_state(&self, cfg: &Config, prompt: &str, now: f64) -> CacheState {
         let ttl_s = self.cache_ttl_s(cfg);
         CacheClock {
             last_call_ts: self.last_call_ts,
@@ -400,6 +433,10 @@ impl Meta {
             // OpenAI's in-memory retention has no published TTL.
             ttl_documented: cfg.sends_cache_ttl() || ttl_s > IN_MEMORY_TTL_S,
             same_version: self.version == env!("CARGO_PKG_VERSION"),
+            same_request: self
+                .last_request
+                .as_ref()
+                .map(|last| *last == CachedRequest::new(cfg, prompt)),
         }
         .state(now)
     }
