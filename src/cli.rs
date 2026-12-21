@@ -20,8 +20,11 @@ use crate::session::{Session, write_json_atomic};
 /// Loads the effective configuration for a new session (`None`) or for the session in a
 /// directory, with command-line overrides applied. Warnings are the loader's business. After
 /// the first session was opened it is given its provider: another one does not get the
-/// overrides that belong to that provider.
-pub type ConfigLoader = Box<dyn Fn(Option<&Path>, Option<ProviderKind>) -> Result<Config, String>>;
+/// overrides that belong to that provider. For a fork of the running session it is also given
+/// the provider that one uses, which the files may not name.
+pub type ConfigLoader = Box<
+    dyn Fn(Option<&Path>, Option<ProviderKind>, Option<ProviderKind>) -> Result<Config, String>,
+>;
 
 /// Which session to start in.
 pub enum Start {
@@ -261,8 +264,12 @@ pub fn latest_in(root: &Path, cwd: &Path) -> Option<SessionEntry> {
 pub enum Target {
     New,
     Dir(PathBuf),
-    /// A copy of the session in this directory.
-    Fork(PathBuf),
+    /// A copy of the session in this directory. `running` is the provider it uses, if it is
+    /// the open one.
+    Fork {
+        dir: PathBuf,
+        running: Option<ProviderKind>,
+    },
 }
 
 /// Finds the session `start` names under `root`. `cwd` is only called for
@@ -283,7 +290,7 @@ pub fn resolve_start(
         Start::Resume { prefix, fork } => {
             let dir = find_by_prefix(root, prefix)?.dir;
             Ok(if *fork {
-                Target::Fork(dir)
+                Target::Fork { dir, running: None }
             } else {
                 Target::Dir(dir)
             })
@@ -307,19 +314,22 @@ pub(crate) struct Sessions {
 impl Sessions {
     /// The configuration `target` will run with.
     pub fn config(&self, target: &Target) -> Result<Config, String> {
-        self.load(match target {
-            Target::New => None,
-            Target::Dir(d) | Target::Fork(d) => Some(d),
-        })
+        match target {
+            Target::New => self.load(None, None),
+            Target::Dir(dir) => self.load(Some(dir), None),
+            Target::Fork { dir, running } => self.load(Some(dir), *running),
+        }
     }
 
-    fn load(&self, dir: Option<&Path>) -> Result<Config, String> {
-        (self.load_config)(dir, self.first_provider.get().copied())
+    fn load(&self, dir: Option<&Path>, running: Option<ProviderKind>) -> Result<Config, String> {
+        (self.load_config)(dir, self.first_provider.get().copied(), running)
     }
 
     /// The session `start` names.
     pub fn resolve(&self, start: &Start) -> Result<Target, String> {
-        resolve_start(start, &self.root, || self.load(None).map(|c| c.workdir))
+        resolve_start(start, &self.root, || {
+            self.load(None, None).map(|c| c.workdir)
+        })
     }
 
     /// Opens `target`, with observers added by `observe`. Reads the configuration again, so a
@@ -333,14 +343,18 @@ impl Sessions {
     ) -> Result<Agent, String> {
         let mut forked = None;
         let (mut builder, override_prompt) = match target {
-            Target::New => (Agent::create(&self.root, self.load(None)?), true),
+            Target::New => (Agent::create(&self.root, self.load(None, None)?), true),
             Target::Dir(dir) => {
-                let cfg = self.load(Some(&dir))?;
+                let cfg = self.load(Some(&dir), None)?;
                 (Agent::open(dir).config(cfg), override_prompt)
             }
-            Target::Fork(parent) => {
-                let (child, cfg) =
-                    Session::fork_and_load(&parent, &self.root, |dir| self.load(Some(dir)))?;
+            Target::Fork {
+                dir: parent,
+                running,
+            } => {
+                let (child, cfg) = Session::fork_and_load(&parent, &self.root, |dir| {
+                    self.load(Some(dir), running)
+                })?;
                 forked = Some(child.dir.clone());
                 (Agent::open(child.dir).config(cfg), override_prompt)
             }
@@ -770,7 +784,10 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
             }
         }
         "new" => Command::Switch(Target::New),
-        "fork" => Command::Switch(Target::Fork(agent.session().dir.clone())),
+        "fork" => Command::Switch(Target::Fork {
+            dir: agent.session().dir.clone(),
+            running: Some(agent.config().provider),
+        }),
         "resume" => match args.first() {
             None => {
                 let sessions = list_sessions(&ui.sessions.root);
@@ -830,13 +847,15 @@ fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
             name => names.push(name),
         }
     }
+    let provider =
+        |name: &str| serde_json::from_value::<ProviderKind>(Value::String(name.to_string())).ok();
     let model = match names[..] {
+        // A provider without a model.
+        [name] if provider(name).is_some() => return Err(MODEL_USAGE.to_string()),
         [model] => model,
-        [provider, model] => {
-            let kind = serde_json::from_value(Value::String(provider.to_string())).map_err(|_| {
-                format!(
-                    "unknown provider {provider}; use openai-responses, anthropic, or openai-chat"
-                )
+        [name, model] => {
+            let kind = provider(name).ok_or_else(|| {
+                format!("unknown provider {name}; use openai-responses, anthropic, or openai-chat")
             })?;
             to.provider = Some(kind);
             model
@@ -882,9 +901,10 @@ fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String
     if old.provider == new.provider {
         // The settings recorded for a switched session go before those in `config.json`.
         let keep = if known.is_empty() {
-            "pass --model or set it in config.json to keep it"
+            "pass --model or set it in config.json to keep it".to_string()
         } else {
-            "pass --model to keep it"
+            let provider = new.provider.name();
+            format!("pass --provider {provider} --model {model} to keep it")
         };
         return format!("model is now {model} for this run; {keep}");
     }
@@ -904,6 +924,12 @@ fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String
     }
     if old.service_tier.is_some() {
         unused.push("service_tier");
+    }
+    if old.max_output_tokens.is_some() {
+        unused.push("max_output_tokens");
+    }
+    if old.context_window.is_some() {
+        unused.push("context_window");
     }
     if !unused.is_empty() {
         report.push_str(&format!(

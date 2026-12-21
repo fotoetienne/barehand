@@ -5920,6 +5920,24 @@ mod provider_switch {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("x-other"), "{warnings:?}");
         assert!(!warnings[0].contains("SECRET"), "{warnings:?}");
+
+        // Leaving the provider does not confirm the header that was only warned about.
+        let mut cfg = user("x-other").config;
+        cfg.auth = "none".into();
+        let mut agent = Agent::open(&dir)
+            .config(cfg)
+            .barehand_home(env.home())
+            .build()
+            .unwrap();
+        agent
+            .switch(ModelSwitch {
+                send_headers: true,
+                ..to(&env, OpenaiChat, "gpt")
+            })
+            .unwrap();
+        let known = &agent.meta().provider_settings;
+        assert_eq!(known[&Anthropic].headers, ["x-gateway-key"]);
+        assert_eq!(known[&OpenaiChat].headers, ["x-other"]);
     }
 
     #[tokio::test]
@@ -5939,6 +5957,8 @@ mod provider_switch {
         cfg.api_key_env = Some("MINE".into());
         cfg.model = Some("gpt-first".into());
         cfg.service_tier = Some("flex".into());
+        cfg.max_output_tokens = Some(100_000);
+        cfg.context_window = Some(400_000);
         cfg.request_extra.insert("model".into(), json!("gpt-extra"));
         let mut agent = with_history(&env, cfg).await;
         assert_eq!(
@@ -5956,6 +5976,7 @@ mod provider_switch {
         assert_eq!(cfg.effective_api_key_env(), "ANTHROPIC_API_KEY");
         assert_eq!(cfg.request_model(), "claude");
         assert_eq!((&cfg.service_tier, cfg.request_extra.len()), (&None, 0));
+        assert_eq!((cfg.max_output_tokens, cfg.context_window), (None, None));
 
         // An address does not get a key that was named for another one, nor the provider's
         // stored key in place of one that was named and is missing.

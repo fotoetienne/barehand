@@ -525,6 +525,11 @@ pub struct ProviderSettings {
     pub api_key_env: Option<String>,
     pub auth: String,
     pub service_tier: Option<String>,
+    /// This and `context_window` depend on the model. Too high a limit fails every request.
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
     pub request_extra: BTreeMap<String, Value>,
     /// Lowercase names (never values) of the custom headers that may go to this provider.
     pub headers: Vec<String>,
@@ -539,6 +544,8 @@ impl ProviderSettings {
             api_key_env: cfg.api_key_env.clone(),
             auth: cfg.auth.clone(),
             service_tier: cfg.service_tier.clone(),
+            max_output_tokens: cfg.max_output_tokens,
+            context_window: cfg.context_window,
             request_extra: cfg.request_extra.clone(),
             headers: cfg
                 .extra_headers
@@ -564,6 +571,8 @@ impl ProviderSettings {
                 "api_key".to_string()
             },
             service_tier: None,
+            max_output_tokens: None,
+            context_window: None,
             request_extra: BTreeMap::new(),
             headers: Vec::new(),
         }
@@ -575,6 +584,8 @@ impl ProviderSettings {
         cfg.api_key_env = self.api_key_env;
         cfg.auth = self.auth;
         cfg.service_tier = self.service_tier;
+        cfg.max_output_tokens = self.max_output_tokens;
+        cfg.context_window = self.context_window;
         cfg.request_extra = self.request_extra;
     }
 }

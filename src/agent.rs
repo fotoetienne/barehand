@@ -79,13 +79,12 @@ pub enum AgentError {
     /// [`Agent::switch`] would have sent custom headers to another provider without
     /// [`ModelSwitch::send_headers`]. Nothing was changed.
     #[error(
-        "the provider was not changed: {to} would also get the custom headers set for {from}, \
+        "the provider was not changed: {to} would also get the custom headers now in use, \
          and they may hold a key: {names}"
     )]
     HeadersNotConfirmed {
         /// Without the values.
         names: String,
-        from: &'static str,
         to: &'static str,
     },
     #[error("{0}")]
@@ -1241,7 +1240,6 @@ impl Agent {
                 let names: Vec<&str> = cfg.extra_headers.keys().map(String::as_str).collect();
                 return Err(AgentError::HeadersNotConfirmed {
                     names: names.join(", "),
-                    from: src.name(),
                     to: dst.name(),
                 });
             }
@@ -1261,7 +1259,12 @@ impl Agent {
         let provider = build_provider(&cfg, &self.home)?;
         if dst != src {
             let mut settings = self.session.meta.provider_settings.clone();
-            settings.insert(src, ProviderSettings::of(&self.cfg));
+            let mut left = ProviderSettings::of(&self.cfg);
+            if let Some(known) = settings.get(&src) {
+                // A header added since may only have been warned about.
+                left.headers.clone_from(&known.headers);
+            }
+            settings.insert(src, left);
             settings.insert(dst, ProviderSettings::of(&cfg));
             return self.change_api(cfg, provider, settings);
         }

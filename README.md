@@ -75,7 +75,7 @@ To give a session a role, pass `--append-system-prompt <text>` (adds to the buil
 
 `/model anthropic claude-sonnet-4-6` converts the history of the session, tool calls and results included, and goes on with the new provider. Its reasoning is dropped. If something is wrong, such as a missing key, nothing changes.
 
-The new provider does not get the settings of the old one: `api_base`, `api_key_env`, `auth`, `request_extra`, and `service_tier` start with their defaults, or with what they were when the session last used that provider. For another address or key, say so in the command:
+The new provider does not get the settings of the old one: `api_base`, `api_key_env`, `auth`, `request_extra`, `service_tier`, `max_output_tokens`, and `context_window` start with their defaults, or with what they were when the session last used that provider. For another address or key, say so in the command:
 
 ```text
 /model anthropic claude-sonnet-4-6 --api-base https://gateway.example.com --api-key-env GATEWAY_KEY

@@ -441,6 +441,11 @@ async fn slash_commands_work_end_to_end() {
     p.wait_for("gpt-5.5 (openai-responses)", 1).await;
     p.send("/model anthropic claude-sonnet-4-6 --api-base");
     p.wait_for("usage: /model", 1).await;
+    // A provider without a model is not a model of that name.
+    p.send("/model anthropic");
+    p.wait_for("usage: /model", 2).await;
+    p.send("/model anthropic --api-base http://localhost:1");
+    p.wait_for("usage: /model", 3).await;
     p.send("/model bogus nothing");
     p.wait_for("unknown provider bogus", 1).await;
 
@@ -1640,6 +1645,7 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
         say_anthropic("fourth reply"),
         say_anthropic("fifth reply"),
         say_anthropic("sixth reply"),
+        say_anthropic("seventh reply"),
     ])
     .await;
     env.write_home_config(true);
@@ -1652,7 +1658,7 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
         env.server.root()
     );
     p.send(&command);
-    p.wait_for("custom headers set for openai-responses", 1)
+    p.wait_for("anthropic would also get the custom headers now in use", 1)
         .await;
     p.wait_for("x-gate. Add --send-headers", 1).await;
     p.send("/model");
@@ -1702,6 +1708,8 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
         "x-new: HEADER-SECRET",
         "--api-key-env",
         "BH_TEST_OTHER_KEY",
+        "--model",
+        "claude-new",
     ];
     let (_, stderr) = resume(&flags);
     assert!(
@@ -1710,10 +1718,13 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
     );
     let (_, stderr) = resume(&[&flags[..], &["--provider", "anthropic"]].concat());
     assert!(!stderr.contains("was switched"), "{stderr}");
+    let (_, stderr) = resume(&["--model", "gpt-first"]);
+    assert!(stderr.contains("which is used with --model ("), "{stderr}");
 
     let requests = env.server.requests();
-    assert_eq!(requests.len(), 7);
-    for (i, request) in requests.iter().enumerate().skip(2) {
+    assert_eq!(requests.len(), 8);
+    assert_eq!(requests[7].json()["model"], "gpt-first");
+    for (i, request) in requests.iter().enumerate().take(7).skip(2) {
         let body = request.json();
         assert_eq!(body["model"], "claude-new", "request {i}");
         assert_eq!(request.header("x-api-key"), Some(API_KEY));
@@ -1741,8 +1752,11 @@ async fn a_fork_after_switching_back_keeps_confirmed_headers() {
     p.send(&command);
     p.wait_for("model is now claude (anthropic)", 1).await;
     p.send("/model claude-other");
-    p.wait_for("claude-other for this run; pass --model to keep it", 1)
-        .await;
+    p.wait_for(
+        "claude-other for this run; pass --provider anthropic --model claude-other to keep it",
+        1,
+    )
+    .await;
     p.send("/exit");
     assert_eq!(p.exit_code().await, Some(0));
 
@@ -1765,4 +1779,46 @@ async fn a_fork_after_switching_back_keeps_confirmed_headers() {
     assert_eq!(p.exit_code().await, Some(0));
     let requests = env.server.requests();
     assert_eq!(requests[1].header("x-gate"), Some("HEADER-SECRET"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_keeps_the_provider_flag_its_parent_needs() {
+    let say_chat = |text: &str| {
+        Reply::json(&json!({
+            "id": "c", "model": "gpt",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": text}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+        }))
+    };
+    let env = Env::new(vec![say_chat("first reply"), say_chat("second reply")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["--provider", "openai-chat", "--model", "gpt-chat"]);
+    p.send("the question");
+    p.wait_for("first reply", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+
+    // As left by a version that did not record a switch: only the flag names the right one.
+    let dir = env.session_dirs()[0].clone();
+    let path = dir.join("config.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["provider"] = "openai-responses".into();
+    cfg["model"] = "gpt-old".into();
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let flags = ["--provider", "openai-chat", "--model", "gpt-chat"];
+    let mut p = env.spawn(&[&["--resume", id], &flags[..]].concat());
+    p.send("/fork");
+    p.send("in the fork");
+    p.wait_for("second reply", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    assert_eq!(env.session_dirs().len(), 2);
+    let body = env.server.requests()[1].json();
+    assert_eq!(body["model"], "gpt-chat");
+    assert!(
+        body["messages"].to_string().contains("the question"),
+        "{body}"
+    );
 }

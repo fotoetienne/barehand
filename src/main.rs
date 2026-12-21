@@ -247,12 +247,19 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
 }
 
 /// Names the flags that may have been meant for the provider a session had before it was
-/// switched, and could send its key to the new one or the other way round. `None` if there are
+/// switched: a model the new one does not have, or a key or address that is not for it. `None` if there are
 /// none, or if `--provider` says which provider they are for.
 fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     let old = loaded.switched_from.filter(|_| cli.provider.is_none())?;
     let cfg = &loaded.config;
     let mut flags: Vec<String> = Vec::new();
+    if cli
+        .model
+        .as_ref()
+        .is_some_and(|m| m != cfg.effective_model())
+    {
+        flags.push("--model".into());
+    }
     // Both together are a key and the address it is for.
     match (&cli.api_base, &cli.api_key_env) {
         (Some(base), None) if base != cfg.effective_api_base() => flags.push("--api-base".into()),
@@ -273,8 +280,9 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     }
     (!flags.is_empty()).then(|| {
         format!(
-            "the session was switched from the provider {} to {}, which is used with {} (an API \
-             key could go to the wrong address; if this is intended, add --provider {1})",
+            "the session was switched from the provider {} to {}, which is used with {} (if \
+             that was meant for {0}, requests may fail, or an API key go to the wrong address; \
+             if not, add --provider {1})",
             old.name(),
             cfg.provider.name(),
             flags.join(", ")
@@ -364,7 +372,7 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
             };
             Agent::open(dir).config(cfg)
         }
-        Target::Fork(parent) => {
+        Target::Fork { dir: parent, .. } => {
             let (child, cfg) =
                 Session::fork_and_load(&parent, &root, |dir| load_resumed_config(cli, home, dir))?;
             forked = Some(child.dir.clone());
@@ -652,7 +660,7 @@ fn run_interactive(cli: Cli) -> i32 {
         start,
         prompt_override: cli.prompt_override(),
         initial_prompt: cli.initial_prompt.clone(),
-        load_config: Box::new(move |dir, first_provider| {
+        load_config: Box::new(move |dir, first_provider, running| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
                 warn(w);
@@ -663,7 +671,7 @@ fn run_interactive(cli: Cli) -> i32 {
             let named = cli.provider.as_deref().filter(|_| dir.is_none());
             let provider = match named {
                 Some(name) => parse_enum("provider", name)?,
-                None => loaded.config.provider,
+                None => running.unwrap_or(loaded.config.provider),
             };
             if first_provider.is_some_and(|first| first != provider) {
                 flags = Cow::Owned(cli.for_another_provider(&loaded.confirmed_headers));
