@@ -433,9 +433,14 @@ async fn slash_commands_work_end_to_end() {
     p.send("again");
     p.wait_for("second reply", 1).await;
     assert_eq!(env.server.requests()[1].json()["model"], "gpt-5.5");
-    // A provider whose conversion is missing is refused and nothing changes.
-    p.send("/model anthropic claude-sonnet-4-6");
-    p.wait_for("cannot switch to provider", 1).await;
+    // Without a key another provider is refused and nothing changes.
+    p.send("/model anthropic claude-sonnet-4-6 --api-key-env BH_TEST_UNSET_KEY");
+    p.wait_for("missing API key (set BH_TEST_UNSET_KEY", 1)
+        .await;
+    p.send("/model");
+    p.wait_for("gpt-5.5 (openai-responses)", 1).await;
+    p.send("/model anthropic claude-sonnet-4-6 --api-base");
+    p.wait_for("usage: /model", 1).await;
     p.send("/model bogus nothing");
     p.wait_for("unknown provider bogus", 1).await;
 
@@ -1612,5 +1617,83 @@ async fn signals_stop_output_that_nobody_reads() {
         assert_eq!(out.matches("(exit 0, ").count(), 1);
         p.close_stdin();
         assert_eq!(p.exit_code().await, Some(0));
+    }
+}
+
+// ----- switching the provider -----
+
+fn say_anthropic(text: &str) -> Reply {
+    Reply::json(&json!({
+        "id": "m", "type": "message", "role": "assistant", "model": "claude",
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": 10},
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_switches_the_provider_and_the_session_can_be_resumed() {
+    let env = Env::new(vec![
+        call("c1", "echo ran-it"),
+        say("first reply"),
+        say_anthropic("second reply"),
+        say_anthropic("third reply"),
+        say_anthropic("fourth reply"),
+    ])
+    .await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["--model", "gpt-first", "-H", "x-gate: HEADER-SECRET"]);
+    p.send("the question");
+    p.wait_for("first reply", 1).await;
+
+    let command = format!(
+        "/model anthropic claude-new --api-base {} --api-key-env BH_TEST_API_KEY",
+        env.server.root()
+    );
+    p.send(&command);
+    p.wait_for("custom headers set for openai-responses", 1)
+        .await;
+    p.wait_for("x-gate. Add --send-headers", 1).await;
+    p.send("/model");
+    p.wait_for("gpt-first (openai-responses)", 1).await;
+    p.send(&format!("{command} --send-headers"));
+    p.wait_for("model is now claude-new (anthropic); requests go to", 1)
+        .await;
+    p.send("next");
+    p.wait_for("second reply", 1).await;
+
+    // The flags of the command line were for the first provider: a fork does not get them.
+    p.send("/fork");
+    p.wait_for("claude-new, ", 1).await;
+    p.send("in the fork");
+    p.wait_for("third reply", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    assert!(!format!("{}{}", p.stdout(), p.stderr()).contains("SECRET"));
+
+    // Without any flags for the provider.
+    let id = env.session_dirs()[0].file_name().unwrap().to_owned();
+    let out = Command::new(env!("CARGO_BIN_EXE_barehand"))
+        .args(["--resume", id.to_str().unwrap(), "-p", "again"])
+        .current_dir(env.work())
+        .env("BAREHAND_HOME", env.home())
+        .env("BH_TEST_API_KEY", API_KEY)
+        .env_remove("BAREHAND_SESSION")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"fourth reply\n");
+
+    let requests = env.server.requests();
+    assert_eq!(requests.len(), 5);
+    for (i, request) in requests.iter().enumerate().skip(2) {
+        let body = request.json();
+        assert_eq!(body["model"], "claude-new", "request {i}");
+        assert_eq!(request.header("x-api-key"), Some(API_KEY));
+        let messages = body["messages"].to_string();
+        for part in ["the question", "tool_use", "tool_result", "ran-it"] {
+            assert!(messages.contains(part), "request {i}: {part} in {messages}");
+        }
+        let header = (i < 4).then_some("HEADER-SECRET");
+        assert_eq!(request.header("x-gate"), header, "request {i}");
     }
 }

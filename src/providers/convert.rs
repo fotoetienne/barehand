@@ -36,6 +36,42 @@ pub fn convert(items: &[Value], src: ProviderKind, dst: ProviderKind) -> Vec<Val
     from_hub(&hub, dst)
 }
 
+/// The provider whose schema `item` is written in, if something in it occurs in only one.
+fn native_format(item: &Value) -> Option<ProviderKind> {
+    use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
+    match ty(item) {
+        Some("message" | "reasoning" | "function_call" | "function_call_output") => {
+            return Some(OpenaiResponses);
+        }
+        // Of an API feature this module knows nothing about.
+        Some(_) => return None,
+        None => {}
+    }
+    if role(item) == Some("tool") || item.get("tool_calls").is_some_and(Value::is_array) {
+        return Some(OpenaiChat);
+    }
+    let parts = item.get("content")?.as_array()?;
+    parts.iter().find_map(|part| match ty(part)? {
+        "input_text" | "output_text" | "input_image" => Some(OpenaiResponses),
+        "tool_use" | "tool_result" | "thinking" | "redacted_thinking" => Some(Anthropic),
+        "image" if part.get("source").is_some() => Some(Anthropic),
+        "image_url" => Some(OpenaiChat),
+        _ => None,
+    })
+}
+
+/// Says which of `items` is in another schema than `format`'s, if one is.
+pub(crate) fn foreign_item(items: &[Value], format: ProviderKind) -> Option<String> {
+    items.iter().enumerate().find_map(|(i, item)| {
+        let other = native_format(item).filter(|other| *other != format)?;
+        Some(format!(
+            "item {i} is in the format of the provider {}, but the session uses {}",
+            other.name(),
+            format.name()
+        ))
+    })
+}
+
 /// Gives each call or output without a `call_id` its own synthetic one, so unrelated items
 /// with no id never pair up under a shared empty id.
 fn name_missing_ids(hub: &mut [Value]) {
@@ -680,6 +716,33 @@ fn anthropic_block(p: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_of_another_schema_are_recognized() {
+        use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
+        let history = [
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "q"}]}),
+            json!({"type": "function_call", "call_id": "c", "name": "bash", "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "c", "output": "o"}),
+        ];
+        let all = [OpenaiResponses, Anthropic, OpenaiChat];
+        for written in all {
+            let items = convert(&history, OpenaiResponses, written);
+            for format in all {
+                let found = foreign_item(&items, format);
+                assert_eq!(found.is_some(), written != format, "{written:?} {format:?}");
+            }
+        }
+        // Valid for all of them.
+        let neutral = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "user", "content": [{"type": "image", "path": "a.png"}]}),
+        ];
+        for format in all {
+            assert_eq!(foreign_item(&neutral, format), None);
+        }
+    }
 
     #[test]
     fn bijection_keeps_distinct_ids_distinct() {

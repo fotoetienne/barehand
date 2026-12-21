@@ -52,6 +52,7 @@ To drive a session from another program, such as an editor or a UI, run `barehan
 In interactive mode, use these slash commands:
 
 - `/model <name>`: switch models for the current run.
+- `/model <provider> <name>`: also switch to another provider (`openai-responses`, `anthropic`, or `openai-chat`). See [Switching the provider](#switching-the-provider).
 - `/session`: show the current session's ID, directory, and cache key.
 - `/context` and `/cost`: show context usage and session cost.
 - `/output [n]`: show the full output of tool call `n`, or of the last one.
@@ -69,6 +70,22 @@ To give a session a role, pass `--append-system-prompt <text>` (adds to the buil
 ```sh
 ./target/release/barehand --append-system-prompt "You are a release manager." -- "What changed since the last tag?"
 ```
+
+### Switching the provider
+
+`/model anthropic claude-sonnet-4-6` converts the history of the session, tool calls and results included, and goes on with the new provider. Its reasoning is dropped. If something is wrong, such as a missing key, nothing changes.
+
+The new provider does not get the settings of the old one: `api_base`, `api_key_env`, `auth`, `request_extra`, and `service_tier` start with their defaults, or with what they were when the session last used that provider. For another address or key, say so in the command:
+
+```text
+/model anthropic claude-sonnet-4-6 --api-base https://gateway.example.com --api-key-env GATEWAY_KEY
+```
+
+With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` is `"none"`.
+
+Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well.
+
+The session remembers the provider, model, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. If its `config.json` names the provider in use, as after switching back, the settings there apply.
 
 ## Configuration and gateways
 

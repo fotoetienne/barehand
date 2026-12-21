@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
-use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
+use crate::agent::{Agent, AgentBuilder, AgentError, ModelSwitch, TurnOutcome, trust_decision};
+use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::events::print_diagnostic;
 use crate::input::{Input, Read};
 use crate::journal::status_name;
@@ -18,8 +18,10 @@ use crate::output::{Printer, SessionPrinter, Shown};
 use crate::session::{Session, write_json_atomic};
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
-/// directory, with command-line overrides applied. Warnings are the loader's business.
-pub type ConfigLoader = Box<dyn Fn(Option<&Path>) -> Result<Config, String>>;
+/// directory, with command-line overrides applied. Warnings are the loader's business. After
+/// the first session was opened it is given its provider: another one does not get the
+/// overrides that belong to that provider.
+pub type ConfigLoader = Box<dyn Fn(Option<&Path>, Option<ProviderKind>) -> Result<Config, String>>;
 
 /// Which session to start in.
 pub enum Start {
@@ -44,7 +46,10 @@ pub struct Options {
 }
 
 const HELP: &str = "\
-/model [provider] <name>  switch model (and provider)
+/model [provider] <name>  switch model (and provider, which converts the history)
+      --api-base <url>    with a provider: where it is, if not at its usual address
+      --api-key-env <var> with a provider: the variable with its key
+      --send-headers      with a provider: also send it your custom headers
 /new                      start a new session
 /resume [prefix]          list sessions, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
@@ -294,22 +299,27 @@ pub(crate) struct Sessions {
     pub root: PathBuf,
     pub load_config: ConfigLoader,
     pub prompt_override: Option<PromptOverride>,
+    /// The provider of the first session, which the command line was written for. Unset until
+    /// it is open.
+    pub first_provider: std::sync::OnceLock<ProviderKind>,
 }
 
 impl Sessions {
     /// The configuration `target` will run with.
     pub fn config(&self, target: &Target) -> Result<Config, String> {
-        (self.load_config)(match target {
+        self.load(match target {
             Target::New => None,
             Target::Dir(d) | Target::Fork(d) => Some(d),
         })
     }
 
+    fn load(&self, dir: Option<&Path>) -> Result<Config, String> {
+        (self.load_config)(dir, self.first_provider.get().copied())
+    }
+
     /// The session `start` names.
     pub fn resolve(&self, start: &Start) -> Result<Target, String> {
-        resolve_start(start, &self.root, || {
-            (self.load_config)(None).map(|c| c.workdir)
-        })
+        resolve_start(start, &self.root, || self.load(None).map(|c| c.workdir))
     }
 
     /// Opens `target`, with observers added by `observe`. Reads the configuration again, so a
@@ -323,15 +333,14 @@ impl Sessions {
     ) -> Result<Agent, String> {
         let mut forked = None;
         let (mut builder, override_prompt) = match target {
-            Target::New => (Agent::create(&self.root, (self.load_config)(None)?), true),
+            Target::New => (Agent::create(&self.root, self.load(None)?), true),
             Target::Dir(dir) => {
-                let cfg = (self.load_config)(Some(&dir))?;
+                let cfg = self.load(Some(&dir))?;
                 (Agent::open(dir).config(cfg), override_prompt)
             }
             Target::Fork(parent) => {
-                let (child, cfg) = Session::fork_and_load(&parent, &self.root, |dir| {
-                    (self.load_config)(Some(dir))
-                })?;
+                let (child, cfg) =
+                    Session::fork_and_load(&parent, &self.root, |dir| self.load(Some(dir)))?;
                 forked = Some(child.dir.clone());
                 (Agent::open(child.dir).config(cfg), override_prompt)
             }
@@ -339,14 +348,16 @@ impl Sessions {
         if let Some(change) = self.prompt_override.as_ref().filter(|_| override_prompt) {
             builder = builder.prompt_override(change.clone());
         }
-        observe(builder.barehand_home(&self.home).interactive(true))
+        let agent = observe(builder.barehand_home(&self.home).interactive(true))
             .build()
             .map_err(|e| {
                 if let Some(dir) = forked {
                     Session::discard_fork(&dir);
                 }
                 e.to_string()
-            })
+            })?;
+        self.first_provider.get_or_init(|| agent.config().provider);
+        Ok(agent)
     }
 }
 
@@ -434,6 +445,7 @@ async fn run_async(opts: Options) -> i32 {
             home,
             load_config,
             prompt_override,
+            first_provider: std::sync::OnceLock::new(),
         },
         printer: Arc::new(Printer::stdout()),
     };
@@ -797,42 +809,104 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
     }
 }
 
-fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
-    let (provider, model) = match args {
-        [] => {
-            printer.line(&format!(
-                "{} ({})",
-                agent.config().effective_model(),
-                serde_json::to_value(agent.config().provider)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default()
-            ));
-            return;
+const MODEL_USAGE: &str = "usage: /model [provider] <name> [--api-base <url>] \
+                           [--api-key-env <var>] [--send-headers]";
+
+/// The arguments of `/model`.
+fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
+    let mut to = ModelSwitch::default();
+    let mut names = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            let value = args.next().filter(|v| !v.starts_with("--"));
+            value.map(|v| Some((*v).to_string())).ok_or(MODEL_USAGE)
+        };
+        match *arg {
+            "--api-base" => to.api_base = value()?,
+            "--api-key-env" => to.api_key_env = value()?,
+            "--send-headers" => to.send_headers = true,
+            flag if flag.starts_with("--") => return Err(MODEL_USAGE.to_string()),
+            name => names.push(name),
         }
-        [model] => (None, (*model).to_string()),
+    }
+    let model = match names[..] {
+        [model] => model,
         [provider, model] => {
-            match serde_json::from_value::<ProviderKind>(Value::String((*provider).to_string())) {
-                Ok(p) => (Some(p), (*model).to_string()),
-                Err(_) => {
-                    eprintln!(
-                        "barehand: unknown provider {provider}; use openai-responses, anthropic, or openai-chat"
-                    );
-                    return;
-                }
-            }
+            let kind = serde_json::from_value(Value::String(provider.to_string())).map_err(|_| {
+                format!(
+                    "unknown provider {provider}; use openai-responses, anthropic, or openai-chat"
+                )
+            })?;
+            to.provider = Some(kind);
+            model
         }
-        _ => {
-            eprintln!("barehand: usage: /model [provider] <name>");
+        _ => return Err(MODEL_USAGE.to_string()),
+    };
+    to.model = Some(model.to_string());
+    Ok(to)
+}
+
+fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
+    if args.is_empty() {
+        let cfg = agent.config();
+        printer.line(&format!(
+            "{} ({})",
+            cfg.effective_model(),
+            cfg.provider.name()
+        ));
+        return;
+    }
+    let to = match parse_model_args(args) {
+        Ok(to) => to,
+        Err(e) => {
+            eprintln!("barehand: {e}");
             return;
         }
     };
-    match agent.switch_model(provider, Some(model.clone())) {
-        Ok(()) => printer.line(&format!(
-            "model is now {model} for this run; pass --model or set it in config.json to keep it"
-        )),
+    let old = agent.config().clone();
+    match agent.switch(to) {
+        Ok(()) => printer.line(&switched_report(&old, agent.config())),
+        Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
+            eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
+        }
         Err(e) => eprintln!("barehand: {e}"),
     }
+}
+
+/// What `/model` changed. Nothing was sent to a new provider yet, so the user can still go back.
+fn switched_report(old: &Config, new: &Config) -> String {
+    let model = new.effective_model();
+    if old.provider == new.provider {
+        return format!(
+            "model is now {model} for this run; pass --model or set it in config.json to keep it"
+        );
+    }
+    let key = if new.auth == "none" {
+        "without a key".to_string()
+    } else {
+        format!("with the key {}", new.effective_api_key_env())
+    };
+    let mut report = format!(
+        "model is now {model} ({}); requests go to {} {key}",
+        new.provider.name(),
+        redact_url(new.effective_api_base()),
+    );
+    let mut unused = Vec::new();
+    if !old.request_extra.is_empty() {
+        unused.push("request_extra");
+    }
+    if old.service_tier.is_some() {
+        unused.push("service_tier");
+    }
+    if !unused.is_empty() {
+        report.push_str(&format!(
+            "\nnot used here, as set for {}: {}",
+            old.provider.name(),
+            unused.join(", ")
+        ));
+    }
+    report
 }
 
 fn session_report(agent: &Agent) -> String {

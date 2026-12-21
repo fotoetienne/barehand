@@ -58,9 +58,12 @@ pub enum ConfigError {
 pub struct LoadedConfig {
     pub config: Config,
     pub warnings: Vec<String>,
+    /// Lowercase names of the custom headers the user let go to `config.provider` when the
+    /// session was switched to it.
+    pub confirmed_headers: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     #[default]
@@ -352,6 +355,10 @@ pub struct Meta {
     /// leaves alone. `None` for a session that never switched.
     #[serde(default)]
     pub transcript_format: Option<ProviderKind>,
+    /// What `/model` left behind for each provider the session used, so that reopening the
+    /// session, or switching back, does not mix them up. Empty until the first switch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_settings: BTreeMap<ProviderKind, ProviderSettings>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -409,6 +416,7 @@ impl Meta {
             prompt_no_tools: None,
             prompt_pending: None,
             transcript_format: None,
+            provider_settings: BTreeMap::new(),
             session_id,
             cache_key,
             auth,
@@ -503,6 +511,69 @@ impl Meta {
                 self.prev_cache_anchors = prev_cache_anchors;
             }
         }
+    }
+}
+
+/// The settings that belong to one provider: another one gets neither its key nor its address,
+/// and would reject the rest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderSettings {
+    pub model: Option<String>,
+    pub api_base: Option<String>,
+    pub api_key_env: Option<String>,
+    pub auth: String,
+    pub service_tier: Option<String>,
+    pub request_extra: BTreeMap<String, Value>,
+    /// Lowercase names (never values) of the custom headers that may go to this provider.
+    pub headers: Vec<String>,
+}
+
+impl ProviderSettings {
+    /// Those in use in `cfg`.
+    pub(crate) fn of(cfg: &Config) -> Self {
+        Self {
+            model: cfg.model.clone(),
+            api_base: cfg.api_base.clone(),
+            api_key_env: cfg.api_key_env.clone(),
+            auth: cfg.auth.clone(),
+            service_tier: cfg.service_tier.clone(),
+            request_extra: cfg.request_extra.clone(),
+            headers: cfg
+                .extra_headers
+                .keys()
+                .map(|name| name.to_ascii_lowercase())
+                .collect(),
+        }
+    }
+
+    /// Those of a provider nothing is known about, when `cfg` was made for another one.
+    pub(crate) fn fresh(cfg: &Config, provider: ProviderKind) -> Self {
+        // Both OpenAI APIs are at the same address, so the key is right for either.
+        let same_host = cfg.api_base.is_none()
+            && cfg.provider.default_api_base() == provider.default_api_base();
+        Self {
+            model: None,
+            api_base: None,
+            api_key_env: cfg.api_key_env.clone().filter(|_| same_host),
+            auth: if same_host {
+                cfg.auth.clone()
+            } else {
+                // `none` was for a local server or a gateway.
+                "api_key".to_string()
+            },
+            service_tier: None,
+            request_extra: BTreeMap::new(),
+            headers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn apply_to(self, cfg: &mut Config) {
+        cfg.model = self.model;
+        cfg.api_base = self.api_base;
+        cfg.api_key_env = self.api_key_env;
+        cfg.auth = self.auth;
+        cfg.service_tier = self.service_tier;
+        cfg.request_extra = self.request_extra;
     }
 }
 
@@ -704,17 +775,23 @@ impl Config {
         };
         // A safety setting: every session saves a value, and it must not undo the user's.
         config.no_tools |= user_no_tools;
-        Ok(LoadedConfig { config, warnings })
+        Ok(LoadedConfig {
+            config,
+            warnings,
+            confirmed_headers: Vec::new(),
+        })
     }
 
     /// Loads the effective configuration from `$BAREHAND_HOME/config.json` and an optional
     /// session directory's `config.json`. Missing files are treated as empty overlays.
     ///
     /// For a session whose provider was switched, `provider` is the one it was switched to,
-    /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`,
-    /// `request_extra`, `extra_headers`) come from the files: the switch does not record new
-    /// ones. A warning names those that are set, until the `provider` in the files is the
-    /// recorded one too.
+    /// whatever the files say. If the files name another provider, the settings recorded by
+    /// [`crate::Agent::switch`] replace theirs ([`ProviderSettings`]), and a warning names
+    /// custom headers the user did not confirm for the new provider.
+    ///
+    /// `Agent::switch_api` records no settings. After it they come from the files, and a
+    /// warning names those that are set.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -728,15 +805,43 @@ impl Config {
         let mut loaded =
             Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)?;
         if let Some(dir) = session_dir
-            && let Some(format) = crate::switch_undo::recorded_format(dir)?
+            && let recorded = crate::switch_undo::recorded(dir)?
+            && let Some(format) = recorded.transcript_format
         {
             let config = &mut loaded.config;
             let old = std::mem::replace(&mut config.provider, format);
             if old != format {
-                loaded.warnings.extend(config.leftover_warning(old));
+                let settings = recorded.provider_settings.get(&format).cloned();
+                if let Some(settings) = settings {
+                    loaded.confirmed_headers = settings.headers.clone();
+                    settings.apply_to(config);
+                    let warning = config.unconfirmed_headers(old, &loaded.confirmed_headers);
+                    loaded.warnings.extend(warning);
+                } else {
+                    loaded.warnings.extend(config.leftover_warning(old));
+                }
             }
         }
         Ok(loaded)
+    }
+
+    /// Names the custom headers not in `confirmed`, which the files set for the provider `old`.
+    fn unconfirmed_headers(&self, old: ProviderKind, confirmed: &[String]) -> Option<String> {
+        let names: Vec<&str> = self
+            .extra_headers
+            .keys()
+            .filter(|name| !confirmed.contains(&name.to_ascii_lowercase()))
+            .map(String::as_str)
+            .collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "the session was switched to the provider {}, which also gets the custom headers \
+                 configured for {}: {} (an API key could go to the wrong address)",
+                self.provider.name(),
+                old.name(),
+                names.join(", ")
+            )
+        })
     }
 
     /// Names the settings that were configured for the provider `old` and may not fit the
@@ -984,7 +1089,7 @@ fn redact_values(value: &mut Value, secret: bool) {
 }
 
 /// The scheme, host, and port of `url`. Everything else can hold a credential, the path too.
-fn redact_url(url: &str) -> String {
+pub(crate) fn redact_url(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
         return REDACTED.to_string();
     };

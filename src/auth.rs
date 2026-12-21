@@ -63,11 +63,21 @@ pub fn save_api_key(barehand_home: &Path, service: &str, key: &str) -> Result<Pa
 
 /// Resolves the active API key for `cfg`: returns `Ok(None)` when `cfg.auth == "none"`,
 /// checks `cfg.effective_api_key_env()` first, then `$BAREHAND_HOME/auth.json`.
+///
+/// The key stored for the provider's own service stands in for a missing one, except when
+/// `api_key_env` names another key and `api_base` another host: that host must not get it.
 pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<String>, AuthError> {
     if cfg.auth == "none" {
         return Ok(None);
     }
     let env_var = cfg.effective_api_key_env();
+    let foreign = env_var != cfg.provider.default_api_key_env()
+        && cfg.effective_api_base().trim_end_matches('/') != cfg.provider.default_api_base();
+    let service = if foreign {
+        env_var
+    } else {
+        provider_service_name(cfg)
+    };
     if let Ok(val) = std::env::var(env_var)
         && !val.trim().is_empty()
     {
@@ -77,10 +87,7 @@ pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<Stri
     if target.exists() {
         let raw = std::fs::read_to_string(&target)?;
         let auth: AuthFile = serde_json::from_str(&raw)?;
-        if let Some(val) = auth
-            .keys
-            .get(env_var)
-            .or_else(|| auth.keys.get(provider_service_name(cfg)))
+        if let Some(val) = auth.keys.get(env_var).or_else(|| auth.keys.get(service))
             && !val.trim().is_empty()
         {
             return Ok(Some(val.clone()));
@@ -88,7 +95,7 @@ pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<Stri
     }
     Err(AuthError::MissingKey {
         env_var: env_var.to_string(),
-        service: provider_service_name(cfg).to_string(),
+        service: service.to_string(),
     })
 }
 

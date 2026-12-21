@@ -1,5 +1,6 @@
 mod docs;
 
+use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,7 +80,7 @@ fn tls_check(url: &str) -> i32 {
     })
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "barehand",
     version,
@@ -179,7 +180,7 @@ impl Cli {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Cmd {
     /// Store an API key in $BAREHAND_HOME/auth.json.
     Login { service: String },
@@ -246,6 +247,23 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
 }
 
 impl Cli {
+    /// The flags without those that belong to one provider. Of the headers, those named in
+    /// `confirmed` stay.
+    fn for_another_provider(&self, confirmed: &[String]) -> Self {
+        let mut flags = self.clone();
+        flags.provider = None;
+        flags.model = None;
+        flags.api_base = None;
+        flags.api_key_env = None;
+        flags.headers.retain(|raw| {
+            // An invalid one is kept, to be reported.
+            parse_header(raw).map_or(true, |(name, _)| {
+                confirmed.contains(&name.to_ascii_lowercase())
+            })
+        });
+        flags
+    }
+
     /// The session `--resume`, `--fork`, and `--continue` select.
     fn start(&self) -> Start {
         match (&self.resume, self.continue_session) {
@@ -595,13 +613,24 @@ fn run_interactive(cli: Cli) -> i32 {
         start,
         prompt_override: cli.prompt_override(),
         initial_prompt: cli.initial_prompt.clone(),
-        load_config: Box::new(move |dir| {
+        load_config: Box::new(move |dir, first_provider| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
                 warn(w);
             }
             let mut cfg = loaded.config;
-            apply_overrides(&mut cfg, &cli)?;
+            let mut flags = Cow::Borrowed(&cli);
+            // Later sessions, and forks of one whose provider was switched, can use another
+            // provider than the flags were written for. It must not get their key or address.
+            let named = cli.provider.as_deref().filter(|_| dir.is_none());
+            let provider = match named {
+                Some(name) => parse_enum("provider", name)?,
+                None => cfg.provider,
+            };
+            if first_provider.is_some_and(|first| first != provider) {
+                flags = Cow::Owned(cli.for_another_provider(&loaded.confirmed_headers));
+            }
+            apply_overrides(&mut cfg, &flags)?;
             Ok(cfg)
         }),
     })
