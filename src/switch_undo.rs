@@ -2,17 +2,17 @@
 //!
 //! A switch saves the original files here before it changes any of them, and removes the
 //! record as its last step. While the record is there, the switch has not happened: whoever
-//! finds it (the store, the next open, a fork) takes a file that holds what the switch wrote
-//! for the original. A file with any other content was edited by someone else and is kept. The
-//! one exception is an edit of the switched transcript, which the old provider cannot read:
-//! it is set aside in a file of its own, and the original is restored.
+//! finds it (the store, the next open, a fork) restores the originals. `last_good` and
+//! `prompt.md` are restored if they hold what the switch wrote. `transcript.json` is restored
+//! whatever it holds, since anyone may edit it: content that is neither the original nor the
+//! converted transcript is first saved in a file of its own, and reported.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::config::{Meta, PendingPrompt, PromptOverride, ProviderKind};
+use crate::config::{Meta, PendingPrompt, PromptOverride};
 use crate::session::{
     SessionError, sha256_hex, sync_dir, write_bytes_atomic, write_bytes_atomic_if,
     write_json_atomic, write_meta,
@@ -20,7 +20,7 @@ use crate::session::{
 use crate::transcript::{TranscriptStore, parse_items};
 
 /// The part of `meta.json` that a switch changes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SwitchedMeta {
     transcript_sha: String,
     transcript_edit_pending: bool,
@@ -35,11 +35,22 @@ struct SwitchedMeta {
     prompt_pending: Option<PendingPrompt>,
 }
 
-/// What `transcript.json` has to hold, and whether it held an edit that this replaces.
-#[derive(Debug, PartialEq)]
-pub(crate) struct UndoneTranscript {
-    pub(crate) content: Option<Vec<u8>>,
-    edit_replaced: bool,
+impl SwitchedMeta {
+    fn of(meta: Meta) -> Self {
+        Self {
+            transcript_sha: meta.transcript_sha,
+            transcript_edit_pending: meta.transcript_edit_pending,
+            edit_grew_context: meta.edit_grew_context,
+            rollback_tried_with_tail: meta.rollback_tried_with_tail,
+            cache_anchors: meta.cache_anchors,
+            prev_cache_anchors: meta.prev_cache_anchors,
+            prompt_transcript_path: meta.prompt_transcript_path,
+            prompt_override: meta.prompt_override,
+            prompt_sha: meta.prompt_sha,
+            prompt_no_tools: meta.prompt_no_tools,
+            prompt_pending: meta.prompt_pending,
+        }
+    }
 }
 
 /// One file a switch replaces.
@@ -68,6 +79,11 @@ impl FileUndo {
         now.is_some_and(|raw| sha256_hex(raw) == self.switched_sha)
     }
 
+    /// Whether the switch replaced the original by something else, and `now` is that.
+    fn is_changed(&self, now: Option<&[u8]>) -> bool {
+        self.is_switched(now) && self.original.as_deref().map(str::as_bytes) != now
+    }
+
     /// The content `now` of the file, or the original if the switch wrote that.
     pub(crate) fn undone(&self, now: Option<Vec<u8>>) -> Option<Vec<u8>> {
         if self.is_switched(now.as_deref()) {
@@ -78,33 +94,9 @@ impl FileUndo {
     }
 }
 
-/// Whether a request to `provider` can hold `item`, as far as its structure says. Text alone
-/// fits every format, so an item without a sign of another one does.
-fn readable_by(provider: ProviderKind, item: &Value) -> bool {
-    use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
-    let chat_item = item["role"] == "tool" || item["tool_calls"].is_array();
-    // `{"type": "image", "path": ..}` works everywhere, as an item and as a block.
-    let typed_item = item["type"].as_str().is_some_and(|t| t != "image");
-    if (chat_item && provider != OpenaiChat) || (typed_item && provider != OpenaiResponses) {
-        return false;
-    }
-    let blocks = item["content"].as_array().map_or(&[][..], Vec::as_slice);
-    blocks.iter().all(|block| {
-        let formats: &[ProviderKind] = match block["type"].as_str().unwrap_or("") {
-            "input_text" | "output_text" | "input_image" | "input_file" => &[OpenaiResponses],
-            "text" => &[Anthropic, OpenaiChat],
-            "image_url" => &[OpenaiChat],
-            "tool_use" | "tool_result" | "thinking" | "redacted_thinking" => &[Anthropic],
-            "image" if block["source"].is_object() => &[Anthropic],
-            _ => return true,
-        };
-        formats.contains(&provider)
-    })
-}
-
 /// Replaces the content of `path` by what `undone` makes of it. The content is compared again
 /// right before that: other programs edit `transcript.json` without any lock, so an edit can
-/// only be lost in the instant between the comparison and the rename.
+/// only be lost in the instant between the comparison and the rename or removal.
 fn restore(
     path: &Path,
     mut undone: impl FnMut(Option<Vec<u8>>) -> Result<Option<Vec<u8>>, SessionError>,
@@ -115,10 +107,20 @@ fn restore(
         if original == now {
             return Ok(());
         }
-        let Some(bytes) = original else {
-            return Ok(std::fs::remove_file(path)?);
+        let unchanged = || Ok(read_if_exists(path)? == now);
+        let restored = match original {
+            Some(bytes) => write_bytes_atomic_if(path, &bytes, unchanged)?,
+            None => {
+                #[cfg(test)]
+                crate::session::failpoint::before_write()?;
+                let unchanged = unchanged()?;
+                if unchanged {
+                    std::fs::remove_file(path)?;
+                }
+                unchanged
+            }
         };
-        if write_bytes_atomic_if(path, &bytes, || Ok(read_if_exists(path)? == now))? {
+        if restored {
             return Ok(());
         }
         // Edited meanwhile.
@@ -129,19 +131,10 @@ fn restore(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwitchUndo {
     transcript: FileUndo,
-    /// The provider that was switched from.
-    src: ProviderKind,
     pub(crate) last_good: FileUndo,
     /// `None` when the switch does not change `prompt.md`.
     pub(crate) prompt: Option<FileUndo>,
     meta: SwitchedMeta,
-    /// The converted transcript is in `transcript.json`, or someone edited it there. Only
-    /// the process that switched knows.
-    #[serde(skip)]
-    pub(crate) transcript_written: bool,
-    /// Where an edit of the converted transcript was saved.
-    #[serde(skip)]
-    edit_set_aside: Option<PathBuf>,
 }
 
 impl SwitchUndo {
@@ -151,7 +144,6 @@ impl SwitchUndo {
 
     /// `meta` is what `meta.json` holds: the metadata in memory can be ahead of the files.
     pub(crate) fn new(
-        src: ProviderKind,
         transcript: FileUndo,
         last_good: FileUndo,
         prompt: Option<FileUndo>,
@@ -159,24 +151,9 @@ impl SwitchUndo {
     ) -> Self {
         Self {
             transcript,
-            src,
-            transcript_written: false,
-            edit_set_aside: None,
             last_good,
             prompt,
-            meta: SwitchedMeta {
-                transcript_sha: meta.transcript_sha,
-                transcript_edit_pending: meta.transcript_edit_pending,
-                edit_grew_context: meta.edit_grew_context,
-                rollback_tried_with_tail: meta.rollback_tried_with_tail,
-                cache_anchors: meta.cache_anchors,
-                prev_cache_anchors: meta.prev_cache_anchors,
-                prompt_transcript_path: meta.prompt_transcript_path,
-                prompt_override: meta.prompt_override,
-                prompt_sha: meta.prompt_sha,
-                prompt_no_tools: meta.prompt_no_tools,
-                prompt_pending: meta.prompt_pending,
-            },
+            meta: SwitchedMeta::of(meta),
         }
     }
 
@@ -204,55 +181,49 @@ impl SwitchUndo {
         meta.prompt_pending = old.prompt_pending;
     }
 
-    /// Whether `now` is what the switch writes to `transcript.json`.
-    pub(crate) fn is_switched_transcript(&self, now: Option<&[u8]>) -> bool {
-        self.transcript.is_switched(now)
+    /// The original `transcript.json`.
+    pub(crate) fn original_transcript(&self) -> Option<Vec<u8>> {
+        self.transcript.original.clone().map(String::into_bytes)
     }
 
-    /// [`FileUndo::undone`] for `transcript.json`, which may have been edited since. An edit
-    /// of the original is kept. An edit of the converted transcript is replaced: the old
-    /// provider may not be able to read it, and converting it back would lose what the first
-    /// conversion dropped.
-    pub(crate) fn undone_transcript(&self, now: Option<Vec<u8>>) -> UndoneTranscript {
+    /// Whether the content `raw` of `transcript.json` is neither the original nor the converted
+    /// transcript, so that it has to be saved before the original replaces it. A mere reformat
+    /// of either holds nothing new. A field next to `items` does.
+    pub(crate) fn is_transcript_edit(&self, raw: &[u8]) -> bool {
         let original = self.transcript.original.as_deref().map(str::as_bytes);
-        let keep = |content| UndoneTranscript {
-            content,
-            edit_replaced: false,
+        if original == Some(raw) || self.transcript.is_switched(Some(raw)) {
+            return false;
+        }
+        let Some(document) = normalized(raw) else {
+            return true;
         };
-        let Some(raw) = now else {
-            return keep(None);
+        // The switch writes the canonical form, which has no other field.
+        let canonical = match (document["items"].as_array(), document.len()) {
+            (Some(items), 1) => TranscriptStore::serialize_items(items).ok(),
+            _ => None,
         };
-        let items = parse_items(&raw).ok();
-        if original.is_some_and(|o| o == raw || (items.is_some() && parse_items(o).ok() == items)) {
-            return keep(Some(raw));
-        }
-        // Compared as the switch writes it, so that a mere reformat is not an edit.
-        let canonical = items
-            .as_deref()
-            .and_then(|items| TranscriptStore::serialize_items(items).ok());
-        if self.is_switched_transcript(canonical.as_deref()) {
-            return keep(original.map(<[u8]>::to_vec));
-        }
-        let unreadable = items
-            .iter()
-            .flatten()
-            .any(|item| !readable_by(self.src, item));
-        if self.transcript_written || unreadable {
-            return UndoneTranscript {
-                content: original.map(<[u8]>::to_vec),
-                edit_replaced: true,
-            };
-        }
-        keep(Some(raw))
+        !self.transcript.is_switched(canonical.as_deref())
+            && original.and_then(normalized) != Some(document)
+    }
+
+    /// Whether everything a switch changes is as it was before it. An edit of `last_good` or
+    /// `prompt.md` stays, and does not count.
+    fn is_undone(&self, dir: &Path, meta_path: &Path) -> Result<bool, SessionError> {
+        let last_good = read_if_exists(&dir.join(".state").join("transcript.last_good.json"))?;
+        let prompt = read_if_exists(&dir.join("prompt.md"))?;
+        let meta: Meta = serde_json::from_slice(&std::fs::read(meta_path)?)?;
+        Ok(!self.last_good.is_changed(last_good.as_deref())
+            && !self
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.is_changed(prompt.as_deref()))
+            && read_if_exists(&dir.join("transcript.json"))? == self.original_transcript()
+            && SwitchedMeta::of(meta) == self.meta)
     }
 
     /// Restores the files of the session in `dir` and then removes the record. Can be
-    /// repeated after an error. Returns where an edit of the converted transcript was saved.
-    pub(crate) fn undo(
-        &mut self,
-        dir: &Path,
-        meta_path: &Path,
-    ) -> Result<Option<PathBuf>, SessionError> {
+    /// repeated after an error. An edit of `transcript.json` is saved, see [`set_edit_aside`].
+    pub(crate) fn undo(&self, dir: &Path, meta_path: &Path) -> Result<(), SessionError> {
         let state_dir = dir.join(".state");
         let last_good_path = state_dir.join("transcript.last_good.json");
         let transcript_path = dir.join("transcript.json");
@@ -263,38 +234,21 @@ impl SwitchUndo {
             // last before a file is restored.
             sync_dir(&state_dir)?;
         } else {
-            let transcript = read_if_exists(&transcript_path)?;
-            let last_good = read_if_exists(&last_good_path)?;
-            let prompt = read_if_exists(&prompt_path)?;
-            let switched = self.last_good.is_switched(last_good.as_deref())
-                || self
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|p| p.is_switched(prompt.as_deref()))
-                || self.undone_transcript(transcript.clone()).content != transcript;
-            if !switched {
-                // Nothing was changed yet, or an earlier attempt got this far.
-                return Ok(self.edit_set_aside.clone());
+            if self.is_undone(dir, meta_path)? {
+                // Someone else, or an earlier attempt, got this far.
+                return Ok(());
             }
             // The switch removed the record and then failed, as the removal may not last. It
             // has to be back before a file is restored.
             self.save(&state_dir)?;
         }
         restore(&last_good_path, |now| Ok(self.last_good.undone(now)))?;
-        let mut set_aside = None;
         restore(&transcript_path, |now| {
-            let undone = self.undone_transcript(now.clone());
-            if let (true, Some(edit)) = (undone.edit_replaced, now) {
-                // Named by its content, so that trying again does not save it twice.
-                let path = state_dir.join(format!("switch_edit.{}.json", &sha256_hex(&edit)[..12]));
-                write_bytes_atomic(&path, &edit)?;
-                set_aside = Some(path);
+            if let Some(edit) = now.filter(|raw| self.is_transcript_edit(raw)) {
+                set_edit_aside(&state_dir, &edit)?;
             }
-            Ok(undone.content)
+            Ok(self.original_transcript())
         })?;
-        self.edit_set_aside = set_aside.or(self.edit_set_aside.take());
-        // From here on, an edit is one of the original.
-        self.transcript_written = false;
         if let Some(prompt) = &self.prompt {
             restore(&prompt_path, |now| Ok(prompt.undone(now)))?;
         }
@@ -307,12 +261,62 @@ impl SwitchUndo {
         self.restore_meta(&mut meta);
         write_meta(meta_path, &meta)?;
         match remove_record(&state_dir) {
-            // Gone, but a power loss may bring it back. That does no harm: the files are the
-            // original ones, and the next save of `meta.json` syncs the directory.
+            // Gone, but a power loss may bring it back until the next save of `meta.json` syncs
+            // the directory. The files are the original ones, so undoing it again changes
+            // nothing, unless a new transcript was saved just before: that is then set aside.
             Err(_) if matches!(Self::path(&state_dir).try_exists(), Ok(false)) => {}
             result => result?,
         }
-        Ok(self.edit_set_aside.clone())
+        Ok(())
+    }
+}
+
+/// `.state/switch_edits.unreported`: the names of the files that [`set_edit_aside`] saved and
+/// that nobody was told about yet, one per line.
+pub(crate) fn unreported_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("switch_edits.unreported")
+}
+
+/// Saves an edit of `transcript.json` that undoing a switch replaces, as
+/// `.state/switch_edit.<hash>.json`. It is listed as unreported first, so that a process which
+/// stops at any point after the save leaves it to the next one to report.
+pub(crate) fn set_edit_aside(state_dir: &Path, edit: &[u8]) -> Result<(), SessionError> {
+    // Named by its content, so that trying again does not save it twice.
+    let name = format!("switch_edit.{}.json", &sha256_hex(edit)[..12]);
+    let list_path = unreported_path(state_dir);
+    let list = read_if_exists(&list_path)?.unwrap_or_default();
+    let mut list = String::from_utf8_lossy(&list).into_owned();
+    if !list.lines().any(|line| line == name) {
+        list.push_str(&name);
+        list.push('\n');
+    }
+    write_bytes_atomic(&list_path, list.as_bytes())?;
+    write_bytes_atomic(&state_dir.join(name), edit)
+}
+
+/// The edits that were set aside and not reported yet. A listed file that does not exist was
+/// never saved, so its content was still in `transcript.json` for the next attempt.
+pub(crate) fn unreported_edits(state_dir: &Path) -> Result<Vec<PathBuf>, SessionError> {
+    let list = read_if_exists(&unreported_path(state_dir))?.unwrap_or_default();
+    Ok(listed_edits(state_dir, &list)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect())
+}
+
+/// The files that `list`, the content of [`unreported_path`], names.
+pub(crate) fn listed_edits(state_dir: &Path, list: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(list)
+        .lines()
+        .map(|name| state_dir.join(name))
+        .collect()
+}
+
+/// Records that all of [`unreported_edits`] were reported.
+pub(crate) fn mark_edits_reported(state_dir: &Path) -> Result<(), SessionError> {
+    match std::fs::remove_file(unreported_path(state_dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -328,16 +332,25 @@ pub(crate) fn remove_record(state_dir: &Path) -> Result<(), SessionError> {
 }
 
 /// Undoes a switch that a previous process did not finish in the session directory `dir`,
-/// whose lock the caller holds. To be called before any of its files is used. Also returns
-/// where an edit of the converted transcript was saved.
-pub(crate) fn recover(dir: &Path) -> Result<Option<(SwitchUndo, Option<PathBuf>)>, SessionError> {
+/// whose lock the caller holds. To be called before any of its files is used.
+pub(crate) fn recover(dir: &Path) -> Result<Option<SwitchUndo>, SessionError> {
     let state_dir = dir.join(".state");
     let Some(raw) = read_if_exists(&SwitchUndo::path(&state_dir))? else {
         return Ok(None);
     };
-    let mut undo = SwitchUndo::parse(&raw)?;
-    let edit = undo.undo(dir, &state_dir.join("meta.json"))?;
-    Ok(Some((undo, edit)))
+    let undo = SwitchUndo::parse(&raw)?;
+    undo.undo(dir, &state_dir.join("meta.json"))?;
+    Ok(Some(undo))
+}
+
+/// The whole document of a transcript, with a bare array in the form `{"items": [..]}`. `None`
+/// when it holds no transcript.
+fn normalized(raw: &[u8]) -> Option<Map<String, Value>> {
+    parse_items(raw).ok()?;
+    match serde_json::from_slice(raw).ok()? {
+        Value::Object(document) => Some(document),
+        items => Some(Map::from_iter([("items".to_string(), items)])),
+    }
 }
 
 /// The bytes of `path`; `None` when absent.
@@ -352,100 +365,301 @@ pub(crate) fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, SessionErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderKind::{Anthropic, OpenaiResponses};
     use crate::providers::convert::convert;
-    use ProviderKind::{Anthropic, OpenaiChat, OpenaiResponses};
+    use crate::session::failpoint;
     use serde_json::json;
-
-    /// A history with text, a tool call and its result, in the format of `kind`.
-    fn history(kind: ProviderKind) -> Vec<Value> {
-        let items = [
-            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "question"}]}),
-            json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"}),
-            json!({"type": "function_call_output", "call_id": "c1", "output": "listing"}),
-            json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]}),
-        ];
-        convert(&items, OpenaiResponses, kind)
-    }
 
     fn bytes(items: &[Value]) -> Vec<u8> {
         TranscriptStore::serialize_items(items).unwrap()
     }
 
-    fn undo(src: ProviderKind, original: &[Value], switched: &[Value]) -> SwitchUndo {
-        let file = || FileUndo {
-            original: Some(String::from_utf8(bytes(original)).unwrap()),
-            switched_sha: sha256_hex(&bytes(switched)),
-        };
-        let meta = Meta::new("id".into(), "key".into(), 0.0, None);
-        SwitchUndo::new(src, file(), file(), None, meta)
+    /// A Responses history. The conversion drops its reasoning.
+    fn history() -> Vec<Value> {
+        vec![
+            json!({"type": "reasoning", "id": "r1", "encrypted_content": "x"}),
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "question"}]}),
+        ]
+    }
+
+    /// The files of a session whose switch to `switched` stopped before its last step.
+    struct Stopped {
+        root: tempfile::TempDir,
+        undo: SwitchUndo,
+    }
+
+    impl Stopped {
+        fn new(original: Option<&[u8]>, switched: &[u8]) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let state = root.path().join(".state");
+            std::fs::create_dir(&state).unwrap();
+            let live = root.path().join("transcript.json");
+            let last_good = state.join("transcript.last_good.json");
+            if let Some(original) = original {
+                std::fs::write(&live, original).unwrap();
+                std::fs::write(&last_good, original).unwrap();
+            }
+            let meta = Meta::new("id".into(), "key".into(), 0.0, None);
+            write_meta(&state.join("meta.json"), &meta).unwrap();
+            let undo = SwitchUndo::new(
+                FileUndo::new(&live, switched).unwrap(),
+                FileUndo::new(&last_good, switched).unwrap(),
+                None,
+                meta,
+            );
+            undo.save(&state).unwrap();
+            std::fs::write(&live, switched).unwrap();
+            std::fs::write(&last_good, switched).unwrap();
+            Self { root, undo }
+        }
+
+        fn state(&self) -> PathBuf {
+            self.root.path().join(".state")
+        }
+
+        fn live(&self) -> PathBuf {
+            self.root.path().join("transcript.json")
+        }
+
+        fn undo(&self) -> Result<(), SessionError> {
+            self.undo
+                .undo(self.root.path(), &self.state().join("meta.json"))
+        }
+
+        /// The edits that are still to be reported.
+        fn saved(&self) -> Vec<Vec<u8>> {
+            unreported_edits(&self.state())
+                .unwrap()
+                .iter()
+                .map(|path| std::fs::read(path).unwrap())
+                .collect()
+        }
     }
 
     #[test]
-    fn an_edit_is_kept_only_if_the_old_provider_can_read_it() {
-        for src in [OpenaiResponses, Anthropic, OpenaiChat] {
-            for dst in [OpenaiResponses, Anthropic, OpenaiChat] {
-                if src == dst {
-                    continue;
-                }
-                let case = format!("{src:?} to {dst:?}");
-                // Nothing of the new format is in the original or what it was converted to.
-                for original in [history(src), Vec::new()] {
-                    let undo = undo(src, &original, &convert(&original, src, dst));
-                    let edit = Some(bytes(&history(dst)[1..]));
-                    let undone = undo.undone_transcript(edit);
-                    assert!(undone.edit_replaced, "{case}");
-                    assert_eq!(undone.content, Some(bytes(&original)), "{case}");
+    fn whatever_is_neither_the_original_nor_the_converted_transcript_is_saved() {
+        let original = history();
+        let switched = convert(&original, OpenaiResponses, Anthropic);
+        let compact = |items: &[Value]| serde_json::to_vec(&json!({"items": items})).unwrap();
+        let with_notes =
+            |items: &[Value]| serde_json::to_vec(&json!({"items": items, "notes": "x"})).unwrap();
+        // The old provider can read this edit of the converted transcript, too.
+        let plain = bytes(&[json!({"role": "user", "content": "question"})]);
+        for (now, is_edit) in [
+            (Some(bytes(&original)), false),
+            (Some(compact(&original)), false),
+            (Some(bytes(&switched)), false),
+            (Some(compact(&switched)), false),
+            (None, false),
+            (Some(plain), true),
+            (Some(bytes(&original[1..])), true),
+            (Some(with_notes(&original)), true),
+            (Some(with_notes(&switched)), true),
+            (Some(serde_json::to_vec(&original).unwrap()), false),
+            (Some(serde_json::to_vec(&switched).unwrap()), false),
+            (Some(b"{\"items\": [".to_vec()), true),
+            (Some(Vec::new()), true),
+        ] {
+            let case = format!("{:?}", now.as_deref().map(String::from_utf8_lossy));
+            let stopped = Stopped::new(Some(&bytes(&original)), &bytes(&switched));
+            match &now {
+                Some(now) => std::fs::write(stopped.live(), now).unwrap(),
+                None => std::fs::remove_file(stopped.live()).unwrap(),
+            }
+            assert!(recover(stopped.root.path()).unwrap().is_some());
+            let live = std::fs::read(stopped.live()).unwrap();
+            assert_eq!(live, bytes(&original), "{case}");
+            let expected: Vec<_> = now.filter(|_| is_edit).into_iter().collect();
+            assert_eq!(stopped.saved(), expected, "{case}");
+            assert!(recover(stopped.root.path()).unwrap().is_none());
+        }
+    }
 
-                    let edit = Some(bytes(&history(src)[1..]));
-                    let undone = undo.undone_transcript(edit.clone());
-                    assert!(!undone.edit_replaced, "{case}");
-                    assert_eq!(undone.content, edit, "{case}");
-                }
+    /// The conversion of an empty transcript has the same bytes.
+    #[test]
+    fn an_edit_of_an_empty_transcript_is_saved() {
+        let stopped = Stopped::new(Some(&bytes(&[])), &bytes(&[]));
+        let edit = bytes(&history());
+        std::fs::write(stopped.live(), &edit).unwrap();
+        stopped.undo().unwrap();
+        assert_eq!(std::fs::read(stopped.live()).unwrap(), bytes(&[]));
+        assert_eq!(stopped.saved(), [edit]);
+    }
+
+    /// The record could not be saved, so the switch changed nothing, although the files hold
+    /// what it would have written.
+    #[test]
+    fn a_switch_that_did_not_start_is_not_undone() {
+        let stopped = Stopped::new(Some(&bytes(&[])), &bytes(&[]));
+        remove_record(&stopped.state()).unwrap();
+        failpoint::arm(None, 0);
+        let undone = stopped.undo();
+        assert_eq!(failpoint::disarm(), 0);
+        undone.unwrap();
+    }
+
+    #[test]
+    fn a_malformed_original_is_restored() {
+        let stopped = Stopped::new(Some(b"{broken"), &bytes(&history()));
+        std::fs::write(stopped.live(), b"{broken too").unwrap();
+        stopped.undo().unwrap();
+        assert_eq!(std::fs::read(stopped.live()).unwrap(), b"{broken");
+        assert_eq!(stopped.saved(), [b"{broken too"]);
+    }
+
+    /// There is nothing to rename over the file then: it is removed, after another look at it.
+    #[test]
+    fn an_edit_right_before_a_new_file_is_removed_is_saved() {
+        let stopped = Stopped::new(None, &bytes(&history()));
+        let (live, edit) = (stopped.live(), bytes(&history()[1..]));
+        // Write 0 syncs the undo record, 1 removes `last_good`, and 2 `transcript.json`.
+        let mut writes = 0;
+        let written = edit.clone();
+        failpoint::watch(Some(Box::new(move || {
+            if writes == 2 {
+                std::fs::write(&live, &written).unwrap();
+            }
+            writes += 1;
+        })));
+        let undone = stopped.undo();
+        failpoint::watch(None);
+        undone.unwrap();
+        assert!(!stopped.live().exists());
+        assert!(!stopped.state().join("transcript.last_good.json").exists());
+        assert_eq!(stopped.saved(), [edit]);
+    }
+
+    /// The restore of the transcript fails to sync, and the file is edited before the undo is
+    /// tried again. Both that edit and an earlier one are saved and reported.
+    #[test]
+    fn edits_between_attempts_to_undo_are_all_saved() {
+        let original = bytes(&history());
+        let stopped = Stopped::new(Some(&original), &bytes(&[]));
+        let edits = [bytes(&history()[1..]), bytes(&history()[..1])];
+        std::fs::write(stopped.live(), &edits[0]).unwrap();
+        // Write 0 syncs the undo record, 1 restores `last_good`, 2 and 3 set the edit aside.
+        failpoint::arm_after_rename(4, usize::MAX);
+        let undone = stopped.undo();
+        failpoint::disarm();
+        assert!(undone.is_err());
+        assert_eq!(std::fs::read(stopped.live()).unwrap(), original);
+        std::fs::write(stopped.live(), &edits[1]).unwrap();
+        stopped.undo().unwrap();
+        assert_eq!(std::fs::read(stopped.live()).unwrap(), original);
+        assert_eq!(stopped.saved(), edits);
+        mark_edits_reported(&stopped.state()).unwrap();
+        assert!(stopped.saved().is_empty());
+    }
+
+    /// A process can stop at any write of an undo without losing the edit or its report.
+    #[test]
+    fn an_edit_survives_a_crash_at_any_write_of_the_undo() {
+        let (original, edit) = (bytes(&history()), bytes(&history()[1..]));
+        for crash_at in 0.. {
+            let stopped = Stopped::new(Some(&original), &bytes(&[]));
+            std::fs::write(stopped.live(), &edit).unwrap();
+            failpoint::arm(None, crash_at);
+            let _ = stopped.undo();
+            let writes = failpoint::disarm();
+            recover(stopped.root.path()).unwrap();
+            let live = std::fs::read(stopped.live()).unwrap();
+            assert_eq!(live, original, "crash at {crash_at}");
+            assert_eq!(
+                stopped.saved(),
+                std::slice::from_ref(&edit),
+                "crash at {crash_at}"
+            );
+            if writes <= crash_at {
+                break;
             }
         }
-        // An image that every provider takes does not hide one that only Anthropic does.
-        let path = json!({"role": "user", "content": [{"type": "image", "path": "a.png"}]});
-        let native = json!({"role": "user", "content": [
-            {"type": "image", "path": "a.png"},
-            {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
-        ]});
-        for kind in [OpenaiResponses, OpenaiChat] {
-            assert!(readable_by(kind, &path));
-            assert!(!readable_by(kind, &native));
+    }
+
+    /// A field next to `items` in the original is not one that someone added.
+    #[test]
+    fn a_reformat_of_an_original_with_other_fields_is_not_saved() {
+        let original = json!({"notes": "x", "items": history()});
+        let raw = serde_json::to_vec_pretty(&original).unwrap();
+        let stopped = Stopped::new(Some(&raw), &bytes(&[]));
+        std::fs::write(stopped.live(), serde_json::to_vec(&original).unwrap()).unwrap();
+        stopped.undo().unwrap();
+        assert_eq!(std::fs::read(stopped.live()).unwrap(), raw);
+        assert!(stopped.saved().is_empty());
+    }
+
+    /// An empty transcript, whose conversion has the same bytes, with an edit state that the
+    /// switch clears.
+    fn empty_session() -> (tempfile::TempDir, TranscriptStore, Meta) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".state")).unwrap();
+        let mut store = TranscriptStore::new(root.path());
+        let mut meta = Meta::new("id".into(), "key".into(), 0.0, None);
+        let meta_path = root.path().join(".state/meta.json");
+        store.commit(true, &mut meta, &meta_path).unwrap();
+        meta.transcript_edit_pending = true;
+        meta.prev_cache_anchors = vec![0];
+        write_meta(&meta_path, &meta).unwrap();
+        (root, store, meta)
+    }
+
+    /// Only `meta.json` tells that the switch ran, once the undo record is gone.
+    #[test]
+    fn a_switch_that_changed_only_the_metadata_is_undone() {
+        for edit in [None, Some(b"{broken")] {
+            let (root, mut store, mut meta) = empty_session();
+            let state = root.path().join(".state");
+            let meta_path = state.join("meta.json");
+            let read_meta =
+                || serde_json::from_slice::<Meta>(&std::fs::read(&meta_path).unwrap()).unwrap();
+            // Write 5 syncs the removal of the record, and 6 would write it again.
+            failpoint::arm(Some(5), 6);
+            let switched = store.switch_api(OpenaiResponses, Anthropic, &mut meta, &meta_path);
+            failpoint::disarm();
+            assert!(matches!(
+                switched,
+                Err(SessionError::SwitchNotUndone { .. })
+            ));
+            assert!(!SwitchUndo::path(&state).exists());
+            assert!(!read_meta().transcript_edit_pending);
+            if let Some(edit) = edit {
+                std::fs::write(&store.path, edit).unwrap();
+            }
+            store.undo_unfinished_switch().unwrap();
+            assert!(read_meta().transcript_edit_pending);
+            assert_eq!(read_meta().prev_cache_anchors, [0]);
+            assert_eq!(std::fs::read(&store.path).unwrap(), bytes(&[]));
+            let saved: Vec<_> = unreported_edits(&state)
+                .unwrap()
+                .iter()
+                .map(|path| std::fs::read(path).unwrap())
+                .collect();
+            assert_eq!(
+                saved,
+                edit.map(|e| e.to_vec()).into_iter().collect::<Vec<_>>()
+            );
         }
-        assert!(readable_by(Anthropic, &native));
     }
 
+    /// The undo record cannot be saved, so there is no switch to undo, and an edit made at that
+    /// moment is an ordinary one.
     #[test]
-    fn a_reformat_of_the_converted_transcript_restores_the_original() {
-        let reasoning = json!({"type": "reasoning", "id": "r1", "encrypted_content": "x"});
-        let original = [vec![reasoning], history(OpenaiResponses)].concat();
-        let switched = convert(&original, OpenaiResponses, Anthropic);
-        let undo = undo(OpenaiResponses, &original, &switched);
-        let compact = serde_json::to_vec(&json!({"items": switched})).unwrap();
-        let undone = undo.undone_transcript(Some(compact));
-        assert!(!undone.edit_replaced);
-        assert_eq!(undone.content, Some(bytes(&original)));
-    }
-
-    #[test]
-    fn an_edit_of_the_original_is_not_changed() {
-        let original = history(OpenaiResponses);
-        let mut undo = undo(OpenaiResponses, &original, &history(Anthropic));
-        // Untyped, with a role and a block that a conversion would not keep.
-        let edit = bytes(&[
-            json!({"role": "developer", "content": "be brief"}),
-            json!({"role": "user", "content": [{"type": "input_file", "file_id": "f1"}]}),
-        ]);
-        let undone = undo.undone_transcript(Some(edit.clone()));
-        assert_eq!(undone.content, Some(edit.clone()));
-
-        // Once the converted transcript was written, any edit is one of that.
-        undo.transcript_written = true;
-        let undone = undo.undone_transcript(Some(edit));
-        assert!(undone.edit_replaced);
-        assert_eq!(undone.content, Some(bytes(&original)));
-        let undone = undo.undone_transcript(Some(bytes(&original)));
-        assert!(!undone.edit_replaced);
+    fn an_edit_stays_when_the_switch_did_not_start() {
+        let (root, mut store, mut meta) = empty_session();
+        let state = root.path().join(".state");
+        let (path, edit) = (store.path.clone(), bytes(&history()));
+        let written = edit.clone();
+        failpoint::watch(Some(Box::new(move || {
+            std::fs::write(&path, &written).unwrap();
+        })));
+        failpoint::arm(None, 0);
+        let meta_path = state.join("meta.json");
+        let switched = store.switch_api(OpenaiResponses, Anthropic, &mut meta, &meta_path);
+        failpoint::disarm();
+        failpoint::watch(None);
+        assert!(matches!(switched, Err(SessionError::Io(_))));
+        assert_eq!(std::fs::read(&store.path).unwrap(), edit);
+        store.undo_unfinished_switch().unwrap();
+        assert_eq!(std::fs::read(&store.path).unwrap(), edit);
+        assert!(unreported_edits(&state).unwrap().is_empty());
     }
 }
