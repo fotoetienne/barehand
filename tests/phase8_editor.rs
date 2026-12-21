@@ -592,3 +592,133 @@ async fn a_fatal_signal_restores_the_latest_terminal_settings() {
         "{after}"
     );
 }
+
+// ----- output (`src/output.rs`, `src/markdown.rs`) -----
+
+fn bash_call(command: &str) -> Reply {
+    completed(
+        json!([{"type": "function_call", "status": "completed", "call_id": "c1",
+                      "name": "bash", "arguments": json!({"command": command}).to_string()}]),
+    )
+}
+
+/// A reply streamed as one delta, then completed.
+fn stream(text: &str) -> Reply {
+    let delta = json!({"type": "response.output_text.delta", "delta": text});
+    let data = json!({"type": "response.completed", "response": {
+        "id": "r", "status": "completed", "model": "gpt-5.4",
+        "output": [{"type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text}]}],
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }});
+    Reply::sse_bytes(
+        format!(
+            "event: response.output_text.delta\ndata: {delta}\n\nevent: response.completed\ndata: {data}\n\n"
+        )
+        .as_bytes(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_command_is_shown_and_its_line_completed() {
+    // The command waits for a file, so the line must be there while it runs.
+    let env = Env::new(
+        vec![
+            bash_call("while [ ! -e go ]; do sleep 0.05; done; printf '\\033[2Jout\\n'; exit 3"),
+            stream("# Title\n\nall **done**"),
+        ],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.shows("$ while [ ! -e go ]").await;
+    assert!(!term.output().contains("exit 3"));
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.shows("(exit 3, ").await;
+    term.shows("all \x1b[1mdone\x1b[0m\r\n").await;
+    term.prompt(2).await;
+    let out = term.output();
+    assert!(out.contains("\x1b[1;4mTitle\x1b[0m"), "{out:?}");
+    assert!(out.contains("    \x1b[2mout\x1b[0m\r\n"), "{out:?}");
+    assert!(!out.contains("\x1b[2J"), "{out:?}");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_separates_the_new_reply_and_drops_held_text() {
+    let env = Env::new(
+        vec![
+            stream("first *part*\n\nHELD").abort_after_frames(1),
+            stream("whole reply"),
+        ],
+        json!({"stream_max_retries": 2}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("go\r");
+    term.shows("whole reply\r\n").await;
+    term.prompt(2).await;
+    let out = term.output();
+    assert!(
+        out.contains("first \x1b[3mpart\x1b[0m\r\n\r\n\x1b[2m[retrying]\x1b[0m\r\nwhole reply\r\n"),
+        "{out:?}"
+    );
+    assert!(!out.contains("HELD"), "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_turn_prints_the_held_text() {
+    let env = Env::new(
+        vec![stream("shown\n\nstill held").hang_after_frames(1)],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("go\r");
+    term.shows("shown\r\n").await;
+    assert!(!term.output().contains("still held"));
+    term.keys(CTRL_C);
+    term.shows("still held\r\n").await;
+    term.shows("interrupted; the session can be resumed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_color_gives_plain_text_on_a_terminal() {
+    let env = Env::new(
+        vec![bash_call("echo hi"), stream("**raw** `text`")],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn_as(r#"export NO_COLOR=1; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    term.keys("go\r");
+    term.shows("**raw** `text`\r\n").await;
+    term.shows("[1] $ echo hi  (exit 0, ").await;
+    term.prompt(2).await;
+    assert!(!term.output().contains("\x1b[2m"), "{:?}", term.output());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_stops_a_long_output() {
+    let env = Env::new(
+        vec![bash_call("yes | head -n 5000000"), say("done")],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("go\r");
+    term.prompt(2).await;
+    term.keys("/output\r");
+    term.shows("y\r\ny\r\ny\r\ny\r\ny\r\n").await;
+    env.kill(libc::SIGINT);
+    term.prompt(3).await;
+    assert!(term.output().len() < 12_000_000, "it was cut short");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}

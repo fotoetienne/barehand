@@ -100,6 +100,13 @@ impl Env {
     }
 
     fn spawn_in(&self, cwd: &Path, extra: &[&str]) -> Interactive {
+        let mut p = self.spawn_unread(cwd, extra);
+        p.read_stdout();
+        p
+    }
+
+    /// Like [`Env::spawn_in`], but nobody reads stdout until [`Interactive::read_stdout`].
+    fn spawn_unread(&self, cwd: &Path, extra: &[&str]) -> Interactive {
         let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .args(["--api-base", &self.server.api_base()])
             .args(["--api-key-env", "BH_TEST_API_KEY"])
@@ -115,7 +122,6 @@ impl Env {
             .unwrap();
         let out = Arc::new(Mutex::new(String::new()));
         let err = Arc::new(Mutex::new(String::new()));
-        pump(child.stdout.take().unwrap(), out.clone());
         pump(child.stderr.take().unwrap(), err.clone());
         let stdin = child.stdin.take();
         Interactive {
@@ -168,6 +174,10 @@ struct Interactive {
 }
 
 impl Interactive {
+    fn read_stdout(&mut self) {
+        pump(self.child.stdout.take().unwrap(), self.out.clone());
+    }
+
     fn send(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         writeln!(stdin, "{line}").unwrap();
@@ -1328,4 +1338,96 @@ async fn headless_resumes_keep_or_change_the_system_prompt() {
     assert_eq!(meta(&dir)["cache_key"], key);
     let parent = std::fs::read_to_string(dir.join("prompt.md")).unwrap();
     assert!(parent.ends_with("\n\nROLE\n"), "{parent}");
+}
+
+// ----- tool output -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_output_is_collapsed_and_output_shows_all_of_it() {
+    let env = Env::new(vec![
+        call("c1", "seq 100 120; printf '\\033[31mred\\033[0m'"),
+        call("c2", "echo second; echo \u{1b}]0;title\u{7}"),
+        say("# all\u{1b}[2J **done**"),
+    ])
+    .await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    p.send("/output");
+    p.wait_for("no tool call has run yet", 1).await;
+    p.send("go");
+    p.wait_for("# all **done**\n", 1).await;
+    let turn = p.stdout();
+    assert!(
+        turn.contains("    100\n    101\n    … /output 1 shows everything\n    120\n    red\n[2] $ echo second"),
+        "{turn}"
+    );
+    assert!(!turn.contains("110"), "{turn}");
+
+    p.send("/output");
+    p.wait_for("second\n", 2).await;
+    assert!(!p.stdout().contains("110"));
+    p.send("/output 1");
+    p.wait_for("\n110\n", 1).await;
+    p.wait_for("120\nred\n(exit 0, ", 1).await;
+    for (command, error) in [
+        ("/output 3", "no tool call 3; they go from 1 to 2"),
+        ("/output 1 2", "usage: /output"),
+        ("/output x", "usage: /output"),
+    ] {
+        let before = p.stderr().matches(error).count();
+        p.send(command);
+        p.wait_for(error, before + 1).await;
+    }
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    for text in [p.stdout(), p.stderr()] {
+        assert!(!text.contains(['\u{1b}', '\u{7}']), "{text:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_output_shows_no_tool_lines_and_keeps_the_reply_verbatim() {
+    let env = Env::new(vec![call("c1", "echo hi"), say("**done**\u{1b}[0m")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["-p", "go"]);
+    assert_eq!(p.exit_code().await, Some(0));
+    p.wait_for("done", 1).await;
+    assert_eq!(p.stdout(), "**done**\u{1b}[0m\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signals_stop_output_that_nobody_reads() {
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // One line, far longer than a pipe holds.
+        let env = Env::new(vec![
+            call("c1", "seq 100000 | tr '\\n' ' '"),
+            say("turn over"),
+        ])
+        .await;
+        env.write_home_config(true);
+        let mut p = env.spawn_unread(&env.work(), &[]);
+        p.wait_for("> ", 1).await;
+        p.send("go");
+        p.wait_for("> ", 2).await;
+        p.send("/output");
+        // Long enough for the pipe to fill up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(p.stderr().matches("> ").count(), 2, "it is blocked");
+        p.signal(sig);
+        if sig == libc::SIGTERM {
+            assert_eq!(p.exit_code().await, Some(143));
+            continue;
+        }
+        p.wait_for("> ", 3).await;
+        p.read_stdout();
+        p.send("/cost");
+        p.wait_for("cost ", 1).await;
+        let out = p.stdout();
+        // What follows starts on a line of its own, and the output was cut short.
+        assert!(out.contains("\ncost "), "{}", &out[out.len() - 200..]);
+        assert_eq!(out.matches("(exit 0, ").count(), 1);
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+    }
 }

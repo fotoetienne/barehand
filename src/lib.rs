@@ -14,7 +14,11 @@ pub mod images;
 #[cfg(feature = "cli")]
 mod input;
 pub mod journal;
+#[cfg(feature = "cli")]
+mod markdown;
 pub mod meter;
+#[cfg(feature = "cli")]
+mod output;
 pub mod providers;
 #[cfg(feature = "cli")]
 pub mod rpc;

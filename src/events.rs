@@ -356,14 +356,17 @@ pub(crate) struct SetAsidePrinter<W> {
     failed: AtomicBool,
 }
 
-impl SetAsidePrinter<fn(&str) -> std::io::Result<()>> {
+/// How [`SetAsidePrinter::stderr`] prints.
+pub(crate) type WriteWarning = fn(&str) -> std::io::Result<()>;
+
+impl SetAsidePrinter<WriteWarning> {
     pub(crate) fn stderr() -> Self {
         Self::new(write_warning)
     }
 }
 
 impl<W: Fn(&str) -> std::io::Result<()>> SetAsidePrinter<W> {
-    fn new(write: W) -> Self {
+    pub(crate) fn new(write: W) -> Self {
         Self {
             write,
             failed: AtomicBool::new(false),
