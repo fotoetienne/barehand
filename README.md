@@ -110,8 +110,8 @@ These files are built into the binary: `barehand docs` lists them, and `barehand
 - [docs/implementation-plan.md](docs/implementation-plan.md): Rust crate blueprint, core types, SSE state machines, phased milestones, and audit traceability checklist.
 - [docs/verification-plan.md](docs/verification-plan.md): Formal verification plan covering TLA+ models (via `/statechart`), Kani bounded proofs, proptest suites, generated verify skills, and per-phase gates.
 - [docs/benchmark-plan.md](docs/benchmark-plan.md): Three-tier empirical evaluation plan comparing `barehand` against FreeHand, Pi, and Claude Code on overhead, Harbor task suites, and interactive caching.
-- [docs/cache-awareness.md](docs/cache-awareness.md): Prompt-cache timing: savepoints before expiry and fresh sessions when the cache is cold.
-- [docs/rpc-and-frontends.md](docs/rpc-and-frontends.md): Why `--rpc` exists and how frontends manage many sessions.
+- [docs/cache-awareness.md](docs/cache-awareness.md): Design for prompt-cache timing: savepoints before expiry and fresh sessions when the cache is cold (partly built).
+- [docs/rpc-and-frontends.md](docs/rpc-and-frontends.md): Why `--rpc` exists, and a design for frontends that manage many sessions (not built).
 
 ## License
 

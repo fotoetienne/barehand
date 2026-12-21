@@ -33,11 +33,11 @@ const DOCS: &[Doc] = &[
     ),
     doc!(
         "cache-awareness",
-        "Prompt-cache timing: savepoints before expiry, fresh sessions when cold"
+        "Design for prompt-cache timing: savepoints and fresh sessions (partly built)"
     ),
     doc!(
         "rpc-and-frontends",
-        "Why --rpc exists and how frontends manage many sessions"
+        "Why --rpc exists, and a design for multi-session frontends (not built)"
     ),
     doc!(
         "implementation-plan",
