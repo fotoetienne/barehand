@@ -25,8 +25,8 @@ workspace = true
 
 [features]
 default = ["cli"]
-# The `barehand` binary and its argument parser. The library builds without it.
-cli = ["dep:clap"]
+# The `barehand` binary, its argument parser, and its prompt editor. The library builds without it.
+cli = ["dep:clap", "dep:reedline"]
 # Test-only crash injection between atomic renames in `transcript.rs`.
 crash-injection = []
 
@@ -47,6 +47,8 @@ indexmap = { version = "2.6", features = ["serde"] }
 libc = "0.2"
 rand = "0.9"
 regex = "1.11"
+# 0.50 and later need Rust 1.95.
+reedline = { version = "0.49", optional = true }
 reqwest = { version = "0.12.15", default-features = false, features = ["json", "stream", "charset", "system-proxy", "rustls-tls-manual-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
@@ -76,6 +78,10 @@ required-features = ["cli"]
 
 [[test]]
 name = "phase6_rpc"
+required-features = ["cli"]
+
+[[test]]
+name = "phase8_editor"
 required-features = ["cli"]
 
 [profile.release]

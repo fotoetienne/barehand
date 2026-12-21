@@ -154,6 +154,14 @@ pub enum AnyProvider {
 }
 
 impl AnyProvider {
+    pub fn kind(&self) -> ProviderKind {
+        match self {
+            Self::Responses(_) => ProviderKind::OpenaiResponses,
+            Self::Anthropic(_) => ProviderKind::Anthropic,
+            Self::Chat(_) => ProviderKind::OpenaiChat,
+        }
+    }
+
     /// Send one request through the retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
         match self {

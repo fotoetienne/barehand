@@ -9,7 +9,7 @@ use barehand::config::Config;
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, PromptOverride, Session, SessionLock, SessionStatus};
+use barehand::{Agent, PromptOverride, Session, SessionStatus};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -301,8 +301,8 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
             Agent::open(dir).config(cfg)
         }
         Target::Fork(parent) => {
-            let cfg = load_resumed_config(cli, home, &parent)?;
-            let child = Session::fork(&parent, &root).map_err(|e| format!("cannot fork: {e}"))?;
+            let (child, cfg) =
+                Session::fork_and_load(&parent, &root, |dir| load_resumed_config(cli, home, dir))?;
             forked = Some(child.dir.clone());
             Agent::open(child.dir).config(cfg)
         }
@@ -312,18 +312,18 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
         builder = builder.task(p.clone());
     }
     if let Some(w) = events.clone() {
-        builder = builder.on_event(move |e| w.write(&e));
+        let queue = w.clone();
+        builder = builder
+            .on_event(move |e| queue.write(&e))
+            .confirm_events(move || w.delivered(CONFIRM_LIMIT));
     }
     if let Some(change) = cli.prompt_override() {
         builder = builder.prompt_override(change);
     }
     builder.build().map_err(|e| {
-        // A bad setup (a missing API key, say) leaves no unused copy behind. The lock keeps
-        // a copy that another process has already opened.
-        if let Some(dir) = forked
-            && let Ok(_lock) = SessionLock::acquire(&dir)
-        {
-            let _ = std::fs::remove_dir_all(dir);
+        // A bad setup: a missing API key, say.
+        if let Some(dir) = forked {
+            Session::discard_fork(&dir);
         }
         e.to_string()
     })
@@ -345,6 +345,10 @@ fn read_prompt(mut input: impl Read) -> Result<String, String> {
 
 /// The `--json` event stream on stdout.
 type Events = Option<Arc<JsonlWriter>>;
+
+/// How long the agent waits for an event that must not get lost to reach stdout. If it takes
+/// longer, the next run reports it again.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(1);
 
 /// How long a cancelled run waits for a reader that takes no more output.
 const INTERRUPTED_STALL: Duration = Duration::from_secs(10);

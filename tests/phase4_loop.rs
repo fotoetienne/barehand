@@ -3912,6 +3912,172 @@ async fn switching_the_api_of_a_reopened_session_keeps_its_history() {
     );
 }
 
+/// An agent that ran one turn and is still open, and a function that switches its API.
+async fn agent_to_switch(env: &Env) -> (Agent, impl Fn(&mut Agent) -> Result<(), String>) {
+    let (_, agent) = run(env, env.cfg()).await;
+    let base = env.server.api_base();
+    let switch = move |agent: &mut Agent| {
+        let client = barehand::providers::client::build_client(&base).unwrap();
+        let provider = barehand::AnyProvider::Anthropic(
+            barehand::providers::AnthropicProvider::new(client, None),
+        );
+        agent
+            .switch_api(barehand::config::ProviderKind::Anthropic, provider)
+            .map_err(|e| e.to_string())
+    };
+    (agent, switch)
+}
+
+/// Checks that the switched session holds `history`, in memory and on disk.
+fn assert_switched(agent: &Agent, history: &[Value]) {
+    use barehand::config::ProviderKind;
+    let converted = barehand::providers::convert::convert(
+        history,
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
+    );
+    let dir = &agent.session().dir;
+    assert_eq!(agent.config().provider, ProviderKind::Anthropic);
+    assert_eq!(agent.items(), converted);
+    assert_eq!(disk_items(&dir.join("transcript.json")), converted);
+    assert_eq!(
+        disk_items(&dir.join(".state/transcript.last_good.json")),
+        converted
+    );
+}
+
+#[tokio::test]
+async fn a_reopened_session_and_its_fork_know_the_api_they_were_switched_to() {
+    use barehand::config::ProviderKind::{Anthropic, OpenaiResponses};
+    let env = Env::new(vec![call("c.1", "echo hi-from-bash"), say("all done")]).await;
+    let (mut agent, switch) = agent_to_switch(&env).await;
+    let dir = agent.session().dir.clone();
+    let history = agent.items().to_vec();
+    switch(&mut agent).unwrap();
+    drop(agent);
+
+    let fork = barehand::Session::fork(&dir, &env.root.path().join("sessions")).unwrap();
+    for dir in [&dir, &fork.dir] {
+        let open = || Agent::open(dir).barehand_home(env.home());
+        // Without a configuration, and with the one a caller loads.
+        let loaded = Config::load(&env.home(), Some(dir), false).unwrap().config;
+        assert_eq!(loaded.provider, Anthropic);
+        for builder in [open(), open().config(loaded)] {
+            let mut agent = builder.build().unwrap();
+            assert_eq!(agent.config().provider, Anthropic);
+            switch(&mut agent).unwrap();
+            agent.start().unwrap();
+            assert_switched(&agent, &history);
+        }
+
+        // With another provider nothing is changed.
+        let before = std::fs::read(dir.join(".state/meta.json")).unwrap();
+        let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+        let responses = barehand::AnyProvider::Responses(
+            barehand::providers::ResponsesProvider::new(client, None),
+        );
+        for builder in [open().config(env.cfg()), open().provider(responses)] {
+            let error = builder.build().err().unwrap().to_string();
+            assert!(error.contains("anthropic"), "{error}");
+            assert!(error.contains("openai-responses"), "{error}");
+        }
+        let after = std::fs::read(dir.join(".state/meta.json")).unwrap();
+        assert_eq!(before, after);
+    }
+
+    // A caller that leaves the configuration to `build` can ask for its warnings.
+    let path = dir.join("config.json");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let mut config: Value = serde_json::from_str(&saved).unwrap();
+    config["model"] = "gpt-5.4".into();
+    std::fs::write(&path, config.to_string()).unwrap();
+    let agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    assert_eq!(agent.warnings().len(), 1);
+    assert!(agent.warnings()[0].contains("model"));
+    drop(agent);
+    std::fs::write(&path, saved).unwrap();
+
+    // Nor is a format recorded that the provider object does not have.
+    let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let anthropic =
+        barehand::AnyProvider::Anthropic(barehand::providers::AnthropicProvider::new(client, None));
+    assert!(agent.switch_api(OpenaiResponses, anthropic).is_err());
+    assert_eq!(agent.meta().transcript_format, Some(Anthropic));
+    drop(agent);
+
+    // Switching back is recorded too.
+    let mut agent = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    let client = barehand::providers::client::build_client(&env.server.api_base()).unwrap();
+    let responses =
+        barehand::AnyProvider::Responses(barehand::providers::ResponsesProvider::new(client, None));
+    agent.switch_api(OpenaiResponses, responses).unwrap();
+    let back = agent.items().to_vec();
+    assert_eq!(outputs(&back).len(), 1);
+    drop(agent);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert_eq!(agent.items(), back);
+}
+
+#[tokio::test]
+async fn switching_the_api_keeps_an_edit_made_after_start() {
+    let env = Env::new(vec![say("all done")]).await;
+    let (mut agent, switch) = agent_to_switch(&env).await;
+    let mut edited = agent.items().to_vec();
+    edited.push(user_text("added by hand"));
+    let path = agent.session().dir.join("transcript.json");
+    std::fs::write(&path, json!({"items": edited}).to_string()).unwrap();
+
+    switch(&mut agent).unwrap();
+    assert!(flat(agent.items()).contains("added by hand"));
+    assert_switched(&agent, &edited);
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn switching_the_api_is_refused_while_an_edit_cannot_be_parsed() {
+    let env = Env::new(vec![say("all done")]).await;
+    let (mut agent, switch) = agent_to_switch(&env).await;
+    let dir = agent.session().dir.clone();
+    let path = dir.join("transcript.json");
+    let history = agent.items().to_vec();
+    let provider = agent.config().provider;
+    let others = || {
+        [
+            "prompt.md",
+            ".state/transcript.last_good.json",
+            ".state/meta.json",
+        ]
+        .map(|name| std::fs::read(dir.join(name)).unwrap())
+    };
+    let before = others();
+
+    let malformed = [
+        ("{broken", "invalid JSON"),
+        ("{\"items\": 1}", "expected an \"items\" array"),
+    ];
+    for (edit, reason) in malformed {
+        std::fs::write(&path, edit).unwrap();
+        // Again too: the first attempt has already noticed the edit.
+        for _ in 0..2 {
+            let error = switch(&mut agent).unwrap_err();
+            assert!(error.contains("transcript.json"), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), edit);
+            assert_eq!(others(), before);
+            assert_eq!(agent.items(), history);
+            assert_eq!(agent.config().provider, provider);
+        }
+    }
+
+    let mut fixed = history;
+    fixed.push(user_text("added by hand"));
+    std::fs::write(&path, json!({"items": fixed}).to_string()).unwrap();
+    switch(&mut agent).unwrap();
+    assert_switched(&agent, &fixed);
+}
+
 #[tokio::test]
 async fn switching_the_api_first_recovers_interrupted_calls_in_the_old_format() {
     use barehand::config::ProviderKind;
@@ -4033,12 +4199,22 @@ async fn a_repeated_replacement_keeps_the_cache_key_while_the_prompt_is_ours() {
         .switch_api(barehand::config::ProviderKind::Anthropic, provider)
         .unwrap();
     drop(agent);
-    assert_eq!(open(&dir, false).meta().cache_key, key);
+    let open = |dir: &Path| {
+        let mut cfg = env.cfg();
+        cfg.provider = barehand::config::ProviderKind::Anthropic;
+        Agent::open(dir)
+            .barehand_home(env.home())
+            .config(cfg)
+            .prompt_override(flag.clone())
+            .build()
+            .unwrap()
+    };
+    assert_eq!(open(&dir).meta().cache_key, key);
 
     // A fork of a session whose prompt was rewritten does not pass that prompt off as ours.
     std::fs::write(dir.join("prompt.md"), "REWRITTEN").unwrap();
     let child = barehand::Session::fork(&dir, &sessions).unwrap().dir;
-    assert_ne!(open(&child, false).meta().cache_key, key);
+    assert_ne!(open(&child).meta().cache_key, key);
     assert!(prompt_md(&child).starts_with("See "));
 }
 
@@ -4534,4 +4710,189 @@ async fn chat_calls_missing_from_the_transcript_are_restored_from_inflight() {
     assert_eq!(items[3]["tool_calls"], json!([c2]));
     assert_eq!(items[4]["tool_call_id"], "c2");
     assert!(flat(items).contains("they may have run, and their results are lost: bash: touch two"));
+}
+
+// ----- the prompt-cache clock -----
+
+fn cache_expired(agent: &Agent) -> Vec<Value> {
+    journal(agent)
+        .into_iter()
+        .filter(|e| e["kind"] == "cache_expired")
+        .collect()
+}
+
+/// Changes the saved `meta.json` of a closed session.
+fn change_meta(dir: &Path, change: impl FnOnce(&mut Value)) {
+    let path = dir.join(".state/meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut meta);
+    std::fs::write(&path, meta.to_string()).unwrap();
+}
+
+/// Makes the last call `secs` older.
+fn age(dir: &Path, secs: f64) {
+    change_meta(dir, |m| {
+        m["last_call_ts"] = json!(m["last_call_ts"].as_f64().unwrap() - secs);
+    });
+}
+
+#[tokio::test]
+async fn a_cold_request_logs_one_cache_expired_and_a_warm_one_none() {
+    let text = || Reply::sse("anthropic_text.sse");
+    let env = Env::new(vec![
+        text(),
+        text(),
+        Reply::status(400, "rejected"),
+        text(),
+        text(),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    let ttl = agent.meta().last_cache_ttl_s.unwrap();
+    assert!(cache_expired(&agent).is_empty(), "the first request");
+    drop(agent);
+
+    age(&dir, ttl as f64 - 60.0);
+    let mut agent = env.reopen(&dir, cfg.clone());
+    agent.submit_user_message("warm").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert!(cache_expired(&agent).is_empty(), "a warm request");
+    let tokens = agent.meta().last_context_tokens;
+    drop(agent);
+
+    age(&dir, 10_000.0);
+    let mut agent = env.reopen(&dir, cfg.clone());
+    agent.submit_user_message("cold").unwrap();
+    // The request is rejected, and the cache is still the expired one at the next try.
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    for prompt in ["again", "warm now"] {
+        agent.submit_user_message(prompt).unwrap();
+        agent.run_turn(false).await.unwrap();
+    }
+    assert_eq!(env.server.request_count(), 5);
+    let events = cache_expired(&agent);
+    let [event] = &events[..] else {
+        panic!("{events:?}")
+    };
+    let gap = event["gap_s"].as_f64().unwrap();
+    assert!((10_000.0..10_100.0).contains(&gap), "{event}");
+    assert_eq!(event["ttl_s"], ttl);
+    assert_eq!(event["rewrite_tokens"], tokens);
+    let usd = event["rewrite_usd"].as_f64().unwrap();
+    assert!(usd > 0.0, "{event}");
+}
+
+#[tokio::test]
+async fn cache_expired_on_openai_needs_24h_retention_or_another_version() {
+    let env = Env::new(vec![say("a"), say("b"), say("c"), say("d"), say("e")]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let next = async |cfg: Config| {
+        let mut agent = env.reopen(&dir, cfg);
+        agent.submit_user_message("next").unwrap();
+        agent.run_turn(false).await.unwrap();
+        cache_expired(&agent)
+    };
+
+    // In-memory retention: nobody knows whether the cache is gone.
+    age(&dir, 100_000.0);
+    let mut day = env.cfg();
+    day.prompt_cache_retention = Some("24h".into());
+    assert!(next(day.clone()).await.is_empty());
+
+    age(&dir, 80_000.0);
+    assert!(next(day.clone()).await.is_empty());
+    age(&dir, 100_000.0);
+    let events = next(day.clone()).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["ttl_s"], 86_400);
+    // 100 tokens at the gpt-5 write rate, 2.50 USD per million.
+    let usd = events[0]["rewrite_usd"].as_f64().unwrap();
+    assert!((usd - 100.0 * 2.5e-6).abs() < 1e-12, "{events:?}");
+
+    change_meta(&dir, |m| m["version"] = json!("0.0.0-other"));
+    assert_eq!(next(day).await.len(), 2);
+    assert_eq!(disk_meta(&dir)["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn cache_expired_counts_an_edit_made_while_the_session_was_closed() {
+    let env = Env::new(vec![say("a"), say("b")]).await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    age(&dir, 100_000.0);
+    let path = dir.join("transcript.json");
+    let mut transcript: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let items = transcript["items"].as_array_mut().unwrap();
+    items.push(user_text(&"word ".repeat(40_000)));
+    std::fs::write(&path, transcript.to_string()).unwrap();
+
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    // The last call had 100 tokens.
+    assert!(
+        events[0]["rewrite_tokens"].as_u64().unwrap() > 10_000,
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_that_expires_during_a_retry_wait_is_logged_once() {
+    let env = Env::new(vec![
+        say("a"),
+        Reply::status(429, "slow down").retry_after("3"),
+        say("b"),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    cfg.stream_max_retries = 1;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    // Expires in two seconds, before the retry. (On a machine too slow to send the first
+    // attempt by then, that one is cold, which is also logged once.)
+    age(&dir, 86_400.0 - 2.0);
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(env.server.request_count(), 3);
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
+}
+
+#[tokio::test]
+async fn a_cache_that_expires_during_a_slow_failed_attempt_is_logged_once() {
+    // The wait alone would end before the expiry.
+    let slow_failure = Reply::status(429, "slow down")
+        .retry_after("0.2")
+        .delay(Duration::from_secs(3));
+    let env = Env::new(vec![say("a"), slow_failure, say("b")]).await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    cfg.stream_max_retries = 1;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    age(&dir, 86_400.0 - 2.0);
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(env.server.request_count(), 3);
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
 }

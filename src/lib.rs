@@ -11,6 +11,8 @@ pub mod events;
 pub mod headers;
 pub mod hooks;
 pub mod images;
+#[cfg(feature = "cli")]
+mod input;
 pub mod journal;
 pub mod meter;
 pub mod providers;

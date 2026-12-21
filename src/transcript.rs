@@ -33,7 +33,8 @@
 //! - provider switch, `switch_api`: `switch_undo.json` → `prompt.md` (when switched by the
 //!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
 //!   While that record exists the switch did not happen, and recovery restores the original
-//!   files from it. The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
+//!   files from it, after saving an edit of `transcript.json` as `switch_edit.<hash>.json`.
+//!   The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
@@ -171,9 +172,6 @@ pub struct TranscriptStore {
     /// A provider switch still to be undone, and the path of `meta.json`. The history files
     /// are not used until that is done. Also on disk, as `.state/switch_undo.json`.
     unfinished_switch: Option<(SwitchUndo, PathBuf)>,
-    /// Where undoing a switch saved an edit of the converted transcript, until that is
-    /// reported.
-    pub(crate) edit_set_aside: Option<PathBuf>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -196,7 +194,6 @@ impl TranscriptStore {
             pins_unsaved: false,
             baseline_tokens: None,
             unfinished_switch: None,
-            edit_set_aside: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -466,6 +463,17 @@ impl TranscriptStore {
         true
     }
 
+    /// Why `transcript.json` cannot be parsed as it is on disk now; `None` if it can, or if it
+    /// is missing, since then there is no edit to lose. [`Self::load_if_edited`] says so only
+    /// the first time it reads such a file.
+    pub(crate) fn parse_error_on_disk(&self) -> Result<Option<String>, SessionError> {
+        match std::fs::read(&self.path) {
+            Ok(raw) => Ok(parse_items(&raw).err()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Detects an external edit of `transcript.json` and adopts it when it matters.
     ///
     /// `when` labels the edit site (`"between turns"` skips the image-view classifier).
@@ -638,7 +646,8 @@ impl TranscriptStore {
     /// Converts `self.items` (see [`crate::providers::convert::convert`]), clears the edit
     /// state, both cache-anchor lists and the in-memory pending tail, removes any stale
     /// `pending_tail.json`, and saves clean with `last_good` overwritten by the converted
-    /// transcript, so a later rollback never restores the old provider's schema.
+    /// transcript, so a later rollback never restores the old provider's schema. `dst` is
+    /// recorded in [`Meta::transcript_format`].
     ///
     /// For a session that is already on disk, call [`Self::recover_on_start`] first. A new
     /// store holds no items until then, and this would save that empty list over the history.
@@ -649,8 +658,10 @@ impl TranscriptStore {
     /// the process stops: the next open undoes the switch, and so does a fork in its copy.
     ///
     /// If a step fails, `self` and `meta` are put back and the files are restored from the
-    /// record. If that fails too, the error is [`SessionError::SwitchNotUndone`], and every
-    /// later operation on the history finishes the undo first or fails.
+    /// record. An edit of `transcript.json` made meanwhile is saved in a file of its own, as
+    /// `.state/switch_edit.<hash>.json`. If restoring fails too, the error is
+    /// [`SessionError::SwitchNotUndone`], and every later operation on the history finishes
+    /// the undo first or fails.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -677,15 +688,18 @@ impl TranscriptStore {
         remove_if_exists(&state_dir.join("pending_tail.json"))?;
         let converted = convert(&self.items, src, dst);
         let bytes = Self::serialize_items(&converted)?;
-        let mut undo = SwitchUndo::new(
-            src,
+        let mut original: Meta = serde_json::from_slice(&std::fs::read(meta_path)?)?;
+        // Undoing the switch records the old provider instead of none. Someone who read `dst`
+        // before that, without the lock, then finds a conflict when opening the session.
+        original.transcript_format.get_or_insert(src);
+        let undo = SwitchUndo::new(
             FileUndo::new(&self.path, &bytes)?,
             FileUndo::new(&self.last_good_path, &bytes)?,
             prompt
                 .as_ref()
                 .map(|(text, _)| FileUndo::new(&prompt_path, text.as_bytes()))
                 .transpose()?,
-            serde_json::from_slice(&std::fs::read(meta_path)?)?,
+            original,
         );
         let old_items = std::mem::replace(&mut self.items, converted);
         let old_meta = meta.clone();
@@ -697,11 +711,14 @@ impl TranscriptStore {
         meta.set_edit_state(EditState::Clean);
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
+        meta.transcript_format = Some(dst);
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;
+        let mut recorded = false;
         let switched = (|| {
             undo.save(&state_dir)?;
+            recorded = true;
             if let Some((text, settled)) = prompt {
                 write_bytes_atomic(&prompt_path, text.as_bytes())?;
                 meta.prompt_pending = Some(settled);
@@ -711,11 +728,6 @@ impl TranscriptStore {
             switch_undo::remove_record(&state_dir)
         })();
         if let Err(cause) = switched {
-            // `transcript_sha` says what this store last wrote. A write that failed after its
-            // rename did not set it.
-            undo.transcript_written = self.transcript_sha == sha256_hex(&bytes)
-                || switch_undo::read_if_exists(&self.path)
-                    .is_ok_and(|now| undo.is_switched_transcript(now.as_deref()));
             self.items = old_items;
             self.tail = old_tail;
             self.transcript_sha = old_sha;
@@ -723,6 +735,12 @@ impl TranscriptStore {
             (self.tail_recorded, self.pins_unsaved) = (old_recorded, old_pins);
             (self.baseline_tokens, self.context_est) = old_tokens;
             *meta = old_meta;
+            // Without its record the switch did not start, so no file was changed.
+            if !recorded && matches!(SwitchUndo::path(&state_dir).try_exists(), Ok(false)) {
+                return Err(cause);
+            }
+            // As in the record: the next save must not take it back.
+            meta.transcript_format.get_or_insert(src);
             self.unfinished_switch = Some((undo, meta_path.to_path_buf()));
             return Err(match self.undo_unfinished_switch() {
                 Ok(()) => cause,
@@ -738,14 +756,9 @@ impl TranscriptStore {
     /// Restores the files of a failed provider switch, if that is still to be done. Fails when
     /// another store or process left one behind: [`Self::recover_on_start`] comes first then.
     pub(crate) fn undo_unfinished_switch(&mut self) -> Result<(), SessionError> {
-        if let Some((mut undo, meta_path)) = self.unfinished_switch.take() {
-            match undo.undo(self.session_dir(), &meta_path) {
-                Ok(edit) => self.edit_set_aside = edit.or(self.edit_set_aside.take()),
-                Err(e) => {
-                    self.unfinished_switch = Some((undo, meta_path));
-                    return Err(e);
-                }
-            }
+        if let Some((undo, meta_path)) = &self.unfinished_switch {
+            undo.undo(self.session_dir(), meta_path)?;
+            self.unfinished_switch = None;
         } else if SwitchUndo::path(&self.session_dir().join(".state")).try_exists()? {
             return Err(SessionError::Io(std::io::Error::other(
                 "a provider switch was left unfinished; recover_on_start has to undo it first",
@@ -832,9 +845,8 @@ impl TranscriptStore {
             self.undo_unfinished_switch()?;
             undo.restore_meta(meta);
         }
-        if let Some((undo, edit)) = switch_undo::recover(self.session_dir())? {
+        if let Some(undo) = switch_undo::recover(self.session_dir())? {
             undo.restore_meta(meta);
-            self.edit_set_aside = edit;
         }
         let last_good = self.read_last_good()?;
         let interrupted = self.read_inflight()?.unwrap_or_default();

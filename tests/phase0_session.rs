@@ -1138,7 +1138,8 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
         },
         "projects": {
             "/work/safe": {"trusted": true}
-        }
+        },
+        "prompt_history": false
     });
     write_json_atomic(&home.join("config.json"), &user_json).expect("write user config");
     let expected_user =
@@ -1160,7 +1161,8 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
         },
         "projects": {
             "/untrusted": {"trusted": true}
-        }
+        },
+        "prompt_history": true
     });
     write_json_atomic(&session_dir.join("config.json"), &session_override)
         .expect("write session config");
@@ -1169,6 +1171,7 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
     assert_eq!(loaded.config.hooks, expected_user.hooks);
     assert_eq!(loaded.config.mcp_servers, expected_user.mcp_servers);
     assert_eq!(loaded.config.projects, expected_user.projects);
+    assert!(!loaded.config.prompt_history);
     assert_eq!(loaded.config.provider, ProviderKind::Anthropic);
     assert_eq!(loaded.config.model.as_deref(), Some("claude-sonnet-4-6"));
     assert_eq!(loaded.config.max_turns, Some(12));
@@ -1182,6 +1185,7 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
             "ignored hooks in session config.json: set it in $BAREHAND_HOME/config.json",
             "ignored mcp_servers in session config.json: set it in $BAREHAND_HOME/config.json",
             "ignored projects in session config.json: set it in $BAREHAND_HOME/config.json",
+            "ignored prompt_history in session config.json: set it in $BAREHAND_HOME/config.json",
         ]
     );
 
@@ -1211,7 +1215,7 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
     assert!(loaded_no_user.config.mcp_servers.is_empty());
     assert!(loaded_no_user.config.projects.is_empty());
     assert_eq!(loaded_no_user.config.max_turns, Some(12));
-    assert_eq!(loaded_no_user.warnings.len(), 3);
+    assert_eq!(loaded_no_user.warnings.len(), 4);
 
     // 4. Clean session config produces no warnings; invalid session values still fail validation.
     let clean = Config::load_from_json(
@@ -1397,4 +1401,68 @@ fn created_sessions_never_store_extra_headers() {
     let session = Session::create(dir.path(), &cfg, false).expect("create session");
     let raw = std::fs::read_to_string(session.config_path()).expect("read config");
     assert!(!raw.contains("extra_headers") && !raw.contains("s3cret"));
+}
+
+#[test]
+fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, dir) = (root.path().join("home"), root.path().join("session"));
+    std::fs::create_dir_all(dir.join(".state")).unwrap();
+    let meta = r#"{"transcript_format": "anthropic"}"#;
+    std::fs::write(dir.join(".state/meta.json"), meta).unwrap();
+    let load = |config: serde_json::Value| {
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let loaded = Config::load(&home, Some(&dir), false).unwrap();
+        assert_eq!(loaded.config.provider, ProviderKind::Anthropic);
+        loaded.warnings
+    };
+    let base = "http://127.0.0.1:1";
+
+    assert!(load(serde_json::json!({})).is_empty());
+    // No key is sent, so only the model can be wrong.
+    assert!(load(serde_json::json!({"auth": "none", "api_base": base})).is_empty());
+    let warnings = load(serde_json::json!({"auth": "none", "api_base": base, "model": "m"}));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("openai-responses: model."),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains("API key"), "{warnings:?}");
+
+    let mut all = serde_json::json!({"api_base": base, "api_key_env": "K", "model": "m"});
+    let warnings = load(all.clone());
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("model, api_base, api_key_env"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("API key"), "{warnings:?}");
+    // It is merged into the request body, over the generated fields.
+    let extra = serde_json::json!({"model": "gpt-5.4"});
+    let warnings = load(serde_json::json!({"auth": "none", "request_extra": extra}));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("openai-responses: request_extra."),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains("API key"), "{warnings:?}");
+
+    // A header can hold a key without `auth`. Its value is not shown.
+    let headers = serde_json::json!({"x-api-key": "SECRET"});
+    let warnings = load(serde_json::json!({"auth": "none", "extra_headers": headers}));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("openai-responses: extra_headers."),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("API key"), "{warnings:?}");
+    assert!(!warnings[0].contains("SECRET"), "{warnings:?}");
+
+    // What the warning says ends it.
+    assert!(
+        warnings[0].contains(r#"set provider to "anthropic""#),
+        "{warnings:?}"
+    );
+    all["provider"] = "anthropic".into();
+    assert!(load(all).is_empty());
 }

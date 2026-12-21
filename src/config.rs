@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use barehand_core::cache_state::CacheClock;
+pub use barehand_core::cache_state::CacheState;
 use barehand_core::pricing::{CostRates, UsageTokens, compute_call_cost as core_compute_call_cost};
 pub use barehand_core::types::CacheTtl;
 use barehand_core::types::EditState;
@@ -36,7 +38,7 @@ const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start 
 
 /// Configuration keys honored only from the user-level `$BAREHAND_HOME/config.json`.
 /// These are never written to or loaded from a session's `config.json`.
-pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects"];
+pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects", "prompt_history"];
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -68,6 +70,15 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// The name used in `config.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::OpenaiChat => "openai-chat",
+        }
+    }
+
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "gpt-5.4",
@@ -207,6 +218,19 @@ impl SessionStatus {
     }
 }
 
+/// How long OpenAI's in-memory prompt cache is assumed to last; it has no published TTL.
+const IN_MEMORY_TTL_S: u64 = 300;
+/// The lifetime of `prompt_cache_retention: "24h"`.
+const EXTENDED_RETENTION_TTL_S: u64 = 86_400;
+
+/// `ttl` in seconds.
+pub(crate) fn cache_ttl_secs(ttl: CacheTtl) -> u64 {
+    match ttl {
+        CacheTtl::FiveMin => 300,
+        CacheTtl::OneHour => 3_600,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -239,6 +263,10 @@ pub struct Meta {
     pub last_cached_tokens: u64,
     pub last_cache_write_tokens: u64,
     pub last_call_ts: f64,
+    /// How long the prompt cache lives after the last accepted call, in seconds. `None` before
+    /// the first call, and for sessions created before this field existed.
+    #[serde(default)]
+    pub last_cache_ttl_s: Option<u64>,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -277,9 +305,16 @@ pub struct Meta {
     /// the two files leaves no doubt about which prompt is on disk.
     #[serde(default)]
     pub prompt_pending: Option<PendingPrompt>,
+    /// The provider whose format the transcript is in, once a provider switch converted it or
+    /// was undone. It then takes precedence over `provider` in `config.json`, which a switch
+    /// leaves alone. `None` for a session that never switched.
+    #[serde(default)]
+    pub transcript_format: Option<ProviderKind>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
+    /// The barehand version that created the session or, once there is one, made its last
+    /// accepted model call.
     pub version: String,
 }
 
@@ -307,6 +342,7 @@ impl Meta {
             last_cached_tokens: 0,
             last_cache_write_tokens: 0,
             last_call_ts: 0.0,
+            last_cache_ttl_s: None,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -325,11 +361,33 @@ impl Meta {
             prompt_sha: None,
             prompt_no_tools: None,
             prompt_pending: None,
+            transcript_format: None,
             session_id,
             cache_key,
             auth,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// How long the prompt cache lives after the last accepted call, in seconds. A session saved
+    /// without `last_cache_ttl_s` uses the TTL of `cfg`.
+    pub(crate) fn cache_ttl_s(&self, cfg: &Config) -> u64 {
+        self.last_cache_ttl_s
+            .unwrap_or_else(|| cfg.configured_cache_ttl_s())
+    }
+
+    /// Whether the prompt cache of the last accepted call is still alive at `now`, if the
+    /// session goes on with `cfg`.
+    pub fn cache_state(&self, cfg: &Config, now: f64) -> CacheState {
+        let ttl_s = self.cache_ttl_s(cfg);
+        CacheClock {
+            last_call_ts: self.last_call_ts,
+            ttl_s,
+            // OpenAI's in-memory retention has no published TTL.
+            ttl_documented: cfg.sends_cache_ttl() || ttl_s > IN_MEMORY_TTL_S,
+            same_version: self.version == env!("CARGO_PKG_VERSION"),
+        }
+        .state(now)
     }
 
     /// Whether the token counters cover every response so far.
@@ -492,6 +550,9 @@ pub struct Config {
     pub hooks: HooksConfig,
     pub mcp_servers: BTreeMap<String, Value>,
     pub projects: BTreeMap<String, Value>,
+    /// Keep the prompts typed in interactive sessions in `$BAREHAND_HOME/history`.
+    #[serde(default = "default_true")]
+    pub prompt_history: bool,
 }
 
 impl Default for Config {
@@ -545,12 +606,13 @@ impl Config {
             hooks: HooksConfig::default(),
             mcp_servers: BTreeMap::new(),
             projects: BTreeMap::new(),
+            prompt_history: true,
         }
     }
 
     /// Loads partial JSON overlaid field-by-field onto defaults, then validates bounds.
     ///
-    /// Honors all keys, including user-level-only keys (`hooks`, `mcp_servers`, `projects`).
+    /// Honors all keys, including user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]).
     /// For session `config.json` files, use [`Config::load`] or [`Config::load_from_json`].
     pub fn from_json_overlay(raw: &str, interactive: bool) -> Result<Self, ConfigError> {
         let overlay = parse_config_object(raw)?;
@@ -559,7 +621,7 @@ impl Config {
 
     /// Loads the effective configuration by layering defaults, then optional user-level
     /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
-    /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    /// user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]) removed before overlaying.
     /// `no_tools` is the exception to the layering: either file can turn it on, and neither
     /// can turn off the other's.
     ///
@@ -595,6 +657,12 @@ impl Config {
 
     /// Loads the effective configuration from `$BAREHAND_HOME/config.json` and an optional
     /// session directory's `config.json`. Missing files are treated as empty overlays.
+    ///
+    /// For a session whose provider was switched, `provider` is the one it was switched to,
+    /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`,
+    /// `request_extra`, `extra_headers`) come from the files: the switch does not record new
+    /// ones. A warning names those that are set, until the `provider` in the files is the
+    /// recorded one too.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -605,11 +673,62 @@ impl Config {
             Some(dir) => read_optional_file(&dir.join("config.json"))?,
             None => None,
         };
-        Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)
+        let mut loaded =
+            Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)?;
+        if let Some(dir) = session_dir
+            && let Some(format) = crate::switch_undo::recorded_format(dir)?
+        {
+            let config = &mut loaded.config;
+            let old = std::mem::replace(&mut config.provider, format);
+            if old != format {
+                loaded.warnings.extend(config.leftover_warning(old));
+            }
+        }
+        Ok(loaded)
     }
 
-    /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
-    /// `mcp_servers`, `projects`) omitted, suitable for writing a session's `config.json`.
+    /// Names the settings that were configured for the provider `old` and may not fit the
+    /// recorded one, which is used instead. `None` when there are none.
+    fn leftover_warning(&self, old: ProviderKind) -> Option<String> {
+        let mut set = Vec::new();
+        if self.model.is_some() {
+            set.push("model");
+        }
+        let mut risk = "";
+        if self.auth != "none" {
+            let keys = [
+                ("api_base", self.api_base.is_some()),
+                ("api_key_env", self.api_key_env.is_some()),
+            ];
+            for (name, _) in keys.into_iter().filter(|(_, is_set)| *is_set) {
+                set.push(name);
+                risk = " (an API key could go to the wrong address)";
+            }
+        }
+        // Its fields go into the request body, over the generated ones (`model` too).
+        if !self.request_extra.is_empty() {
+            set.push("request_extra");
+        }
+        // Whatever `auth` says: a header can hold a key too.
+        if !self.extra_headers.is_empty() {
+            set.push("extra_headers");
+            risk = " (an API key could go to the wrong address)";
+        }
+        if set.is_empty() {
+            return None;
+        }
+        let new = self.provider.name();
+        Some(format!(
+            "the session's history is in the format of the provider {new}, which is used, but its \
+             configuration still has settings made for {}: {}. Check that they fit{risk}, \
+             then set provider to \"{new}\" in the session's config.json to stop this warning",
+            old.name(),
+            set.join(", ")
+        ))
+    }
+
+    /// Serializes `self` to a JSON object with user-level-only keys
+    /// ([`USER_LEVEL_ONLY_KEYS`]) omitted, suitable for writing a session's `config.json`.
     ///
     /// `extra_headers` is omitted too. A session's `config.json` may set it by hand, but
     /// values from the user-level config or the command line are never copied there.
@@ -721,6 +840,33 @@ impl Config {
             .unwrap_or_else(|| self.provider.default_model())
     }
 
+    /// Whether requests carry Anthropic cache markers with `cache_ttl`: on the Anthropic API,
+    /// and for Claude models on OpenRouter.
+    pub(crate) fn sends_cache_ttl(&self) -> bool {
+        match self.provider {
+            ProviderKind::Anthropic => true,
+            ProviderKind::OpenaiChat => crate::providers::chat::sends_cache_markers(self),
+            ProviderKind::OpenaiResponses => false,
+        }
+    }
+
+    /// How long the prompt cache lives after a request made with this configuration, in
+    /// seconds. `request_extra` replaces the configured retention in the body.
+    pub(crate) fn configured_cache_ttl_s(&self) -> u64 {
+        if self.sends_cache_ttl() {
+            return cache_ttl_secs(self.cache_ttl);
+        }
+        let retention = match self.request_extra.get("prompt_cache_retention") {
+            Some(v) => v.as_str(),
+            None => self.prompt_cache_retention.as_deref(),
+        };
+        if retention == Some("24h") {
+            EXTENDED_RETENTION_TTL_S
+        } else {
+            IN_MEMORY_TTL_S
+        }
+    }
+
     /// The model requests name: `request_extra.model` replaces the configured one in the body.
     pub fn request_model(&self) -> &str {
         self.request_extra
@@ -812,7 +958,7 @@ pub(crate) fn parse_config_slice(bytes: &[u8]) -> Result<Value, ConfigError> {
     Ok(value)
 }
 
-fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
+pub(crate) fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -820,7 +966,7 @@ fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
-/// Removes top-level user-level-only keys (`hooks`, `mcp_servers`, `projects`) from
+/// Removes top-level user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]) from
 /// `value` if it is a JSON object, returning the removed key names in canonical order.
 pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
     let Some(map) = value.as_object_mut() else {

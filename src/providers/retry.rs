@@ -42,6 +42,9 @@ pub struct Retried<T> {
     pub result: Result<T, ModelError>,
     /// Total backoff sleep; callers subtract it from `model_latency_s`.
     pub retry_sleep: Duration,
+    /// How long after the start of the loop the last attempt began: the waits and the failed
+    /// attempts before it.
+    pub last_attempt_after: Duration,
 }
 
 pub fn limits_from_config(cfg: &Config) -> RetryLimits {
@@ -183,7 +186,9 @@ pub async fn run_with_retry_jittered<T>(
 ) -> Retried<T> {
     let mut state = RetryState::new(limits_from_config(cfg));
     let mut retry_sleep = Duration::ZERO;
+    let loop_start = tokio::time::Instant::now();
     loop {
+        let last_attempt_after = loop_start.elapsed();
         let started = ResponseStarted::default();
         let outcome = tokio::select! {
             biased;
@@ -195,6 +200,7 @@ pub async fn run_with_retry_jittered<T>(
                 return Retried {
                     result: Ok(v),
                     retry_sleep,
+                    last_attempt_after,
                 };
             }
             Err(e) => e,
@@ -203,6 +209,7 @@ pub async fn run_with_retry_jittered<T>(
             return Retried {
                 result: Err(err),
                 retry_sleep,
+                last_attempt_after,
             };
         }
         state.set_jitter_permille(jitter_permille());
@@ -213,6 +220,7 @@ pub async fn run_with_retry_jittered<T>(
                 return Retried {
                     result: Err(err),
                     retry_sleep,
+                    last_attempt_after,
                 };
             }
             RetryDecision::Retry {
@@ -239,6 +247,7 @@ pub async fn run_with_retry_jittered<T>(
                     return Retried {
                         result: Err(ModelError::cancelled()),
                         retry_sleep,
+                        last_attempt_after,
                     };
                 }
             }

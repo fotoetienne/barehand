@@ -13,11 +13,11 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::{Agent, AgentError, trust_decision};
 use crate::cli::{
-    Driven, Options, Sessions, Sig, Signals, drive_turn, exit_on_signals, record_trust,
-    spawn_stdin_reader, terminate,
+    Driven, Options, Sessions, Sig, Signals, drive_turn, exit_on_signals, record_trust, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
+use crate::input::spawn_stdin_reader;
 
 /// The `protocol` field of `ready`. New fields and types do not change it.
 const PROTOCOL: u32 = 1;
