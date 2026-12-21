@@ -4986,13 +4986,13 @@ async fn an_anthropic_miss_expects_the_tokens_the_last_call_wrote() {
                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": write},
         }))
     };
-    let env = Env::new(vec![reply(3000), reply(3100)]).await;
+    let env = Env::new(vec![reply(3000), reply(3100), reply(3200)]).await;
     let mut cfg = env.cfg();
     cfg.provider = barehand::config::ProviderKind::Anthropic;
     cfg.model = Some("claude-sonnet-4-6".into());
     cfg.stream = false;
     cfg.api_base = Some(env.server.root());
-    let (_, mut agent) = run(&env, cfg).await;
+    let (_, mut agent) = run(&env, cfg.clone()).await;
     assert!(cache_misses(&agent).is_empty(), "nothing was cached before");
     next_turn(&mut agent).await;
     // The `cache_control` markers moved, which is not a change of the prefix.
@@ -5000,6 +5000,17 @@ async fn an_anthropic_miss_expects_the_tokens_the_last_call_wrote() {
     assert_eq!(misses.len(), 1, "{misses:?}");
     assert_eq!(misses[0]["expected_prefix_tokens"], 3000);
     assert_eq!(misses[0]["wire_prefix_identical"], true);
+
+    // Another effort drops the cached messages, so that miss is not the provider's.
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    cfg.reasoning_effort = "off".into();
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    let misses = cache_misses(&agent);
+    assert_eq!(misses.len(), 2, "{misses:?}");
+    assert_eq!(misses[1]["wire_prefix_identical"], false);
+    assert_eq!(misses[1]["first_diff_index"], Value::Null);
 }
 
 #[tokio::test]

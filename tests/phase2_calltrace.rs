@@ -1828,3 +1828,40 @@ fn diff_requests_compares_only_the_cached_part_of_two_requests() {
         Err(CallTraceError::OutOfRange { index: 6, len: 6 })
     ));
 }
+
+#[test]
+fn diff_requests_sees_the_parameters_that_drop_anthropics_cached_messages() {
+    let base = json!({"model": "m", "max_tokens": 9, "messages": ["a"]});
+    for (field, before, after) in [
+        (
+            "thinking",
+            json!({"type": "enabled", "budget_tokens": 1}),
+            json!({"type": "enabled", "budget_tokens": 2}),
+        ),
+        (
+            "output_config",
+            json!({"effort": "low"}),
+            json!({"effort": "high"}),
+        ),
+        (
+            "tool_choice",
+            json!({"type": "auto"}),
+            json!({"type": "any"}),
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut trace = CallTrace::open(dir.path()).unwrap();
+        for value in [Some(before), Some(after), None] {
+            let mut body = base.clone();
+            if let Some(value) = value {
+                body[field] = value;
+            }
+            trace.record(&serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        for (prev, curr) in [(0, 1), (1, 2)] {
+            let diff = diff_requests(dir.path(), prev, curr).unwrap();
+            assert!(!diff.wire_prefix_identical, "{field}");
+            assert_eq!(diff.first_diff_field.as_deref(), Some(field));
+        }
+    }
+}

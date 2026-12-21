@@ -24,6 +24,9 @@ const LOCK_FILE: &str = "trace.lock";
 const CACHE_CONTROL_KEY: &str = "cache_control";
 const PRIMARY_PREFIX_FIELDS: [&str; 4] = ["model", "system", "instructions", "tools"];
 const ITEMS_KEYS: [&str; 2] = ["messages", "input"];
+/// Anthropic parameters that are not part of the prefix, but a change of one drops the cached
+/// messages.
+const CACHE_PARAMETERS: [&str; 3] = ["thinking", "output_config", "tool_choice"];
 
 /// Returns the default external trace directory (`<barehand_home>/trace/<session_id>`),
 /// outside `$BAREHAND_SESSION`.
@@ -680,8 +683,9 @@ impl CallTrace {
 }
 
 /// Compares requests `prev` and `curr` of the trace in `dir` like
-/// [`diff_without_cache_control`], but only what a provider caches: the model, the system
-/// prompt, the tools and the items. A field such as `max_output_tokens` is not a difference.
+/// [`diff_without_cache_control`], but only what decides whether the cache is hit: the model,
+/// the system prompt, the tools, the items, and Anthropic's `thinking`, `output_config` and
+/// `tool_choice`. A field such as `max_output_tokens` is not a difference.
 /// Safe while a [`CallTrace`] has the trace open.
 ///
 /// The trace stores content hashes of the requests without `cache_control`, so an identical
@@ -722,7 +726,10 @@ pub fn diff_requests(
         let mut body = reader.body_value(n)?;
         if let Value::Object(map) = &mut body {
             map.retain(|key, _| {
-                PRIMARY_PREFIX_FIELDS.contains(&key.as_str()) || ITEMS_KEYS.contains(&key.as_str())
+                let key = key.as_str();
+                PRIMARY_PREFIX_FIELDS.contains(&key)
+                    || ITEMS_KEYS.contains(&key)
+                    || CACHE_PARAMETERS.contains(&key)
             });
         }
         Ok(body)
