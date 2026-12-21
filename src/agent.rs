@@ -1199,10 +1199,12 @@ impl Agent {
     /// `TranscriptStore::recover_on_start` classifies and saves the files (falling back to
     /// `last_good` and clearing a pending rollback state). The items of `inflight.json`, the
     /// tool calls of a batch the previous process started, are merged into the transcript
-    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them
-    /// (except a batch whose results `last_good` holds, see [`Self::batch_finished`]),
+    /// and the pending tail so `repair_tool_pairs` can answer them (except a batch whose
+    /// results `last_good` holds, see [`Self::batch_finished`]),
     /// then one `commit(false)` saves the repairs and the harness note and removes
-    /// `inflight.json`.
+    /// `inflight.json`. The tail keeps the calls and the note until a request is accepted, also
+    /// when no edit is pending: `last_good` lacks them, so the rollback of an edit made before
+    /// then would lose them.
     pub fn start(&mut self) -> Result<(), AgentError> {
         if self.started {
             return Ok(());
@@ -1355,7 +1357,7 @@ impl Agent {
                             && let Some(restored) =
                                 strip_known_tool_uses(item, &item_calls, &known_calls)
                         {
-                            self.push_item(restored);
+                            self.store.append_pending_tail(&restored);
                         }
                     }
                 }
@@ -1379,7 +1381,7 @@ impl Agent {
                 message: note.clone(),
             });
             let item = self.provider.user_message(&[&note]);
-            self.push_item(item);
+            self.store.append_pending_tail(&item);
             changed = true;
         }
         if changed || !recovered.interrupted.is_empty() {
