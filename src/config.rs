@@ -68,6 +68,15 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// The name used in `config.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::OpenaiChat => "openai-chat",
+        }
+    }
+
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "gpt-5.4",
@@ -277,6 +286,11 @@ pub struct Meta {
     /// the two files leaves no doubt about which prompt is on disk.
     #[serde(default)]
     pub prompt_pending: Option<PendingPrompt>,
+    /// The provider whose format the transcript is in, once a provider switch converted it.
+    /// It then takes precedence over `provider` in `config.json`, which a switch leaves alone.
+    /// `None` for a session that never switched.
+    #[serde(default)]
+    pub transcript_format: Option<ProviderKind>,
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
@@ -325,6 +339,7 @@ impl Meta {
             prompt_sha: None,
             prompt_no_tools: None,
             prompt_pending: None,
+            transcript_format: None,
             session_id,
             cache_key,
             auth,
@@ -595,6 +610,10 @@ impl Config {
 
     /// Loads the effective configuration from `$BAREHAND_HOME/config.json` and an optional
     /// session directory's `config.json`. Missing files are treated as empty overlays.
+    ///
+    /// For a session whose provider was switched, `provider` is the one it was switched to,
+    /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`) come
+    /// from the files: the switch does not record new ones.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -605,7 +624,14 @@ impl Config {
             Some(dir) => read_optional_file(&dir.join("config.json"))?,
             None => None,
         };
-        Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)
+        let mut loaded =
+            Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)?;
+        if let Some(dir) = session_dir
+            && let Some(format) = crate::switch_undo::recorded_format(dir)?
+        {
+            loaded.config.provider = format;
+        }
+        Ok(loaded)
     }
 
     /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
@@ -734,7 +760,7 @@ pub(crate) fn parse_config_slice(bytes: &[u8]) -> Result<Value, ConfigError> {
     Ok(value)
 }
 
-fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
+pub(crate) fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),

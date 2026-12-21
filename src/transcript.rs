@@ -646,7 +646,8 @@ impl TranscriptStore {
     /// Converts `self.items` (see [`crate::providers::convert::convert`]), clears the edit
     /// state, both cache-anchor lists and the in-memory pending tail, removes any stale
     /// `pending_tail.json`, and saves clean with `last_good` overwritten by the converted
-    /// transcript, so a later rollback never restores the old provider's schema.
+    /// transcript, so a later rollback never restores the old provider's schema. `dst` is
+    /// recorded in [`Meta::transcript_format`].
     ///
     /// For a session that is already on disk, call [`Self::recover_on_start`] first. A new
     /// store holds no items until then, and this would save that empty list over the history.
@@ -706,6 +707,7 @@ impl TranscriptStore {
         meta.set_edit_state(EditState::Clean);
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
+        meta.transcript_format = Some(dst);
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;

@@ -138,7 +138,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 
 | Key | Default | Behavior |
 |---|---|---|
-| `provider` | `"openai-responses"` | Active wire format: `"openai-responses"`, `"anthropic"`, or `"openai-chat"`. |
+| `provider` | `"openai-responses"` | Active wire format: `"openai-responses"`, `"anthropic"`, or `"openai-chat"`. In a session whose provider was switched, the one recorded in `meta.json` replaces it (see Cross-provider transcript conversion). |
 | `model` | provider default | Logical model identifier sent to the API. |
 | `api_base` | provider default | Base URL including version prefix where required. |
 | `api_key_env` | provider default | Environment variable holding the API key. |
@@ -525,6 +525,7 @@ To support switching models across APIs mid-session, convert `transcript.json` t
 - Convert image blocks cleanly across formats (keeping `{"type": "image", "path": "..."}` intact), and hoist any images embedded inside Anthropic `tool_result.content` into an immediately following `user` message when targeting Responses or Chat Completions (which accept string tool outputs only).
 - Clear `cache_anchors`, `prev_cache_anchors`, `transcript_edit_pending`, `edit_grew_context`, and `rollback_tried_with_tail`, drop the in-memory pending tail, immediately overwrite `.state/transcript.last_good.json` with the converted transcript (so a later rollback never restores the old provider's schema), reload `prompt.md` so `{image_part}` reflects the new format, and queue a harness note telling the model its transcript format changed.
 - Before converting, adopt an edit of `transcript.json` made since the last sync, so it is converted too. If the file was edited after `start` and cannot be parsed, refuse the switch with an error that names it and says why, and leave the files, the provider, and the history as they were.
+- Record the new provider as `transcript_format` in `meta.json`, in the same save and covered by the same undo record, so a fork and an undone switch have the right one. `config.json` is not changed. `Config::load` uses the recorded provider in place of the configured one; the other settings (`model`, `api_base`, `api_key_env`) still come from the configuration. Opening the session with another provider (a caller's `Config` or provider object, `--provider`) fails instead of misreading the history or converting it unasked, which would drop its reasoning. Sessions that never switched record nothing and use the configured provider.
 
 ### Transport, unified retry loop, and immediate cancellation
 

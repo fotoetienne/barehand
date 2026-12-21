@@ -47,7 +47,7 @@ use crate::session::{
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
     write_meta,
 };
-use crate::switch_undo::{mark_edits_reported, unreported_edits};
+use crate::switch_undo::{mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
 
@@ -273,6 +273,9 @@ impl AgentBuilder {
     }
 
     /// Use this configuration instead of loading `config.json` (for [`Agent::open`]).
+    ///
+    /// After [`Agent::switch_api`] the session records its provider, and [`Self::build`] fails
+    /// if `cfg` names another one. [`Config::load`] returns the recorded one.
     pub fn config(mut self, cfg: Config) -> Self {
         self.config = Some(cfg);
         self
@@ -373,6 +376,9 @@ impl AgentBuilder {
                 let lock = SessionLock::acquire(&dir)?;
                 // Before anything reads the prompt or the metadata.
                 crate::switch_undo::recover(&dir)?;
+                if let Some(format) = recorded_format(&dir)? {
+                    check_format(format, cfg.provider, &provider)?;
+                }
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
@@ -475,6 +481,27 @@ pub fn default_home() -> PathBuf {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".barehand"))
         .unwrap_or_else(|| PathBuf::from(".barehand"))
+}
+
+/// Refuses to open a switched session, whose transcript is in the format `format`, with another
+/// provider, which would misread it. Converting it is left to an explicit switch, since that
+/// drops the reasoning.
+fn check_format(
+    format: ProviderKind,
+    configured: ProviderKind,
+    provider: &AnyProvider,
+) -> Result<(), AgentError> {
+    let Some(other) = [configured, provider.kind()]
+        .into_iter()
+        .find(|kind| *kind != format)
+    else {
+        return Ok(());
+    };
+    let (format, other) = (format.name(), other.name());
+    Err(AgentError::Usage(format!(
+        "the session was switched to the provider {format}, so it cannot be opened with {other}; \
+         open it with {format} (to change the provider, call `Agent::switch_api` after that)"
+    )))
 }
 
 fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> {
@@ -773,6 +800,9 @@ impl Agent {
     /// An edit of `transcript.json` that no API has accepted yet, made before or after `start`,
     /// is converted too and becomes `last_good`. It cannot be rolled back if the new API
     /// rejects it.
+    ///
+    /// The new provider is recorded in the session, and later opens use it. The configuration
+    /// is not: a model or an API base that only fits the new provider has to be passed again.
     ///
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
     /// and the session keeps its history and provider. The model is told about the edit in the
@@ -2952,6 +2982,7 @@ mod tests {
             cfg.auth = "none".into();
             cfg.workdir = self.root.path().to_path_buf();
             cfg.no_tools = no_tools;
+            cfg.provider = recorded_format(&self.dir)?.unwrap_or_default();
             let mut b = Agent::open(&self.dir)
                 .barehand_home(self.root.path().join("home"))
                 .config(cfg);
@@ -2990,6 +3021,7 @@ mod tests {
             agent.start().expect(at);
             let items = serde_json::to_string(agent.items()).unwrap();
             assert!(items.contains("hello"), "{at}: {items}");
+            assert_format_is_known(&agent, at);
             drop(agent);
 
             drop(self.open(false, Some("LAST")).expect(at));
@@ -3019,6 +3051,7 @@ mod tests {
 
             let mut cfg = Config::defaults(false);
             cfg.auth = "none".into();
+            cfg.provider = child.meta.transcript_format.unwrap_or_default();
             let agent = Agent::open(&child.dir)
                 .barehand_home(self.root.path().join("home"))
                 .config(cfg)
@@ -3235,6 +3268,12 @@ mod tests {
         typed > 0
     }
 
+    /// The session's provider is the one whose format its history is in.
+    fn assert_format_is_known(agent: &Agent, case: &str) {
+        let responses = agent.cfg.provider == ProviderKind::OpenaiResponses;
+        assert_eq!(is_responses_format(agent.items()), responses, "{case}");
+    }
+
     /// Forks a session at every point of what its agent does to the transcript.
     struct ForkRace {
         parent: Crashable,
@@ -3386,6 +3425,7 @@ mod tests {
             let mut cfg = Config::defaults(false);
             cfg.auth = "none".into();
             cfg.workdir = self.parent.root.path().to_path_buf();
+            cfg.provider = child.meta.transcript_format.unwrap_or_default();
             let mut agent = Agent::open(&child.dir)
                 .barehand_home(self.parent.root.path().join("home"))
                 .config(cfg)
@@ -3403,6 +3443,7 @@ mod tests {
                     );
                 }
             };
+            assert_format_is_known(&agent, case);
             let files = files.undone();
             let last_good = items_of(&files.last_good);
             assert_eq!(agent.items(), items_of(&files.transcript), "{case}");
@@ -3620,6 +3661,7 @@ mod tests {
                             .config(cfg)
                             .build()
                             .expect(&case);
+                        assert_eq!(agent.meta().transcript_format, None, "{case}");
                         agent.start().expect(&case);
                         let now = Files::of(dir);
                         assert!(now.last_good == before.last_good, "{case}");

@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{Meta, PendingPrompt, PromptOverride};
+use crate::config::{
+    ConfigError, Meta, PendingPrompt, PromptOverride, ProviderKind, read_optional_file,
+};
 use crate::session::{
     SessionError, sha256_hex, sync_dir, write_bytes_atomic, write_bytes_atomic_if,
     write_json_atomic, write_meta,
@@ -33,6 +35,9 @@ struct SwitchedMeta {
     prompt_sha: Option<String>,
     prompt_no_tools: Option<bool>,
     prompt_pending: Option<PendingPrompt>,
+    /// Missing in a record of a version that did not save it, as in the `meta.json` of one.
+    #[serde(default)]
+    transcript_format: Option<ProviderKind>,
 }
 
 impl SwitchedMeta {
@@ -49,6 +54,7 @@ impl SwitchedMeta {
             prompt_sha: meta.prompt_sha,
             prompt_no_tools: meta.prompt_no_tools,
             prompt_pending: meta.prompt_pending,
+            transcript_format: meta.transcript_format,
         }
     }
 }
@@ -179,6 +185,7 @@ impl SwitchUndo {
         meta.prompt_sha = old.prompt_sha;
         meta.prompt_no_tools = old.prompt_no_tools;
         meta.prompt_pending = old.prompt_pending;
+        meta.transcript_format = old.transcript_format;
     }
 
     /// The original `transcript.json`.
@@ -343,6 +350,38 @@ pub(crate) fn recover(dir: &Path) -> Result<Option<SwitchUndo>, SessionError> {
     Ok(Some(undo))
 }
 
+/// [`Meta::transcript_format`] of the session in `dir`, as it is once an unfinished switch is
+/// undone. Takes no lock and changes nothing, so a caller without the lock has to check again.
+pub(crate) fn recorded_format(dir: &Path) -> Result<Option<ProviderKind>, ConfigError> {
+    /// The only field needed here, of `meta.json` and of the metadata in the record.
+    #[derive(Deserialize)]
+    struct Format {
+        #[serde(default)]
+        transcript_format: Option<ProviderKind>,
+    }
+    #[derive(Deserialize)]
+    struct Record {
+        meta: Format,
+    }
+    fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, ConfigError> {
+        let Some(raw) = read_optional_file(path)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw).map(Some).map_err(|e| {
+            let message = format!("{}: {e}", path.display());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
+        })
+    }
+    let state_dir = dir.join(".state");
+    // The record is read last: it is there before `meta.json` changes.
+    let saved: Option<Format> = read(&state_dir.join("meta.json"))?;
+    let record: Option<Record> = read(&SwitchUndo::path(&state_dir))?;
+    Ok(record
+        .map(|r| r.meta)
+        .or(saved)
+        .and_then(|m| m.transcript_format))
+}
+
 /// The whole document of a transcript, with a bare array in the form `{"items": [..]}`. `None`
 /// when it holds no transcript.
 fn normalized(raw: &[u8]) -> Option<Map<String, Value>> {
@@ -434,6 +473,27 @@ mod tests {
                 .map(|path| std::fs::read(path).unwrap())
                 .collect()
         }
+    }
+
+    #[test]
+    fn the_format_of_an_unfinished_switch_is_the_original_one() {
+        let session = Stopped::new(Some(&bytes(&history())), b"switched");
+        let (dir, meta_path) = (session.root.path(), session.state().join("meta.json"));
+        let mut meta: Meta = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta.transcript_format = Some(Anthropic);
+        write_meta(&meta_path, &meta).unwrap();
+        // The last save of the switch is done, but its record is still there.
+        assert_eq!(recorded_format(dir).unwrap(), None);
+        session.undo().unwrap();
+        assert_eq!(recorded_format(dir).unwrap(), None);
+
+        write_meta(&meta_path, &meta).unwrap();
+        assert_eq!(recorded_format(dir).unwrap(), Some(Anthropic));
+        // A session that was not opened yet has no state.
+        assert_eq!(recorded_format(&dir.join("new")).unwrap(), None);
+        std::fs::write(&meta_path, "{").unwrap();
+        let error = recorded_format(dir).unwrap_err().to_string();
+        assert!(error.contains("meta.json"), "{error}");
     }
 
     #[test]
