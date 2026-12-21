@@ -122,6 +122,8 @@ struct Fence {
     mark: char,
     len: usize,
     depth: usize,
+    /// How far a closing fence may be indented. Beyond that it is part of the code.
+    max_indent: usize,
 }
 
 impl Markdown {
@@ -209,12 +211,12 @@ impl Markdown {
         if depth > 0 && self.block.as_ref().is_some_and(|b| b.depth != depth) {
             self.flush(out);
         }
-        let columns: usize = indent.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+        let columns = columns(indent);
         if self.block.is_none() && !self.in_list && columns >= 4 {
             code_line(depth, body, out);
             return;
         }
-        if let Some((fence, _)) = Fence::open(text, depth) {
+        if let Some((fence, _)) = Fence::open(text, depth, columns) {
             self.flush(out);
             self.fence = Some(fence);
             return;
@@ -247,11 +249,16 @@ impl Markdown {
             self.flush(out);
             return;
         }
+        if text.starts_with('|') {
+            self.flush(out);
+            out.push_str(&format!("{prefix}{}\n", table_row(text)));
+            return;
+        }
         if let Some((marker, rest)) = list_marker(text) {
             self.flush(out);
             self.in_list = true;
             let bullet = if marker.len() == 1 { "•" } else { marker };
-            if let Some((fence, info)) = Fence::open(rest, depth) {
+            if let Some((fence, info)) = Fence::open(rest, depth, columns + marker.len() + 1) {
                 out.push_str(&format!("{prefix}{bullet} {info}\n"));
                 self.fence = Some(fence);
                 return;
@@ -299,19 +306,34 @@ impl Markdown {
 
 impl Fence {
     /// The fence that `text` opens, and the info string after it.
-    fn open(text: &str, depth: usize) -> Option<(Self, &str)> {
+    /// `indent` is where the text of its block starts.
+    fn open(text: &str, depth: usize, indent: usize) -> Option<(Self, &str)> {
         let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let info = text.trim_start_matches(mark);
         let len = text.len() - info.len();
         // "```x```" is a code span.
-        (len >= 3 && !(mark == '`' && info.contains('`')))
-            .then(|| (Self { mark, len, depth }, info.trim()))
+        (len >= 3 && !(mark == '`' && info.contains('`'))).then(|| {
+            let fence = Self {
+                mark,
+                len,
+                depth,
+                max_indent: indent + 3,
+            };
+            (fence, info.trim())
+        })
     }
 
     fn closed_by(&self, line: &str) -> bool {
-        let line = line.trim();
-        line.len() >= self.len && line.chars().all(|c| c == self.mark)
+        let text = line.trim();
+        let indent = &line[..line.len() - line.trim_start().len()];
+        text.len() >= self.len
+            && text.chars().all(|c| c == self.mark)
+            && columns(indent) <= self.max_indent
     }
+}
+
+fn columns(indent: &str) -> usize {
+    indent.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
 fn code_line(depth: usize, line: &str, out: &mut String) {
@@ -388,6 +410,33 @@ fn list_marker(text: &str) -> Option<(&str, &str)> {
 
 // ----- text inside a block -----
 
+/// Formats every cell on its own: a `*` in one has nothing to do with a `*` in the next.
+fn table_row(row: &str) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    let bars = row
+        .match_indices('|')
+        .map(|(at, _)| at)
+        .filter(|at| !row[..*at].ends_with('\\'));
+    for end in bars.chain([row.len()]) {
+        let cell = &row[start..end];
+        let text = cell.trim();
+        if text.is_empty() {
+            out.push_str(cell);
+        } else {
+            let (before, after) = cell.split_once(text).unwrap_or_default();
+            out.push_str(before);
+            out.push_str(&inline(text, "", ""));
+            out.push_str(after);
+        }
+        if end < row.len() {
+            out.push('|');
+        }
+        start = end + 1;
+    }
+    out
+}
+
 /// Formats emphasis, code spans, and links in `text`. `others` goes before every line but the
 /// first.
 fn inline(text: &str, style: &'static str, others: &str) -> String {
@@ -404,8 +453,15 @@ fn inline(text: &str, style: &'static str, others: &str) -> String {
     let source = format!(".{text}");
     let mut dot = true;
     let mut links: Vec<(String, String)> = Vec::new();
-    for event in Parser::new_ext(&source, Options::ENABLE_STRIKETHROUGH) {
+    let parser = Parser::new_ext(&source, Options::ENABLE_STRIKETHROUGH);
+    for (event, range) in parser.into_offset_iter() {
         match event {
+            // The parser also accepts single tildes, but those are more often paths.
+            Event::Start(Tag::Strikethrough) | Event::End(TagEnd::Strikethrough)
+                if !source[range.clone()].starts_with("~~") =>
+            {
+                w.text("~");
+            }
             Event::Start(Tag::Strong) => w.open(BOLD),
             Event::Start(Tag::Emphasis) => w.open(ITALIC),
             Event::Start(Tag::Strikethrough) => w.open(STRIKE),
@@ -609,6 +665,8 @@ mod tests {
         for text in [
             "2 * 3 * 4 and snake_case_name\n",
             "an **open marker\n",
+            "~/a and b~ c\n",
+            "| 2*3 | 4*5 |\n| ` | ` |\n",
             "[x]: http://not-swallowed\n",
             "a <b>tag</b> & ~/src or ~/lib\n",
             "<div>\nhtml\n</div>\n",
@@ -623,6 +681,14 @@ mod tests {
         }
         assert_eq!(plain(r"\*literal\*"), "*literal*\n");
         assert_eq!(plain("line one\\\nline two"), "line one\nline two\n");
+    }
+
+    #[test]
+    fn table_cells_are_formatted_one_by_one() {
+        assert_eq!(
+            render("|  **a** | `b` |\n|---|:-:|\n| x\\|y ||"),
+            format!("|  {BOLD}a{RESET} | {CYAN}b{RESET} |\n|---|:-:|\n| x|y ||\n")
+        );
     }
 
     #[test]
@@ -650,6 +716,15 @@ mod tests {
         );
         assert_eq!(plain("a\n\n    *p = 1;\n\nb"), "a\n\n    *p = 1;\n\nb\n");
         assert_eq!(plain("- ```sh\n  a *b*\n  ```\n*c*"), "• sh\n  a *b*\nc\n");
+        // An indented fence is code, unless the block itself is indented.
+        assert_eq!(
+            plain("```\n    ```\na*b*c\n  ```\n*d*"),
+            "    ```\na*b*c\nd\n"
+        );
+        assert_eq!(
+            plain("1. a\n   - b\n\n     ```\n     *x*\n     ```\n   *c*"),
+            "1. a\n   • b\n\n     *x*\n   c\n"
+        );
         assert_eq!(plain("```inline``` code"), "inline code\n");
     }
 

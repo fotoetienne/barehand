@@ -2,7 +2,7 @@
 //! per tool call, and the full output for `/output`. Compiled only with the `cli` feature.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use unicode_width::UnicodeWidthChar;
@@ -20,7 +20,7 @@ const PREVIEW_INDENT: &str = "    ";
 /// Columns kept free after a command for its exit code and duration.
 const RESULT_WIDTH: usize = 26;
 
-/// How much `/output` prints between looks at the signals.
+/// About how much `/output` reads and prints between looks at the signals.
 const SHOW_CHUNK: usize = 64 * 1024;
 
 /// Prints the events of a turn. Nothing printed is ever taken back.
@@ -215,7 +215,7 @@ impl Printer {
                 return Shown::Done;
             }
         };
-        let mut body: Box<dyn BufRead> = match &result.source {
+        let mut body: Box<dyn Read> = match &result.source {
             Source::Text(text) => {
                 self.lock().print(&format!("{command}\n"));
                 Box::new(std::io::Cursor::new(text.clone()))
@@ -224,7 +224,7 @@ impl Printer {
             Source::File(path) => {
                 // A background process may still write to it, so only what is there now.
                 match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
-                    Ok((len, file)) => Box::new(BufReader::new(file.take(len))),
+                    Ok((len, file)) => Box::new(file.take(len)),
                     Err(e) => {
                         eprintln!("barehand: cannot read {path}: {e}");
                         return Shown::Done;
@@ -232,6 +232,8 @@ impl Printer {
                 }
             }
         };
+        let mut raw = Vec::new();
+        let mut line_ended = true;
         let mut more = true;
         while more {
             tokio::select! {
@@ -240,22 +242,20 @@ impl Printer {
                 _ = signals.term.recv() => return Shown::Terminate,
                 () = tokio::task::yield_now() => {}
             }
-            let mut chunk = String::new();
-            while more && chunk.len() < SHOW_CHUNK {
-                let mut line = Vec::new();
-                match body.read_until(b'\n', &mut line) {
-                    Ok(0) => more = false,
-                    Ok(_) => {
-                        chunk.push_str(&sanitize(&String::from_utf8_lossy(&line)));
-                        if !chunk.ends_with('\n') {
-                            chunk.push('\n');
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("barehand: cannot read the output: {e}");
-                        more = false;
-                    }
-                }
+            let start = raw.len();
+            let mut limited = (&mut body).take(SHOW_CHUNK as u64);
+            if let Err(e) = limited.read_to_end(&mut raw) {
+                eprintln!("barehand: cannot read the output: {e}");
+                more = false;
+            }
+            more &= raw.len() > start;
+            // What follows may belong to the end of this chunk.
+            let rest = raw.split_off(if more { complete(&raw) } else { raw.len() });
+            let mut chunk = sanitize(&String::from_utf8_lossy(&raw));
+            raw = rest;
+            line_ended = chunk.chars().last().map_or(line_ended, |c| c == '\n');
+            if !more && !line_ended {
+                chunk.push('\n');
             }
             if !self.lock().print(&chunk) {
                 return Shown::Done;
@@ -312,6 +312,27 @@ impl State {
             self.print("\n");
         }
     }
+}
+
+/// How much of `raw` can be printed before the bytes after it are known: not a character, a
+/// control sequence, or a `\r\n` that may be cut in the middle.
+fn complete(raw: &[u8]) -> usize {
+    let tail = raw.len().saturating_sub(64);
+    if let Some(at) = raw[tail..].iter().rposition(|b| matches!(b, 0x1b | b'\r')) {
+        return tail + at;
+    }
+    // The start of the last character, when it needs more bytes than there are.
+    (raw.len().saturating_sub(3)..raw.len())
+        .find(|at| {
+            let needs = match raw[*at] {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            };
+            at + needs > raw.len()
+        })
+        .unwrap_or(raw.len())
 }
 
 /// The lines to show below tool call `number`. With `ran`, `output` ends with a line that
@@ -522,6 +543,45 @@ mod tests {
         assert_eq!(err("x"), "usage: /output [number of a tool call]");
         p.event(call("b"));
         assert_eq!(err("0"), "no tool call 0; they go from 1 to 2");
+    }
+
+    #[test]
+    fn a_chunk_ends_before_anything_cut_in_the_middle() {
+        for (raw, len) in [
+            (&b"abc"[..], 3),
+            (b"", 0),
+            (b"ab\r", 2),
+            (b"ab\x1b[3", 2),
+            ("aé".as_bytes(), 3),
+            (&"aé".as_bytes()[..2], 1),
+            (&"a日".as_bytes()[..3], 1),
+            (&"a😀".as_bytes()[..4], 1),
+            // Stray bytes are not waited for.
+            (b"a\x80\x80\x80", 4),
+        ] {
+            assert_eq!(complete(raw), len, "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn show_joins_chunks_of_a_long_line() {
+        // Characters, sequences, and line ends all fall on chunk borders somewhere.
+        let unit = "日本\x1b[31mé\r\n😀x";
+        let text = unit.repeat(20_000);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &text).unwrap();
+        let (p, out) = printer(false);
+        p.event(call("a"));
+        let mut ev = result("[exit 0, 1.2s]", Some(0), false);
+        if let AgentEvent::ToolResult { output_path, .. } = &mut ev {
+            *output_path = Some(file.path().to_string_lossy().into_owned());
+        }
+        p.event(ev);
+        out();
+        let mut signals = Signals::new().unwrap();
+        assert_eq!(p.show(None, &mut signals).await, Shown::Done);
+        let expected = format!("{}\n(exit 0, 1.2s)\n", sanitize(&text));
+        assert!(out() == expected);
     }
 
     #[test]

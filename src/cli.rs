@@ -1,5 +1,5 @@
-//! Interactive terminal loop: slash commands, signal handling, and the
-//! folder trust prompt. Compiled only with the `cli` feature.
+//! Interactive terminal loop: slash commands, signal handling, and the folder trust
+//! prompt. Compiled only with the `cli` feature.
 //!
 //! Input comes from `input.rs`: a multiline editor on a terminal, plain lines from a pipe.
 
@@ -333,7 +333,7 @@ pub(crate) struct Signals {
 
 #[cfg(unix)]
 impl Signals {
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             int: signal(SignalKind::interrupt())?,
