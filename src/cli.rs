@@ -1,19 +1,18 @@
 //! Interactive terminal loop: streaming output, slash commands, signal handling, and the
 //! folder trust prompt. Compiled only with the `cli` feature.
 //!
-//! Input is read line by line from stdin, so the loop works on a terminal (the terminal does
-//! the line editing) and from a pipe alike.
+//! Input comes from `input.rs`: a multiline editor on a terminal, plain lines from a pipe.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::StreamEvent;
 use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
 use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
+use crate::input::{Input, Read};
 use crate::journal::status_name;
 use crate::session::{Session, write_json_atomic};
 
@@ -51,6 +50,7 @@ const HELP: &str = "\
 /context                  show context size and cache state
 /cost                     show tokens and cost so far
 /exit                     leave (Ctrl-D also works)
+Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
 Ctrl-C interrupts the running turn; the session stays resumable.";
 
 // ----- streaming output -----
@@ -203,29 +203,6 @@ impl StreamPrinter {
     }
 }
 
-// ----- stdin -----
-
-/// Lines from stdin, read on a thread so the loop can keep watching signals.
-fn spawn_stdin_reader() -> UnboundedReceiver<String> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        loop {
-            let mut line = String::new();
-            match stdin.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\n', '\r']).to_string();
-                    if tx.send(trimmed).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    rx
-}
-
 // ----- folder trust -----
 
 /// Records a trust decision for `workdir` in `$BAREHAND_HOME/config.json`, keeping every
@@ -286,28 +263,21 @@ enum Trust {
 async fn ensure_trust(
     home: &Path,
     cfg: &Config,
-    lines: &mut UnboundedReceiver<String>,
+    input: &mut Input,
     signals: &mut Signals,
 ) -> Trust {
     if trust_decision(&cfg.projects, &cfg.workdir).is_some() {
         return Trust::Go(None);
     }
-    eprint!(
+    let question = format!(
         "barehand: trust {}? AGENTS.md, CLAUDE.md, and skills in it will be loaded into the prompt. [y/N] ",
         cfg.workdir.display()
     );
-    let _ = std::io::stderr().flush();
-    let answer = tokio::select! {
-        a = lines.recv() => a,
-        _ = signals.int.recv() => {
-            eprintln!();
-            return Trust::Interrupted;
-        }
-        _ = signals.term.recv() => return Trust::Terminate,
-    };
-    let Some(answer) = answer else {
-        eprintln!();
-        return Trust::Go(None);
+    let answer = match input.answer(&question, signals).await {
+        Read::Text(a) => a,
+        Read::Eof => return Trust::Go(None),
+        Read::Interrupted => return Trust::Interrupted,
+        Read::Terminate => return Trust::Terminate,
     };
     let trusted = match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => true,
@@ -504,9 +474,9 @@ pub fn run(opts: Options) -> i32 {
 }
 
 #[cfg(unix)]
-struct Signals {
-    int: tokio::signal::unix::Signal,
-    term: tokio::signal::unix::Signal,
+pub(crate) struct Signals {
+    pub(crate) int: tokio::signal::unix::Signal,
+    pub(crate) term: tokio::signal::unix::Signal,
 }
 
 #[cfg(unix)]
@@ -542,7 +512,7 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
-    let mut lines = spawn_stdin_reader();
+    let mut input = Input::new(&home);
     let tty = std::io::stdout().is_terminal();
     let printer = Arc::new(StreamPrinter::new(tty));
 
@@ -564,7 +534,7 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
-    let (mut agent, mut pending) = match switch(&ui, target, true, &mut lines, &mut signals).await {
+    let (mut agent, mut pending) = match switch(&ui, target, true, &mut input, &mut signals).await {
         Switch::Opened(a, line, interrupted) => {
             if interrupted {
                 initial = None;
@@ -575,40 +545,42 @@ async fn run_async(opts: Options) -> i32 {
         Switch::Terminate => return 143,
     };
     loop {
-        eprint!("> ");
-        let _ = std::io::stderr().flush();
         let is_initial = initial.is_some();
-        let line = tokio::select! {
-            l = async {
-                match initial.take().or_else(|| pending.take()) {
-                    Some(line) => Some(line),
-                    None => lines.recv().await,
-                }
-            } => l,
-            _ = signals.int.recv() => {
-                // Ctrl-C at an idle prompt only abandons the line being typed, or a first
-                // message not sent yet.
-                initial = None;
-                eprintln!();
-                continue;
+        let line = match initial.take().or_else(|| pending.take()) {
+            Some(line) => {
+                eprint!("> ");
+                input.remember(&line).await;
+                line
             }
-            _ = signals.term.recv() => return terminate(&mut agent),
-        };
-        let Some(line) = line else {
-            let _ = agent.set_idle();
-            return 0;
+            None => match input.message(&mut signals).await {
+                Read::Text(line) => line,
+                // Ctrl-C at an idle prompt only abandons what was being typed.
+                Read::Interrupted => continue,
+                Read::Terminate => return terminate(&mut agent),
+                Read::Eof => {
+                    let _ = agent.set_idle();
+                    return 0;
+                }
+            },
         };
         // The first message goes out verbatim: its indentation may matter.
         let line = if is_initial {
             eprintln!("{line}");
             line.as_str()
+        } else if line.trim().contains('\n') {
+            // So may that of a pasted first line.
+            line.trim_start_matches('\n').trim_end()
         } else {
             line.trim()
         };
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_initial) {
+        // Commands take one line, so pasted text that starts with a path is a message. A line
+        // end after the only line does not count: it comes with a copied command, and with one
+        // typed before the editor was open.
+        let is_message = is_initial || line.contains('\n');
+        if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_message) {
             match command(&ui, &mut agent, cmd) {
                 Command::Continue => {}
                 Command::Exit => {
@@ -616,7 +588,7 @@ async fn run_async(opts: Options) -> i32 {
                     return 0;
                 }
                 Command::Switch(target) => {
-                    match switch(&ui, target, false, &mut lines, &mut signals).await {
+                    match switch(&ui, target, false, &mut input, &mut signals).await {
                         Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
                             let _ = agent.set_idle();
@@ -661,7 +633,7 @@ async fn switch(
     ui: &Ui,
     target: Target,
     override_prompt: bool,
-    lines: &mut UnboundedReceiver<String>,
+    input: &mut Input,
     signals: &mut Signals,
 ) -> Switch {
     let source = match &target {
@@ -675,7 +647,7 @@ async fn switch(
             return Switch::Failed;
         }
     };
-    let (line, interrupted) = match ensure_trust(&ui.home, &cfg, lines, signals).await {
+    let (line, interrupted) = match ensure_trust(&ui.home, &cfg, input, signals).await {
         Trust::Go(line) => (line, false),
         Trust::Interrupted => (None, true),
         Trust::Terminate => return Switch::Terminate,
@@ -694,6 +666,7 @@ async fn switch(
     match opened {
         Ok(agent) => {
             banner(&agent);
+            input.set_history(agent.config().prompt_history);
             Switch::Opened(Box::new(agent), line, interrupted)
         }
         Err(e) => {
