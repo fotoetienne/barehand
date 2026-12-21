@@ -4711,3 +4711,188 @@ async fn chat_calls_missing_from_the_transcript_are_restored_from_inflight() {
     assert_eq!(items[4]["tool_call_id"], "c2");
     assert!(flat(items).contains("they may have run, and their results are lost: bash: touch two"));
 }
+
+// ----- the prompt-cache clock -----
+
+fn cache_expired(agent: &Agent) -> Vec<Value> {
+    journal(agent)
+        .into_iter()
+        .filter(|e| e["kind"] == "cache_expired")
+        .collect()
+}
+
+/// Changes the saved `meta.json` of a closed session.
+fn change_meta(dir: &Path, change: impl FnOnce(&mut Value)) {
+    let path = dir.join(".state/meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut meta);
+    std::fs::write(&path, meta.to_string()).unwrap();
+}
+
+/// Makes the last call `secs` older.
+fn age(dir: &Path, secs: f64) {
+    change_meta(dir, |m| {
+        m["last_call_ts"] = json!(m["last_call_ts"].as_f64().unwrap() - secs);
+    });
+}
+
+#[tokio::test]
+async fn a_cold_request_logs_one_cache_expired_and_a_warm_one_none() {
+    let text = || Reply::sse("anthropic_text.sse");
+    let env = Env::new(vec![
+        text(),
+        text(),
+        Reply::status(400, "rejected"),
+        text(),
+        text(),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    let ttl = agent.meta().last_cache_ttl_s.unwrap();
+    assert!(cache_expired(&agent).is_empty(), "the first request");
+    drop(agent);
+
+    age(&dir, ttl as f64 - 60.0);
+    let mut agent = env.reopen(&dir, cfg.clone());
+    agent.submit_user_message("warm").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert!(cache_expired(&agent).is_empty(), "a warm request");
+    let tokens = agent.meta().last_context_tokens;
+    drop(agent);
+
+    age(&dir, 10_000.0);
+    let mut agent = env.reopen(&dir, cfg.clone());
+    agent.submit_user_message("cold").unwrap();
+    // The request is rejected, and the cache is still the expired one at the next try.
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    for prompt in ["again", "warm now"] {
+        agent.submit_user_message(prompt).unwrap();
+        agent.run_turn(false).await.unwrap();
+    }
+    assert_eq!(env.server.request_count(), 5);
+    let events = cache_expired(&agent);
+    let [event] = &events[..] else {
+        panic!("{events:?}")
+    };
+    let gap = event["gap_s"].as_f64().unwrap();
+    assert!((10_000.0..10_100.0).contains(&gap), "{event}");
+    assert_eq!(event["ttl_s"], ttl);
+    assert_eq!(event["rewrite_tokens"], tokens);
+    let usd = event["rewrite_usd"].as_f64().unwrap();
+    assert!(usd > 0.0, "{event}");
+}
+
+#[tokio::test]
+async fn cache_expired_on_openai_needs_24h_retention_or_another_version() {
+    let env = Env::new(vec![say("a"), say("b"), say("c"), say("d"), say("e")]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let next = async |cfg: Config| {
+        let mut agent = env.reopen(&dir, cfg);
+        agent.submit_user_message("next").unwrap();
+        agent.run_turn(false).await.unwrap();
+        cache_expired(&agent)
+    };
+
+    // In-memory retention: nobody knows whether the cache is gone.
+    age(&dir, 100_000.0);
+    let mut day = env.cfg();
+    day.prompt_cache_retention = Some("24h".into());
+    assert!(next(day.clone()).await.is_empty());
+
+    age(&dir, 80_000.0);
+    assert!(next(day.clone()).await.is_empty());
+    age(&dir, 100_000.0);
+    let events = next(day.clone()).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["ttl_s"], 86_400);
+    // 100 tokens at the gpt-5 write rate, 2.50 USD per million.
+    let usd = events[0]["rewrite_usd"].as_f64().unwrap();
+    assert!((usd - 100.0 * 2.5e-6).abs() < 1e-12, "{events:?}");
+
+    change_meta(&dir, |m| m["version"] = json!("0.0.0-other"));
+    assert_eq!(next(day).await.len(), 2);
+    assert_eq!(disk_meta(&dir)["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn cache_expired_counts_an_edit_made_while_the_session_was_closed() {
+    let env = Env::new(vec![say("a"), say("b")]).await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    age(&dir, 100_000.0);
+    let path = dir.join("transcript.json");
+    let mut transcript: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let items = transcript["items"].as_array_mut().unwrap();
+    items.push(user_text(&"word ".repeat(40_000)));
+    std::fs::write(&path, transcript.to_string()).unwrap();
+
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    // The last call had 100 tokens.
+    assert!(
+        events[0]["rewrite_tokens"].as_u64().unwrap() > 10_000,
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_that_expires_during_a_retry_wait_is_logged_once() {
+    let env = Env::new(vec![
+        say("a"),
+        Reply::status(429, "slow down").retry_after("3"),
+        say("b"),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    cfg.stream_max_retries = 1;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    // Expires in two seconds, before the retry. (On a machine too slow to send the first
+    // attempt by then, that one is cold, which is also logged once.)
+    age(&dir, 86_400.0 - 2.0);
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(env.server.request_count(), 3);
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
+}
+
+#[tokio::test]
+async fn a_cache_that_expires_during_a_slow_failed_attempt_is_logged_once() {
+    // The wait alone would end before the expiry.
+    let slow_failure = Reply::status(429, "slow down")
+        .retry_after("0.2")
+        .delay(Duration::from_secs(3));
+    let env = Env::new(vec![say("a"), slow_failure, say("b")]).await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    cfg.stream_max_retries = 1;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    age(&dir, 86_400.0 - 2.0);
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(env.server.request_count(), 3);
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
+}

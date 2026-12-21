@@ -1,6 +1,6 @@
 //! The per-turn telemetry meter and per-call accounting.
 
-use crate::config::{Config, Meta, estimate_call_cost};
+use crate::config::{CacheTtl, Config, Meta, cache_ttl_secs, estimate_call_cost};
 use crate::providers::Usage;
 use barehand_core::pricing::UsageTokens;
 
@@ -48,6 +48,9 @@ pub fn account(
     meta.last_cached_tokens = usage.cached_tokens;
     meta.last_cache_write_tokens = usage.cache_write_tokens;
     meta.last_call_ts = now_ts;
+    meta.last_cache_ttl_s = Some(written_cache_ttl_s(cfg, usage));
+    // The cache now holds what this version sent.
+    meta.version = env!("CARGO_PKG_VERSION").to_string();
     meta.model_latency_s += latency;
     if retry_sleep_s > 0.0 {
         meta.throttle_waits += 1;
@@ -80,6 +83,36 @@ pub fn account(
         cost_usd: cost,
         latency_s: latency,
     }
+}
+
+/// How long the cache that a call with `usage` left behind lives, in seconds.
+fn written_cache_ttl_s(cfg: &Config, usage: &Usage) -> u64 {
+    // Elsewhere the 5m/1h split only repeats `cache_ttl`, which those requests do not send.
+    if cfg.sends_cache_ttl() {
+        // A request that wrote both ends in the 5m part, because 1h breakpoints come first.
+        if usage.cache_write_5m_tokens > 0 {
+            return cache_ttl_secs(CacheTtl::FiveMin);
+        }
+        if usage.cache_write_1h_tokens > 0 {
+            return cache_ttl_secs(CacheTtl::OneHour);
+        }
+    }
+    cfg.configured_cache_ttl_s()
+}
+
+/// The estimated cost of sending `tokens` of context with nothing cached, or `None` when no
+/// price is known.
+pub fn rewrite_cost(cfg: &Config, tokens: u64) -> Option<f64> {
+    let mut usage = UsageTokens {
+        input_tokens: tokens,
+        cache_write_tokens: tokens,
+        ..UsageTokens::default()
+    };
+    // Without a split, writes are billed for `cache_ttl`, which not every request sends.
+    if !cfg.sends_cache_ttl() {
+        usage.cache_write_5m_tokens = tokens;
+    }
+    estimate_call_cost(cfg, cfg.request_model(), &usage)
 }
 
 /// The one-line `[harness] turn ...` meter appended after every turn.

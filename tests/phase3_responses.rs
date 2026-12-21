@@ -543,6 +543,8 @@ mod retry_loop {
         assert!(out.result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(out.retry_sleep, Duration::from_millis(600));
+        // Two waits and the two attempts before the third.
+        assert_eq!(out.last_attempt_after, Duration::from_millis(1400));
     }
 
     #[test]

@@ -72,6 +72,7 @@ impl ChatProvider {
         let failed = |err: ModelError| Retried {
             result: Err(err),
             retry_sleep: Duration::ZERO,
+            last_attempt_after: Duration::ZERO,
         };
         // Request prep reads, hashes and encodes images; skip it when cancelled.
         if ctx.cancel.is_cancelled() {
@@ -791,10 +792,15 @@ fn wire_messages(ctx: &SendContext<'_>, host: Host) -> Vec<Value> {
         remap_mistral_ids(&mut messages);
         messages = bridge_tool_to_user(messages);
     }
-    if host == Host::OpenRouter && is_claude(ctx.cfg.request_model()) {
+    if sends_cache_markers(ctx.cfg) {
         mark_cache_breakpoints(&mut messages, ctx.cfg.cache_ttl);
     }
     messages.iter().map(canonicalize_json).collect()
+}
+
+/// Whether requests carry Anthropic cache markers with `cache_ttl`.
+pub(crate) fn sends_cache_markers(cfg: &Config) -> bool {
+    Host::of(cfg) == Host::OpenRouter && is_claude(cfg.request_model())
 }
 
 fn is_claude(model: &str) -> bool {

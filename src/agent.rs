@@ -49,6 +49,7 @@ use crate::session::{
 };
 use crate::switch_undo::{mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
+use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
 
 /// Recovery retries allowed per turn, so contradictory server errors cannot spin forever.
@@ -469,6 +470,7 @@ impl AgentBuilder {
             unreadable_sha: None,
             result_error: None,
             turn_had_recovery: false,
+            cache_expiry_logged: None,
             recoveries: 0,
             stripped_images: false,
             stripped_reasoning: false,
@@ -737,6 +739,9 @@ pub struct Agent {
     result_error: Option<String>,
     /// A recovery step changed the history during this turn (`turn_had_recovery`).
     turn_had_recovery: bool,
+    /// The `last_call_ts` whose expired cache was already logged, so that retries of a cold
+    /// request do not log it again.
+    cache_expiry_logged: Option<f64>,
     /// Recovery retries in this turn, at most [`MAX_INNER_ITERATIONS`].
     recoveries: u32,
     /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
@@ -2171,6 +2176,8 @@ impl Agent {
         self.session.meta.usage_pending = true;
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
+        let sent_at = now_ts();
+        self.journal_cache_expiry(sent_at);
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
@@ -2200,6 +2207,10 @@ impl Agent {
         self.session
             .meta
             .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
+        // The cache may have expired before the attempt that succeeded.
+        if retried.result.is_ok() {
+            self.journal_cache_expiry(sent_at + retried.last_attempt_after.as_secs_f64());
+        }
         Ok(retried)
     }
 
@@ -2426,6 +2437,40 @@ impl Agent {
             }
         }
         Ok(adopted)
+    }
+
+    /// Logs `cache_expired`, once per expiry, if a request sent at `sent_at` finds the
+    /// session's prompt cache cold. The first request of a session has none to lose.
+    fn journal_cache_expiry(&mut self, sent_at: f64) {
+        let meta = &self.session.meta;
+        let last_call_ts = meta.last_call_ts;
+        if last_call_ts <= 0.0
+            || self.cache_expiry_logged == Some(last_call_ts)
+            || !matches!(
+                meta.cache_state(&self.cfg, sent_at),
+                CacheState::Cold { .. }
+            )
+        {
+            return;
+        }
+        self.cache_expiry_logged = Some(last_call_ts);
+        // After an edit made while the session was closed, the last call says nothing.
+        let tokens = match self.store.context_est {
+            Some(tokens) => tokens,
+            None if meta.transcript_edit_pending => self.store.estimate_tokens(),
+            None => meta.last_context_tokens,
+        };
+        let ttl_s = meta.cache_ttl_s(&self.cfg);
+        self.journal.emit(
+            meta.turn,
+            "cache_expired",
+            json!({
+                "gap_s": (sent_at - last_call_ts).max(0.0),
+                "ttl_s": ttl_s,
+                "rewrite_tokens": tokens,
+                "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
+            }),
+        );
     }
 
     fn journal_model_call(

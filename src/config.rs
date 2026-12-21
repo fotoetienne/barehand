@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use barehand_core::cache_state::CacheClock;
+pub use barehand_core::cache_state::CacheState;
 use barehand_core::pricing::{CostRates, UsageTokens, compute_call_cost as core_compute_call_cost};
 pub use barehand_core::types::CacheTtl;
 use barehand_core::types::EditState;
@@ -216,6 +218,19 @@ impl SessionStatus {
     }
 }
 
+/// How long OpenAI's in-memory prompt cache is assumed to last; it has no published TTL.
+const IN_MEMORY_TTL_S: u64 = 300;
+/// The lifetime of `prompt_cache_retention: "24h"`.
+const EXTENDED_RETENTION_TTL_S: u64 = 86_400;
+
+/// `ttl` in seconds.
+pub(crate) fn cache_ttl_secs(ttl: CacheTtl) -> u64 {
+    match ttl {
+        CacheTtl::FiveMin => 300,
+        CacheTtl::OneHour => 3_600,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -248,6 +263,10 @@ pub struct Meta {
     pub last_cached_tokens: u64,
     pub last_cache_write_tokens: u64,
     pub last_call_ts: f64,
+    /// How long the prompt cache lives after the last accepted call, in seconds. `None` before
+    /// the first call, and for sessions created before this field existed.
+    #[serde(default)]
+    pub last_cache_ttl_s: Option<u64>,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -294,6 +313,8 @@ pub struct Meta {
     pub session_id: String,
     pub cache_key: String,
     pub auth: Option<String>,
+    /// The barehand version that created the session or, once there is one, made its last
+    /// accepted model call.
     pub version: String,
 }
 
@@ -321,6 +342,7 @@ impl Meta {
             last_cached_tokens: 0,
             last_cache_write_tokens: 0,
             last_call_ts: 0.0,
+            last_cache_ttl_s: None,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -345,6 +367,27 @@ impl Meta {
             auth,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// How long the prompt cache lives after the last accepted call, in seconds. A session saved
+    /// without `last_cache_ttl_s` uses the TTL of `cfg`.
+    pub(crate) fn cache_ttl_s(&self, cfg: &Config) -> u64 {
+        self.last_cache_ttl_s
+            .unwrap_or_else(|| cfg.configured_cache_ttl_s())
+    }
+
+    /// Whether the prompt cache of the last accepted call is still alive at `now`, if the
+    /// session goes on with `cfg`.
+    pub fn cache_state(&self, cfg: &Config, now: f64) -> CacheState {
+        let ttl_s = self.cache_ttl_s(cfg);
+        CacheClock {
+            last_call_ts: self.last_call_ts,
+            ttl_s,
+            // OpenAI's in-memory retention has no published TTL.
+            ttl_documented: cfg.sends_cache_ttl() || ttl_s > IN_MEMORY_TTL_S,
+            same_version: self.version == env!("CARGO_PKG_VERSION"),
+        }
+        .state(now)
     }
 
     /// Whether the token counters cover every response so far.
@@ -771,6 +814,33 @@ impl Config {
         self.model
             .as_deref()
             .unwrap_or_else(|| self.provider.default_model())
+    }
+
+    /// Whether requests carry Anthropic cache markers with `cache_ttl`: on the Anthropic API,
+    /// and for Claude models on OpenRouter.
+    pub(crate) fn sends_cache_ttl(&self) -> bool {
+        match self.provider {
+            ProviderKind::Anthropic => true,
+            ProviderKind::OpenaiChat => crate::providers::chat::sends_cache_markers(self),
+            ProviderKind::OpenaiResponses => false,
+        }
+    }
+
+    /// How long the prompt cache lives after a request made with this configuration, in
+    /// seconds. `request_extra` replaces the configured retention in the body.
+    pub(crate) fn configured_cache_ttl_s(&self) -> u64 {
+        if self.sends_cache_ttl() {
+            return cache_ttl_secs(self.cache_ttl);
+        }
+        let retention = match self.request_extra.get("prompt_cache_retention") {
+            Some(v) => v.as_str(),
+            None => self.prompt_cache_retention.as_deref(),
+        };
+        if retention == Some("24h") {
+            EXTENDED_RETENTION_TTL_S
+        } else {
+            IN_MEMORY_TTL_S
+        }
     }
 
     /// The model requests name: `request_extra.model` replaces the configured one in the body.
