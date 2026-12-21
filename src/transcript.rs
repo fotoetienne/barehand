@@ -48,8 +48,10 @@
 //! lacks into the transcript and the tail, with their synthetic results and a harness note
 //! telling the model they may have run. The tail keeps them until a request is accepted, also
 //! when no edit is pending, so a rejected edit rolls back to `last_good` plus them (Stage 1),
-//! not to bare `last_good`.
-//! The file stays until the caller's next commit, which saves that note.
+//! not to bare `last_good`. A batch that `last_good` already ends with, results included, is
+//! neither merged nor reported as lost; if an edit removed some of its results, the note says
+//! instead that those calls finished. The file stays until the caller's next commit, which
+//! saves any note.
 //!
 //! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
 //! `StartResume` branches of the TLA+ model and takes that branch's one action.
