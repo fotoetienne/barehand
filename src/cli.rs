@@ -48,6 +48,7 @@ const HELP: &str = "\
 /new                      start a new session
 /resume [prefix]          list sessions, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
+/session                  show this session's id, directory, and cache key
 /context                  show context size and cache state
 /cost                     show tokens and cost so far
 /output [n]               show the full output of tool call n, or of the last one
@@ -727,6 +728,10 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
             model_command(&ui.printer, agent, &args);
             Command::Continue
         }
+        "session" => {
+            ui.printer.line(&session_report(agent));
+            Command::Continue
+        }
         "context" => {
             ui.printer.line(&context_report(agent));
             Command::Continue
@@ -753,9 +758,12 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                 if sessions.is_empty() {
                     ui.printer.line("no sessions yet");
                 }
+                // By id, not path: the root may be relative while the open session's is not.
+                let current = &agent.meta().session_id;
                 for s in sessions.iter().take(10) {
+                    let mark = if s.id == *current { '*' } else { ' ' };
                     ui.printer
-                        .line(&format!("{}  {}  turn {}", s.id, s.status, s.turn));
+                        .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
                 }
                 Command::Continue
             }
@@ -816,6 +824,16 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
         )),
         Err(e) => eprintln!("barehand: {e}"),
     }
+}
+
+fn session_report(agent: &Agent) -> String {
+    let m = agent.meta();
+    format!(
+        "session  {}\ndir      {}\ncache    {}",
+        m.session_id,
+        agent.session().dir.display(),
+        m.cache_key
+    )
 }
 
 fn context_report(agent: &Agent) -> String {

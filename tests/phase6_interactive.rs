@@ -474,6 +474,70 @@ async fn slash_commands_work_end_to_end() {
     assert_eq!(p.exit_code().await, Some(0));
 }
 
+/// What `/session` prints for the session in `dir`.
+fn session_report(dir: &Path) -> String {
+    format!(
+        "session  {}\ndir      {}\ncache    {}\n",
+        id_of(dir),
+        dir.display(),
+        meta(dir)["cache_key"].as_str().unwrap()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_command_and_resume_marker_follow_the_open_session() {
+    /// The directory that is not in `known`. IDs made in the same second sort in any
+    /// order, so the new session is found by exclusion.
+    fn added(env: &Env, known: &[&PathBuf]) -> PathBuf {
+        let mut dirs = env.session_dirs();
+        dirs.retain(|d| !known.contains(&d));
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        dirs.remove(0)
+    }
+
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("barehand: session ", 1).await;
+    let first = added(&env, &[]);
+
+    p.send("/help");
+    p.wait_for("\n/session ", 1).await;
+    p.send("/session");
+    p.wait_for(&session_report(&first), 1).await;
+
+    p.send("/new");
+    p.wait_for("barehand: session ", 2).await;
+    let second = added(&env, &[&first]);
+    p.send("/session");
+    p.wait_for(&session_report(&second), 1).await;
+
+    // Only the open session is marked; the other row is indented to match.
+    p.send("/resume");
+    p.wait_for(&format!("* {}  ", id_of(&second)), 1).await;
+    p.wait_for(&format!("  {}  idle", id_of(&first)), 1).await;
+    assert!(!p.stdout().contains(&format!("* {}", id_of(&first))));
+
+    p.send("/fork");
+    p.wait_for("barehand: session ", 3).await;
+    let fork = added(&env, &[&first, &second]);
+    p.send("/session");
+    p.wait_for(&session_report(&fork), 1).await;
+    assert_eq!(meta(&fork)["cache_key"], meta(&second)["cache_key"]);
+
+    p.send(&format!("/resume {}", id_of(&first)));
+    p.wait_for("barehand: session ", 4).await;
+    p.send("/session");
+    p.wait_for(&session_report(&first), 2).await;
+    p.send("/resume");
+    p.wait_for(&format!("* {}  ", id_of(&first)), 1).await;
+
+    // The reports go to stdout, and the loop is still running.
+    assert_eq!(p.stdout().matches("\ncache    ").count(), 4);
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn continue_and_resume_flags_reopen_sessions() {
     let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
