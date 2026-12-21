@@ -5262,6 +5262,7 @@ async fn a_model_switch_is_cold_until_it_is_undone_or_a_call_is_made() {
     let env = Env::new(vec![
         say("a"),
         Reply::status(400, "rejected"),
+        Reply::status(400, "rejected"),
         say("b"),
         say("c"),
         say("d"),
@@ -5284,8 +5285,17 @@ async fn a_model_switch_is_cold_until_it_is_undone_or_a_call_is_made() {
     switch(&mut agent, &first);
     assert!(is_warm(&agent), "switched back");
 
-    // Still the cache whose loss was logged.
-    switch(&mut agent, "gpt-other");
+    // Still the cache whose loss was logged, also after a reopen.
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut other = env.cfg();
+    other.model = Some("gpt-other".into());
+    let mut agent = env.reopen(&dir, other.clone());
+    assert_eq!(state_after_call(&agent), COLD);
+    agent.submit_user_message("rejected again").unwrap();
+    let outcome = agent.run_turn(false).await.unwrap();
+    assert_eq!(outcome.status, SessionStatus::Error);
+    assert_eq!(cache_expired(&agent).len(), 1);
     for prompt in ["cold", "warm"] {
         agent.submit_user_message(prompt).unwrap();
         agent.run_turn(false).await.unwrap();
@@ -5293,10 +5303,7 @@ async fn a_model_switch_is_cold_until_it_is_undone_or_a_call_is_made() {
         assert_eq!(cache_expired(&agent).len(), 1);
     }
 
-    let dir = agent.session().dir.clone();
     drop(agent);
-    let mut other = env.cfg();
-    other.model = Some("gpt-other".into());
     assert!(is_warm(&env.reopen(&dir, other)), "reopened unchanged");
     let mut agent = env.reopen(&dir, env.cfg());
     assert_eq!(state_after_call(&agent), COLD, "reopened with the first");
@@ -5327,7 +5334,7 @@ async fn a_provider_switch_is_cold_until_it_is_undone() {
 
 #[tokio::test]
 async fn a_fork_inherits_the_clock_only_if_nothing_changed() {
-    let env = Env::new(vec![say("a"), say("b")]).await;
+    let env = Env::new(vec![say("a"), say("b"), say("c")]).await;
     let sessions = env.root.path().join("sessions");
     let fork = |dir: &Path| barehand::Session::fork(dir, &sessions).unwrap().dir;
     let dir = env.agent(env.cfg()).session().dir.clone();
@@ -5374,6 +5381,13 @@ async fn a_fork_inherits_the_clock_only_if_nothing_changed() {
     let child = fork(&dir);
     assert_ne!(prompt_md(&child), prompt_md(&dir));
     assert_eq!(state_after_call(&env.reopen(&child, env.cfg())), COLD);
+
+    // The one for sessions without tools does not.
+    let mut no_tools = env.cfg();
+    no_tools.no_tools = true;
+    let (_, parent) = run(&env, no_tools.clone()).await;
+    let child = fork(&parent.session().dir);
+    assert!(is_warm(&env.reopen(&child, no_tools)));
 
     // Nothing is known about a session from before `last_request` was recorded.
     change_meta(&dir, |m| {

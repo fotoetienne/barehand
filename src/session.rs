@@ -431,7 +431,7 @@ impl Session {
 
     /// Forks an existing session into a fresh `session_id` directory while inheriting
     /// the parent's `cache_key` and copying `.state/images/`. The fork can read the parent's
-    /// prompt cache only if its `prompt.md` does not contain the path of `transcript.json`,
+    /// prompt cache only if `prompt.md` does not contain the path of `transcript.json`,
     /// which is rewritten for the fork (see [`Meta::cache_state`]).
     ///
     /// Takes no lock, so a session that is open, here or in another process, can be forked.

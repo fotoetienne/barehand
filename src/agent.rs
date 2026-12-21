@@ -468,7 +468,6 @@ impl AgentBuilder {
             failure_recorded: false,
             unreadable_sha: None,
             result_error: None,
-            cache_expiry_logged: None,
             recoveries: 0,
             stripped_images: false,
             stripped_reasoning: false,
@@ -735,9 +734,6 @@ pub struct Agent {
     /// bytes, saves leave it alone and write only `meta.json`.
     unreadable_sha: Option<String>,
     result_error: Option<String>,
-    /// The `last_call_ts` whose expired cache was already logged, so that retries of a cold
-    /// request do not log it again.
-    cache_expiry_logged: Option<f64>,
     /// Recovery retries in this turn, at most [`MAX_INNER_ITERATIONS`].
     recoveries: u32,
     /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
@@ -2191,10 +2187,11 @@ impl Agent {
         // Still pending: the previous call was dropped before it returned.
         self.session.meta.settle_usage(false);
         self.session.meta.usage_pending = true;
+        // Before the save, which records that it was logged.
+        self.journal_cache_expiry(now_ts());
         self.store
             .persist_meta(&self.session.meta, &self.session.meta_path())?;
         let sent_at = now_ts();
-        self.journal_cache_expiry(sent_at);
         // The saved history keeps its hints; only this request loses them.
         let without_hints = if self.cfg.no_tools {
             without_tool_hints(&self.store.items)
@@ -2462,12 +2459,11 @@ impl Agent {
         let meta = &self.session.meta;
         let last_call_ts = meta.last_call_ts;
         if last_call_ts <= 0.0
-            || self.cache_expiry_logged == Some(last_call_ts)
+            || meta.cache_expiry_logged == Some(last_call_ts)
             || !matches!(self.cache_state(sent_at), CacheState::Cold { .. })
         {
             return;
         }
-        self.cache_expiry_logged = Some(last_call_ts);
         // After an edit made while the session was closed, the last call says nothing.
         let tokens = match self.store.context_est {
             Some(tokens) => tokens,
@@ -2485,6 +2481,7 @@ impl Agent {
                 "rewrite_usd": meter::rewrite_cost(&self.cfg, tokens),
             }),
         );
+        self.session.meta.cache_expiry_logged = Some(last_call_ts);
     }
 
     fn journal_model_call(

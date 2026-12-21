@@ -241,7 +241,7 @@ pub struct CachedRequest {
     pub provider: ProviderKind,
     /// The model the request asked for. The response may name another one.
     pub model: String,
-    /// SHA-256 of the system prompt.
+    /// SHA-256 of `prompt.md`. A system prompt in `request_extra` is not looked at.
     pub prompt_sha: String,
 }
 
@@ -304,6 +304,10 @@ pub struct Meta {
     /// made before this field existed.
     #[serde(default)]
     pub last_request: Option<CachedRequest>,
+    /// The `last_call_ts` whose lost cache was already logged as `cache_expired`, so that a
+    /// retry of a cold request, here or after a reopen, does not log it again.
+    #[serde(default)]
+    pub cache_expiry_logged: Option<f64>,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -384,6 +388,7 @@ impl Meta {
             last_call_backend: None,
             prefix_changed: false,
             last_request: None,
+            cache_expiry_logged: None,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
