@@ -693,7 +693,7 @@ fn system_cache_ttls(system: &Value) -> Vec<CacheTtl> {
     }
 }
 
-fn parse_cache_ttl(v: &Value) -> Option<CacheTtl> {
+pub(crate) fn parse_cache_ttl(v: &Value) -> Option<CacheTtl> {
     let obj = v.as_object()?;
     match obj.get("ttl").and_then(Value::as_str) {
         Some("1h") => Some(CacheTtl::OneHour),

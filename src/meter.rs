@@ -1,7 +1,10 @@
 //! The per-turn telemetry meter and per-call accounting.
 
-use crate::config::{CacheTtl, Config, Meta, cache_ttl_secs, estimate_call_cost, min_cache_tokens};
+use crate::config::{
+    CacheTtl, Config, Meta, ProviderKind, cache_ttl_secs, estimate_call_cost, min_cache_tokens,
+};
 use crate::providers::Usage;
+use crate::providers::anthropic::parse_cache_ttl;
 use barehand_core::pricing::UsageTokens;
 
 /// Formats `n` with `,` thousands separators.
@@ -115,9 +118,16 @@ pub fn rewrite_cost(cfg: &Config, tokens: u64) -> Option<f64> {
     estimate_call_cost(cfg, cfg.request_model(), &usage)
 }
 
-/// How long the provider keeps an unused cache entry, in seconds.
+/// How long the provider keeps an unused cache entry, in seconds, as the request asks for it.
 fn cache_ttl_s(cfg: &Config) -> f64 {
-    cfg.configured_cache_ttl_s() as f64
+    // On Anthropic, a marker in `request_extra` replaces the one behind the whole prefix.
+    let marker = match cfg.provider {
+        ProviderKind::Anthropic => cfg.request_extra.get("cache_control"),
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => None,
+    };
+    marker
+        .and_then(parse_cache_ttl)
+        .map_or_else(|| cfg.configured_cache_ttl_s(), cache_ttl_secs) as f64
 }
 
 /// The `last_*` counters of the previous call, taken before [`account`] overwrites them.
@@ -195,7 +205,7 @@ pub fn status_line(meta: &Meta, cfg: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ProviderKind;
+    use serde_json::json;
 
     #[test]
     fn cache_miss_needs_a_live_entry_and_a_large_drop() {
@@ -238,6 +248,55 @@ mod tests {
         cfg.prompt_cache_retention = Some("24h".into());
         assert!(prev.is_missed_by(&cfg, &usage(0), 87400.0));
         assert!(!prev.is_missed_by(&cfg, &usage(0), 87401.0));
+    }
+
+    #[test]
+    fn cache_ttl_is_the_one_the_request_asks_for() {
+        let mut cfg = Config::defaults(false);
+        // `request_extra` replaces the configured retention, in both directions.
+        for provider in [ProviderKind::OpenaiResponses, ProviderKind::OpenaiChat] {
+            cfg.provider = provider;
+            for (configured, extra, ttl) in [
+                (None, Some(json!("24h")), 86400.0),
+                (Some("24h"), Some(json!("in_memory")), 300.0),
+                (Some("24h"), Some(json!(null)), 300.0),
+                (Some("24h"), None, 86400.0),
+            ] {
+                cfg.prompt_cache_retention = configured.map(str::to_string);
+                cfg.request_extra.clear();
+                if let Some(extra) = extra {
+                    cfg.request_extra
+                        .insert("prompt_cache_retention".into(), extra);
+                }
+                assert_eq!(cache_ttl_s(&cfg), ttl, "{configured:?}");
+            }
+        }
+
+        // Claude behind OpenRouter gets Anthropic's markers; nothing else in this format does.
+        let mut cfg = Config::defaults(false);
+        cfg.provider = ProviderKind::OpenaiChat;
+        cfg.cache_ttl = CacheTtl::OneHour;
+        for (base, model, ttl) in [
+            (
+                "https://openrouter.ai/api/v1",
+                "anthropic/claude-sonnet-4.6",
+                3600.0,
+            ),
+            ("https://openrouter.ai/api/v1", "openai/gpt-5.4", 300.0),
+            ("https://api.openai.com/v1", "gpt-5.4", 300.0),
+        ] {
+            cfg.api_base = Some(base.into());
+            cfg.model = Some(model.into());
+            assert_eq!(cache_ttl_s(&cfg), ttl, "{base} {model}");
+        }
+
+        let mut cfg = Config::defaults(false);
+        cfg.provider = ProviderKind::Anthropic;
+        cfg.request_extra.insert(
+            "cache_control".into(),
+            json!({"type": "ephemeral", "ttl": "1h"}),
+        );
+        assert_eq!(cache_ttl_s(&cfg), 3600.0);
     }
 
     #[test]

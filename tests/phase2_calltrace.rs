@@ -1830,6 +1830,29 @@ fn diff_requests_compares_only_the_cached_part_of_two_requests() {
 }
 
 #[test]
+fn diff_last_reads_no_file_for_an_unchanged_prefix() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let body = |items: &[&str]| {
+        serde_json::to_vec(&json!({"model": "m", "input": items, "max_output_tokens": 1})).unwrap()
+    };
+    let mut trace = CallTrace::open(dir.path()).unwrap();
+    trace.record(&body(&["a", "b"])).unwrap();
+    trace.set_baseline();
+    // An attempt in between that shares less, then one that is appended to again.
+    trace.record(&body(&["a"])).unwrap();
+    trace.record(&body(&["a", "b", "c"])).unwrap();
+    assert!(trace.diff_last(0).unwrap().wire_prefix_identical);
+    trace.record(&body(&["a", "x", "c"])).unwrap();
+    assert_eq!(trace.diff_last(0).unwrap().first_diff_index, Some(1));
+    trace.set_baseline();
+    trace.record(&body(&["a", "x", "c", "d"])).unwrap();
+
+    std::fs::remove_file(dir.path().join("requests.jsonl")).unwrap();
+    assert!(trace.diff_last(3).unwrap().wire_prefix_identical);
+    assert!(trace.diff_last(2).is_err(), "not the baseline");
+}
+
+#[test]
 fn diff_requests_sees_the_parameters_that_drop_anthropics_cached_messages() {
     let base = json!({"model": "m", "max_tokens": 9, "messages": ["a"]});
     for (field, before, after) in [

@@ -5151,6 +5151,76 @@ async fn an_expected_cache_miss_is_not_logged() {
 }
 
 #[tokio::test]
+async fn a_cache_miss_after_resuming_on_another_provider_or_endpoint_is_not_logged() {
+    let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
+    let other = MockServer::start(vec![say_cached(0)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut cfg = env.cfg();
+    cfg.api_base = Some(other.api_base());
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert_eq!(other.request_count(), 1);
+    assert!(cache_misses(&agent).is_empty(), "endpoint");
+    drop(agent);
+
+    // The same endpoint and model, in the other OpenAI format.
+    let chat = json!({
+        "id": "x", "model": "gpt-5.4",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005},
+    });
+    let env = Env::new(vec![say_cached(4000), Reply::json(&chat)]).await;
+    let (_, agent) = run(&env, env.cfg()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::OpenaiChat;
+    cfg.stream = false;
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "provider");
+}
+
+#[tokio::test]
+async fn a_lost_trace_does_not_compare_two_attempts_of_one_call() {
+    let chat = |cached: u64| {
+        Reply::json(&json!({
+            "id": "x", "model": "gpt-5.4",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005,
+                      "prompt_tokens_details": {"cached_tokens": cached}},
+        }))
+    };
+    let env = Env::new(vec![
+        chat(4000),
+        Reply::status(
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#,
+        ),
+        chat(0),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::OpenaiChat;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    assert_eq!(agent.meta().last_call_request, Some(0));
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    std::fs::remove_dir_all(env.home().join("trace")).unwrap();
+
+    // The rejected attempt takes index 0 again, and the accepted one is 1.
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert_eq!(env.server.request_count(), 3);
+    assert_eq!(agent.meta().last_call_request, Some(1));
+    assert!(cache_misses(&agent).is_empty());
+}
+
+#[tokio::test]
 async fn the_first_call_of_a_fork_has_no_request_to_compare_with() {
     let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;
     let (_, agent) = run(&env, env.cfg()).await;

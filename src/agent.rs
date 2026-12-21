@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
-use crate::calltrace::{CallTrace, default_trace_dir, diff_requests};
+use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
     SessionStatus, append_to_prompt, render_overridden_prompt, rerender_for_tool_mode,
@@ -1507,10 +1507,13 @@ impl Agent {
                 };
 
                 // Step 5: accept and account.
-                // Both are about the previous call, so they are read before `account`.
+                // All are about the previous call, so they are read before `account`.
                 let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed)
                     || self.session.meta.transcript_edit_pending;
                 let prev = meter::PrevCall::of(&self.session.meta);
+                let backend = Some(self.cfg.cache_backend());
+                let same_backend = self.session.meta.last_call_backend == backend;
+                self.session.meta.last_call_backend = backend;
                 let meta_path = self.session.meta_path();
                 let model = resp
                     .model
@@ -1532,8 +1535,19 @@ impl Agent {
                     .map(|t| t.len() - 1);
                 self.session.meta.last_call_request = request;
                 self.journal_model_call(&resp, &model, request, &account);
-                if !prefix_changed {
-                    self.journal_cache_miss(&prev, &resp.usage, request);
+                // A trace that lost its end, or was deleted, numbers its requests anew: then
+                // the index of the previous call may name an attempt of this one.
+                if !prefix_changed
+                    && same_backend
+                    && let Some(request) = request
+                    && let Some(prev_request) = prev.request.filter(|&n| n < trace_before)
+                {
+                    self.journal_cache_miss(&prev, prev_request, &resp.usage, request);
+                }
+                if let Some(trace) = &mut self.trace
+                    && request.is_some()
+                {
+                    trace.set_baseline();
                 }
                 self.store.context_est = Some(resp.usage.input_tokens);
                 // The call is paid for once the response arrived: persist its counters
@@ -1903,6 +1917,11 @@ impl Agent {
         }
         let mut kept_tail = false;
         if step == CascadeStep::RollbackEdit {
+            // On disk before the restored transcript is: after a crash in between, that file
+            // looks clean and the edit is no longer pending.
+            self.session.meta.prefix_changed = true;
+            self.store
+                .persist_meta(&self.session.meta, &self.session.meta_path())?;
             match self.store.rollback_pending(&mut self.session.meta) {
                 Ok(kept) => kept_tail = kept,
                 Err(_) => {
@@ -2503,21 +2522,14 @@ impl Agent {
     fn journal_cache_miss(
         &mut self,
         prev: &meter::PrevCall,
+        prev_request: usize,
         usage: &Usage,
-        request: Option<usize>,
+        request: usize,
     ) {
         if !prev.is_missed_by(&self.cfg, usage, self.session.meta.last_call_ts) {
             return;
         }
-        let (Some(trace), Some(prev_request), Some(request)) = (&self.trace, prev.request, request)
-        else {
-            return;
-        };
-        // A trace that lost its end, or was deleted, numbers its requests anew.
-        if prev_request >= request {
-            return;
-        }
-        let Ok(diff) = diff_requests(trace.dir(), prev_request, request) else {
+        let Some(Ok(diff)) = self.trace.as_ref().map(|t| t.diff_last(prev_request)) else {
             return;
         };
         // A session resumed with another model: the request names a model only because the
@@ -2847,6 +2859,56 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_any_write_of_a_rollback_still_excuses_a_cache_miss() {
+        let mut session = Crashable::new(None, None);
+        // `hello` was accepted, then the transcript was edited.
+        let state = session.dir.join(".state");
+        let transcript = session.dir.join("transcript.json");
+        std::fs::copy(&transcript, state.join("transcript.last_good.json")).unwrap();
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        let mut items = agent.items().to_vec();
+        items.push(agent.provider.user_message(&["edit"]));
+        std::fs::write(&transcript, json!({"items": items}).to_string()).unwrap();
+        assert!(agent.sync_transcript("between turns").unwrap());
+        agent.commit(false).unwrap();
+        assert!(agent.meta().transcript_edit_pending);
+        drop(agent);
+        session.save();
+
+        let err = ModelError::new(ModelErrorKind::HttpStatus {
+            status: 400,
+            body: "Invalid 'input[1].content'".into(),
+            retry_after: None,
+        });
+        for crash_at in 0.. {
+            session.restore();
+            let mut agent = session.open(false, None).unwrap();
+            agent.start().unwrap();
+            assert!(agent.meta().transcript_edit_pending);
+            failpoint::arm(None, crash_at);
+            let result = agent.recover_model_error(&err);
+            let writes = failpoint::disarm();
+            drop(agent);
+
+            let mut agent = session.open(false, None).unwrap();
+            agent.start().unwrap();
+            let meta = agent.meta();
+            assert!(
+                meta.prefix_changed || meta.transcript_edit_pending,
+                "write {crash_at}"
+            );
+            if writes <= crash_at {
+                assert_eq!(result.unwrap(), Recovery::Retry);
+                assert!(!meta.transcript_edit_pending, "rolled back");
+                assert!(crash_at >= 4, "{crash_at}");
+                break;
+            }
+            assert!(result.is_err(), "write {crash_at}");
+        }
     }
 
     /// A failed start ends in bookkeeping that may block; signals must work until the host

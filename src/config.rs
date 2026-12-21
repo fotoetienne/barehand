@@ -270,6 +270,10 @@ pub struct Meta {
     /// Call-trace index of the request behind the other `last_*` fields, if it was traced.
     #[serde(default)]
     pub last_call_request: Option<usize>,
+    /// Hash of the provider and endpoint that answered the last call. Another one does not
+    /// have its cache.
+    #[serde(default)]
+    pub last_call_backend: Option<String>,
     /// The request prefix was changed on purpose (a recovery, a provider or model switch, a
     /// new system prompt) since the last accepted call, so a cache miss is expected.
     #[serde(default)]
@@ -351,6 +355,7 @@ impl Meta {
             last_call_ts: 0.0,
             last_cache_ttl_s: None,
             last_call_request: None,
+            last_call_backend: None,
             prefix_changed: false,
             model_latency_s: 0.0,
             throttle_waits: 0,
@@ -869,6 +874,13 @@ impl Config {
         self.api_base
             .as_deref()
             .unwrap_or_else(|| self.provider.default_api_base())
+    }
+
+    /// Identifies the provider and endpoint, whose prompt cache no other one shares. A hash,
+    /// because a URL can hold a password.
+    pub(crate) fn cache_backend(&self) -> String {
+        let base = self.effective_api_base().trim_end_matches('/');
+        sha256_hex(format!("{:?} {base}", self.provider).as_bytes())
     }
 
     pub fn effective_api_key_env(&self) -> &str {
