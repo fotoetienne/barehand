@@ -8,7 +8,8 @@ pub enum CacheState {
     /// The next request writes the whole context again. `secs_since` counts from the expiry;
     /// it is `0.0` when something other than time made the cache useless.
     Cold { secs_since: f64 },
-    /// No accepted call yet, or the provider does not say when the cache expires.
+    /// No accepted call yet, nothing recorded about what it sent, or the provider does not say
+    /// when the cache expires.
     Unknown,
 }
 
@@ -46,18 +47,23 @@ pub struct CacheClock {
     /// The running binary made the last call. Another version may send other tool schemas,
     /// which breaks the byte match whatever the time.
     pub same_version: bool,
+    /// The next request goes to the same provider and model, with the same system prompt, as
+    /// the last call. `None` if there was none, or if it is not known what it sent.
+    pub same_request: Option<bool>,
 }
 
 impl CacheClock {
     pub fn state(&self, now: f64) -> CacheState {
         let timed = cache_state(now, self.last_call_ts, self.ttl_s);
+        if !self.same_version || self.same_request == Some(false) {
+            return match timed {
+                CacheState::Cold { .. } => timed,
+                _ => CacheState::Cold { secs_since: 0.0 },
+            };
+        }
         match timed {
-            CacheState::Cold { .. } if self.same_version && !self.ttl_documented => {
-                CacheState::Unknown
-            }
-            CacheState::Warm { .. } | CacheState::Unknown if !self.same_version => {
-                CacheState::Cold { secs_since: 0.0 }
-            }
+            _ if self.same_request.is_none() => CacheState::Unknown,
+            CacheState::Cold { .. } if !self.ttl_documented => CacheState::Unknown,
             _ => timed,
         }
     }
@@ -101,6 +107,7 @@ mod tests {
             ttl_s: 300,
             ttl_documented: false,
             same_version: true,
+            same_request: Some(true),
         };
         assert_eq!(clock.state(1_299.0), Warm { secs_left: 1.0 });
         assert_eq!(clock.state(1_300.0), Unknown);
@@ -118,6 +125,7 @@ mod tests {
             ttl_s: 300,
             ttl_documented: false,
             same_version: false,
+            same_request: Some(true),
         };
         assert_eq!(clock.state(1_001.0), Cold { secs_since: 0.0 });
         assert_eq!(clock.state(1_310.0), Cold { secs_since: 10.0 });
@@ -126,5 +134,31 @@ mod tests {
             ..clock
         };
         assert_eq!(uncalled.state(1_000.0), Cold { secs_since: 0.0 });
+    }
+
+    #[test]
+    fn another_request_is_cold_and_an_unrecorded_one_unknown_at_any_time() {
+        for ttl_documented in [false, true] {
+            let clock = CacheClock {
+                last_call_ts: 1_000.0,
+                ttl_s: 300,
+                ttl_documented,
+                same_version: true,
+                same_request: Some(false),
+            };
+            assert_eq!(clock.state(1_001.0), Cold { secs_since: 0.0 });
+            assert_eq!(clock.state(1_310.0), Cold { secs_since: 10.0 });
+            let unrecorded = CacheClock {
+                same_request: None,
+                ..clock
+            };
+            assert_eq!(unrecorded.state(1_001.0), Unknown);
+            assert_eq!(unrecorded.state(1_310.0), Unknown);
+            let other_version = CacheClock {
+                same_version: false,
+                ..unrecorded
+            };
+            assert_eq!(other_version.state(1_001.0), Cold { secs_since: 0.0 });
+        }
     }
 }

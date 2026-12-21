@@ -182,6 +182,7 @@ pub struct Meta {
     pub last_cache_write_tokens: u64,
     pub last_call_ts: f64,
     pub last_cache_ttl_s: Option<u64>,    // Prompt-cache lifetime after the last accepted call
+    pub last_request: Option<CachedRequest>, // Provider, model and prompt hash of that call
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,

@@ -27,9 +27,9 @@ use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
-    Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride, ProviderKind,
-    SessionStatus, append_to_prompt, render_overridden_prompt, rerender_for_tool_mode,
-    strip_appended,
+    CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
+    ProviderKind, SessionStatus, append_to_prompt, render_overridden_prompt,
+    rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{AgentEvent, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
@@ -783,6 +783,13 @@ impl Agent {
         &self.cfg
     }
 
+    /// The state of the prompt cache for a request sent at `now` (Unix seconds).
+    pub fn cache_state(&self, now: f64) -> CacheState {
+        self.session
+            .meta
+            .cache_state(&self.cfg, &self.system_prompt, now)
+    }
+
     /// The warnings of [`Config::load`], if [`AgentBuilder::build`] loaded the configuration. Worth
     /// a look before the first turn, which is when the first request is sent: after a provider
     /// switch, an API key could go to an address that was configured for the old provider.
@@ -1528,6 +1535,8 @@ impl Agent {
                     retried.retry_sleep.as_secs_f64(),
                     now_ts(),
                 );
+                self.session.meta.last_request =
+                    Some(CachedRequest::new(&self.cfg, &self.system_prompt));
                 let request = self
                     .trace
                     .as_ref()
@@ -2454,10 +2463,7 @@ impl Agent {
         let last_call_ts = meta.last_call_ts;
         if last_call_ts <= 0.0
             || self.cache_expiry_logged == Some(last_call_ts)
-            || !matches!(
-                meta.cache_state(&self.cfg, sent_at),
-                CacheState::Cold { .. }
-            )
+            || !matches!(self.cache_state(sent_at), CacheState::Cold { .. })
         {
             return;
         }
