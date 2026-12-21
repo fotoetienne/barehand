@@ -1222,6 +1222,27 @@ mod binary {
         );
     }
 
+    /// Undoing a provider switch moved it out of `transcript.json`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_that_was_set_aside_is_reported_on_stderr_once() {
+        let env = Env::new(vec![say("ok")]).await;
+        let dir = container(&env, "say something");
+        let state = dir.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("switch_edit.abc.json"), "{edit").unwrap();
+        let list = state.join("switch_edits.unreported");
+        std::fs::write(&list, "switch_edit.abc.json\n").unwrap();
+        for expected in [1, 0] {
+            let out = wait(spawn(&env, &dir)).await;
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let reports = stderr.matches("switch_edit.abc.json").count();
+            assert_eq!(reports, expected, "{stderr}");
+            assert!(!list.exists());
+        }
+        assert!(state.join("switch_edit.abc.json").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn bounded_stops_exit_two_through_the_binary() {
         let env = Env::new(vec![call("c1", "true")]).await;

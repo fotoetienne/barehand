@@ -45,6 +45,10 @@ pub enum SessionError {
         /// Why undoing it failed.
         undo: Box<SessionError>,
     },
+    /// Another program edited `transcript.json` while a provider switch was about to replace it,
+    /// so the switch was not made.
+    #[error("transcript.json was edited while the provider was switched; the switch was not made")]
+    EditedDuringSwitch,
 }
 
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,

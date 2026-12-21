@@ -84,13 +84,17 @@ impl FileUndo {
         })
     }
 
+    pub(crate) fn original(&self) -> Option<&[u8]> {
+        self.original.as_deref().map(str::as_bytes)
+    }
+
     fn is_switched(&self, now: Option<&[u8]>) -> bool {
         now.is_some_and(|raw| sha256_hex(raw) == self.switched_sha)
     }
 
     /// Whether the switch replaced the original by something else, and `now` is that.
     fn is_changed(&self, now: Option<&[u8]>) -> bool {
-        self.is_switched(now) && self.original.as_deref().map(str::as_bytes) != now
+        self.is_switched(now) && self.original() != now
     }
 
     /// The content `now` of the file, or the original if the switch wrote that.
@@ -201,7 +205,7 @@ impl SwitchUndo {
     /// transcript, so that it has to be saved before the original replaces it. A mere reformat
     /// of either holds nothing new. A field next to `items` does.
     pub(crate) fn is_transcript_edit(&self, raw: &[u8]) -> bool {
-        let original = self.transcript.original.as_deref().map(str::as_bytes);
+        let original = self.transcript.original();
         if original == Some(raw) || self.transcript.is_switched(Some(raw)) {
             return false;
         }

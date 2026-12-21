@@ -31,7 +31,7 @@ use crate::config::{
     ProviderKind, SessionStatus, append_to_prompt, render_overridden_prompt,
     rerender_for_tool_mode, strip_appended,
 };
-use crate::events::{AgentEvent, UsageTotals, summarize_output};
+use crate::events::{AgentEvent, UNDO_SWITCH, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -299,6 +299,10 @@ impl AgentBuilder {
     /// Receive structured events while turns run: streamed output, tool calls and results,
     /// usage, errors, and recoveries. `SessionStart` and `SessionEnd` are left to the
     /// caller, which also knows about failures outside the agent.
+    ///
+    /// Without a listener, an edit of `transcript.json` that was set aside when a provider switch
+    /// was undone goes unreported until a later process opens the session with one. A caller that
+    /// wants no other event can pass [`crate::events::print_set_aside`].
     pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
         self.events = Some(Arc::new(f));
         self
@@ -852,6 +856,10 @@ impl Agent {
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
     /// and the session keeps its history and provider. The model is told about the edit in the
     /// next turn. Fix the file and call this again. A missing file is written anew.
+    ///
+    /// Also fails if another program edits the file during the switch, before the converted
+    /// history replaces it. The edit then stays, or is saved as `.state/switch_edit.<hash>.json`
+    /// and reported as an [`AgentEvent::Recovery`].
     pub fn switch_api(
         &mut self,
         dst: ProviderKind,
@@ -910,13 +918,18 @@ impl Agent {
                 transcript_path: Some(path_str),
                 cache_key: meta.cache_key.clone(),
             };
-            self.store.switch_api_and_prompt(
+            let switched = self.store.switch_api_and_prompt(
                 src,
                 dst,
                 Some((&rendered, pending)),
                 meta,
                 &meta_path,
-            )?;
+            );
+            if switched.is_err() {
+                // Undoing the switch may have moved an edit out of `transcript.json`.
+                self.report_edits_set_aside();
+            }
+            switched?;
             self.cfg.provider = dst;
             self.system_prompt = rendered;
             self.notes.push(
@@ -2500,7 +2513,7 @@ impl Agent {
         for path in &edits {
             self.event(AgentEvent::Recovery {
                 turn: self.session.meta.turn,
-                action: "undo_switch",
+                action: UNDO_SWITCH,
                 message: format!(
                     "an unfinished provider switch was undone; transcript.json had been edited \
                      meanwhile, and that edit was saved as {}",
@@ -4353,6 +4366,107 @@ mod tests {
             assert!(agent.meta().transcript_edit_pending);
             assert_eq!(agent.items(), edited);
         }
+    }
+
+    /// Another program edits `transcript.json` before some write of a switch that would work.
+    #[tokio::test]
+    async fn an_edit_during_an_api_switch_is_kept() {
+        let session = session_with_two_turns();
+        let edit = |name: &str, items: &[Value]| match name {
+            "edit" => {
+                let mut items = items.to_vec();
+                items[1]["content"][0]["text"] = json!("edited");
+                TranscriptStore::serialize_items(&items).unwrap()
+            }
+            "reformat" => serde_json::to_vec(items).unwrap(),
+            _ => b"{broken".to_vec(),
+        };
+        for name in ["edit", "reformat", "malformed"] {
+            // Write 0 is the undo record, 1 `prompt.md`, 2 `transcript.json`, and 6 the last.
+            for edit_at in 0..7 {
+                let case = format!("{name} at {edit_at}");
+                let mut agent = reopen(&session);
+                let reports = Arc::new(AtomicI32::new(0));
+                let seen = reports.clone();
+                agent.events = Some(Arc::new(move |event| {
+                    if let AgentEvent::Recovery {
+                        action: UNDO_SWITCH,
+                        ..
+                    } = event
+                    {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+                let before = Files::of(&session.dir);
+                let original = agent.items().to_vec();
+                let bytes = edit(name, &original);
+                let (path, written) = (agent.store.path.clone(), bytes.clone());
+                let mut writes = 0;
+                failpoint::watch(Some(Box::new(move || {
+                    if writes == edit_at {
+                        std::fs::write(&path, &written).unwrap();
+                    }
+                    writes += 1;
+                })));
+                let switched = switch_to_anthropic(&mut agent);
+                failpoint::watch(None);
+
+                let now = Files::of(&session.dir);
+                assert!(now.undo.is_none(), "{case}");
+                let saved: Vec<_> = std::fs::read_dir(session.dir.join(".state"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("switch_edit."))
+                    .map(|e| std::fs::read(e.path()).unwrap())
+                    .collect();
+                if edit_at <= 2 && name != "reformat" {
+                    let error = switched.unwrap_err();
+                    assert!(
+                        matches!(error, AgentError::Session(SessionError::EditedDuringSwitch)),
+                        "{case}: {error}"
+                    );
+                    assert_eq!(saved, [bytes], "{case}");
+                    assert_eq!(reports.load(Ordering::SeqCst), 1, "{case}");
+                    assert!(now.transcript == before.transcript, "{case}");
+                    assert!(now.last_good == before.last_good, "{case}");
+                    assert!(now.prompt == before.prompt, "{case}");
+                    assert_eq!(agent.items(), original, "{case}");
+                    // Nothing is in the way of another attempt.
+                    switch_to_anthropic(&mut agent).expect(&case);
+                } else {
+                    switched.expect(&case);
+                    assert!(saved.is_empty(), "{case}");
+                    assert_eq!(reports.load(Ordering::SeqCst), 0, "{case}");
+                    // A reformat before the write holds nothing that could be lost.
+                    assert_eq!(now.transcript == bytes, edit_at > 2, "{case}");
+                }
+                assert!(!is_responses_format(agent.items()), "{case}");
+            }
+        }
+    }
+
+    /// The edit comes after the agent looked for one and before the store reads the original.
+    #[tokio::test]
+    async fn an_edit_that_was_not_loaded_before_an_api_switch_stays() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let mut edited = agent.items().to_vec();
+        edited[1]["content"][0]["text"] = json!("edited");
+        let bytes = TranscriptStore::serialize_items(&edited).unwrap();
+        std::fs::write(&agent.store.path, &bytes).unwrap();
+        let before = Files::of(&session.dir);
+        let meta_path = agent.session.meta_path();
+        let (src, dst) = (ProviderKind::OpenaiResponses, ProviderKind::Anthropic);
+        let meta = &mut agent.session.meta;
+        let error = agent.store.switch_api(src, dst, meta, &meta_path);
+        assert!(matches!(error, Err(SessionError::EditedDuringSwitch)));
+        assert!(Files::of(&session.dir) == before);
+        assert!(edits_set_aside(&session.dir).is_empty());
+
+        // The next attempt converts it.
+        switch_to_anthropic(&mut agent).unwrap();
+        let now = String::from_utf8(Files::of(&session.dir).transcript).unwrap();
+        assert!(now.contains("edited"), "{now}");
     }
 
     /// The edit is not silently dropped from the history.

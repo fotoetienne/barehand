@@ -244,6 +244,33 @@ fn transcript_text(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("transcript.json")).unwrap()
 }
 
+/// Undoing a provider switch moved an edit out of `transcript.json`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_was_set_aside_is_reported() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["hello"]);
+    p.wait_for("first reply", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+
+    let state = env.session_dirs().remove(0).join(".state");
+    std::fs::write(state.join("switch_edit.abc.json"), "{edit").unwrap();
+    let list = state.join("switch_edits.unreported");
+    std::fs::write(&list, "switch_edit.abc.json\n").unwrap();
+    let mut p = env.spawn(&["-c", "go on"]);
+    p.wait_for("second reply", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let stderr = p.stderr();
+    assert_eq!(
+        stderr.matches("switch_edit.abc.json").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!list.exists());
+}
+
 // ----- signals -----
 
 #[tokio::test(flavor = "multi_thread")]

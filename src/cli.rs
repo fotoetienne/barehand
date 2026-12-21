@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::StreamEvent;
 use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
 use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
-use crate::events::print_diagnostic;
+use crate::events::{print_diagnostic, print_set_aside};
 use crate::input::{Input, Read};
 use crate::journal::status_name;
 use crate::session::{Session, write_json_atomic};
@@ -714,6 +714,7 @@ async fn switch(
     let printer = ui.printer.clone();
     let opened = ui.sessions.open(target, override_prompt, |b| {
         b.on_stream(move |ev| printer.event(ev))
+            .on_event(|e| print_set_aside(&e))
     });
     match opened {
         Ok(agent) => {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
 use barehand::config::Config;
-use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
+use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic, print_set_aside};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::{Agent, PromptOverride, Session, SessionStatus};
@@ -316,6 +316,8 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
         builder = builder
             .on_event(move |e| queue.write(&e))
             .confirm_events(move || w.delivered(CONFIRM_LIMIT));
+    } else {
+        builder = builder.on_event(|e| print_set_aside(&e));
     }
     if let Some(change) = cli.prompt_override() {
         builder = builder.prompt_override(change);

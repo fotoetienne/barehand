@@ -34,6 +34,8 @@
 //!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
 //!   While that record exists the switch did not happen, and recovery restores the original
 //!   files from it, after saving an edit of `transcript.json` as `switch_edit.<hash>.json`.
+//!   `transcript.json` is compared right before it is replaced: an edit made since the record
+//!   was saved fails the switch, and is set aside like that.
 //!   The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
@@ -60,7 +62,9 @@ use serde_json::{Map, Value};
 use crate::config::{Meta, PendingPrompt, ProviderKind};
 use crate::images::{snapshot_file, snapshot_path_images};
 use crate::providers::convert::convert;
-use crate::session::{SessionError, sha256_hex, write_bytes_atomic, write_meta};
+use crate::session::{
+    SessionError, sha256_hex, write_bytes_atomic, write_bytes_atomic_if, write_meta,
+};
 use crate::switch_undo::{self, FileUndo, SwitchUndo};
 
 /// Fixed token estimate for one image block.
@@ -244,6 +248,11 @@ impl TranscriptStore {
 
     fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         write_bytes_atomic(&self.path, bytes)?;
+        self.transcript_written(bytes)
+    }
+
+    /// Records that `transcript.json` now holds `bytes`, the serialized `self.items`.
+    fn transcript_written(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         self.checkpoint(CrashPoint::Transcript)?;
         self.transcript_sha = sha256_hex(bytes);
         self.saved_len = self.items.len();
@@ -662,6 +671,11 @@ impl TranscriptStore {
     /// `.state/switch_edit.<hash>.json`. If restoring fails too, the error is
     /// [`SessionError::SwitchNotUndone`], and every later operation on the history finishes
     /// the undo first or fails.
+    ///
+    /// An edit that is found before the converted transcript is written makes the switch fail
+    /// with [`SessionError::EditedDuringSwitch`]. If it was there when the switch began, but
+    /// not loaded, it stays in place. An edit made after that write does not stop the switch,
+    /// and is one of the converted transcript.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -692,8 +706,17 @@ impl TranscriptStore {
         // Undoing the switch records the old provider instead of none. Someone who read `dst`
         // before that, without the lock, then finds a conflict when opening the session.
         original.transcript_format.get_or_insert(src);
+        let transcript = FileUndo::new(&self.path, &bytes)?;
+        // The switch converts `self.items`. An edit that is not among them stays where it is, to
+        // be loaded before the next attempt.
+        if let Some(raw) = transcript.original()
+            && sha256_hex(raw) != self.transcript_sha
+            && raw != Self::serialize_items(&self.items)?
+        {
+            return Err(SessionError::EditedDuringSwitch);
+        }
         let undo = SwitchUndo::new(
-            FileUndo::new(&self.path, &bytes)?,
+            transcript,
             FileUndo::new(&self.last_good_path, &bytes)?,
             prompt
                 .as_ref()
@@ -724,7 +747,17 @@ impl TranscriptStore {
                 meta.prompt_pending = Some(settled);
                 meta.settle_prompt(text.as_bytes());
             }
-            self.commit_clean(true, false, true, meta, meta_path)?;
+            // Compared again right before the rename, as other programs take no lock. A missing
+            // file has no edit to lose.
+            let unedited = || {
+                let now = switch_undo::read_if_exists(&self.path)?;
+                Ok(now.is_none_or(|raw| !undo.is_transcript_edit(&raw)))
+            };
+            if !write_bytes_atomic_if(&self.path, &bytes, unedited)? {
+                return Err(SessionError::EditedDuringSwitch);
+            }
+            self.transcript_written(&bytes)?;
+            self.commit_clean(true, false, false, meta, meta_path)?;
             switch_undo::remove_record(&state_dir)
         })();
         if let Err(cause) = switched {

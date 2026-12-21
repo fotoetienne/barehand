@@ -19,6 +19,9 @@ use crate::providers::StreamEvent;
 /// file at `output_path`.
 const OUTPUT_SUMMARY_CHARS: usize = 2_000;
 
+/// The `action` of the [`AgentEvent::Recovery`] that says where an edit was saved.
+pub(crate) const UNDO_SWITCH: &str = "undo_switch";
+
 /// Token and cost counters accumulated over the whole session, earlier runs included.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageTotals {
@@ -330,6 +333,20 @@ fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
 
 fn warn(message: &str) {
     print_diagnostic(&format!("warning: {message}"));
+}
+
+/// A listener for [`crate::agent::AgentBuilder::on_event`] that ignores every event but the
+/// report of an edit that was set aside when a provider switch was undone. It prints that one on
+/// stderr: the edit is gone from `transcript.json`, and nothing else says where it went.
+pub fn print_set_aside(event: &AgentEvent) {
+    if let AgentEvent::Recovery {
+        action: UNDO_SWITCH,
+        message,
+        ..
+    } = event
+    {
+        warn(message);
+    }
 }
 
 impl JsonlWriter {
