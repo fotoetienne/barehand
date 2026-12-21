@@ -561,6 +561,37 @@ async fn a_submit_right_after_a_cancel_is_answered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_cancel_covers_the_message_before_it() {
+    let env = Env::new(vec![
+        call(WAIT_FOR_GO),
+        say("answered").delay(Duration::from_secs(2)),
+    ])
+    .await;
+    let mut p = env.ready(&[]).await;
+    p.submit("first");
+    env.bash_started().await;
+    // In one write, so all of them arrive while the first cancellation is handled.
+    p.raw(
+        [
+            r#"{"type":"cancel","id":"c1"}"#,
+            r#"{"type":"submit","id":"s","text":"never mind"}"#,
+            r#"{"type":"cancel","id":"c2"}"#,
+        ]
+        .join("\n")
+        .as_bytes(),
+    );
+    let second = p.find("the second cancel", |e| e["id"] == "c2").await;
+    assert_eq!(second["ok"], true);
+    until("the last idle", || {
+        p.types().last().is_some_and(|t| t == "idle")
+    })
+    .await;
+    assert_eq!(p.events().last().unwrap()["status"], "interrupted");
+    assert_eq!(p.count("assistant_message"), 0);
+    assert!(transcript(&env.session()).contains("never mind"), "saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shutdown_and_sigterm_during_a_turn_exit_143() {
     for by_signal in [false, true] {
         let env = Env::new(vec![call(WAIT_FOR_GO)]).await;

@@ -396,6 +396,8 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
                         client.confirm(id, json!({"queued": true}));
                     }
                     Command::Cancel => {
+                        // Also covers what was sent after an earlier one.
+                        submitted_after_cancel = false;
                         client.confirm(id, json!({}));
                         return Sig::Int;
                     }

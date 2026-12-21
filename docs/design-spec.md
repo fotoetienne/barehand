@@ -145,7 +145,7 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 | `state` | | between turns | Returns `items`, `meta`, and `config`. |
 | `shutdown` | | always | During a turn cancels it and exits `143`; otherwise saves the session as `idle` and exits `0`. |
 
-A queued message goes out with the next model call of the running turn. If there is none, a turn that ended with a reply is followed by another turn before `idle`. When the turn ends in any other way, the queued messages are saved in the transcript and the next turn sees them, except that messages sent after a `cancel` are answered in a turn of their own.
+A queued message goes out with the next model call of the running turn. If there is none, a turn that ended with a reply is followed by another turn before `idle`. When the turn ends in any other way, the queued messages are saved in the transcript and the next turn sees them, except that messages sent after the last `cancel` are answered in a turn of their own.
 
 `state` has no credentials from the configuration: header values, `shell_environment_policy.set`, strings in `request_extra` below keys such as `authorization` or `api_key`, and the user info and query of URLs there and in `api_base` are redacted or dropped, and the user-level keys (`hooks`, `mcp_servers`, `projects`) are left out. `items` is the history as it is, including whatever commands printed.
 

@@ -87,7 +87,7 @@ Events are queued as for `--json`, so a slow reader never blocks a turn. If the 
 
 Commands may carry an `id`; the matching `response` echoes it. Commands that are invalid for the current state (for example `model` mid-turn) get `ok: false` rather than being queued.
 
-A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the loop drains before each model call. Type-ahead in the CLI (Phase 8 item 2) can use the same. A cancelled or failed turn saves the messages that were waiting without answering them; a `submit` after the `cancel` starts a new turn. Image attachments wait until the library accepts them in messages.
+A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the loop drains before each model call. Type-ahead in the CLI (Phase 8 item 2) can use the same. A cancelled or failed turn saves the messages that were waiting without answering them; a `submit` after the last `cancel` starts a new turn. Image attachments wait until the library accepts them in messages.
 
 ### Startup and reconnecting
 
