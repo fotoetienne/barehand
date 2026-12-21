@@ -1268,7 +1268,12 @@ impl Agent {
         }
         let mut cfg = self.cfg.clone();
         if dst != src {
-            if !cfg.extra_headers.is_empty() && !to.send_headers {
+            // Those the session already sent to `dst`, with these values, need no confirmation.
+            let known = self.session.meta.provider_settings.get(&dst);
+            let all_known = cfg.extra_headers.iter().all(|(name, value)| {
+                known.is_some_and(|known| known.headers.contains(name, value))
+            });
+            if !all_known && !to.send_headers {
                 let names: Vec<&str> = cfg.extra_headers.keys().map(String::as_str).collect();
                 return Err(AgentError::HeadersNotConfirmed {
                     names: names.join(", "),
@@ -1328,6 +1333,14 @@ impl Agent {
             if url.query().is_some() || url.fragment().is_some() {
                 return Err(AgentError::Usage(
                     "the API base must not have a query or a fragment".to_string(),
+                ));
+            }
+            // It is saved in `meta.json`, which the model can read.
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(AgentError::Usage(
+                    "the API base must not hold a user or password; name the variable with \
+                     the key in --api-key-env instead"
+                        .to_string(),
                 ));
             }
             settings.api_base = Some(base.clone());

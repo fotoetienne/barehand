@@ -87,7 +87,9 @@ pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<Stri
     if target.exists() {
         let raw = std::fs::read_to_string(&target)?;
         let auth: AuthFile = serde_json::from_str(&raw)?;
-        if let Some(val) = auth.keys.get(env_var).or_else(|| auth.keys.get(service))
+        let stored = auth.keys.get(env_var);
+        let stored = stored.or_else(|| auth.keys.get(service).filter(|_| !foreign));
+        if let Some(val) = stored
             && !val.trim().is_empty()
         {
             return Ok(Some(val.clone()));
@@ -105,5 +107,45 @@ fn provider_service_name(cfg: &Config) -> &'static str {
             "openai"
         }
         crate::config::ProviderKind::Anthropic => "anthropic",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProviderKind;
+
+    /// A configuration for `provider` with the key variable `var`, which no test sets, and
+    /// `base`.
+    fn cfg(provider: ProviderKind, var: &str, base: Option<&str>) -> Config {
+        Config {
+            provider,
+            auth: "api_key".into(),
+            api_key_env: Some(var.into()),
+            api_base: base.map(str::to_string),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn the_stored_key_of_a_provider_stays_at_its_host() {
+        let home = tempfile::tempdir().unwrap();
+        save_api_key(home.path(), "anthropic", "KEY-A").unwrap();
+        let gateway = Some("https://gateway.example.com");
+        let resolve = |cfg: Config| resolve_api_key(&cfg, home.path());
+        let var = "BH_AUTH_TEST_UNSET";
+        // A custom variable at the usual address, and the usual variable at another one.
+        let usual = resolve(cfg(ProviderKind::Anthropic, var, None)).unwrap();
+        assert_eq!(usual.as_deref(), Some("KEY-A"));
+        let other = cfg(ProviderKind::Anthropic, "ANTHROPIC_API_KEY", gateway);
+        if std::env::var("ANTHROPIC_API_KEY").is_err() {
+            assert_eq!(resolve(other).unwrap().as_deref(), Some("KEY-A"));
+        }
+        // Both custom: the gateway gets the key stored under its variable, or none.
+        let error = resolve(cfg(ProviderKind::Anthropic, var, gateway)).unwrap_err();
+        assert!(error.to_string().contains(var), "{error}");
+        save_api_key(home.path(), var, "KEY-G").unwrap();
+        let both = resolve(cfg(ProviderKind::Anthropic, var, gateway)).unwrap();
+        assert_eq!(both.as_deref(), Some("KEY-G"));
     }
 }

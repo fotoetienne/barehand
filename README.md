@@ -30,6 +30,8 @@ Store an API key with `barehand login`, or export `ANTHROPIC_API_KEY` or `OPENAI
 ./target/release/barehand login anthropic
 ```
 
+With a custom `api_key_env`, the key comes from that variable, or from `barehand login <VAR>`. If `api_base` is custom too, the key stored with `barehand login anthropic` (or `openai`) is not used, so that it never goes to another host.
+
 Start an interactive session with Anthropic or OpenAI Responses:
 
 ```sh
@@ -81,9 +83,9 @@ The new provider does not get the settings of the old one: `api_base`, `api_key_
 /model anthropic claude-sonnet-4-6 --api-base https://gateway.example.com --api-key-env GATEWAY_KEY
 ```
 
-With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` was `"none"` when the session last used that provider (if it never did: if `auth` is `"none"` now).
+The address is saved in the session, so it must not hold a user or password: put the key in a variable and name it with `--api-key-env`. With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` was `"none"` when the session last used that provider (if it never did: if `auth` is `"none"` now).
 
-Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well. Only those values count as confirmed: another value under the same name is warned about when the session is reopened.
+Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well. Switching back to a provider that already got the same headers with the same values needs no confirmation. Only those values count as confirmed: another value under the same name is warned about when the session is reopened.
 
 A `prompt.md` you wrote or changed is kept. Web searches the old provider ran are kept as text. If the history has an image or file that only the old provider can look up (by a file id, for example), the switch is refused until you remove it.
 

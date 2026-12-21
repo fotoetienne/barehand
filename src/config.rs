@@ -538,6 +538,10 @@ pub struct ProviderSettings {
 /// Custom headers that may go to a provider: their lowercase names, each with a fingerprint of
 /// the value, so that another value under the same name does not count as confirmed. It is
 /// `<salt>.<hash>`, with too few digits of the hash to find the value by guessing.
+///
+/// That holds for keys and other values with many possibilities. One of a few known values,
+/// such as a tenant id, can still be found by trying them against `meta.json`: accepted, since
+/// that file is the user's, and a header that is not a secret needs no protection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmedHeaders(BTreeMap<String, String>);
 

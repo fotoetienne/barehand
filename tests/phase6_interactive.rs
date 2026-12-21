@@ -1774,7 +1774,8 @@ async fn a_fork_after_switching_back_keeps_confirmed_headers() {
         "-H",
         "x-gate: HEADER-SECRET",
     ]);
-    p.send("/model openai-responses gpt-back --send-headers");
+    // Back to the provider the header was sent to before, with the same value.
+    p.send("/model openai-responses gpt-back");
     p.wait_for("model is now gpt-back (openai-responses)", 1)
         .await;
     p.wait_for("a resumed session or a fork uses the model", 1)

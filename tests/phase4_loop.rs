@@ -5881,6 +5881,13 @@ mod provider_switch {
                 },
                 "a query or a fragment",
             ),
+            (
+                ModelSwitch {
+                    api_base: Some("https://me:PASSWORD@gateway/v1".into()),
+                    ..anthropic()
+                },
+                "must not hold a user or password",
+            ),
             (to(&env, OpenaiResponses, "gpt"), "openai-responses already"),
         ];
         for (switch, message) in bad {
@@ -5960,6 +5967,40 @@ mod provider_switch {
         let names = |kind| known[&kind].headers.names().collect::<Vec<_>>();
         assert_eq!(names(Anthropic), ["x-gateway-key"]);
         assert_eq!(names(OpenaiChat), ["x-other"]);
+    }
+
+    #[tokio::test]
+    async fn switching_back_needs_no_confirmation_for_the_same_headers() {
+        let env = Env::new(vec![call("c1", "true"), say("a")]).await;
+        let mut cfg = env.cfg();
+        cfg.extra_headers
+            .insert("X-Gateway-Key".into(), "HEADER-SECRET".into());
+        let mut agent = with_history(&env, cfg).await;
+        let confirmed = ModelSwitch {
+            send_headers: true,
+            ..to(&env, Anthropic, "claude")
+        };
+        agent.switch(confirmed.clone()).unwrap();
+        // They were sent to the Responses API before, with these values.
+        agent.switch(to(&env, OpenaiResponses, "gpt")).unwrap();
+        agent.switch(to(&env, Anthropic, "claude")).unwrap();
+        // Another value is a new header.
+        let mut cfg = agent.config().clone();
+        cfg.extra_headers
+            .insert("X-Gateway-Key".into(), "OTHER-SECRET".into());
+        let dir = agent.session().dir.clone();
+        drop(agent);
+        let mut agent = Agent::open(&dir)
+            .config(cfg)
+            .barehand_home(env.home())
+            .build()
+            .unwrap();
+        let error = agent.switch(to(&env, OpenaiResponses, "gpt")).unwrap_err();
+        assert!(
+            matches!(error, AgentError::HeadersNotConfirmed { .. }),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("SECRET"), "{error}");
     }
 
     #[tokio::test]
@@ -6215,6 +6256,8 @@ mod provider_switch {
         let env = Env::new(vec![]).await;
         std::fs::create_dir_all(env.home()).unwrap();
         barehand::auth::save_api_key(&env.home(), "MINE", "KEY-M").unwrap();
+        // Found whether or not `ANTHROPIC_API_KEY` is set.
+        barehand::auth::save_api_key(&env.home(), "anthropic", "KEY-A").unwrap();
         let mut cfg = env.cfg();
         cfg.auth = "api_key".into();
         cfg.api_key_env = Some("MINE".into());
@@ -6225,11 +6268,9 @@ mod provider_switch {
             .unwrap();
         assert_eq!(agent.config().effective_api_key_env(), "MINE");
         // Anthropic is somewhere else.
-        let error = agent.switch_model(Some(Anthropic), Some("claude".into()));
-        if let Err(error) = error {
-            assert!(error.to_string().contains("ANTHROPIC_API_KEY"), "{error}");
-        } else {
-            assert_eq!(agent.config().effective_api_key_env(), "ANTHROPIC_API_KEY");
-        }
+        agent
+            .switch_model(Some(Anthropic), Some("claude".into()))
+            .unwrap();
+        assert_eq!(agent.config().effective_api_key_env(), "ANTHROPIC_API_KEY");
     }
 }
