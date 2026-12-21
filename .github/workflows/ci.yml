@@ -16,6 +16,7 @@ jobs:
   check:
     name: Format, Clippy, Tests, and Deny
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
