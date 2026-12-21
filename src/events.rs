@@ -3,6 +3,7 @@
 //! The schema is documented in `docs/design-spec.md` ("Headless JSONL events").
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -18,6 +19,9 @@ use crate::providers::StreamEvent;
 /// Characters of tool output kept in [`AgentEvent::ToolResult`]; the full text is in the
 /// file at `output_path`.
 const OUTPUT_SUMMARY_CHARS: usize = 2_000;
+
+/// The `action` of the [`AgentEvent::Recovery`] that says where an edit was saved.
+pub(crate) const UNDO_SWITCH: &str = "undo_switch";
 
 /// Token and cost counters accumulated over the whole session, earlier runs included.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -310,26 +314,78 @@ const TOO_FAR_BEHIND: &str = "the reader of stdout is too far behind; no more ev
 /// program: it never panics when nobody reads it any more, and waits only a second when the
 /// pipe is full, so a diagnostic cannot hold up a session.
 pub fn print_diagnostic(message: &str) {
+    let _ = write_diagnostic(message);
+}
+
+/// [`print_diagnostic`], which ignores the result.
+fn write_diagnostic(message: &str) -> std::io::Result<()> {
     let line = format!("barehand: {message}\n");
     within(DIAGNOSTIC_WAIT, move || {
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    });
+        std::io::stderr().write_all(line.as_bytes())
+    })
+    .unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 const DIAGNOSTIC_WAIT: Duration = Duration::from_secs(1);
 
-/// Runs `work` on its own thread and waits at most `limit` for it.
-fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
-    let (done, finished) = mpsc::channel::<()>();
+/// Runs `work` on its own thread and waits at most `limit` for its result.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
-        work();
-        drop(done);
+        let _ = done.send(work());
     });
-    let _ = finished.recv_timeout(limit);
+    finished.recv_timeout(limit).ok()
+}
+
+/// Fails if the warning was not printed, also when that took too long.
+fn write_warning(message: &str) -> std::io::Result<()> {
+    write_diagnostic(&format!("warning: {message}"))
 }
 
 fn warn(message: &str) {
-    print_diagnostic(&format!("warning: {message}"));
+    let _ = write_warning(message);
+}
+
+/// Prints the report of an edit that was set aside when a provider switch was undone, and ignores
+/// every other event. For [`crate::agent::AgentBuilder::print_edits_set_aside`].
+pub(crate) struct SetAsidePrinter<W> {
+    write: W,
+    failed: AtomicBool,
+}
+
+impl SetAsidePrinter<fn(&str) -> std::io::Result<()>> {
+    pub(crate) fn stderr() -> Self {
+        Self::new(write_warning)
+    }
+}
+
+impl<W: Fn(&str) -> std::io::Result<()>> SetAsidePrinter<W> {
+    fn new(write: W) -> Self {
+        Self {
+            write,
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn event(&self, event: &AgentEvent) {
+        if let AgentEvent::Recovery {
+            action: UNDO_SWITCH,
+            message,
+            ..
+        } = event
+            && (self.write)(message).is_err()
+        {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether every report so far was printed.
+    pub(crate) fn delivered(&self) -> bool {
+        !self.failed.load(Ordering::SeqCst)
+    }
 }
 
 impl JsonlWriter {
@@ -532,6 +588,33 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_report_that_could_not_be_printed_is_not_delivered() {
+        let printed = Mutex::new(Vec::new());
+        let broken = AtomicBool::new(false);
+        let printer = SetAsidePrinter::new(|message: &str| {
+            if broken.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            printed.lock().unwrap().push(message.to_string());
+            Ok(())
+        });
+        let recovery = |action| AgentEvent::Recovery {
+            turn: 0,
+            action,
+            message: action.to_string(),
+        };
+        printer.event(&recovery(UNDO_SWITCH));
+        printer.event(&recovery("resume"));
+        assert_eq!(*printed.lock().unwrap(), [UNDO_SWITCH]);
+        assert!(printer.delivered());
+        broken.store(true, Ordering::SeqCst);
+        printer.event(&recovery("resume"));
+        assert!(printer.delivered());
+        printer.event(&recovery(UNDO_SWITCH));
+        assert!(!printer.delivered());
     }
 
     #[test]

@@ -714,10 +714,13 @@ async fn switch(
     let printer = ui.printer.clone();
     let opened = ui.sessions.open(target, override_prompt, |b| {
         b.on_stream(move |ev| printer.event(ev))
+            .print_edits_set_aside()
     });
     match opened {
-        Ok(agent) => {
+        Ok(mut agent) => {
             banner(&agent);
+            // Opening it may have undone a switch. The user may leave without sending a message.
+            agent.report_edits_set_aside();
             input.set_history(agent.config().prompt_history);
             Switch::Opened(Box::new(agent), line, interrupted)
         }
