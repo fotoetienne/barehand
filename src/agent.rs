@@ -41,7 +41,7 @@ use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
     ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
 };
-use crate::resume::{PriorSession, end_of_chain, forget_continuation};
+use crate::resume::PriorSession;
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
@@ -934,12 +934,16 @@ impl Agent {
         }
     }
 
+    pub(crate) fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
     /// The estimated size of the first request of a new session with this configuration, in
-    /// tokens.
-    pub(crate) fn startup_tokens(&self) -> u64 {
+    /// tokens. `section` is added to its context block.
+    pub(crate) fn startup_tokens(&self, section: &str) -> u64 {
         let context = self.generated_context();
         let tools: usize = self.tools.iter().map(|t| t.to_string().len()).sum();
-        (self.system_prompt.len() + tools + context.len()) as u64 / CHARS_PER_TOKEN
+        (self.system_prompt.len() + tools + context.len() + section.len()) as u64 / CHARS_PER_TOKEN
     }
 
     pub(crate) fn journal(&mut self, kind: &str, fields: Value) {
@@ -1188,19 +1192,6 @@ impl Agent {
             self.leave_chain()?;
             self.queue_user_message(text);
         }
-        Ok(())
-    }
-
-    /// A session that is used again is not continued elsewhere any more, so `-c` must not skip
-    /// it. What the sessions after it have cost still counts.
-    pub(crate) fn leave_chain(&mut self) -> Result<(), AgentError> {
-        let last = end_of_chain(self.session.dir.clone());
-        if last != self.session.dir {
-            let raw = std::fs::read(last.join(".state").join("meta.json"))?;
-            let meta: Meta = serde_json::from_slice(&raw).map_err(SessionError::from)?;
-            self.take_chain_cost(&meta)?;
-        }
-        forget_continuation(&self.session.dir)?;
         Ok(())
     }
 
@@ -1632,7 +1623,7 @@ impl Agent {
             if task.trim().is_empty() {
                 return Err(AgentError::Usage("the task is empty".to_string()));
             }
-            // Resuming with a new task: it follows the existing history.
+            // Resuming with a new task: it follows the existing history. First what can refuse it.
             self.leave_chain()?;
             let turn = self.session.meta.turn;
             self.journal.emit(
@@ -1767,6 +1758,8 @@ impl Agent {
 
     async fn run_turn_inner(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
         self.start()?;
+        // Also for a run without a new message, which spends too.
+        self.leave_chain()?;
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;

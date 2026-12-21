@@ -383,6 +383,8 @@ impl Sessions {
 /// Decides for each prompt whether it goes to the open session.
 pub(crate) struct Resuming {
     policy: ColdPolicy,
+    /// What applies after the one prompt that `--fresh` is about.
+    default: ColdPolicy,
     /// The user wants the whole history of the open session, so it is resent until the API has
     /// accepted a request after this one (`last_call_ts`).
     whole_since: Option<f64>,
@@ -390,9 +392,10 @@ pub(crate) struct Resuming {
 
 impl Resuming {
     /// For the session started in, which is a fork if `forked`.
-    pub fn new(policy: ColdPolicy, agent: &Agent, forked: bool) -> Self {
+    pub fn new(policy: ColdPolicy, default: ColdPolicy, agent: &Agent, forked: bool) -> Self {
         let mut this = Self {
             policy,
+            default,
             whole_since: None,
         };
         if forked {
@@ -407,7 +410,7 @@ impl Resuming {
 
     /// The user switched to another session.
     fn opened(&mut self, agent: &Agent, forked: bool) {
-        *self = Self::new(self.policy_after_first(), agent, forked);
+        *self = Self::new(self.policy_after_first(), self.default, agent, forked);
     }
 
     /// Whether a session the user names is opened itself, also if another one continues it.
@@ -415,10 +418,9 @@ impl Resuming {
         self.policy == ColdPolicy::Reopen
     }
 
-    /// `--fresh` is about one prompt.
     fn policy_after_first(&self) -> ColdPolicy {
         match self.policy {
-            ColdPolicy::Fresh => ColdPolicy::Auto,
+            ColdPolicy::Fresh => self.default,
             other => other,
         }
     }
@@ -563,7 +565,7 @@ async fn run_async(opts: Options) -> i32 {
         Switch::Failed => return 1,
         Switch::Terminate => return 143,
     };
-    let mut resuming = Resuming::new(cold, &agent, forked);
+    let mut resuming = Resuming::new(cold, ColdPolicy::Auto, &agent, forked);
     let mut undo: Option<Undo> = None;
     loop {
         let is_initial = initial.is_some();

@@ -742,3 +742,208 @@ async fn a_fork_copies_the_prior_session_section() {
     assert!(section(&fresh).unwrap().contains(&id_of(&old)));
     assert_eq!(section(&fork.dir).unwrap(), section(&fresh).unwrap());
 }
+
+/// A chain has one budget, so it is not used from two processes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_in_use_elsewhere_is_not_spent_from() {
+    let env = Env::new(vec![say("one"), say("two"), say("three"), say("four")]).await;
+    let old = env.cold_session().await;
+    let id = id_of(&old);
+    let mut p = env.spawn(&["-c"]);
+    p.send("new prompt");
+    p.wait_for("two").await;
+    let fresh = env.other_session(&[&old]);
+    // The process may still hold the old session for `/reopen`; the next one holds only the
+    // fresh session.
+    p.finish().await;
+    let mut p = env.spawn(&["-c"]);
+    p.send("third prompt");
+    p.wait_for("three").await;
+
+    let before = transcript(&old);
+    let args = ["--resume", &id, "-p", "back again", "--full"];
+    let (code, _, err) = env.run(&args).await;
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains(&id_of(&fresh)) && err.contains("is in use"),
+        "{err}"
+    );
+    assert_eq!(env.server.request_count(), 3);
+    assert_eq!(transcript(&old), before);
+    assert_eq!(link(&old, "continued_in"), id_of(&fresh));
+
+    p.finish().await;
+    let (code, _, err) = env.run(&args).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(meta(&old)["prior_cost_usd"], 2.0 * CALL_USD);
+}
+
+/// Whichever session of a chain is used, it counts what the others have cost until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_used_in_turn_count_each_other() {
+    let env = Env::new(["1", "2", "3", "4", "5"].map(say).to_vec()).await;
+    let old = env.cold_session().await;
+    let (code, ..) = env.run(&["-c", "-p", "new", "--on-cold", "fresh"]).await;
+    assert_eq!(code, Some(0));
+    let fresh = env.other_session(&[&old]);
+    let total = |dir: &Path| {
+        let meta = meta(dir);
+        meta["cost_usd"].as_f64().unwrap() + meta["prior_cost_usd"].as_f64().unwrap()
+    };
+    for (n, dir, other) in [(3, &old, &fresh), (4, &fresh, &old), (5, &old, &fresh)] {
+        let id = id_of(dir);
+        let (code, _, err) = env.run(&["--resume", &id, "-p", "x", "--full"]).await;
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(total(dir), f64::from(n) * CALL_USD);
+        assert_eq!(link(other, "counted_in"), id);
+        assert_eq!(link(dir, "counted_in"), Value::Null);
+        assert_eq!(link(dir, "continued_in"), Value::Null);
+    }
+    // The other one is over the budget of the chain too.
+    let cap = (4.5 * CALL_USD).to_string();
+    let args = ["--resume", &id_of(&fresh), "-p", "x", "--max-cost", &cap];
+    let (code, _, err) = env.run(&args).await;
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(env.server.request_count(), 5);
+}
+
+/// `--session <dir>` goes on with what is there, which spends as a new prompt does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_a_prompt_counts_the_chain_too() {
+    let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
+    let old = env.cold_session().await;
+    let (code, ..) = env.run(&["-c", "-p", "new", "--on-cold", "fresh"]).await;
+    assert_eq!(code, Some(0));
+    let fresh = env.other_session(&[&old]);
+    let (code, _, err) = env.run(&["--session", old.to_str().unwrap()]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(meta(&old)["prior_cost_usd"], CALL_USD);
+    assert_eq!(link(&old, "continued_in"), Value::Null);
+    assert_eq!(link(&fresh, "counted_in"), id_of(&old));
+}
+
+/// Without the link, the cost of the fresh session would be lost for the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_cannot_be_linked_is_undone() {
+    let env = Env::new(vec![say("one"), say("never")]).await;
+    let old = env.cold_session().await;
+    // Not writable as a file.
+    std::fs::create_dir(old.join("session.json")).unwrap();
+    let args = ["--resume", &id_of(&old), "-p", "new", "--on-cold", "fresh"];
+    let (code, _, err) = env.run(&args).await;
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(env.server.request_count(), 1);
+    assert_eq!(env.sessions(), [old]);
+}
+
+/// `--fresh` is about one prompt; the next one follows the default of the mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_reopens_again_after_the_fresh_prompt() {
+    let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
+    let old = env.cold_session().await;
+    let mut p = env.spawn(&["--rpc", "-c", "--fresh"]);
+    p.wait_for("\"ready\"").await;
+    p.send(&json!({"type": "submit", "id": 1, "text": "new prompt"}).to_string());
+    p.wait_for("\"idle\"").await;
+    let fresh = env.other_session(&[&old]);
+    // Makes the cache useless.
+    p.send(&json!({"type": "model", "id": 2, "model": "gpt-5.5"}).to_string());
+    p.wait_for("\"id\":2").await;
+    assert!(!p.text().contains("\"ok\":false"), "{}", p.text());
+    p.send(&json!({"type": "submit", "id": 3, "text": "third prompt"}).to_string());
+    p.wait_for("three").await;
+    p.finish().await;
+    assert_eq!(env.sessions().len(), 2);
+    assert!(transcript(&fresh).contains("third prompt"));
+}
+
+/// What opening the old session has found is reported, although another one runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_reports_the_recovery_of_the_old_session() {
+    for (policy, code) in [("fresh", 0), ("fail", 1)] {
+        let env = Env::new(vec![say("one"), say("two")]).await;
+        let old = env.cold_session().await;
+        let state = old.join(".state");
+        std::fs::write(state.join("switch_edit.abc.json"), "{edit").unwrap();
+        let list = state.join("switch_edits.unreported");
+        std::fs::write(&list, "switch_edit.abc.json\n").unwrap();
+        let args = ["-c", "-p", "x", "--json", "--on-cold", policy];
+        let (got, out, err) = env.run(&args).await;
+        assert_eq!(got, Some(code), "{err}");
+        assert_eq!(out.matches("switch_edit.abc.json").count(), 1, "{out}");
+        assert!(out.contains(&format!("session {}: ", id_of(&old))), "{out}");
+        if code == 0 {
+            let start = out.find("\"session_start\"").unwrap();
+            assert!(start < out.find("switch_edit.abc.json").unwrap(), "{out}");
+        }
+        assert!(!list.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_estimate_includes_the_savepoint() {
+    let mut estimates = Vec::new();
+    for size in [0, 40_000] {
+        let savepoint = format!("<!-- savepoint -->\ngoal: ship it{}", "x".repeat(size));
+        let env = Env::new(vec![say(&savepoint), say("two")]).await;
+        let old = env.cold_session().await;
+        let (code, _, err) = env.run(&["-c", "-p", "new", "--on-cold", "fresh"]).await;
+        assert_eq!(code, Some(0), "{err}");
+        let journal = std::fs::read_to_string(old.join("log/journal.jsonl")).unwrap();
+        let line = journal.lines().find(|l| l.contains("resume_decision"));
+        let entry: Value = serde_json::from_str(line.unwrap()).unwrap();
+        estimates.push(entry["fresh_tokens"].as_u64().unwrap());
+    }
+    assert!(estimates[1] >= estimates[0] + 9_000, "{estimates:?}");
+}
+
+/// Also with limits given for one run, which a configuration without them does not get.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_session_keeps_the_prompt_and_the_settings() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    let old = env.cold_session().await;
+    let prompt = std::fs::read_to_string(old.join("prompt.md")).unwrap();
+    std::fs::write(old.join("prompt.md"), format!("EDITED BY HAND\n{prompt}")).unwrap();
+    let mut config = read_json(&old.join("config.json"));
+    let map = config.as_object_mut().unwrap();
+    map.remove("max_cost_usd");
+    map.remove("max_turns");
+    std::fs::write(old.join("config.json"), config.to_string()).unwrap();
+
+    let args = ["-c", "-p", "new", "--on-cold", "fresh"];
+    let args = [&args[..], &["--max-cost", "9999999", "--max-turns", "7"]].concat();
+    let (code, _, err) = env.run(&args).await;
+    assert_eq!(code, Some(0), "{err}");
+    let fresh = env.other_session(&[&old]);
+    let kept = std::fs::read_to_string(fresh.join("prompt.md")).unwrap();
+    assert!(kept.starts_with("EDITED BY HAND\n"), "{kept}");
+    assert!(prompt.contains(&id_of(&old)), "{prompt}");
+    assert!(
+        kept.contains(&id_of(&fresh)) && !kept.contains(&id_of(&old)),
+        "{kept}"
+    );
+    assert!(env.last_request().contains("EDITED BY HAND"));
+    let config = read_json(&fresh.join("config.json"));
+    let map = config.as_object().unwrap();
+    assert!(!map.contains_key("max_cost_usd") && !map.contains_key("max_turns"));
+}
+
+/// Commands may run in another directory than the harness.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trace_path_is_absolute_with_a_relative_home() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    let old = env.cold_session().await;
+    let args = ["-c", "-p", "new", "--on-cold", "fresh"];
+    let mut cmd = env.command(&args);
+    cmd.env("BAREHAND_HOME", "../home").stdin(Stdio::null());
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sent = env.last_request();
+    let trace = format!("/trace/{}", id_of(&old));
+    let end = sent.find(&trace).unwrap();
+    let path = sent[..end].rsplit([' ', '\n', '`', '"']).next().unwrap();
+    let path = path.rsplit("\\n").next().unwrap();
+    assert!(path.starts_with('/'), "{path:?} in {sent}");
+}

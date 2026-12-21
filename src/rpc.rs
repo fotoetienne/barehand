@@ -19,6 +19,7 @@ use crate::cli::{
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use crate::input::spawn_stdin_reader;
+use crate::resume::ColdPolicy;
 
 /// The `protocol` field of `ready`. New fields and types do not change it.
 const PROTOCOL: u32 = 1;
@@ -313,7 +314,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         workdir: &agent.config().workdir.to_string_lossy(),
         status: agent.meta().status,
     });
-    let mut resuming = Resuming::new(opts.cold, &agent, forked);
+    let mut resuming = Resuming::new(opts.cold, ColdPolicy::Reopen, &agent, forked);
 
     loop {
         let input = tokio::select! {

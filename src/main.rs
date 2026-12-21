@@ -386,6 +386,25 @@ impl Held {
         }
     }
 
+    /// Reports what was found when `agent` was opened, whose session is not the one that runs.
+    fn release_for(&self, agent: &mut Agent) {
+        for event in self.lock().take().unwrap_or_default() {
+            self.out.write(&match event {
+                AgentEvent::Recovery {
+                    turn,
+                    action,
+                    message,
+                } => AgentEvent::Recovery {
+                    turn,
+                    action,
+                    message: format!("session {}: {message}", agent.meta().session_id),
+                },
+                other => other,
+            });
+        }
+        agent.confirm_edits_set_aside();
+    }
+
     fn delivered(&self) -> bool {
         self.lock().is_none() && self.out.delivered(CONFIRM_LIMIT)
     }
@@ -407,6 +426,8 @@ struct Headless {
     held: Option<Held>,
     /// It continues a session whose cache has expired, for this reason.
     switched: Option<String>,
+    /// That session, until its events are out.
+    source: Option<(Agent, Held)>,
 }
 
 /// Creates, opens, or forks the session the flags select, or continues it in a fresh one.
@@ -461,24 +482,34 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
     })?;
     if let Some(policy) = policy {
         let fresh_held = events.clone().map(|w| Held::new(w, true));
-        let fresh = agent
-            .continue_if_cold(policy, |b| {
-                let task = cli.prompt.clone().unwrap_or_default();
-                Held::observe(fresh_held.as_ref(), b).task(task)
-            })
-            .map_err(|e| e.to_string())?;
-        if let Some((fresh, decision)) = fresh {
-            return Ok(Headless {
-                agent: fresh,
-                held: fresh_held,
-                switched: Some(decision.report()),
-            });
+        let fresh = agent.continue_if_cold(policy, |b| {
+            let task = cli.prompt.clone().unwrap_or_default();
+            Held::observe(fresh_held.as_ref(), b).task(task)
+        });
+        match fresh {
+            Ok(Some((fresh, decision))) => {
+                return Ok(Headless {
+                    agent: fresh,
+                    held: fresh_held,
+                    switched: Some(decision.report()),
+                    source: held.map(|held| (agent, held)),
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // No later run would find what opening it has repaired.
+                if let Some(held) = held {
+                    held.release_for(&mut agent);
+                }
+                return Err(e.to_string());
+            }
         }
     }
     Ok(Headless {
         agent,
         held,
         switched: None,
+        source: None,
     })
 }
 
@@ -566,6 +597,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         mut agent,
         held,
         switched,
+        source,
     } = match build_agent(cli, &home, events) {
         Ok(built) => built,
         Err(e) => return fail_headless(events, None, &e),
@@ -596,6 +628,9 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     if let Some(held) = held {
         held.release();
         agent.confirm_edits_set_aside();
+    }
+    if let Some((mut old, held)) = source {
+        held.release_for(&mut old);
     }
     let result = rt.block_on(agent.run_headless());
     // Takes over from the agent's signal watcher, which is still running.

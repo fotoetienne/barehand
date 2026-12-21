@@ -10,11 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::{Agent, AgentBuilder, AgentError};
 use crate::calltrace::default_trace_dir;
-use crate::config::read_optional_file;
-use crate::events::print_diagnostic;
+use crate::config::{Meta, read_optional_file};
 use crate::journal::now_ts;
 use crate::meter;
-use crate::session::{SessionError, utc_timestamp, write_json_atomic};
+use crate::session::{Session, SessionError, SessionLock, utc_timestamp, write_json_atomic};
 
 /// The first line of a reply that is a savepoint.
 pub const SAVEPOINT_MARKER: &str = "<!-- savepoint -->";
@@ -136,19 +135,20 @@ fn format_age(secs: f64) -> String {
 /// What a fresh session takes over from the one it continues.
 #[derive(Debug, Clone)]
 pub(crate) struct PriorSession {
-    /// Its directory name, which is what `--resume` looks for.
-    pub name: String,
+    pub dir: PathBuf,
+    pub meta: Meta,
+    /// Its system prompt, which may have been edited by hand.
+    pub prompt: String,
     /// The `<prior_session>` section for the first message.
     pub section: String,
-    /// What the whole chain has cost so far.
-    pub cost_usd: f64,
-    pub cost_known: bool,
-    /// The settings of its `config.json` that the flags of one run must not replace for good,
-    /// and headers set there by hand, which no other configuration has.
+    /// The [`SAVED_SETTINGS`] in its `config.json`.
     pub saved_settings: Map<String, Value>,
 }
 
-const SAVED_SETTINGS: &[&str] = &["extra_headers", "max_turns", "max_cost_usd"];
+/// Settings that a fresh session saves as the old one did, or not at all if that did not: the
+/// limits, which flags may have replaced for one run, and headers, which are not copied from
+/// other configurations.
+pub(crate) const SAVED_SETTINGS: &[&str] = &["extra_headers", "max_turns", "max_cost_usd"];
 
 /// The latest savepoint among `items`, in any provider's format.
 fn latest_savepoint(items: &[Value]) -> Option<String> {
@@ -187,23 +187,30 @@ pub(crate) fn update_session_json(
     Ok(())
 }
 
-/// The name of the session that continues the one in `session_dir`.
-pub fn continued_in(session_dir: &Path) -> Option<String> {
+/// The session that `key` in the `session.json` of `session_dir` names.
+fn linked(session_dir: &Path, key: &str) -> Option<String> {
     let raw = read_optional_file(&session_dir.join("session.json")).ok()??;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    let name = value.get("continued_in")?.as_str()?;
+    let name = value.get(key)?.as_str()?;
     // Data on disk that becomes a path.
     let mut parts = Path::new(name).components();
     (matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none())
         .then(|| name.to_string())
 }
 
-/// The end of the chain of sessions that starts with the one in `dir`.
-pub fn end_of_chain(dir: PathBuf) -> PathBuf {
+/// The name of the session that continues the one in `session_dir`.
+pub fn continued_in(session_dir: &Path) -> Option<String> {
+    linked(session_dir, CONTINUED_IN)
+}
+
+/// Follows the links in `keys` from the session in `dir` to the last one that exists.
+fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
     let mut seen = vec![dir];
     loop {
         let last = &seen[seen.len() - 1];
-        let next = continued_in(last)
+        let next = keys
+            .iter()
+            .find_map(|key| linked(last, key))
             .and_then(|name| Some(last.parent()?.join(name)))
             // It may have been deleted.
             .filter(|next| next.join(".state").join("meta.json").is_file() && !seen.contains(next));
@@ -214,19 +221,77 @@ pub fn end_of_chain(dir: PathBuf) -> PathBuf {
     }
 }
 
-/// Records that the session in `session_dir` went on by itself.
-pub(crate) fn forget_continuation(session_dir: &Path) -> Result<(), SessionError> {
-    if continued_in(session_dir).is_none() {
+/// The end of the chain of sessions that starts with the one in `dir`.
+pub fn end_of_chain(dir: PathBuf) -> PathBuf {
+    follow(dir, &[CONTINUED_IN])
+}
+
+/// The link to the session that continues this one.
+const CONTINUED_IN: &str = "continued_in";
+/// The link to the session of the same chain that was used after this one, and that counts the
+/// cost of this one since then.
+const COUNTED_IN: &str = "counted_in";
+
+/// Removes the links to other sessions, once the one in `session_dir` counts the whole chain.
+fn forget_links(session_dir: &Path) -> Result<(), SessionError> {
+    if linked(session_dir, CONTINUED_IN).is_none() && linked(session_dir, COUNTED_IN).is_none() {
         return Ok(());
     }
     update_session_json(session_dir, |map| {
-        map.shift_remove("continued_in");
+        map.shift_remove(CONTINUED_IN);
+        map.shift_remove(COUNTED_IN);
     })
 }
 
 // ----- the switch -----
 
 impl Agent {
+    /// Makes this session the one that counts what its whole chain has cost, before it is used
+    /// again. From every session of a chain, the links lead to the one that counts, and only that
+    /// one spends: another takes over the total first, under the lock of the one that has it.
+    ///
+    /// A session that is used again is not continued elsewhere any more, so `-c` must not skip it.
+    pub(crate) fn leave_chain(&mut self) -> Result<(), AgentError> {
+        // Links name directories next to the real one.
+        let dir = std::fs::canonicalize(&self.session().dir)?;
+        let find = || follow(dir.clone(), &[CONTINUED_IN, COUNTED_IN]);
+        let last = find();
+        if last == dir {
+            forget_links(&dir)?;
+            return Ok(());
+        }
+        let busy = || {
+            AgentError::Usage(format!(
+                "session {} belongs to the same chain and is in use, so the cost of the chain is \
+                 not settled; try again when it is closed",
+                dir_name(&last)
+            ))
+        };
+        let _lock = SessionLock::acquire(&last).map_err(|e| match e {
+            SessionError::SessionBusy => busy(),
+            other => other.into(),
+        })?;
+        // A third session may have taken over before the lock was ours.
+        if find() != last {
+            return Err(busy());
+        }
+        let raw = std::fs::read(last.join(".state").join("meta.json"))?;
+        let meta: Meta = serde_json::from_slice(&raw).map_err(SessionError::from)?;
+        self.take_over_chain(&last, &meta)
+    }
+
+    /// Moves the total from the session in `last`, which `meta` describes and which nobody else
+    /// may use meanwhile. After a crash or an error in between it can be done again.
+    fn take_over_chain(&mut self, last: &Path, meta: &Meta) -> Result<(), AgentError> {
+        let dir = std::fs::canonicalize(&self.session().dir)?;
+        self.take_chain_cost(meta)?;
+        update_session_json(last, |map| {
+            map.insert(COUNTED_IN.into(), dir_name(&dir).into());
+        })?;
+        forget_links(&dir)?;
+        Ok(())
+    }
+
     /// Decides where the next prompt goes, and journals the decision. `None` when there is
     /// nothing to decide: the session is empty, or its cache is not known to be cold and
     /// `policy` does not force a fresh session.
@@ -285,7 +350,11 @@ impl Agent {
             limit_tokens: limits.limit(has_savepoint),
             has_savepoint,
             reopen_tokens: reopen_estimate(context_tokens, reopen_rate),
-            fresh_tokens: fresh_estimate(self.startup_tokens(), has_savepoint, write_rate),
+            fresh_tokens: fresh_estimate(
+                self.startup_tokens(&self.prior_section()?),
+                has_savepoint,
+                write_rate,
+            ),
         };
         self.journal("resume_decision", decision.event(false));
         Ok(Some(decision))
@@ -330,20 +399,19 @@ impl Agent {
         self.save_queued_messages()?;
         let dir = self.session().dir.clone();
         let root = dir.parent().unwrap_or(Path::new("/"));
-        let mut builder = Agent::create(root, self.config().clone())
+        let builder = Agent::create(root, self.config().clone())
             .barehand_home(self.home())
             .interactive(self.is_interactive())
             .continues(self.as_prior_session()?);
-        if let Some(change) = &self.meta().prompt_override {
-            builder = builder.prompt_override(change.clone());
-        }
         let fresh = customize(builder).build()?;
-        // The new session is complete without this: it is the latest one, and names the old one.
-        let name = dir_name(&fresh.session().dir);
+        let fresh_dir = fresh.session().dir.clone();
         if let Err(e) = update_session_json(&dir, |map| {
-            map.insert("continued_in".into(), name.into());
+            map.insert(CONTINUED_IN.into(), dir_name(&fresh_dir).into());
         }) {
-            print_diagnostic(&format!("cannot link {} to it: {e}", dir.display()));
+            // Its cost could not be found from here, so it must not be used.
+            drop(fresh);
+            Session::discard_fork(&fresh_dir);
+            return Err(e.into());
         }
         Ok(Some((fresh, decision)))
     }
@@ -356,8 +424,7 @@ impl Agent {
         decision: &ResumeDecision,
     ) -> Result<(), AgentError> {
         self.start()?;
-        self.take_chain_cost(fresh.meta())?;
-        forget_continuation(&self.session().dir)?;
+        self.take_over_chain(&fresh.session().dir, fresh.meta())?;
         let undone = ResumeDecision {
             choice: ResumeChoice::Reopen,
             ..decision.clone()
@@ -366,10 +433,11 @@ impl Agent {
         Ok(())
     }
 
-    fn as_prior_session(&self) -> Result<PriorSession, AgentError> {
+    /// The `<prior_session>` section of a session that continues this one.
+    fn prior_section(&self) -> Result<String, AgentError> {
         let session = self.session();
         let meta = self.meta();
-        let section = format!(
+        Ok(format!(
             "<prior_session id=\"{}\" dir=\"{}\" transcript=\"{}\" journal=\"{}\" trace=\"{}\" \
              items=\"{}\" context_tokens=\"{}\" last_active=\"{}\">\n\
              The user's message continues this earlier session, whose conversation is not repeated \
@@ -382,29 +450,34 @@ impl Agent {
             session.dir.display(),
             session.transcript_path().display(),
             session.dir.join("log").join("journal.jsonl").display(),
-            default_trace_dir(self.home(), &meta.session_id).display(),
+            // Commands run in another directory than this process.
+            std::path::absolute(default_trace_dir(self.home(), &meta.session_id))?.display(),
             self.items().len(),
             self.context_tokens(),
             utc_timestamp(meta.last_call_ts as u64),
             latest_savepoint(self.items())
                 .map(|s| format!("\n\nIts latest savepoint:\n\n{s}"))
                 .unwrap_or_default(),
-        );
+        ))
+    }
+
+    fn as_prior_session(&self) -> Result<PriorSession, AgentError> {
+        let session = self.session();
         let mut saved_settings: Map<String, Value> = read_optional_file(&session.config_path())?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         saved_settings.retain(|key, _| SAVED_SETTINGS.contains(&key.as_str()));
         Ok(PriorSession {
-            name: dir_name(&session.dir),
-            section,
-            cost_usd: meta.chain_cost_usd(),
-            cost_known: meta.chain_cost_known(),
+            dir: session.dir.clone(),
+            meta: self.meta().clone(),
+            prompt: self.system_prompt().to_string(),
+            section: self.prior_section()?,
             saved_settings,
         })
     }
 }
 
-fn dir_name(dir: &Path) -> String {
+pub(crate) fn dir_name(dir: &Path) -> String {
     dir.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -470,10 +543,44 @@ mod tests {
             r#"{"title": "t", "continued_in": "b"}"#,
         )
         .unwrap();
-        forget_continuation(&dir("a")).unwrap();
+        forget_links(&dir("a")).unwrap();
         assert_eq!(continued_in(&dir("a")), None);
         let raw = std::fs::read_to_string(dir("a").join("session.json")).unwrap();
         assert!(raw.contains("\"title\": \"t\""), "{raw}");
+    }
+
+    /// The total is found from every session, whichever of them was used last.
+    #[test]
+    fn links_lead_to_the_session_that_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name);
+        let link = |from: &str, key: &str, to: &str| {
+            std::fs::create_dir_all(dir(from).join(".state")).unwrap();
+            std::fs::write(dir(from).join(".state/meta.json"), "{}").unwrap();
+            update_session_json(&dir(from), |m| {
+                m.insert(key.into(), to.into());
+            })
+            .unwrap();
+        };
+        let check = |last: &str| {
+            for from in ["a", "b", "c"] {
+                let found = follow(dir(from), &[CONTINUED_IN, COUNTED_IN]);
+                assert_eq!(found, dir(last), "from {from}");
+            }
+        };
+        link("c", "title", "last");
+        link("a", CONTINUED_IN, "b");
+        link("b", CONTINUED_IN, "c");
+        check("c");
+        // `a` is used again, then `b`.
+        link("c", COUNTED_IN, "a");
+        forget_links(&dir("a")).unwrap();
+        check("a");
+        link("a", COUNTED_IN, "b");
+        forget_links(&dir("b")).unwrap();
+        check("b");
+        // Being counted elsewhere is no reason to open another session.
+        assert_eq!(end_of_chain(dir("c")), dir("c"));
     }
 
     #[test]
