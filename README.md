@@ -52,6 +52,7 @@ To drive a session from another program, such as an editor or a UI, run `barehan
 In interactive mode, use these slash commands:
 
 - `/model <name>`: switch models for the current run.
+- `/session`: show the current session's ID, directory, and cache key.
 - `/context` and `/cost`: show context usage and session cost.
 - `/output [n]`: show the full output of tool call `n`, or of the last one.
 - `/new`, `/resume [prefix]`, and `/fork`: start, list, reopen, or branch sessions.

@@ -100,19 +100,28 @@ impl Env {
     }
 
     fn spawn_in(&self, cwd: &Path, extra: &[&str]) -> Interactive {
-        let mut p = self.spawn_unread(cwd, extra);
+        self.spawn_with_home(cwd, &self.home(), extra)
+    }
+
+    /// `home` is passed as given, so a relative one is resolved against `cwd`.
+    fn spawn_with_home(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Interactive {
+        let mut p = self.spawn_unread_with_home(cwd, home, extra);
         p.read_stdout();
         p
     }
 
     /// Like [`Env::spawn_in`], but nobody reads stdout until [`Interactive::read_stdout`].
     fn spawn_unread(&self, cwd: &Path, extra: &[&str]) -> Interactive {
+        self.spawn_unread_with_home(cwd, &self.home(), extra)
+    }
+
+    fn spawn_unread_with_home(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Interactive {
         let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .args(["--api-base", &self.server.api_base()])
             .args(["--api-key-env", "BH_TEST_API_KEY"])
             .args(extra)
             .current_dir(cwd)
-            .env("BAREHAND_HOME", self.home())
+            .env("BAREHAND_HOME", home)
             .env("BH_TEST_API_KEY", API_KEY)
             .env_remove("BAREHAND_SESSION")
             .stdin(Stdio::piped())
@@ -470,6 +479,99 @@ async fn slash_commands_work_end_to_end() {
 
     p.send("/bogus");
     p.wait_for("unknown command /bogus", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+/// What `/session` prints for the session in `dir`.
+fn session_report(dir: &Path) -> String {
+    format!(
+        "session  {}\ndir      {}\ncache    {}\n",
+        id_of(dir),
+        dir.display(),
+        meta(dir)["cache_key"].as_str().unwrap()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_command_and_resume_marker_follow_the_open_session() {
+    /// The directory that is not in `known`. IDs made in the same second sort in any
+    /// order, so the new session is found by exclusion.
+    fn added(env: &Env, known: &[&PathBuf]) -> PathBuf {
+        let mut dirs = env.session_dirs();
+        dirs.retain(|d| !known.contains(&d));
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        dirs.remove(0)
+    }
+
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("barehand: session ", 1).await;
+    let first = added(&env, &[]);
+
+    p.send("/help");
+    p.wait_for("\n/session ", 1).await;
+    p.send("/session");
+    p.wait_for(&session_report(&first), 1).await;
+
+    p.send("/new");
+    p.wait_for("barehand: session ", 2).await;
+    let second = added(&env, &[&first]);
+    p.send("/session");
+    p.wait_for(&session_report(&second), 1).await;
+
+    // Only the open session is marked; the other row is indented to match.
+    p.send("/resume");
+    p.wait_for(&format!("* {}  ", id_of(&second)), 1).await;
+    p.wait_for(&format!("  {}  idle", id_of(&first)), 1).await;
+    assert!(!p.stdout().contains(&format!("* {}", id_of(&first))));
+
+    p.send("/fork");
+    p.wait_for("barehand: session ", 3).await;
+    let fork = added(&env, &[&first, &second]);
+    p.send("/session");
+    p.wait_for(&session_report(&fork), 1).await;
+    assert_eq!(meta(&fork)["cache_key"], meta(&second)["cache_key"]);
+
+    p.send(&format!("/resume {}", id_of(&first)));
+    p.wait_for("barehand: session ", 4).await;
+    p.send("/session");
+    p.wait_for(&session_report(&first), 2).await;
+    p.send("/resume");
+    p.wait_for(&format!("* {}  ", id_of(&first)), 1).await;
+
+    // The open session is listed even when ten others are more recent.
+    for i in 0..10 {
+        let state = env.sessions().join(format!("newer-{i}")).join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("meta.json"), r#"{"status": "idle", "turn": 0}"#).unwrap();
+    }
+    p.send("/resume");
+    p.wait_for(&format!("* {}  ", id_of(&first)), 2).await;
+    assert_eq!(p.stdout().matches("  newer-").count(), 10);
+
+    // The reports go to stdout, and the loop is still running.
+    assert_eq!(p.stdout().matches("\ncache    ").count(), 4);
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+/// Listed paths are relative when `BAREHAND_HOME` is, while the open session's is absolute.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_recognizes_the_open_session_with_a_relative_home() {
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn_with_home(&env.work(), Path::new("../home"), &[]);
+    p.wait_for("barehand: session ", 1).await;
+    let dirs = env.session_dirs();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    let id = id_of(&dirs[0]);
+
+    p.send("/resume");
+    p.wait_for(&format!("* {id}  "), 1).await;
+    p.send(&format!("/resume {id}"));
+    p.wait_for(&format!("already in session {id}"), 1).await;
     p.send("/exit");
     assert_eq!(p.exit_code().await, Some(0));
 }

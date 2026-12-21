@@ -48,6 +48,7 @@ const HELP: &str = "\
 /new                      start a new session
 /resume [prefix]          list sessions, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
+/session                  show this session's id, directory, and cache key
 /context                  show context size and cache state
 /cost                     show tokens and cost so far
 /output [n]               show the full output of tool call n, or of the last one
@@ -713,6 +714,13 @@ enum Command {
     Switch(Target),
 }
 
+/// Whether `entry` is the session `agent` has open. Compares directory names: the listed path
+/// is relative when `BAREHAND_HOME` is, and a copied directory keeps the original's
+/// `session_id`.
+fn is_open(agent: &Agent, entry: &SessionEntry) -> bool {
+    agent.session().dir.file_name() == entry.dir.file_name()
+}
+
 async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -> Command {
     let mut parts = cmd.split_whitespace();
     let name = parts.next().unwrap_or("");
@@ -725,6 +733,10 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
         }
         "model" => {
             model_command(&ui.printer, agent, &args);
+            Command::Continue
+        }
+        "session" => {
+            ui.printer.line(&session_report(agent));
             Command::Continue
         }
         "context" => {
@@ -753,14 +765,19 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                 if sessions.is_empty() {
                     ui.printer.line("no sessions yet");
                 }
-                for s in sessions.iter().take(10) {
-                    ui.printer
-                        .line(&format!("{}  {}  turn {}", s.id, s.status, s.turn));
+                // Opening a session does not make it recent, so the open one may be further down.
+                for (i, s) in sessions.iter().enumerate() {
+                    let current = is_open(agent, s);
+                    if i < 10 || current {
+                        let mark = if current { '*' } else { ' ' };
+                        ui.printer
+                            .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
+                    }
                 }
                 Command::Continue
             }
             Some(prefix) => match find_by_prefix(&ui.sessions.root, prefix) {
-                Ok(s) if s.dir == agent.session().dir => {
+                Ok(s) if is_open(agent, &s) => {
                     ui.printer.line(&format!("already in session {}", s.id));
                     Command::Continue
                 }
@@ -816,6 +833,16 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
         )),
         Err(e) => eprintln!("barehand: {e}"),
     }
+}
+
+fn session_report(agent: &Agent) -> String {
+    let m = agent.meta();
+    format!(
+        "session  {}\ndir      {}\ncache    {}",
+        m.session_id,
+        agent.session().dir.display(),
+        m.cache_key
+    )
 }
 
 fn context_report(agent: &Agent) -> String {
