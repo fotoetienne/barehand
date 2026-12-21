@@ -792,6 +792,15 @@ AnchorsConsistent ==
     /\ (phase = "ready_api" /\ d_meta_tried_s1) =>
          (d_meta_anchor = d_meta_prev_anchor /\ d_meta_anchor \in ValidAnchors(d_lg))
 
+\*    The first snapshot stays while the edit is pending, whatever edits, crashes and
+\*    recoveries follow, and Stage 2 restores exactly that one (Stage 1: see above).
+AnchorSnapshotKept ==
+    [][ /\ d_meta_pending' =>
+             d_meta_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
+        /\ (phase = "ready_api" /\ d_meta_pending /\ ~d_meta_pending' /\ d_tr' = d_lg) =>
+             d_meta_anchor' = d_meta_prev_anchor
+      ]_vars
+
 \* 9. A started call never loses its last record on disk: until its turn or its recovery
 \*    is finished, it is in inflight.json, in transcript.json or, with its result, in
 \*    last_good. In particular, a crash at any point of recovery leaves the next recovery

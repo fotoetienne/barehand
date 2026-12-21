@@ -132,6 +132,8 @@ export const step = (action, from, to) => {
       return "transcript corrupted on disk";
     case "CrashMidTurn":
       return "process crashes (OS drops lock)";
+    case "EditAfterCrash":
+      return "transcript.json is edited before the restart";
     case "StartResume":
       return to.d_report_all && !from.d_report_all
         ? "restart takes the lock and marks the calls as in doubt"

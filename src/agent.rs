@@ -1222,17 +1222,22 @@ impl Agent {
     /// their results. Their turn's save wrote `last_good`, then died before it removed
     /// `inflight.json`, so they are ordinary history: nothing is lost, an edit may remove
     /// them, and a rollback restores them with their results. Such a save leaves the batch as
-    /// the last calls of `last_good`, so an earlier call whose id and command a server
-    /// repeats does not count; only a repeat of the last batch cannot be told apart.
+    /// the last calls of `last_good`, unchanged, so an earlier call that a server repeats, or
+    /// one with the same id and other arguments, does not count; only an exact repeat of the
+    /// last batch cannot be told apart.
     fn batch_finished(&self, batch: &[Value]) -> Result<bool, AgentError> {
-        let calls: Vec<(&str, String)> = batch.iter().flat_map(calls_of).collect();
+        let calls: Vec<&Value> = batch.iter().flat_map(raw_calls_of).collect();
         if calls.is_empty() {
             return Ok(false);
         }
         let good = self.store.read_last_good()?.unwrap_or_default();
-        let held: Vec<(&str, String)> = good.iter().flat_map(calls_of).collect();
+        let held: Vec<&Value> = good.iter().flat_map(raw_calls_of).collect();
         let open = self.provider.open_calls(&good);
-        Ok(held.ends_with(&calls) && !calls.iter().any(|(id, _)| open.iter().any(|o| o == id)))
+        let answered = !batch
+            .iter()
+            .flat_map(calls_of)
+            .any(|(id, _)| open.iter().any(|o| o == id));
+        Ok(answered && held.ends_with(&calls))
     }
 
     /// Repairs open calls and saves if that changed anything.
@@ -2635,6 +2640,27 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
                 .map(str::to_string);
             Some((id, describe(&name_of(b), command, &input.to_string())))
         })
+        .collect()
+}
+
+/// The tool calls one transcript item holds, as they were saved: the item itself, or the call
+/// entries of an `assistant` message. [`calls_of`] only describes them, so calls that differ
+/// can read the same there.
+fn raw_calls_of(item: &Value) -> Vec<&Value> {
+    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+        return vec![item];
+    }
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+        return calls.iter().collect();
+    }
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
         .collect()
 }
 

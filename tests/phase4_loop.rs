@@ -2837,13 +2837,49 @@ async fn a_repeated_call_id_and_command_is_only_finished_as_the_last_batch() {
 }
 
 #[tokio::test]
-async fn a_reused_call_id_with_another_command_is_still_reported() {
-    let env = Env::new(vec![]).await;
-    let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task")]));
-    write_inflight(&dir, &[bash_item("c1", "make release", "completed")]);
-    let mut agent = env.reopen(&dir, env.cfg());
-    agent.start().unwrap();
-    assert!(flat(agent.items()).contains("lost: bash: make release"));
+async fn a_reused_call_id_with_other_calls_is_still_reported() {
+    let deploy = bash_item("c1", "make deploy", "completed");
+    // Not JSON, so the call failed; the recovery note describes it like a valid one.
+    let mut invalid = deploy.clone();
+    invalid["arguments"] = json!("make deploy");
+    let release = bash_item("c1", "make release", "completed");
+    for (case, saved, batch, lost) in [
+        (
+            "other command",
+            &deploy,
+            vec![release.clone()],
+            "bash: make release",
+        ),
+        (
+            "invalid arguments before",
+            &invalid,
+            vec![deploy.clone()],
+            "bash: make deploy",
+        ),
+        (
+            "one id twice in the batch",
+            &deploy,
+            vec![deploy.clone(), release],
+            "bash: make deploy; bash: make release",
+        ),
+    ] {
+        let env = Env::new(vec![]).await;
+        let result = json!({"type": "function_call_output", "call_id": "c1", "output": "old"});
+        let dir = saved_session(&env, &[user_text("task"), saved.clone(), result]);
+        write_inflight(&dir, &batch);
+        let edited = TranscriptStore::serialize_items(&[user_text("task")]).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.start().unwrap();
+        let text = flat(agent.items());
+        assert!(
+            text.contains(&format!("results are lost: {lost}")),
+            "{case}: {text}"
+        );
+        for call in &batch {
+            assert!(agent.items().contains(call), "{case}: {call} is merged");
+        }
+    }
 }
 
 // ----- recovery cascade -----
