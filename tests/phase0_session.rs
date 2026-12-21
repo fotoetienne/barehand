@@ -1398,3 +1398,46 @@ fn created_sessions_never_store_extra_headers() {
     let raw = std::fs::read_to_string(session.config_path()).expect("read config");
     assert!(!raw.contains("extra_headers") && !raw.contains("s3cret"));
 }
+
+#[test]
+fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, dir) = (root.path().join("home"), root.path().join("session"));
+    std::fs::create_dir_all(dir.join(".state")).unwrap();
+    let meta = r#"{"transcript_format": "anthropic"}"#;
+    std::fs::write(dir.join(".state/meta.json"), meta).unwrap();
+    let load = |config: serde_json::Value| {
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let loaded = Config::load(&home, Some(&dir), false).unwrap();
+        assert_eq!(loaded.config.provider, ProviderKind::Anthropic);
+        loaded.warnings
+    };
+    let base = "http://127.0.0.1:1";
+
+    assert!(load(serde_json::json!({})).is_empty());
+    // No key is sent, so only the model can be wrong.
+    assert!(load(serde_json::json!({"auth": "none", "api_base": base})).is_empty());
+    let warnings = load(serde_json::json!({"auth": "none", "api_base": base, "model": "m"}));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("openai-responses: model."),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains("API key"), "{warnings:?}");
+
+    let mut all = serde_json::json!({"api_base": base, "api_key_env": "K", "model": "m"});
+    let warnings = load(all.clone());
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("model, api_base, api_key_env"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("API key"), "{warnings:?}");
+    // What the warning says ends it.
+    assert!(
+        warnings[0].contains(r#"set provider to "anthropic""#),
+        "{warnings:?}"
+    );
+    all["provider"] = "anthropic".into();
+    assert!(load(all).is_empty());
+}

@@ -613,8 +613,8 @@ impl Config {
     ///
     /// For a session whose provider was switched, `provider` is the one it was switched to,
     /// whatever the files say. All other settings (`model`, `api_base`, `api_key_env`) come
-    /// from the files: the switch does not record new ones. There is a warning if that sends an
-    /// API key to an address, or under a name, that was configured for the old provider.
+    /// from the files: the switch does not record new ones. A warning names those
+    /// that are set, until the `provider` in the files is the recorded one too.
     pub fn load(
         barehand_home: &Path,
         session_dir: Option<&Path>,
@@ -632,20 +632,42 @@ impl Config {
         {
             let config = &mut loaded.config;
             let old = std::mem::replace(&mut config.provider, format);
-            if old != format
-                && config.auth != "none"
-                && (config.api_base.is_some() || config.api_key_env.is_some())
-            {
-                loaded.warnings.push(format!(
-                    "the session was switched to the provider {}, but api_base and api_key_env \
-                     are still the ones configured for {}: check that they fit, since the API \
-                     key is sent there",
-                    format.name(),
-                    old.name()
-                ));
+            if old != format {
+                loaded.warnings.extend(config.leftover_warning(old));
             }
         }
         Ok(loaded)
+    }
+
+    /// Names the settings that were configured for the provider `old` and may not fit the one
+    /// the session was switched to since. `None` when there are none.
+    fn leftover_warning(&self, old: ProviderKind) -> Option<String> {
+        let mut set = Vec::new();
+        if self.model.is_some() {
+            set.push("model");
+        }
+        let mut risk = "";
+        if self.auth != "none" {
+            let keys = [
+                ("api_base", self.api_base.is_some()),
+                ("api_key_env", self.api_key_env.is_some()),
+            ];
+            for (name, _) in keys.into_iter().filter(|(_, is_set)| *is_set) {
+                set.push(name);
+                risk = " (an API key could go to the wrong address)";
+            }
+        }
+        if set.is_empty() {
+            return None;
+        }
+        let new = self.provider.name();
+        Some(format!(
+            "the session was switched to the provider {new}, but its configuration still has \
+             settings made for {}: {}. Check that they fit{risk}, then set provider to \"{new}\" \
+             in the session's config.json to stop this warning",
+            old.name(),
+            set.join(", ")
+        ))
     }
 
     /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,

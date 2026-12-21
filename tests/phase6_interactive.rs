@@ -620,7 +620,16 @@ async fn headless_resume_refuses_another_provider_after_a_switch() {
             "{err}"
         );
         // The session's `api_base` was set for the old provider.
-        assert!(err.contains("the API key is sent there"), "{err}");
+        assert!(err.contains("api_base, api_key_env"), "{err}");
+        // The conflict is reported before a missing key.
+        let no_key = [&args[..], &["--api-key-env", "BH_TEST_UNSET_KEY"]].concat();
+        let (code, _, err) = env.run_to_exit(&env.work(), &no_key).await;
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains("was switched to the provider anthropic"),
+            "{err}"
+        );
+        assert!(!err.contains("BH_TEST_UNSET_KEY"), "{err}");
         assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
         assert_eq!(transcript_text(&dir), before);
     }

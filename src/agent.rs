@@ -359,6 +359,9 @@ impl AgentBuilder {
                         loaded.config
                     }
                 };
+                // Checked again under the lock. Here it comes before the provider is built, which
+                // would ask for the API key of a provider that cannot open the session.
+                check_format(recorded_format(&dir)?, cfg.provider)?;
                 (cfg, Ok(dir))
             }
         };
@@ -376,9 +379,9 @@ impl AgentBuilder {
                 let lock = SessionLock::acquire(&dir)?;
                 // Before anything reads the prompt or the metadata.
                 crate::switch_undo::recover(&dir)?;
-                if let Some(format) = recorded_format(&dir)? {
-                    check_format(format, cfg.provider, &provider)?;
-                }
+                let format = recorded_format(&dir)?;
+                check_format(format, cfg.provider)?;
+                check_format(format, provider.kind())?;
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
@@ -486,15 +489,8 @@ pub fn default_home() -> PathBuf {
 /// Refuses to open a switched session, whose transcript is in the format `format`, with another
 /// provider, which would misread it. Converting it is left to an explicit switch, since that
 /// drops the reasoning.
-fn check_format(
-    format: ProviderKind,
-    configured: ProviderKind,
-    provider: &AnyProvider,
-) -> Result<(), AgentError> {
-    let Some(other) = [configured, provider.kind()]
-        .into_iter()
-        .find(|kind| *kind != format)
-    else {
+fn check_format(format: Option<ProviderKind>, other: ProviderKind) -> Result<(), AgentError> {
+    let Some(format) = format.filter(|format| *format != other) else {
         return Ok(());
     };
     let (format, other) = (format.name(), other.name());
