@@ -14,6 +14,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::StreamEvent;
 use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
 use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
+use crate::events::print_diagnostic;
 use crate::journal::status_name;
 use crate::session::{Session, write_json_atomic};
 
@@ -867,10 +868,7 @@ pub(crate) fn terminate(agent: &mut Agent) -> i32 {
         Ok(outcome) => {
             let _ = agent.write_final(&outcome);
         }
-        // Not `eprintln!`: it panics when whoever read stderr is gone.
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "barehand: {e}");
-        }
+        Err(e) => print_diagnostic(&e.to_string()),
     }
     143
 }

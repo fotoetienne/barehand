@@ -4,7 +4,6 @@
 //! The protocol is documented in `docs/design-spec.md` ("RPC mode"). Sessions, folder trust,
 //! and turns work as in the terminal loop and share its code in `cli.rs`.
 
-use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,18 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::agent::{Agent, trust_decision};
+use crate::agent::{Agent, AgentError, trust_decision};
 use crate::cli::{
     Driven, Options, Sessions, Sig, Signals, drive_turn, exit_on_signals, record_trust,
     spawn_stdin_reader, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
-use crate::events::{AgentEvent, JsonlWriter};
+use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
 
 /// The `protocol` field of `ready`. New fields and types do not change it.
 const PROTOCOL: u32 = 1;
 
-/// How long the process waits at the end for a client that reads nothing.
+/// How long a client may read nothing while the process waits for it: at the end, and with more
+/// than the queue holds still unread.
 const STALL: Duration = Duration::from_secs(10);
 
 /// What `--rpc` sends in addition to [`AgentEvent`]s.
@@ -73,15 +73,15 @@ enum Command {
 }
 
 /// The command on one line and its `id`, or why there is none.
-fn parse(line: &[u8]) -> (Value, Result<Command, String>) {
+fn parse(line: &[u8]) -> (Option<Value>, Result<Command, String>) {
     let value: Value = match serde_json::from_slice(line) {
         Ok(v) => v,
-        Err(e) => return (Value::Null, Err(format!("invalid JSON: {e}"))),
+        Err(e) => return (None, Err(format!("invalid JSON: {e}"))),
     };
     if !value.is_object() {
-        return (Value::Null, Err("a command is a JSON object".to_string()));
+        return (None, Err("a command is a JSON object".to_string()));
     }
-    let id = value.get("id").cloned().unwrap_or_default();
+    let id = value.get("id").cloned();
     let command = serde_json::from_value(value).map_err(|e| format!("invalid command: {e}"));
     (id, command)
 }
@@ -97,7 +97,7 @@ struct Client {
 impl Client {
     /// The next valid command and its `id`, or `None` once the client is gone. Lines that are
     /// not a command are answered here. Cancel-safe.
-    async fn next(&mut self) -> Option<(Value, Command)> {
+    async fn next(&mut self) -> Option<(Option<Value>, Command)> {
         while !self.gone {
             let line = tokio::select! {
                 biased;
@@ -119,14 +119,14 @@ impl Client {
         None
     }
 
-    fn respond(&self, id: Value, reply: Result<Value, String>) {
+    fn respond(&self, id: Option<Value>, reply: Result<Value, String>) {
         let ok = reply.is_ok();
         let (result, error) = match reply {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(e)),
         };
         self.out.write(&RpcEvent::Response {
-            id,
+            id: id.unwrap_or_default(),
             ok,
             result,
             error,
@@ -134,8 +134,8 @@ impl Client {
     }
 
     /// Confirms a command, if its sender asked for that with an `id`.
-    fn confirm(&self, id: Value, result: Value) {
-        if !id.is_null() {
+    fn confirm(&self, id: Option<Value>, result: Value) {
+        if id.is_some() {
             self.respond(id, Ok(result));
         }
     }
@@ -161,8 +161,12 @@ impl End {
         }
     }
 
-    /// With the status the session was saved with.
-    fn saved(agent: Box<Agent>, exit_code: i32) -> Self {
+    /// With the status the session was saved with. Queued messages that cannot be saved, though
+    /// they were accepted, make it a failure.
+    fn saved(client: &Client, mut agent: Box<Agent>, exit_code: i32) -> Self {
+        if let Err(e) = agent.save_queued_messages() {
+            return Self::failed(client, Some(agent), unsaved(&e));
+        }
         let meta = agent.meta();
         Self {
             status: meta.status,
@@ -174,8 +178,7 @@ impl End {
 
     /// Reports a failure outside a turn.
     fn failed(client: &Client, agent: Option<Box<Agent>>, message: String) -> Self {
-        // Not `eprintln!`, which panics when nobody reads stderr any more.
-        let _ = writeln!(std::io::stderr(), "barehand: {message}");
+        print_diagnostic(&message);
         client.out.write(&AgentEvent::Error {
             turn: agent.as_ref().map_or(0, |a| a.meta().turn),
             message: message.clone(),
@@ -192,14 +195,14 @@ impl End {
 /// Runs the session until the client ends it or disconnects, and returns the process exit
 /// code. `opts.initial_prompt` is not used: messages come from the client.
 pub fn run(opts: Options) -> i32 {
-    let out = Arc::new(JsonlWriter::new(std::io::stdout()));
+    let out = Arc::new(JsonlWriter::new(std::io::stdout()).give_up_after(STALL));
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "barehand: runtime error: {e}");
+            print_diagnostic(&format!("runtime error: {e}"));
             return 1;
         }
     };
@@ -316,7 +319,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                 Sig::Int => continue,
                 Sig::Term => {
                     let exit_code = terminate(&mut agent);
-                    return End::saved(agent, exit_code);
+                    return End::saved(&client, agent, exit_code);
                 }
             },
             input = client.next() => input,
@@ -336,7 +339,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                 }
                 client.confirm(id, json!({"queued": false}));
                 if run_turns(&mut agent, &mut signals, &mut client).await == Next::Exit {
-                    return End::saved(agent, 143);
+                    return End::saved(&client, agent, 143);
                 }
             }
             Command::Model {
@@ -357,7 +360,11 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         }
     }
     let _ = agent.set_idle();
-    End::saved(agent, 0)
+    End::saved(&client, agent, 0)
+}
+
+fn unsaved(e: &AgentError) -> String {
+    format!("queued messages could not be saved: {e}")
 }
 
 const TRUST_SETTLED: &str = "no trust_required is waiting for an answer";
@@ -365,7 +372,7 @@ const TRUST_SETTLED: &str = "no trust_required is waiting for an answer";
 #[derive(PartialEq)]
 enum Next {
     Commands,
-    /// `shutdown` or `SIGTERM`: everything is saved, exit `143`.
+    /// `shutdown` or `SIGTERM`: the turn is saved, exit `143`.
     Exit,
 }
 
@@ -434,17 +441,19 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
         if answer && !exiting && !queue.is_empty() {
             continue;
         }
-        // Never answered here, but not lost: the next turn sees them.
-        if let Err(e) = agent.save_queued_messages() {
-            client.out.write(&AgentEvent::Error {
-                turn: agent.meta().turn,
-                message: format!("cannot save the queued messages: {e}"),
-            });
-        }
+        // `End::saved` saves what is still queued.
         if exiting {
             return Next::Exit;
         }
         if !client.gone {
+            // Not answered here, but the next turn sees them. If this fails they stay in memory,
+            // and it is tried again at the end.
+            if let Err(e) = agent.save_queued_messages() {
+                client.out.write(&AgentEvent::Error {
+                    turn: agent.meta().turn,
+                    message: unsaved(&e),
+                });
+            }
             client.out.write(&RpcEvent::Idle {
                 status,
                 text: &text,
@@ -508,7 +517,7 @@ mod tests {
             ),
         ] {
             let (got, command) = parse(line);
-            assert_eq!(got, id);
+            assert_eq!(got.unwrap_or_default(), id);
             let e = command.unwrap_err();
             assert!(e.contains(error), "{e}");
         }
@@ -517,7 +526,9 @@ mod tests {
     #[test]
     fn unknown_fields_are_ignored() {
         let (id, command) = parse(br#"{"type":"cancel","later":true}"#);
-        assert_eq!((id, command), (Value::Null, Ok(Command::Cancel)));
+        assert_eq!((id, command), (None, Ok(Command::Cancel)));
+        let (id, _) = parse(br#"{"type":"cancel","id":null}"#);
+        assert_eq!(id, Some(Value::Null), "an id like any other");
         let (_, command) = parse(br#"{"type":"model","model":"m","later":1}"#);
         assert_eq!(
             command,

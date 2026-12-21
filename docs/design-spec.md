@@ -134,7 +134,7 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 - `idle`: `status`, `text`. The turn ended, nothing is queued, and commands are accepted. `status` is how the turn ended (`replied`, `interrupted`, `error`, ...) and `text` its reply or the reason. Not sent when the process ends instead.
 - `response`: `id`, `ok`, and `result` or `error` (a string).
 
-**Commands** are objects with a `type` and an optional `id` of any JSON type, which the `response` repeats. A command without an `id` gets a response (with `id: null`) only when it fails, or for `state`. A line that is not valid JSON, an unknown `type`, a missing field, and a command that the current state does not allow all get `ok: false`, change nothing, and do not end the process. Unknown fields and blank lines are ignored.
+**Commands** are objects with a `type` and an optional `id` of any JSON type, which the `response` repeats. A command without the field gets a response (with `id: null`) only when it fails, or for `state`. A line that is not valid JSON, an unknown `type`, a missing field, and a command that the current state does not allow all get `ok: false`, change nothing, and do not end the process. Unknown fields and blank lines are ignored.
 
 | `type` | Fields | When | Effect and `result` |
 |---|---|---|---|
@@ -145,18 +145,19 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 | `state` | | between turns | Returns `items`, `meta`, and `config`. |
 | `shutdown` | | always | During a turn cancels it and exits `143`; otherwise saves the session as `idle` and exits `0`. |
 
-A queued message goes out with the next model call of the running turn. If there is none, a turn that ended with a reply is followed by another turn before `idle`. When the turn ends in any other way, the queued messages are saved in the transcript and the next turn sees them, except that messages sent after the last `cancel` are answered in a turn of their own.
+A queued message goes out with the next model call of the running turn. If there is none, a turn that ended with a reply is followed by another turn before `idle`. When the turn ends in any other way, the queued messages are saved in the transcript and the next turn sees them, except that messages sent after the last `cancel` are answered in a turn of their own. If saving fails, for example because `transcript.json` holds an edit that cannot be read, an `error` event says so before `idle`, and it is tried again when the process ends.
 
-`state` has no credentials from the configuration: header values, `shell_environment_policy.set`, strings in `request_extra` below keys such as `authorization` or `api_key`, and the user info and query of URLs there and in `api_base` are redacted or dropped, and the user-level keys (`hooks`, `mcp_servers`, `projects`) are left out. `items` is the history as it is, including whatever commands printed.
+`state` has no credentials from the configuration: header values, `shell_environment_policy.set`, and strings and numbers in `request_extra` below keys such as `authorization` or `api_key` are redacted, URLs there and in `api_base` show only their scheme, host, and port, and the user-level keys (`hooks`, `mcp_servers`, `projects`) are left out. `items` is the history as it is, including whatever commands printed.
 
 **End of the process.** `session_end` is last, and the session's lock is released before it is sent, so its reader can resume the session at once. The exit code says how the process ended, not how the last turn did:
 
 | Cause | Session | Exit code |
 |---|---|---|
 | `shutdown` between turns | `idle` (an `error` or `stopped_*` status stays) | `0` |
-| Disconnect: stdin EOF, a failed write to stdout, or a reader more than 16 MiB behind | A running turn finishes first, queued messages included; then as above | `0` |
+| Disconnect: stdin EOF, a failed write to stdout, or a reader more than 16 MiB behind (one larger event, such as a `state` response, may wait as long as some of it is read every 10 seconds) | A running turn finishes first, queued messages included; then as above | `0` |
 | `shutdown` during a turn, `SIGTERM` at any time | `interrupted`, with `log/result.md` | `143` |
 | Startup failure, `SessionBusy` included | unchanged | `1` |
+| Queued messages could not be saved at the end, by any of the causes above | without these messages | `1`, with an `error` event and `session_end.status` `error` |
 
 `SIGINT` cancels a running turn and does nothing between turns. A second signal during the same turn ends the process at once with `128 + signal`. A turn that goes on after a disconnect keeps its usual limits only: during a network outage it retries until the network is back, unless `retry_budget_s` is set or `unbounded_connection_retries` is off, and holds the lock until then. Send `SIGTERM` to stop it. At the end the process waits for unread output until nothing was read for 10 seconds.
 

@@ -435,6 +435,7 @@ impl AgentBuilder {
             cancel: CancellationToken::new(),
             notes,
             queued: MessageQueue::default(),
+            unsaved_messages: false,
             observer: self.observer,
             events: self.events,
             partial_stream: Arc::new(AtomicBool::new(false)),
@@ -707,6 +708,8 @@ pub struct Agent {
     notes: Vec<String>,
     /// User messages submitted while a turn runs.
     queued: MessageQueue,
+    /// [`Agent::save_queued_messages`] moved messages into the transcript but could not save it.
+    unsaved_messages: bool,
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     /// Deltas went out for a response that has not completed or been reset.
@@ -858,14 +861,26 @@ impl Agent {
 
     /// Moves queued messages into the transcript and saves it, without calling the model. For
     /// a turn that stopped before it reached them: the next turn answers them.
+    ///
+    /// After an error they are kept in memory only, and calling this again tries again. That
+    /// includes a `transcript.json` with an unusable edit, which is never overwritten.
     pub fn save_queued_messages(&mut self) -> Result<(), AgentError> {
-        if self.queued.is_empty() {
+        if self.queued.is_empty() && !self.unsaved_messages {
             return Ok(());
         }
         self.start()?;
         self.sync_transcript("between turns")?;
+        // `commit` would save only `meta.json` and report success.
+        if self.holding_unreadable_edit() {
+            return Err(AgentError::Other(
+                "transcript.json was edited and cannot be read; repair it first".to_string(),
+            ));
+        }
+        self.unsaved_messages = true;
         self.drain_queue();
-        self.commit(false)
+        self.commit(false)?;
+        self.unsaved_messages = false;
+        Ok(())
     }
 
     /// Replaces the cancelled token so the next turn can run after an interrupt. Interactive

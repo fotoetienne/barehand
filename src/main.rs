@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
 use barehand::config::Config;
-use barehand::events::{AgentEvent, JsonlWriter};
+use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::{Agent, PromptOverride, Session, SessionLock, SessionStatus};
@@ -188,10 +188,9 @@ fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T
         .map_err(|_| format!("invalid value for --{flag}: {raw}"))
 }
 
-/// Prints a configuration warning. Not with `eprintln!`, which panics when nobody reads stderr
-/// any more: a program that runs `--rpc` may have closed it.
+/// Prints a configuration warning.
 fn warn(message: &str) {
-    let _ = writeln!(std::io::stderr(), "barehand: warning: {message}");
+    print_diagnostic(&format!("warning: {message}"));
 }
 
 /// Applies the runtime-override flags on top of the loaded configuration.
@@ -611,6 +610,10 @@ fn main() {
     };
     if cli.json && cli.prompt.is_none() && cli.session.is_none() {
         eprintln!("barehand: --json needs -p or --session");
+        std::process::exit(1);
+    }
+    if cli.rpc && cli.command.is_some() {
+        eprintln!("barehand: --rpc cannot be combined with a subcommand");
         std::process::exit(1);
     }
     if let Some(Cmd::Login { service }) = &cli.command {

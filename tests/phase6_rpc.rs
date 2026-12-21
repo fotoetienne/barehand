@@ -667,6 +667,56 @@ async fn a_turn_that_hits_its_limit_keeps_the_queued_message() {
     assert_eq!(env.server.request_count(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_behind_an_unreadable_edit_are_reported_and_kept() {
+    for repaired in [true, false] {
+        let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
+        let mut p = env.ready(&[]).await;
+        p.submit("first");
+        env.bash_started().await;
+        p.ask("q", json!({"type": "submit", "text": "was waiting"}))
+            .await;
+        let path = env.session().join("transcript.json");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{broken").unwrap();
+        p.send(json!({"type": "cancel"}));
+        assert_eq!(p.idle(1).await["status"], "interrupted");
+        let error = p.wait("error").await["message"].to_string();
+        assert!(error.contains("queued messages"), "{error}");
+        if repaired {
+            std::fs::write(&path, good).unwrap();
+        }
+        p.stdin = None;
+        let end = p.ended(if repaired { 0 } else { 1 }).await;
+        assert_eq!(end["status"], if repaired { "idle" } else { "error" });
+        let left = transcript(&env.session());
+        assert_eq!(left.contains("was waiting"), repaired);
+        assert_eq!(left == "{broken", !repaired, "the edit is not overwritten");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_that_cannot_save_queued_messages_exits_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
+    let mut p = env.ready(&[]).await;
+    p.submit("first");
+    env.bash_started().await;
+    p.ask("q", json!({"type": "submit", "text": "was waiting"}))
+        .await;
+    let dir = env.session();
+    let mode = |bits| std::fs::set_permissions(&dir, PermissionsExt::from_mode(bits)).unwrap();
+    // No file in it can be replaced.
+    mode(0o500);
+    p.send(json!({"type": "shutdown"}));
+    let code = p.exit_code().await;
+    mode(0o700);
+    assert_eq!(code, Some(1));
+    let end = p.ended(1).await;
+    assert_eq!(end["status"], "error");
+    assert!(end["summary"].as_str().unwrap().contains("queued messages"));
+}
+
 // ----- the same events as --json -----
 
 /// The events of the turn, without what differs between any two runs.
@@ -947,6 +997,7 @@ async fn startup_failures_end_the_stream() {
         &["--rpc", "-p", "x"][..],
         &["--rpc", "--json"],
         &["--rpc", "--", "x"],
+        &["--rpc", "login", "openai"],
     ] {
         let out = env.command(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1));

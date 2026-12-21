@@ -635,9 +635,9 @@ impl Config {
         if let Some(base) = &self.api_base {
             value["api_base"] = redact_url(base).into();
         }
-        redact_strings(&mut value["request_extra"], false);
+        redact_values(&mut value["request_extra"], false);
         if let Some(set) = value.pointer_mut("/shell_environment_policy/set") {
-            redact_strings(set, true);
+            redact_values(set, true);
         }
         Ok(value)
     }
@@ -744,16 +744,16 @@ impl Config {
 
 const REDACTED: &str = "<redacted>";
 
-/// Replaces the strings in `value` with [`REDACTED`]: all of them with `secret`, otherwise
-/// those below a key that names a credential or a set of headers. URLs elsewhere lose the parts
-/// that can hold one.
-fn redact_strings(value: &mut Value, secret: bool) {
+/// Replaces the strings and numbers in `value` with [`REDACTED`]: all of them with `secret`,
+/// otherwise those below a key that names a credential or a set of headers. A number below a key
+/// like `max_tokens` is a limit. URLs elsewhere are cut down to where they point.
+fn redact_values(value: &mut Value, secret: bool) {
     match value {
-        Value::String(s) if secret => *s = REDACTED.to_string(),
+        Value::String(_) | Value::Number(_) if secret => *value = REDACTED.into(),
         Value::String(s) if reqwest::Url::parse(s).is_ok_and(|u| u.has_host()) => {
             *s = redact_url(s);
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| redact_strings(v, secret)),
+        Value::Array(items) => items.iter_mut().for_each(|v| redact_values(v, secret)),
         Value::Object(map) => {
             for (key, v) in map {
                 let key = key.to_ascii_lowercase();
@@ -770,14 +770,15 @@ fn redact_strings(value: &mut Value, secret: bool) {
                     ]
                     .iter()
                     .any(|word| key.contains(word));
-                redact_strings(v, secret || names_secret);
+                let is_limit = v.is_number() && key.ends_with("tokens");
+                redact_values(v, secret || (names_secret && !is_limit));
             }
         }
         _ => {}
     }
 }
 
-/// `url` without the places that can hold a credential: user info, query, and fragment.
+/// The scheme, host, and port of `url`. Everything else can hold a credential, the path too.
 fn redact_url(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
         return REDACTED.to_string();
@@ -786,12 +787,14 @@ fn redact_url(url: &str) -> String {
         && parsed.password().is_none()
         && parsed.query().is_none()
         && parsed.fragment().is_none()
+        && matches!(parsed.path(), "" | "/")
     {
         return url.to_string();
     }
     // These fail only for a URL without a host, which has no user info.
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
+    parsed.set_path("");
     parsed.set_query(None);
     parsed.set_fragment(None);
     parsed.to_string()
@@ -1689,6 +1692,8 @@ mod tests {
             "api_key": ["S3CRET"],
             "mcp": ["https://me:S3CRET@m/x?api_key=S3CRET"],
             "cookie": "S3CRET",
+            "password": 123456,
+            "webhook": "https://m:8443/S3CRET/v1",
             "max_tokens": 5,
             "prompt_cache_key": "k",
         }))
@@ -1699,10 +1704,12 @@ mod tests {
         .unwrap();
         let v = cfg.to_redacted_json().unwrap();
         assert!(!v.to_string().contains("S3CRET"), "{v}");
-        assert_eq!(v["api_base"], "https://host/v1");
+        assert_eq!(v["api_base"], "https://host/");
         assert_eq!(v["extra_headers"]["x-a"], REDACTED);
         assert_eq!(v["request_extra"]["tools"][0]["server_url"], "https://m");
-        assert_eq!(v["request_extra"]["mcp"][0], "https://m/x");
+        assert_eq!(v["request_extra"]["mcp"][0], "https://m/");
+        assert_eq!(v["request_extra"]["webhook"], "https://m:8443/");
+        assert_eq!(v["request_extra"]["password"], REDACTED);
         assert_eq!(v["request_extra"]["max_tokens"], 5);
         assert_eq!(v["request_extra"]["prompt_cache_key"], "k");
         assert_eq!(v["shell_environment_policy"]["inherit"], "core");

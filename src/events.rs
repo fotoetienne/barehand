@@ -249,6 +249,8 @@ pub struct JsonlWriter {
     lines: mpsc::Sender<Vec<u8>>,
     shared: Arc<Shared>,
     limit: usize,
+    /// See [`JsonlWriter::give_up_after`].
+    stall: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -274,10 +276,58 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    fn give_up(&self) {
+        self.lock().closed = true;
+        self.gave_up.cancel();
+    }
+
+    /// Gives up if the reader takes nothing for `stall` while more than `limit` bytes wait.
+    fn watch(&self, limit: usize, stall: Duration) {
+        let mut st = self.lock();
+        while st.pending > limit && !st.closed {
+            let before = st.pending;
+            let (next, waited) = self
+                .progress
+                .wait_timeout_while(st, stall, |s| s.pending == before)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = next;
+            if waited.timed_out() {
+                drop(st);
+                self.give_up();
+                warn(TOO_FAR_BEHIND);
+                return;
+            }
+        }
+    }
+}
+
+const TOO_FAR_BEHIND: &str = "the reader of stdout is too far behind; no more events are written";
+
+/// Prints `barehand: message` on stderr for a process whose stderr may be a pipe to another
+/// program: it never panics when nobody reads it any more, and waits only a second when the
+/// pipe is full, so a diagnostic cannot hold up a session.
+pub fn print_diagnostic(message: &str) {
+    let line = format!("barehand: {message}\n");
+    within(DIAGNOSTIC_WAIT, move || {
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    });
+}
+
+const DIAGNOSTIC_WAIT: Duration = Duration::from_secs(1);
+
+/// Runs `work` on its own thread and waits at most `limit` for it.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        work();
+        drop(done);
+    });
+    let _ = finished.recv_timeout(limit);
 }
 
 fn warn(message: &str) {
-    let _ = writeln!(std::io::stderr(), "barehand: warning: {message}");
+    print_diagnostic(&format!("warning: {message}"));
 }
 
 impl JsonlWriter {
@@ -301,13 +351,10 @@ impl JsonlWriter {
         std::thread::spawn(move || {
             for line in queue {
                 if let Err(e) = write_line(&mut out, &line, &state) {
-                    // First: the process may exit as soon as `drain` returns.
+                    state.give_up();
+                    // Before `drain` can return: the process may exit then.
                     report(&format!("cannot write events to stdout: {e}"));
-                    let mut st = state.lock();
-                    st.closed = true;
-                    st.pending = 0;
-                    drop(st);
-                    state.gave_up.cancel();
+                    state.lock().pending = 0;
                     state.progress.notify_all();
                     return;
                 }
@@ -317,7 +364,15 @@ impl JsonlWriter {
             lines,
             shared,
             limit,
+            stall: None,
         }
+    }
+
+    /// Also counts the reader as too far behind when it takes nothing for `stall` while a
+    /// single event larger than the queue waits. Otherwise only the next event would tell.
+    pub fn give_up_after(mut self, stall: Duration) -> Self {
+        self.stall = Some(stall);
+        self
     }
 
     /// Returns once events are no longer accepted: a write failed or the reader fell too far
@@ -342,15 +397,22 @@ impl JsonlWriter {
         }
         // A single event larger than the limit still goes out when nothing else waits.
         if st.pending > 0 && st.pending + bytes.len() > self.limit {
+            // Under the same lock, so no later event follows the one dropped here.
             st.closed = true;
             drop(st);
             self.shared.gave_up.cancel();
-            warn("the reader of stdout is too far behind; no more events are written");
+            warn(TOO_FAR_BEHIND);
             return;
         }
+        let oversized = bytes.len() > self.limit;
         st.pending += bytes.len();
         // Sent under the lock, so the order is that of the accounting.
         let _ = self.lines.send(bytes);
+        drop(st);
+        if oversized && let Some(stall) = self.stall {
+            let (shared, limit) = (self.shared.clone(), self.limit);
+            std::thread::spawn(move || shared.watch(limit, stall));
+        }
     }
 
     /// Waits until everything queued is written. With `stall`, gives up once the reader has
@@ -533,6 +595,58 @@ mod tests {
             .collect();
         assert!(turns.len() > 1 && turns.len() < 100, "{turns:?}");
         assert_eq!(turns, (0..turns.len() as u64).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_closes_before_it_is_reported() {
+        let sink = Sink::default();
+        sink.0.lock().unwrap().fail = true;
+        let (_gate, opened) = mpsc::channel::<()>();
+        // Like a stderr that nobody reads.
+        let w = JsonlWriter::with_report(sink, MAX_QUEUED_BYTES, move |_| {
+            let _ = opened.recv();
+        });
+        w.write(&AgentEvent::ResponseCompleted { turn: 1 });
+        tokio::time::timeout(Duration::from_secs(30), w.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_stuck_in_an_oversized_event_is_given_up() {
+        let big = AgentEvent::TextDelta {
+            turn: 1,
+            text: "x".repeat(5_000),
+        };
+        let stall = Duration::from_millis(50);
+        let (gate, opened) = mpsc::channel();
+        let w = JsonlWriter::with_limit(Gated(opened, Sink::default()), 1_000);
+        let w = w.give_up_after(stall);
+        w.write(&big);
+        tokio::time::timeout(Duration::from_secs(30), w.closed())
+            .await
+            .unwrap();
+        drop(gate);
+
+        // One that reads it is not.
+        let sink = Sink::default();
+        let w = JsonlWriter::with_limit(sink.clone(), 1_000).give_up_after(stall);
+        w.write(&big);
+        assert!(w.drain(None));
+        assert!(tokio::time::timeout(stall * 4, w.closed()).await.is_err());
+        w.write(&big);
+        assert!(w.drain(None));
+        assert_eq!(lines(&sink).len(), 2);
+    }
+
+    #[test]
+    fn a_blocked_diagnostic_is_not_waited_for() {
+        let (_gate, opened) = mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        within(Duration::from_millis(20), move || {
+            let _ = opened.recv();
+        });
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
