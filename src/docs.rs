@@ -61,13 +61,16 @@ fn list() -> String {
         .collect()
 }
 
-/// The document called `name`, or else the only one whose name starts with it. Ignores case.
+/// The document called `name`, or else the only one whose name starts with it. Ignores case,
+/// and takes the path other documents link to, such as `docs/design-spec.md`.
 fn find(name: &str) -> Result<&'static Doc, String> {
-    let wanted = name.to_lowercase();
+    let lower = name.to_lowercase();
+    let wanted = lower.strip_prefix("docs/").unwrap_or(&lower);
+    let wanted = wanted.strip_suffix(".md").unwrap_or(wanted);
     if let Some(doc) = DOCS.iter().find(|d| d.name == wanted) {
         return Ok(doc);
     }
-    let mut matches = DOCS.iter().filter(|d| d.name.starts_with(&wanted));
+    let mut matches = DOCS.iter().filter(|d| d.name.starts_with(wanted));
     match (matches.next(), matches.next()) {
         (Some(doc), None) => Ok(doc),
         (Some(_), Some(_)) => Err(format!("several docs match '{name}'")),

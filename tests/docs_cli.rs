@@ -37,9 +37,10 @@ fn every_file_in_docs_is_listed_and_printed_verbatim() {
     let mut expected = vec!["readme".to_string()];
     for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs")).unwrap() {
         let file = entry.unwrap().file_name().into_string().unwrap();
-        // Skips strays such as `.DS_Store`.
-        if let Some(name) = file.strip_suffix(".md") {
-            expected.push(name.to_string());
+        // Skips strays such as `.DS_Store`. Anything else that is not Markdown stays in the
+        // list and fails the comparison.
+        if !file.starts_with('.') {
+            expected.push(file.strip_suffix(".md").unwrap_or(&file).to_string());
         }
     }
     expected.sort();
@@ -68,6 +69,17 @@ fn every_listed_doc_has_a_description() {
 fn a_unique_prefix_in_any_case_selects_a_doc() {
     assert!(docs(&["design"]).stdout == repo_file("docs/design-spec.md"));
     assert!(docs(&["README"]).stdout == repo_file("README.md"));
+}
+
+#[test]
+fn the_path_or_file_name_of_a_doc_selects_it() {
+    for arg in ["docs/design-spec.md", "design-spec.md"] {
+        assert!(
+            docs(&[arg]).stdout == repo_file("docs/design-spec.md"),
+            "{arg}"
+        );
+    }
+    assert!(docs(&["README.md"]).stdout == repo_file("README.md"));
 }
 
 #[test]
