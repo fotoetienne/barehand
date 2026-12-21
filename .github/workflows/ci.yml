@@ -113,6 +113,9 @@ jobs:
           key: ${{ matrix.target }}
       - uses: mlugg/setup-zig@v2
         with:
+          # Pinned so the action doesn't re-fetch the version index (to resolve
+          # "latest") in its post step, where a network blip fails the job.
+          version: 0.17.1
           cache-key: ${{ matrix.target }}
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
