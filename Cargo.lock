@@ -150,6 +150,7 @@ dependencies = [
  "indexmap",
  "libc",
  "proptest",
+ "pulldown-cmark",
  "rand 0.9.5",
  "reedline",
  "regex",
@@ -164,6 +165,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "unicode-width",
  "uuid",
  "webpki-roots",
 ]
@@ -1200,6 +1202,17 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]

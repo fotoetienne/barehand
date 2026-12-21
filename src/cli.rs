@@ -1,19 +1,20 @@
-//! Interactive terminal loop: streaming output, slash commands, signal handling, and the
+//! Interactive terminal loop: slash commands, signal handling, and the
 //! folder trust prompt. Compiled only with the `cli` feature.
 //!
 //! Input comes from `input.rs`: a multiline editor on a terminal, plain lines from a pipe.
 
-use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::StreamEvent;
+use crate::AgentEvent;
 use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
 use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
 use crate::input::{Input, Read};
 use crate::journal::status_name;
+use crate::markdown::sanitize;
+use crate::output::{Printer, Shown};
 use crate::session::{Session, write_json_atomic};
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
@@ -49,159 +50,10 @@ const HELP: &str = "\
 /fork                     continue in a copy of this session
 /context                  show context size and cache state
 /cost                     show tokens and cost so far
+/output [n]               show the full output of tool call n, or of the last one
 /exit                     leave (Ctrl-D also works)
 Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
 Ctrl-C interrupts the running turn; the session stays resumable.";
-
-// ----- streaming output -----
-
-/// Writes streamed text to stdout and takes it back on `StreamEvent::Reset`.
-///
-/// On a terminal the discarded text is erased, counting rows that the terminal wrapped.
-/// When stdout is not a terminal the text already written cannot be taken back: a
-/// `[retrying]` marker goes to stderr and the retried reply follows the failed partial on
-/// stdout.
-pub struct StreamPrinter {
-    tty: bool,
-    state: Mutex<PrinterState>,
-}
-
-#[derive(Default)]
-struct PrinterState {
-    /// Where the cursor is relative to the start of the response.
-    cursor: Cursor,
-    /// Text is on the current line or screen (cleared by `Completed` and `Reset`).
-    printed: bool,
-    /// Some text of this turn was shown and kept.
-    streamed: bool,
-}
-
-/// Tracks how many terminal rows printed text spans, wrapping included.
-#[derive(Default, Debug, PartialEq, Eq)]
-pub struct Cursor {
-    /// Rows below the row where the response began.
-    pub rows: usize,
-    col: usize,
-}
-
-impl Cursor {
-    /// Moves over `text` printed on a terminal `width` columns wide. Every character counts
-    /// as one column, and a character that would pass the last column wraps first.
-    pub fn advance(&mut self, text: &str, width: usize) {
-        let width = width.max(1);
-        for c in text.chars() {
-            match c {
-                '\n' => {
-                    self.rows += 1;
-                    self.col = 0;
-                }
-                '\r' => self.col = 0,
-                '\t' => self.col = ((self.col / 8 + 1) * 8).min(width),
-                c if c.is_control() => {}
-                _ => {
-                    if self.col >= width {
-                        self.rows += 1;
-                        self.col = 0;
-                    }
-                    self.col += 1;
-                }
-            }
-        }
-    }
-}
-
-/// The width of the terminal on stdout, 80 when it cannot be read.
-fn terminal_width() -> usize {
-    // SAFETY: TIOCGWINSZ fills a zeroed winsize on a valid fd.
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0;
-    if ok && ws.ws_col > 0 {
-        usize::from(ws.ws_col)
-    } else {
-        80
-    }
-}
-
-/// The bytes that erase `lines` printed lines and the current partial line on a terminal.
-pub fn reset_sequence(lines: usize) -> String {
-    let mut out = String::from("\r");
-    if lines > 0 {
-        out.push_str(&format!("\x1b[{lines}A"));
-    }
-    out.push_str("\x1b[J");
-    out
-}
-
-impl StreamPrinter {
-    pub fn new(tty: bool) -> Self {
-        Self {
-            tty,
-            state: Mutex::new(PrinterState::default()),
-        }
-    }
-
-    /// Whether any text of the current turn reached the terminal and stayed there.
-    pub fn streamed(&self) -> bool {
-        self.lock().streamed
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, PrinterState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Forgets the turn's output state before the next turn.
-    pub fn begin_turn(&self) {
-        *self.lock() = PrinterState::default();
-    }
-
-    /// Ends the line when the turn stopped in the middle of one.
-    pub fn end_line(&self) {
-        let mut st = self.lock();
-        if st.printed {
-            println!();
-            st.printed = false;
-            st.cursor = Cursor::default();
-        }
-    }
-
-    pub fn event(&self, ev: StreamEvent) {
-        let mut st = self.lock();
-        match ev {
-            StreamEvent::TextDelta(t) => {
-                st.cursor.advance(&t, terminal_width());
-                st.printed = true;
-                st.streamed = true;
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(t.as_bytes());
-                let _ = out.flush();
-            }
-            StreamEvent::Reset => {
-                if self.tty {
-                    let mut out = std::io::stdout().lock();
-                    let _ = out.write_all(reset_sequence(st.cursor.rows).as_bytes());
-                    let _ = out.flush();
-                } else if st.printed {
-                    eprintln!("\n[retrying]");
-                }
-                st.cursor = Cursor::default();
-                st.printed = false;
-                st.streamed = false;
-            }
-            StreamEvent::Completed => {
-                if st.printed {
-                    println!();
-                    st.printed = false;
-                    st.cursor = Cursor::default();
-                }
-            }
-            StreamEvent::ReasoningDelta(_)
-            | StreamEvent::ReasoningPartDone
-            | StreamEvent::Retrying { .. } => {}
-        }
-    }
-}
 
 // ----- folder trust -----
 
@@ -420,11 +272,11 @@ struct Ui {
     root: PathBuf,
     load_config: ConfigLoader,
     prompt_override: Option<PromptOverride>,
-    printer: Arc<StreamPrinter>,
+    printer: Arc<Printer>,
 }
 
 impl Ui {
-    fn observer(&self) -> impl Fn(StreamEvent) + Send + Sync + 'static + use<> {
+    fn observer(&self) -> impl Fn(AgentEvent) + Send + Sync + 'static + use<> {
         let printer = self.printer.clone();
         move |ev| printer.event(ev)
     }
@@ -443,7 +295,7 @@ impl Ui {
         }
         b.barehand_home(&self.home)
             .interactive(true)
-            .on_stream(self.observer())
+            .on_event(self.observer())
             .build()
             .map_err(|e| e.to_string())
     }
@@ -513,8 +365,6 @@ async fn run_async(opts: Options) -> i32 {
         }
     };
     let mut input = Input::new(&home);
-    let tty = std::io::stdout().is_terminal();
-    let printer = Arc::new(StreamPrinter::new(tty));
 
     let root = home.join("sessions");
     let ui = Ui {
@@ -522,7 +372,7 @@ async fn run_async(opts: Options) -> i32 {
         root: root.clone(),
         load_config,
         prompt_override,
-        printer,
+        printer: Arc::new(Printer::stdout()),
     };
 
     // The session to start in, found first so trust is asked about the folder it will
@@ -581,8 +431,9 @@ async fn run_async(opts: Options) -> i32 {
         // typed before the editor was open.
         let is_message = is_initial || line.contains('\n');
         if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_message) {
-            match command(&ui, &mut agent, cmd) {
+            match command(&ui, &mut agent, cmd, &mut signals).await {
                 Command::Continue => {}
+                Command::Terminate => return terminate(&mut agent),
                 Command::Exit => {
                     let _ = agent.set_idle();
                     return 0;
@@ -686,7 +537,6 @@ enum TurnEnd {
 /// `SIGTERM` cancels it and ends the process; a second signal while the first is still being
 /// handled ends the process at once with `128 + signal`.
 async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> TurnEnd {
-    ui.printer.begin_turn();
     let cancel = agent.cancel_token();
     let mut caught: Option<Sig> = None;
     let result = {
@@ -712,10 +562,10 @@ async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Turn
             }
         }
     };
-    ui.printer.end_line();
+    ui.printer.end_turn();
     match result {
         Ok(outcome) => {
-            report(ui, &outcome);
+            report(&outcome);
             // A signal that lands as the turn ends on its own changes nothing: only a turn
             // that ran `interrupted()` is rewritten.
             if outcome.status == SessionStatus::Interrupted {
@@ -753,16 +603,15 @@ async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Turn
     TurnEnd::Finished
 }
 
-/// Shows the end of a turn. A streamed reply is already on the screen.
-fn report(ui: &Ui, outcome: &TurnOutcome) {
+/// Shows why a turn ended early. The printer has shown a reply already.
+fn report(outcome: &TurnOutcome) {
     match outcome.status {
-        SessionStatus::Replied | SessionStatus::Done => {
-            if !ui.printer.streamed() && !outcome.text.is_empty() {
-                println!("{}", outcome.text);
-            }
-        }
-        SessionStatus::Interrupted => {}
-        other => eprintln!("barehand: {}: {}", status_name(other), outcome.text),
+        SessionStatus::Replied | SessionStatus::Done | SessionStatus::Interrupted => {}
+        other => eprintln!(
+            "barehand: {}: {}",
+            status_name(other),
+            sanitize(&outcome.text)
+        ),
     }
 }
 
@@ -782,10 +631,12 @@ fn terminate(agent: &mut Agent) -> i32 {
 enum Command {
     Continue,
     Exit,
+    /// `SIGTERM` arrived.
+    Terminate,
     Switch(Target),
 }
 
-fn command(ui: &Ui, agent: &mut Agent, cmd: &str) -> Command {
+async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -> Command {
     let mut parts = cmd.split_whitespace();
     let name = parts.next().unwrap_or("");
     let args: Vec<&str> = parts.collect();
@@ -806,6 +657,16 @@ fn command(ui: &Ui, agent: &mut Agent, cmd: &str) -> Command {
         "cost" => {
             println!("{}", cost_report(agent));
             Command::Continue
+        }
+        "output" => {
+            if args.len() > 1 {
+                eprintln!("barehand: usage: /output [number of a tool call]");
+                return Command::Continue;
+            }
+            match ui.printer.show(args.first().copied(), signals).await {
+                Shown::Done => Command::Continue,
+                Shown::Terminate => Command::Terminate,
+            }
         }
         "new" => Command::Switch(Target::New),
         "fork" => Command::Switch(Target::Fork(agent.session().dir.clone())),
@@ -907,34 +768,6 @@ fn cost_report(agent: &Agent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cursor_counts_wrapped_rows() {
-        let mut c = Cursor::default();
-        c.advance("abcde", 5);
-        assert_eq!(c.rows, 0, "exactly full: the wrap is deferred");
-        c.advance("f", 5);
-        assert_eq!(c.rows, 1);
-        c.advance(&"x".repeat(10), 5);
-        assert_eq!(c.rows, 3);
-        c.advance("\nab", 5);
-        assert_eq!(c.rows, 4);
-        // Text arriving in pieces lands on the same row as the whole.
-        let mut a = Cursor::default();
-        let mut b = Cursor::default();
-        let text = "hello wrapped\nworld of text";
-        a.advance(text, 7);
-        for ch in text.chars() {
-            b.advance(&ch.to_string(), 7);
-        }
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn reset_sequence_moves_up_and_clears() {
-        assert_eq!(reset_sequence(0), "\r\x1b[J");
-        assert_eq!(reset_sequence(3), "\r\x1b[3A\x1b[J");
-    }
 
     #[test]
     fn trust_decision_uses_deepest_registered_folder() {
