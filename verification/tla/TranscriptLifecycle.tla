@@ -94,9 +94,9 @@ AnchorOf(good) == IF good.base = "v0" THEN 1 ELSE 2
 \* with last_good: v0 and v1 (merged or turn output appended) and s1 (last_good plus the
 \* tail) are longer than it. A shorter edit with calls or notes appended may be either.
 GrewContext(tr) ==
-    CASE tr.base \in {"e_grow", "v0", "v1", "s1"} -> {TRUE}
-      [] tr.calls = 0 /\ tr.note = 0 -> {FALSE}
-      [] OTHER -> BOOLEAN
+    IF tr.base \in {"e_grow", "v0", "v1", "s1"} THEN {TRUE}
+    ELSE IF tr.calls = 0 /\ tr.note = 0 THEN {FALSE}
+    ELSE BOOLEAN
 
 Init ==
     /\ lock_holder = "none"
@@ -409,6 +409,8 @@ CrashMidTurn ==
 \*
 \* A write that leaves its file as it was has no action: recover_on_start rewrites
 \* transcript.json with the content it just read, except after the corrupt fallback.
+\* Not modelled: that rewrite also adds snapshots of path images the file did not have yet,
+\* so then it does change the file (see the verify skill's bounds).
 \* ---------------------------------------------------------------------------
 
 StartResume ==
@@ -615,7 +617,10 @@ RollbackStage1 ==
           /\ d_meta_sha' = s1
     /\ d_meta_anchor' = d_meta_prev_anchor
     /\ d_meta_tried_s1' = TRUE
-    /\ s1_restored_side_fx' = (side_effects_live => mem_pt # {})
+    \* Judged by the restored transcript: it holds each tail item on top of last_good.
+    /\ s1_restored_side_fx' = (side_effects_live =>
+                                 /\ ("call" \in mem_pt => d_tr'.calls > d_lg.calls)
+                                 /\ ("note" \in mem_pt => d_tr'.note # d_lg.note))
     /\ phase' = "ready_api"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, d_meta_pending,
                    d_meta_grew, d_meta_prev_anchor, mem_grew, mem_prev_anchor,
@@ -730,7 +735,7 @@ StartedCallsReportedAfterRestart ==
 
 \* 4. Within one process, mid-turn bash side effects, and the calls and note that this
 \*    process's own recovery added to a pending edit, always reach Stage 1 rollback
-\*    before Stage 2 (a restart drops the in-memory tail by design).
+\*    before Stage 2, and Stage 1 restores each of them (a restart drops the in-memory tail by design).
 SideEffectsSurviveStage1 ==
     s1_restored_side_fx
 
