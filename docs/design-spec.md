@@ -172,6 +172,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 | `hooks` | `{}` | User-level lifecycle hooks (`pre_bash`, `post_bash`, `post_turn`) with command and optional `timeout_s` (`1..=120`, default 15s). Never loaded from a repository. |
 | `mcp_servers` | `{}` | User-level MCP server definitions (stdio or streamable HTTP) for Phase 7 CLI bridging. Never loaded from a repository. |
 | `projects` | `{}` | User-level trusted folder registry (in `$BAREHAND_HOME/config.json`) gating repository `AGENTS.md`, `CLAUDE.md`, and project skills. |
+| `prompt_history` | `true` | Keep the prompts typed on a terminal in `$BAREHAND_HOME/history`: one file for all projects, mode `0600`, the last 10,000 prompts. User-level only. |
 | `compaction` | `{"enabled": false, ...}` | Optional rolling summarization; must default to `false`. |
 | `progress_updates` | `false` (`true` interactive) | Optional silence-budget reminders for human observers. |
 | `request_max_retries` | `4` | Pre-stream HTTP 5xx and transient network retries (clamped `0..100`). |
@@ -541,14 +542,14 @@ To support switching models across APIs mid-session, convert `transcript.json` t
 Structure `barehand` as a minimal 2-crate Cargo workspace (Rust edition 2024, MSRV 1.89 pinned in `rust-toolchain.toml`):
 
 - **`crates/barehand-core`:** A zero-dependency (`std`-only) library holding pure, I/O-free logic (cost accounting, UTF-8 middle truncation, binary image header and dimension parsing, unified retry decisions, Anthropic 4-slot breakpoint selection including `transcript_to_wire` mapping, newtypes `TranscriptIdx`, `WireIdx`, `SessionId`, and `CacheKey`, and `EditState`) with `#![forbid(unsafe_code)]`, panic-free Clippy lints, and `#[cfg(kani)]` proof harnesses so `cargo kani -p barehand-core` and `cargo mutants -p barehand-core` compile in seconds without `tokio`, `reqwest`, or `ring`.
-- **Root `barehand` crate:** Splits `lib.rs` (runtime library with a clean public embedding facade) from `main.rs` (CLI entrypoint), depends on `barehand-core`, and owns I/O, HTTP, SSE, `bash` execution, and frontends. Gate CLI-only modules (`main.rs`, `cli.rs`) and CLI dependencies (`clap` and any future interactive terminal crates) behind a default-on `cli` Cargo feature so external Rust crates can embed `barehand` with `default-features = false` without pulling CLI dependencies. Commit `Cargo.lock` at bootstrap with pinned versions.
+- **Root `barehand` crate:** Splits `lib.rs` (runtime library with a clean public embedding facade) from `main.rs` (CLI entrypoint), depends on `barehand-core`, and owns I/O, HTTP, SSE, `bash` execution, and frontends. Gate CLI-only modules (`main.rs`, `cli.rs`, `input.rs`) and CLI dependencies (`clap`, `reedline`, and any future interactive terminal crates) behind a default-on `cli` Cargo feature so external Rust crates can embed `barehand` with `default-features = false` without pulling CLI dependencies. Commit `Cargo.lock` at bootstrap with pinned versions.
 
 ### Crate choices
 
 - Async runtime and cancellation: `tokio` (`rt-multi-thread`, `macros`, `process`, `time`, `signal`, `fs`, `io-util`, `sync`, `net`) and `tokio-util` (default features only; `CancellationToken` does not require `rt`).
 - HTTP, TLS, and SSE: `reqwest` (`0.12.15+`, verified to expose `"system-proxy"`) with `default-features = false` plus `["json", "stream", "charset", "system-proxy", "rustls-tls-manual-roots"]` (HTTP/1.1 is sufficient for single-stream API calls and keeps transport behavior simple). Pin `rustls` to the exact `0.23.x` major and minor version used by `reqwest` (verified via `cargo tree -p rustls` showing a single `rustls` crate, since `use_preconfigured_tls` downcasts via `Any` at runtime) and initialize it via `ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))`. Load roots via `rustls_native_certs::load_native_certs()` first (honoring OS keychains, `SSL_CERT_FILE`, and `SSL_CERT_DIR`) and fall back to `webpki_roots::TLS_SERVER_ROOTS` when `root_store.add_parsable_certificates(res.certs).0 == 0` in bare containers. Always set `User-Agent: barehand/<version>`, and call `.no_proxy()` only when `api_base` is a loopback host (`127.0.0.1`, `localhost`, `::1`, or `0.0.0.0`) so `reqwest`'s built-in env and OS system-proxy detection remains active for external API hosts. Stream via `futures-util` and a custom ~60-line byte-line SSE parser in `src/providers/sse.rs`.
 - JSON and deterministic ordering: `serde`, `serde_json` (`features = ["preserve_order"]`), and `indexmap`, plus a recursive `BTreeMap` key canonicalizer for wire transcript items and a crate-wide `clippy.toml` ban on `std::collections::HashMap`.
-- Hashing, IDs, and OS primitives: `sha2`, `hex`, `uuid` (`v4`), `base64`, `std::fs::File::try_lock` (stdlib since Rust 1.89; no `fs2`), `libc` (for `killpg` on Unix), `glob-match`, `httpdate`, `regex`, `tempfile`, `thiserror`, `rand` (0.9 API: `rand::rng()` and `random_range()`), `chrono`, and optional `clap` (gated behind the default-on `cli` feature).
+- Hashing, IDs, and OS primitives: `sha2`, `hex`, `uuid` (`v4`), `base64`, `std::fs::File::try_lock` (stdlib since Rust 1.89; no `fs2`), `libc` (for `killpg` on Unix), `glob-match`, `httpdate`, `regex`, `tempfile`, `thiserror`, `rand` (0.9 API: `rand::rng()` and `random_range()`), `chrono`, and optional `clap` and `reedline` (gated behind the default-on `cli` feature). `reedline` stays at 0.49, because later releases need Rust 1.95.
 - Optional crates for Phase 7 extensions: `tokio-tungstenite` (WebSocket steering), `ratatui` and `crossterm` (interactive TUI).
 
 ### Module layout
@@ -578,6 +579,7 @@ src/
   agent.rs              # Core ReAct loop, bounded recovery loop, stop conditions, meter, unexpected_cache_miss diff
   calltrace.rs          # External content-addressed blobs.jsonl + prefix-delta requests.jsonl
   cli.rs                # Interactive terminal loop, slash commands, folder trust prompt (#[cfg(feature = "cli")])
+  input.rs              # Multiline prompt editor, prompt history, plain-line input without a terminal (#[cfg(feature = "cli")])
   providers/
     mod.rs              # AnyProvider static dispatch, NormalizedResponse, SendContext, canonicalize_json, effort mapping
     sse.rs              # Custom async byte-line SSE framer (raw byte split, BOM strip, cursor, idle timeout)

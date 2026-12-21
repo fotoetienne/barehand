@@ -1,0 +1,487 @@
+//! What the user types in the interactive loop: a multiline editor with persistent history on
+//! a terminal, plain lines otherwise. Compiled only with the `cli` feature.
+//!
+//! The terminal is in raw mode only while [`Input::read`] waits. During a turn it is in its
+//! normal mode, so `Ctrl-C` arrives as `SIGINT` and `bash` commands find it unchanged.
+
+use std::borrow::Cow;
+use std::io::{IsTerminal, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use reedline::{
+    EditCommand, Emacs, FileBackedHistory, History, HistoryItem, KeyCode, KeyModifiers, Prompt,
+    PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, Signal,
+    default_emacs_keybindings,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::cli::Signals;
+
+/// Prompts kept in the history file.
+const HISTORY_LIMIT: usize = 10_000;
+
+/// How long an interrupted editor may take to give the terminal back. It looks for the
+/// interruption every 100 ms, but a terminal that does not answer its queries holds it up for
+/// 2 s each.
+const EDITOR_STOP: Duration = Duration::from_secs(5);
+
+/// How waiting for input ended.
+pub(crate) enum Read {
+    Text(String),
+    /// End of input, or `Ctrl-D` on an empty prompt.
+    Eof,
+    /// `Ctrl-C` or `SIGINT`: what was typed is gone.
+    Interrupted,
+    /// `SIGTERM`.
+    Terminate,
+}
+
+/// Where input comes from.
+pub(crate) enum Input {
+    Lines(UnboundedReceiver<String>),
+    Editor(Box<Editor>),
+}
+
+impl Input {
+    /// The editor needs a terminal on both ends: it reads keys from stdin and draws on stdout.
+    pub(crate) fn new(home: &Path) -> Self {
+        let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
+        if dumb || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Self::Lines(spawn_stdin_reader());
+        }
+        Self::Editor(Box::new(Editor {
+            history: home.join("history"),
+            history_on: false,
+            message: None,
+            answer: None,
+            stop: Arc::default(),
+        }))
+    }
+
+    /// Turns the history file on or off, for the messages read from now on.
+    pub(crate) fn set_history(&mut self, on: bool) {
+        if let Self::Editor(e) = self
+            && e.history_on != on
+        {
+            e.history_on = on;
+            e.message = None;
+        }
+    }
+
+    /// Adds a message that [`Input::message`] did not read to the history file.
+    pub(crate) fn remember(&self, text: &str) {
+        if let Self::Editor(e) = self
+            && e.history_on
+            && !text.trim().is_empty()
+            && let Err(err) = append_history(&e.history, text)
+        {
+            warn_history(&e.history, &err);
+        }
+    }
+
+    /// Reads the next message.
+    pub(crate) async fn message(&mut self, signals: &mut Signals) -> Read {
+        self.read("> ", true, signals).await
+    }
+
+    /// Reads the answer to `question`, which stays out of the history.
+    pub(crate) async fn answer(&mut self, question: &str, signals: &mut Signals) -> Read {
+        self.read(question, false, signals).await
+    }
+
+    async fn read(&mut self, prompt: &str, message: bool, signals: &mut Signals) -> Read {
+        if let Self::Editor(e) = self {
+            match e.read(prompt, message, signals).await {
+                Ok(read) => return read,
+                Err(err) => {
+                    eprintln!("barehand: the prompt editor failed ({err}); reading plain lines");
+                    *self = Self::Lines(spawn_stdin_reader());
+                }
+            }
+        }
+        let Self::Lines(lines) = self else {
+            unreachable!("a failed editor was just replaced");
+        };
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let read = tokio::select! {
+            line = lines.recv() => line.map_or(Read::Eof, Read::Text),
+            _ = signals.int.recv() => Read::Interrupted,
+            _ = signals.term.recv() => return Read::Terminate,
+        };
+        if !matches!(read, Read::Text(_)) {
+            eprintln!();
+        }
+        read
+    }
+}
+
+/// Lines from stdin, read on a thread so the loop can keep watching signals.
+fn spawn_stdin_reader() -> UnboundedReceiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        loop {
+            let mut line = String::new();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\n', '\r']).to_string();
+                    if tx.send(trimmed).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+// ----- editor -----
+
+pub(crate) struct Editor {
+    history: PathBuf,
+    history_on: bool,
+    /// Built on first use, because that asks the terminal what it supports. `None` as well
+    /// while a thread is reading with it.
+    message: Option<Reedline>,
+    /// A second editor for questions, so answers never mix with messages.
+    answer: Option<Reedline>,
+    /// Makes the reading thread return.
+    stop: Arc<AtomicBool>,
+}
+
+impl Editor {
+    async fn read(
+        &mut self,
+        prompt: &str,
+        message: bool,
+        signals: &mut Signals,
+    ) -> std::io::Result<Read> {
+        let slot = if message {
+            &mut self.message
+        } else {
+            &mut self.answer
+        };
+        let editor = slot.take();
+        let history = (message && self.history_on).then(|| self.history.clone());
+        let stop = self.stop.clone();
+        stop.store(false, Ordering::Relaxed);
+        let prompt = PlainPrompt(prompt.to_string());
+        let _guard = TerminalGuard::new()?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        // Not `spawn_blocking`: the runtime would wait for a thread that is stuck at exit.
+        std::thread::spawn(move || {
+            let history = history.as_deref();
+            let mut editor = editor.unwrap_or_else(|| {
+                build_editor(history, if message { HISTORY_LIMIT } else { 0 }, stop)
+            });
+            let read = read_with(&mut editor, history, &prompt);
+            let _ = tx.send((editor, read));
+        });
+
+        // The signal that ends the wait, `true` for `SIGTERM`. The thread still has to give
+        // the terminal back.
+        let mut caught: Option<bool> = None;
+        let deadline = tokio::time::sleep(Duration::MAX);
+        tokio::pin!(deadline);
+        let done = loop {
+            let term = tokio::select! {
+                done = &mut rx => break Some(done),
+                _ = signals.int.recv() => false,
+                _ = signals.term.recv() => true,
+                () = &mut deadline => break None,
+            };
+            if caught.is_none() {
+                deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + EDITOR_STOP);
+            }
+            caught = Some(term || caught == Some(true));
+            self.stop.store(true, Ordering::Relaxed);
+        };
+        let result = match done {
+            Some(Ok((editor, read))) => {
+                *slot = Some(editor);
+                read
+            }
+            // The thread panicked; unwinding restored the terminal.
+            Some(Err(_)) => Err(std::io::Error::other("it stopped unexpectedly")),
+            None => {
+                restore_terminal();
+                Err(std::io::Error::other("the terminal does not respond"))
+            }
+        };
+        match caught {
+            Some(true) => Ok(Read::Terminate),
+            Some(false) => result.map(|_| Read::Interrupted),
+            None => result,
+        }
+    }
+}
+
+fn build_editor(history: Option<&Path>, limit: usize, stop: Arc<AtomicBool>) -> Reedline {
+    let mut keys = default_emacs_keybindings();
+    // `Shift+Enter` and `Alt+Enter` are bound to this by default.
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('j'),
+        ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
+    );
+    // Raw mode takes `Ctrl-Z` away from the shell's job control.
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('z'),
+        ReedlineEvent::ExecuteHostCommand(String::new()),
+    );
+    let on_disk = history.and_then(|path| {
+        open_history(path)
+            .inspect_err(|e| warn_history(path, e))
+            .ok()
+    });
+    let history = on_disk
+        .unwrap_or_else(|| FileBackedHistory::new(limit).expect("the limit is below usize::MAX"));
+    Reedline::create()
+        .with_history(Box::new(history))
+        .with_edit_mode(Box::new(Emacs::new(keys)))
+        .with_break_signal(stop)
+        .with_ansi_colors(false)
+        .use_bracketed_paste(true)
+        // Lets terminals that support it report `Shift+Enter`.
+        .use_kitty_keyboard_enhancement(true)
+}
+
+/// Reads one prompt on the current thread. The terminal is back in its normal mode afterwards.
+fn read_with(
+    editor: &mut Reedline,
+    history: Option<&Path>,
+    prompt: &PlainPrompt,
+) -> std::io::Result<Read> {
+    // Picks up what other sessions added.
+    sync_history(editor, history);
+    loop {
+        return Ok(match editor.read_line(prompt)? {
+            Signal::Success(text) => {
+                // Now rather than on drop: the process may end without unwinding.
+                sync_history(editor, history);
+                Read::Text(text)
+            }
+            Signal::CtrlD => Read::Eof,
+            Signal::HostCommand(_) => {
+                println!();
+                suspend();
+                continue;
+            }
+            Signal::ExternalBreak(_) => {
+                editor.run_edit_commands(&[EditCommand::Clear]);
+                println!();
+                Read::Interrupted
+            }
+            // `CtrlC`; the enum is open.
+            _ => Read::Interrupted,
+        });
+    }
+}
+
+/// Stops the process group as `Ctrl-Z` does, and returns once it is continued.
+fn suspend() {
+    // SAFETY: signals the caller's own process group.
+    unsafe { libc::kill(0, libc::SIGTSTP) };
+    // Another thread may take the signal, so the stop can come a moment after `kill` returns.
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// `> ` in front of the first line and an indent of the same width in front of the others.
+struct PlainPrompt(String);
+
+impl Prompt for PlainPrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.0)
+    }
+
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        Cow::Borrowed("  ")
+    }
+
+    fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
+        Cow::Owned(format!("(history: {}) ", search.term))
+    }
+}
+
+// ----- history file -----
+
+/// Makes sure the history file exists and only its owner can read it. `reedline` would create
+/// it with the default permissions.
+fn secure_history(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // Not a device: the file may be a link to `/dev/null`.
+    if meta.is_file() && meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn open_history(path: &Path) -> std::io::Result<FileBackedHistory> {
+    secure_history(path)?;
+    FileBackedHistory::with_file(HISTORY_LIMIT, path.to_path_buf()).map_err(std::io::Error::other)
+}
+
+fn append_history(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut history = open_history(path)?;
+    history
+        .save(HistoryItem::from_command_line(text))
+        .map_err(std::io::Error::other)?;
+    history.sync()
+}
+
+fn sync_history(editor: &mut Reedline, path: Option<&Path>) {
+    if let Some(path) = path
+        && let Err(e) = secure_history(path).and_then(|()| editor.sync_history())
+    {
+        warn_history(path, &e);
+    }
+}
+
+fn warn_history(path: &Path, e: &std::io::Error) {
+    eprintln!(
+        "barehand: warning: cannot use the prompt history {}: {e}",
+        path.display()
+    );
+}
+
+// ----- terminal state -----
+
+/// The terminal settings from before the first prompt.
+static NORMAL_MODE: OnceLock<libc::termios> = OnceLock::new();
+
+/// Signals that end the process at once by default, which would leave the terminal raw.
+/// `SIGINT` and `SIGTERM` have handlers of their own.
+const FATAL: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGQUIT];
+
+/// While it lives, [`FATAL`] signals restore the terminal before they end the process.
+struct TerminalGuard([libc::sighandler_t; FATAL.len()]);
+
+impl TerminalGuard {
+    fn new() -> std::io::Result<Self> {
+        if NORMAL_MODE.get().is_none() {
+            // SAFETY: tcgetattr fills a zeroed termios.
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = NORMAL_MODE.set(t);
+        }
+        Ok(Self(FATAL.map(|sig| {
+            // SAFETY: the handler only makes async-signal-safe calls.
+            let old =
+                unsafe { libc::signal(sig, restore_and_die as *const () as libc::sighandler_t) };
+            if old == libc::SIG_IGN {
+                // `nohup`: keep ignoring it.
+                // SAFETY: as above.
+                unsafe { libc::signal(sig, old) };
+            }
+            old
+        })))
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        for (sig, old) in FATAL.into_iter().zip(self.0) {
+            // SAFETY: puts back the action that was there before.
+            unsafe { libc::signal(sig, old) };
+        }
+    }
+}
+
+/// Undoes everything the editor changes: raw mode, bracketed paste, the keyboard protocol, and
+/// a hidden cursor. Async-signal-safe.
+fn restore_terminal() {
+    const RESET: &[u8] = b"\x1b[?2004l\x1b[<1u\x1b[?25h\r\n";
+    if let Some(t) = NORMAL_MODE.get() {
+        // SAFETY: `t` is a valid termios and `RESET` a valid buffer.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, t);
+            libc::write(1, RESET.as_ptr().cast(), RESET.len());
+        }
+    }
+}
+
+extern "C" fn restore_and_die(sig: libc::c_int) {
+    restore_terminal();
+    // SAFETY: `signal` and `raise` are async-signal-safe.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn history_is_private_multiline_and_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("home").join("history");
+        append_history(&path, "one\ntwo").unwrap();
+        assert_eq!(mode(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        append_history(&path, "three").unwrap();
+        assert_eq!(mode(&path), 0o600, "a readable file is made private");
+
+        let history = open_history(&path).unwrap();
+        let newest = history.load(reedline::HistoryItemId(1)).unwrap();
+        assert_eq!(newest.command_line, "three");
+        let oldest = history.load(reedline::HistoryItemId(0)).unwrap();
+        assert_eq!(oldest.command_line, "one\ntwo");
+    }
+
+    #[test]
+    fn history_drops_the_oldest_prompts_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let old: String = (0..HISTORY_LIMIT).map(|i| format!("p{i}\n")).collect();
+        std::fs::write(&path, old).unwrap();
+        append_history(&path, "newest").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), HISTORY_LIMIT);
+        assert_eq!((lines[0], lines[HISTORY_LIMIT - 1]), ("p1", "newest"));
+    }
+
+    #[test]
+    fn a_history_linked_to_a_device_leaves_the_device_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let before = mode(Path::new("/dev/null"));
+        append_history(&path, "x").unwrap();
+        assert_eq!(mode(Path::new("/dev/null")), before);
+    }
+}

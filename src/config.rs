@@ -36,7 +36,7 @@ const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start 
 
 /// Configuration keys honored only from the user-level `$BAREHAND_HOME/config.json`.
 /// These are never written to or loaded from a session's `config.json`.
-pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects"];
+pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects", "prompt_history"];
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -492,6 +492,9 @@ pub struct Config {
     pub hooks: HooksConfig,
     pub mcp_servers: BTreeMap<String, Value>,
     pub projects: BTreeMap<String, Value>,
+    /// Keep the prompts typed in interactive sessions in `$BAREHAND_HOME/history`.
+    #[serde(default = "default_true")]
+    pub prompt_history: bool,
 }
 
 impl Default for Config {
@@ -545,12 +548,13 @@ impl Config {
             hooks: HooksConfig::default(),
             mcp_servers: BTreeMap::new(),
             projects: BTreeMap::new(),
+            prompt_history: true,
         }
     }
 
     /// Loads partial JSON overlaid field-by-field onto defaults, then validates bounds.
     ///
-    /// Honors all keys, including user-level-only keys (`hooks`, `mcp_servers`, `projects`).
+    /// Honors all keys, including user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]).
     /// For session `config.json` files, use [`Config::load`] or [`Config::load_from_json`].
     pub fn from_json_overlay(raw: &str, interactive: bool) -> Result<Self, ConfigError> {
         let overlay = parse_config_object(raw)?;
@@ -559,7 +563,7 @@ impl Config {
 
     /// Loads the effective configuration by layering defaults, then optional user-level
     /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
-    /// user-level-only keys (`hooks`, `mcp_servers`, `projects`) removed before overlaying.
+    /// user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]) removed before overlaying.
     /// `no_tools` is the exception to the layering: either file can turn it on, and neither
     /// can turn off the other's.
     ///
@@ -608,8 +612,8 @@ impl Config {
         Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)
     }
 
-    /// Serializes `self` to a JSON object with user-level-only keys (`hooks`,
-    /// `mcp_servers`, `projects`) omitted, suitable for writing a session's `config.json`.
+    /// Serializes `self` to a JSON object with user-level-only keys
+    /// ([`USER_LEVEL_ONLY_KEYS`]) omitted, suitable for writing a session's `config.json`.
     ///
     /// `extra_headers` is omitted too. A session's `config.json` may set it by hand, but
     /// values from the user-level config or the command line are never copied there.
@@ -742,7 +746,7 @@ fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
-/// Removes top-level user-level-only keys (`hooks`, `mcp_servers`, `projects`) from
+/// Removes top-level user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]) from
 /// `value` if it is a JSON object, returning the removed key names in canonical order.
 pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
     let Some(map) = value.as_object_mut() else {
