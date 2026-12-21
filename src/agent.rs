@@ -2124,9 +2124,9 @@ impl Agent {
         self.session
             .meta
             .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
-        // The cache may have expired while the provider waited to retry.
+        // The cache may have expired before the attempt that succeeded.
         if retried.result.is_ok() {
-            self.journal_cache_expiry(sent_at + retried.retry_sleep.as_secs_f64());
+            self.journal_cache_expiry(sent_at + retried.last_attempt_after.as_secs_f64());
         }
         Ok(retried)
     }
@@ -2357,9 +2357,7 @@ impl Agent {
             None if meta.transcript_edit_pending => self.store.estimate_tokens(),
             None => meta.last_context_tokens,
         };
-        let ttl_s = meta
-            .last_cache_ttl_s
-            .unwrap_or_else(|| self.cfg.configured_cache_ttl_s());
+        let ttl_s = meta.cache_ttl_s(&self.cfg);
         self.journal.emit(
             meta.turn,
             "cache_expired",

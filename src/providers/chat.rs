@@ -72,6 +72,7 @@ impl ChatProvider {
         let failed = |err: ModelError| Retried {
             result: Err(err),
             retry_sleep: Duration::ZERO,
+            last_attempt_after: Duration::ZERO,
         };
         // Request prep reads, hashes and encodes images; skip it when cancelled.
         if ctx.cancel.is_cancelled() {

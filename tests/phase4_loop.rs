@@ -4697,3 +4697,26 @@ async fn a_cache_that_expires_during_a_retry_wait_is_logged_once() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
 }
+
+#[tokio::test]
+async fn a_cache_that_expires_during_a_slow_failed_attempt_is_logged_once() {
+    // The wait alone would end before the expiry.
+    let slow_failure = Reply::status(429, "slow down")
+        .retry_after("0.2")
+        .delay(Duration::from_secs(3));
+    let env = Env::new(vec![say("a"), slow_failure, say("b")]).await;
+    let mut cfg = env.cfg();
+    cfg.prompt_cache_retention = Some("24h".into());
+    cfg.stream_max_retries = 1;
+    let (_, agent) = run(&env, cfg.clone()).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    age(&dir, 86_400.0 - 2.0);
+    let mut agent = env.reopen(&dir, cfg);
+    agent.submit_user_message("next").unwrap();
+    agent.run_turn(false).await.unwrap();
+    assert_eq!(env.server.request_count(), 3);
+    let events = cache_expired(&agent);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0]["gap_s"].as_f64().unwrap() >= 86_400.0);
+}

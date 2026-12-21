@@ -354,12 +354,17 @@ impl Meta {
         }
     }
 
+    /// How long the prompt cache lives after the last accepted call, in seconds. A session saved
+    /// without `last_cache_ttl_s` uses the TTL of `cfg`.
+    pub(crate) fn cache_ttl_s(&self, cfg: &Config) -> u64 {
+        self.last_cache_ttl_s
+            .unwrap_or_else(|| cfg.configured_cache_ttl_s())
+    }
+
     /// Whether the prompt cache of the last accepted call is still alive at `now`, if the
     /// session goes on with `cfg`.
     pub fn cache_state(&self, cfg: &Config, now: f64) -> CacheState {
-        let ttl_s = self
-            .last_cache_ttl_s
-            .unwrap_or_else(|| cfg.configured_cache_ttl_s());
+        let ttl_s = self.cache_ttl_s(cfg);
         CacheClock {
             last_call_ts: self.last_call_ts,
             ttl_s,

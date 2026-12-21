@@ -49,6 +49,7 @@ impl ResponsesProvider {
             return Retried {
                 result: Err(ModelError::cancelled()),
                 retry_sleep: std::time::Duration::ZERO,
+                last_attempt_after: std::time::Duration::ZERO,
             };
         }
         let headers = match custom_headers(ctx.cfg, ProviderKind::OpenaiResponses) {
@@ -59,6 +60,7 @@ impl ResponsesProvider {
                         message: e.to_string(),
                     })),
                     retry_sleep: std::time::Duration::ZERO,
+                    last_attempt_after: std::time::Duration::ZERO,
                 };
             }
         };
@@ -71,6 +73,7 @@ impl ResponsesProvider {
                         message: format!("cannot serialize request: {e}"),
                     })),
                     retry_sleep: std::time::Duration::ZERO,
+                    last_attempt_after: std::time::Duration::ZERO,
                 };
             }
         };
