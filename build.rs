@@ -40,7 +40,7 @@ fn commit(root: &Path) -> Option<String> {
         ],
     )?;
     let (hash, date) = head.split_once(' ')?;
-    let dirty = match git(root, &["status", "--porcelain"])?.as_str() {
+    let dirty = match git(root, &["status", "--porcelain", "--untracked-files=normal"])?.as_str() {
         "" => "",
         _ => "-dirty",
     };
@@ -49,6 +49,9 @@ fn commit(root: &Path) -> Option<String> {
 
 /// The paths whose changes can change the version text or the binary. Cargo reruns the build
 /// script every time if one of them does not exist, so only existing paths are listed.
+///
+/// Other files, such as the README, also count for `-dirty` but do not cause a rebuild. The mark
+/// says whether they had changes when the binary was last built.
 pub fn watched(root: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = SOURCES.iter().map(|p| root.join(p)).collect();
     let git_path = |name: &str| {
@@ -56,6 +59,12 @@ pub fn watched(root: &Path) -> Vec<PathBuf> {
         Some(root.join(path))
     };
     paths.extend(git_path("HEAD"));
+    // Reftable repositories keep HEAD and the branches here. A linked worktree has its own table
+    // for HEAD, and shares the one for branches.
+    paths.extend(git_path("reftable/tables.list"));
+    if let Some(shared) = git(root, &["rev-parse", "--git-common-dir"]) {
+        paths.push(root.join(shared).join("reftable/tables.list"));
+    }
     // Fails on a detached HEAD, which holds the commit itself.
     if let Some(branch) = git(root, &["symbolic-ref", "--quiet", "HEAD"])
         && let Some(file) = git_path(&branch)

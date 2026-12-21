@@ -21,6 +21,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DEFAULT_REF_FORMAT", "files")
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.com")
         .env("GIT_COMMITTER_NAME", "t")
@@ -36,6 +37,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn repo() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
+    // The build script reads the developer's configuration, and this overrides it.
+    git(dir.path(), &["config", "core.abbrev", "7"]);
     fs::write(dir.path().join("Cargo.toml"), "a").unwrap();
     git(dir.path(), &["add", "Cargo.toml"]);
     git(dir.path(), &["commit", "-q", "-m", "one"]);
@@ -50,8 +53,10 @@ fn the_binary_prints_its_version() {
         .unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    // The commit is absent when the tests run from a packaged source tree.
-    let commit = if Path::new(env!("CARGO_MANIFEST_DIR")).join(".git").exists() {
+    // The commit is absent when the tests run from a packaged source tree, or git cannot read
+    // the checkout.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let commit = if version_text(root, "").contains('(') {
         r" \([0-9a-f]{4,40}(-dirty)? \d{4}-\d{2}-\d{2}\)"
     } else {
         ""
