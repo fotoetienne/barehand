@@ -17,6 +17,11 @@ build:
 build-release:
     cargo build --workspace --release
 
+# Pull latest from git (fast-forward only) and rebuild in release mode
+update:
+    git pull --ff-only
+    cargo build --workspace --release
+
 # Run all tests (requires cargo-nextest: cargo install cargo-nextest)
 test:
     cargo nextest run --workspace
