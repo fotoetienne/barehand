@@ -16,6 +16,7 @@ jobs:
   check:
     name: Format, Clippy, Tests, and Deny
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -35,6 +36,19 @@ jobs:
           test "$COUNT" -eq 1
       - name: Run workspace tests
         run: cargo test --workspace --locked
+      - name: Run the library API tests without the CLI feature
+        run: cargo test --locked --test library_api --no-default-features
+      # The Python suites skip the tests that need this binary when it is missing.
+      - name: Build the release binary
+        run: |
+          cargo build --release --locked
+          test -x target/release/barehand
+      - name: Run the bench tests
+        timeout-minutes: 10
+        run: python3 bench/test_bench.py -v
+      - name: Run the Harbor adapter tests
+        timeout-minutes: 10
+        run: python3 contrib/harbor/test_barehand_agent.py -v
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
       - name: Cargo deny
