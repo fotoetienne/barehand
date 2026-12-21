@@ -30,6 +30,8 @@ struct SwitchedMeta {
     rollback_tried_with_tail: bool,
     cache_anchors: Vec<usize>,
     prev_cache_anchors: Vec<usize>,
+    #[serde(default)]
+    prefix_changed: bool,
     prompt_transcript_path: Option<String>,
     prompt_override: Option<PromptOverride>,
     prompt_sha: Option<String>,
@@ -49,6 +51,7 @@ impl SwitchedMeta {
             rollback_tried_with_tail: meta.rollback_tried_with_tail,
             cache_anchors: meta.cache_anchors,
             prev_cache_anchors: meta.prev_cache_anchors,
+            prefix_changed: meta.prefix_changed,
             prompt_transcript_path: meta.prompt_transcript_path,
             prompt_override: meta.prompt_override,
             prompt_sha: meta.prompt_sha,
@@ -180,6 +183,7 @@ impl SwitchUndo {
         meta.rollback_tried_with_tail = old.rollback_tried_with_tail;
         meta.cache_anchors = old.cache_anchors;
         meta.prev_cache_anchors = old.prev_cache_anchors;
+        meta.prefix_changed = old.prefix_changed;
         meta.prompt_transcript_path = old.prompt_transcript_path;
         meta.prompt_override = old.prompt_override;
         meta.prompt_sha = old.prompt_sha;
@@ -756,5 +760,34 @@ mod tests {
         store.undo_unfinished_switch().unwrap();
         assert_eq!(std::fs::read(&store.path).unwrap(), edit);
         assert!(unreported_edits(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovering_an_unfinished_switch_restores_prefix_changed() {
+        let original = history();
+        let switched = bytes(&convert(&original, OpenaiResponses, Anthropic));
+        for before in [false, true] {
+            let mut stopped = Stopped::new(Some(&bytes(&original)), &switched);
+            stopped.undo.meta.prefix_changed = before;
+            stopped.undo.save(&stopped.state()).unwrap();
+            // The switch got as far as saving `meta.json`.
+            let meta_path = stopped.state().join("meta.json");
+            let mut meta = Meta::new("id".into(), "key".into(), 0.0, None);
+            meta.prefix_changed = true;
+            write_meta(&meta_path, &meta).unwrap();
+
+            assert!(recover(stopped.root.path()).unwrap().is_some());
+            let raw = std::fs::read(&meta_path).unwrap();
+            let meta: Meta = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(meta.prefix_changed, before);
+        }
+        // A record from before the field existed is still readable.
+        let stopped = Stopped::new(Some(&bytes(&original)), &switched);
+        let mut old = serde_json::to_value(&stopped.undo).unwrap();
+        old["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("prefix_changed");
+        assert!(SwitchUndo::parse(old.to_string().as_bytes()).is_ok());
     }
 }
