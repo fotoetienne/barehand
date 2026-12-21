@@ -973,6 +973,7 @@ impl Agent {
 
     /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
     /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
+    /// After an error the message is not part of the session.
     pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
         if text.trim().is_empty() {
             return Err(AgentError::Usage("the message is empty".to_string()));
@@ -986,15 +987,22 @@ impl Agent {
                 trusted_root(&self.cfg).as_deref(),
                 &self.cfg,
             );
+            let item = self.provider.user_message(&[&context, text]);
+            self.push_item(item);
+            if let Err(e) = self.commit(false) {
+                // Take the message back, so the caller can submit it again. Also from the
+                // file, in case only `meta.json` could not be saved.
+                self.store
+                    .rewrite_items(&mut self.session.meta, |items| items.clear());
+                let _ = self.commit(false);
+                return Err(e);
+            }
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
                 "user",
                 json!({"text": text, "images": 0, "queued": false, "context_only": false}),
             );
-            let item = self.provider.user_message(&[&context, text]);
-            self.push_item(item);
-            self.commit(false)?;
         } else {
             self.queue_user_message(text);
         }

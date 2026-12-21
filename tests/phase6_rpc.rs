@@ -696,6 +696,29 @@ async fn messages_behind_an_unreadable_edit_are_reported_and_kept() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_first_submit_that_cannot_be_saved_can_be_sent_again() {
+    use std::os::unix::fs::PermissionsExt;
+    // Where `transcript.json` is, and where only `meta.json` is.
+    for part in ["", ".state"] {
+        let env = Env::new(vec![say("one")]).await;
+        let mut p = env.ready(&[]).await;
+        let dir = env.session().join(part);
+        let mode = |bits| std::fs::set_permissions(&dir, PermissionsExt::from_mode(bits)).unwrap();
+        let submit = json!({"type": "submit", "text": "only once"});
+        mode(0o500);
+        let refused = p.ask("a", submit.clone()).await;
+        mode(0o700);
+        assert_eq!(refused["ok"], false, "{part:?}");
+        assert!(!transcript(&env.session()).contains("only once"));
+
+        assert_eq!(p.ask("b", submit).await["ok"], true);
+        assert_eq!(p.idle(1).await["status"], "replied");
+        let sent = env.server.requests()[0].json()["input"].to_string();
+        assert_eq!(sent.matches("only once").count(), 1, "{part:?}: {sent}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_that_cannot_save_queued_messages_exits_1() {
     use std::os::unix::fs::PermissionsExt;
     let env = Env::new(vec![call(WAIT_FOR_GO)]).await;

@@ -266,6 +266,8 @@ struct Shared {
 struct QueueState {
     /// Bytes queued and not yet written and flushed.
     pending: usize,
+    /// The part of `pending` that belongs to events larger than the limit.
+    pending_oversized: usize,
     /// No further events are accepted.
     closed: bool,
 }
@@ -350,11 +352,13 @@ impl JsonlWriter {
         let state = shared.clone();
         std::thread::spawn(move || {
             for line in queue {
-                if let Err(e) = write_line(&mut out, &line, &state) {
+                if let Err(e) = write_line(&mut out, &line, line.len() > limit, &state) {
                     state.give_up();
                     // Before `drain` can return: the process may exit then.
                     report(&format!("cannot write events to stdout: {e}"));
-                    state.lock().pending = 0;
+                    let mut st = state.lock();
+                    (st.pending, st.pending_oversized) = (0, 0);
+                    drop(st);
                     state.progress.notify_all();
                     return;
                 }
@@ -368,8 +372,10 @@ impl JsonlWriter {
         }
     }
 
-    /// Also counts the reader as too far behind when it takes nothing for `stall` while a
-    /// single event larger than the queue waits. Otherwise only the next event would tell.
+    /// Lets events larger than the queue wait on top of its limit for a reader that keeps
+    /// reading: it counts as too far behind once it takes nothing for `stall` while they wait.
+    /// Without this, such an event goes out only when nothing else waits, and the next event
+    /// fits only after most of it was read.
     pub fn give_up_after(mut self, stall: Duration) -> Self {
         self.stall = Some(stall);
         self
@@ -395,8 +401,15 @@ impl JsonlWriter {
         if st.closed {
             return;
         }
-        // A single event larger than the limit still goes out when nothing else waits.
-        if st.pending > 0 && st.pending + bytes.len() > self.limit {
+        let oversized = bytes.len() > self.limit;
+        let too_far_behind = if self.stall.is_some() {
+            // `watch` decides about the oversized ones.
+            !oversized && st.pending - st.pending_oversized + bytes.len() > self.limit
+        } else {
+            // A single event larger than the limit still goes out when nothing else waits.
+            st.pending > 0 && st.pending + bytes.len() > self.limit
+        };
+        if too_far_behind {
             // Under the same lock, so no later event follows the one dropped here.
             st.closed = true;
             drop(st);
@@ -404,8 +417,10 @@ impl JsonlWriter {
             warn(TOO_FAR_BEHIND);
             return;
         }
-        let oversized = bytes.len() > self.limit;
         st.pending += bytes.len();
+        if oversized {
+            st.pending_oversized += bytes.len();
+        }
         // Sent under the lock, so the order is that of the accounting.
         let _ = self.lines.send(bytes);
         drop(st);
@@ -457,12 +472,22 @@ impl JsonlWriter {
 }
 
 /// Writes and flushes one line, reporting progress as the reader takes it.
-fn write_line(out: &mut impl Write, line: &[u8], shared: &Shared) -> std::io::Result<()> {
+fn write_line(
+    out: &mut impl Write,
+    line: &[u8],
+    oversized: bool,
+    shared: &Shared,
+) -> std::io::Result<()> {
     for chunk in line.chunks(WRITE_CHUNK) {
         out.write_all(chunk)?;
         // Each time: `Stdout` holds back a partial line.
         out.flush()?;
-        shared.lock().pending -= chunk.len();
+        let mut st = shared.lock();
+        st.pending -= chunk.len();
+        if oversized {
+            st.pending_oversized -= chunk.len();
+        }
+        drop(st);
         shared.progress.notify_all();
     }
     Ok(())
@@ -648,6 +673,38 @@ mod tests {
         w.write(&big);
         assert!(w.drain(None));
         assert_eq!(lines(&sink).len(), 2);
+    }
+
+    #[test]
+    fn events_around_an_oversized_one_wait_for_a_reader_that_reads() {
+        let small = |turn| AgentEvent::ResponseCompleted { turn };
+        let big = AgentEvent::TextDelta {
+            turn: 2,
+            text: "x".repeat(5_000),
+        };
+        let sink = Sink::default();
+        let (gate, opened) = mpsc::channel();
+        let w = JsonlWriter::with_limit(Gated(opened, sink.clone()), 1_000)
+            .give_up_after(Duration::from_secs(60));
+        // All queued before any of it is read.
+        w.write(&small(1));
+        w.write(&big);
+        w.write(&small(3));
+        drop(gate);
+        assert!(w.drain(None));
+        let turns: Vec<Value> = lines(&sink).iter().map(|l| l["turn"].clone()).collect();
+        assert_eq!(json!(turns), json!([1, 2, 3]));
+        assert!(!w.shared.lock().closed);
+
+        // The limit still holds for the others.
+        let (_gate, opened) = mpsc::channel::<()>();
+        let w = JsonlWriter::with_limit(Gated(opened, Sink::default()), 1_000)
+            .give_up_after(Duration::from_secs(60));
+        w.write(&big);
+        for turn in 0..100 {
+            w.write(&small(turn));
+        }
+        assert!(w.shared.lock().closed);
     }
 
     #[test]

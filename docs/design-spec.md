@@ -163,7 +163,7 @@ A queued message goes out with the next model call of the running turn. If there
 | Cause | Session | Exit code |
 |---|---|---|
 | `shutdown` between turns | `idle` (an `error` or `stopped_*` status stays) | `0` |
-| Disconnect: stdin EOF, a failed write to stdout, or a reader more than 16 MiB behind (one larger event, such as a `state` response, may wait as long as some of it is read every 10 seconds) | A running turn finishes first, queued messages included; then as above | `0` |
+| Disconnect: stdin EOF, a failed write to stdout, or a reader more than 16 MiB behind (a single event larger than that, such as a `state` response, does not count, but some output has to be read every 10 seconds while it waits) | A running turn finishes first, queued messages included; then as above | `0` |
 | `shutdown` during a turn, `SIGTERM` at any time | `interrupted`, with `log/result.md` | `143` |
 | Startup failure, `SessionBusy` included | unchanged | `1` |
 | Queued messages could not be saved at the end, by any of the causes above | without these messages | `1`, with an `error` event and `session_end.status` `error` |
