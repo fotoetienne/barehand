@@ -859,13 +859,13 @@ async fn headless_resume_of_an_interactive_session_has_a_turn_cap() {
     assert!(err.contains("reached max_turns (2)"), "{err}");
 }
 
-/// The session id a caller reads from the `barehand: session <dir>` line on stderr.
-fn id_on_stderr(err: &str) -> String {
-    let dir = err
-        .lines()
+/// The session id a caller reads from the `barehand: session <dir>` line on stderr. `None`
+/// until the whole line is there.
+fn id_on_stderr(err: &str) -> Option<String> {
+    err.split_inclusive('\n')
+        .filter_map(|l| l.strip_suffix('\n'))
         .find_map(|l| l.strip_prefix("barehand: session "))
-        .unwrap_or_else(|| panic!("no session line in {err}"));
-    id_of(Path::new(dir))
+        .map(|dir| id_of(Path::new(dir)))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -900,8 +900,14 @@ async fn headless_runs_lock_the_session_but_not_the_directory() {
     env.write_home_config(true);
     let mut running = env.spawn(&["-p", "first task"]);
     env.wait_for_request(1).await;
-    running.wait_for("barehand: session ", 1).await;
-    let id = id_on_stderr(&running.stderr());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let id = loop {
+        if let Some(id) = id_on_stderr(&running.stderr()) {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "no session line");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
 
     // It is the only session here, so `-c` picks it as well.
     for select in [&["--resume", &id][..], &["-c"]] {
@@ -914,14 +920,14 @@ async fn headless_runs_lock_the_session_but_not_the_directory() {
 
     let (code, out, err) = env.run_to_exit(&env.work(), &["-p", "other task"]).await;
     assert_eq!((code, out.as_str()), (Some(0), "parallel\n"), "{err}");
-    let parallel = id_on_stderr(&err);
+    let parallel = id_on_stderr(&err).unwrap();
     assert_ne!(parallel, id);
 
     let (code, out, err) = env
         .run_to_exit(&env.work(), &["--resume", &id, "--fork", "-p", "variant"])
         .await;
     assert_eq!((code, out.as_str()), (Some(0), "forked\n"), "{err}");
-    let fork = id_on_stderr(&err);
+    let fork = id_on_stderr(&err).unwrap();
     assert!(fork != id && fork != parallel);
 
     // The first session started first but is saved last.
@@ -929,7 +935,7 @@ async fn headless_runs_lock_the_session_but_not_the_directory() {
     assert_eq!(running.exit_code().await, Some(143));
     let (code, out, err) = env.run_to_exit(&env.work(), &["-c", "-p", "go on"]).await;
     assert_eq!((code, out.as_str()), (Some(0), "continued\n"), "{err}");
-    assert_eq!(id_on_stderr(&err), id);
+    assert_eq!(id_on_stderr(&err), Some(id.clone()));
     let kept = transcript_text(&env.sessions().join(&id));
     assert!(kept.contains("go on") && !kept.contains("second task"));
 }

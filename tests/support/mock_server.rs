@@ -195,13 +195,15 @@ impl Drop for MockServer {
 }
 
 async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
-    shared.requests.lock().unwrap().push(Recorded {
-        headers,
-        body: body.to_vec(),
-    });
     let reply = {
+        // Recorded under the script lock: once a test sees request n, reply n is taken, so a
+        // later request cannot get it.
         let mut script = shared.script.lock().unwrap();
         let mut last = shared.last.lock().unwrap();
+        shared.requests.lock().unwrap().push(Recorded {
+            headers,
+            body: body.to_vec(),
+        });
         if let Some(next) = script.pop_front() {
             *last = Some(next);
         }
