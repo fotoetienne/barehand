@@ -770,9 +770,13 @@ impl Agent {
     /// it over `last_good` at once, installs `provider`, and queues a note for the model. Runs
     /// [`Agent::start`] first if the API changes: before it, the history is only on disk.
     ///
-    /// An edit of `transcript.json` that no API has accepted yet, such as one that `start`
-    /// adopts, is converted too and becomes `last_good`. It cannot be rolled back if the new
-    /// API rejects it.
+    /// An edit of `transcript.json` that no API has accepted yet, made before or after `start`,
+    /// is converted too and becomes `last_good`. It cannot be rolled back if the new API
+    /// rejects it.
+    ///
+    /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
+    /// and the session keeps its history and provider. The model is told about the edit in the
+    /// next turn. Fix the file and call this again. A missing file is written anew.
     pub fn switch_api(
         &mut self,
         dst: ProviderKind,
@@ -782,6 +786,16 @@ impl Agent {
         if src != dst {
             // Recovery reads the history, and repairs it in the format of the old provider.
             self.start()?;
+            // `start` does nothing on an agent that already started.
+            self.sync_transcript("between turns")?;
+            // Asks the file, since only the first sync that finds a malformed edit reports it.
+            if let Some(error) = self.store.parse_error_on_disk()? {
+                return Err(AgentError::Usage(format!(
+                    "cannot switch the API: {} was edited but cannot be used ({error}); fix it \
+                     and try again",
+                    self.session.transcript_path().display()
+                )));
+            }
             // Everything fallible runs before any in-memory state moves. The store changes the
             // files as one step: it undoes all of them, `prompt.md` included, if it fails.
             let path_str = self

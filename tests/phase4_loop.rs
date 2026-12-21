@@ -3912,6 +3912,98 @@ async fn switching_the_api_of_a_reopened_session_keeps_its_history() {
     );
 }
 
+/// An agent that ran one turn and is still open, and a function that switches its API.
+async fn agent_to_switch(env: &Env) -> (Agent, impl Fn(&mut Agent) -> Result<(), String>) {
+    let (_, agent) = run(env, env.cfg()).await;
+    let base = env.server.api_base();
+    let switch = move |agent: &mut Agent| {
+        let client = barehand::providers::client::build_client(&base).unwrap();
+        let provider = barehand::AnyProvider::Anthropic(
+            barehand::providers::AnthropicProvider::new(client, None),
+        );
+        agent
+            .switch_api(barehand::config::ProviderKind::Anthropic, provider)
+            .map_err(|e| e.to_string())
+    };
+    (agent, switch)
+}
+
+/// Checks that the switched session holds `history`, in memory and on disk.
+fn assert_switched(agent: &Agent, history: &[Value]) {
+    use barehand::config::ProviderKind;
+    let converted = barehand::providers::convert::convert(
+        history,
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
+    );
+    let dir = &agent.session().dir;
+    assert_eq!(agent.config().provider, ProviderKind::Anthropic);
+    assert_eq!(agent.items(), converted);
+    assert_eq!(disk_items(&dir.join("transcript.json")), converted);
+    assert_eq!(
+        disk_items(&dir.join(".state/transcript.last_good.json")),
+        converted
+    );
+}
+
+#[tokio::test]
+async fn switching_the_api_keeps_an_edit_made_after_start() {
+    let env = Env::new(vec![say("all done")]).await;
+    let (mut agent, switch) = agent_to_switch(&env).await;
+    let mut edited = agent.items().to_vec();
+    edited.push(user_text("added by hand"));
+    let path = agent.session().dir.join("transcript.json");
+    std::fs::write(&path, json!({"items": edited}).to_string()).unwrap();
+
+    switch(&mut agent).unwrap();
+    assert!(flat(agent.items()).contains("added by hand"));
+    assert_switched(&agent, &edited);
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn switching_the_api_is_refused_while_an_edit_cannot_be_parsed() {
+    let env = Env::new(vec![say("all done")]).await;
+    let (mut agent, switch) = agent_to_switch(&env).await;
+    let dir = agent.session().dir.clone();
+    let path = dir.join("transcript.json");
+    let history = agent.items().to_vec();
+    let provider = agent.config().provider;
+    let others = || {
+        [
+            "prompt.md",
+            ".state/transcript.last_good.json",
+            ".state/meta.json",
+        ]
+        .map(|name| std::fs::read(dir.join(name)).unwrap())
+    };
+    let before = others();
+
+    let malformed = [
+        ("{broken", "invalid JSON"),
+        ("{\"items\": 1}", "expected an \"items\" array"),
+    ];
+    for (edit, reason) in malformed {
+        std::fs::write(&path, edit).unwrap();
+        // Again too: the first attempt has already noticed the edit.
+        for _ in 0..2 {
+            let error = switch(&mut agent).unwrap_err();
+            assert!(error.contains("transcript.json"), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), edit);
+            assert_eq!(others(), before);
+            assert_eq!(agent.items(), history);
+            assert_eq!(agent.config().provider, provider);
+        }
+    }
+
+    let mut fixed = history;
+    fixed.push(user_text("added by hand"));
+    std::fs::write(&path, json!({"items": fixed}).to_string()).unwrap();
+    switch(&mut agent).unwrap();
+    assert_switched(&agent, &fixed);
+}
+
 #[tokio::test]
 async fn switching_the_api_first_recovers_interrupted_calls_in_the_old_format() {
     use barehand::config::ProviderKind;

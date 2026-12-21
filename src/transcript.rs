@@ -463,6 +463,17 @@ impl TranscriptStore {
         true
     }
 
+    /// Why `transcript.json` cannot be parsed as it is on disk now; `None` if it can, or if it
+    /// is missing, since then there is no edit to lose. [`Self::load_if_edited`] says so only
+    /// the first time it reads such a file.
+    pub(crate) fn parse_error_on_disk(&self) -> Result<Option<String>, SessionError> {
+        match std::fs::read(&self.path) {
+            Ok(raw) => Ok(parse_items(&raw).err()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Detects an external edit of `transcript.json` and adopts it when it matters.
     ///
     /// `when` labels the edit site (`"between turns"` skips the image-view classifier).
