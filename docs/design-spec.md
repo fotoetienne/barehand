@@ -524,7 +524,7 @@ To support switching models across APIs mid-session, convert `transcript.json` t
 - Remap tool call IDs through a deterministic bijection map (so two distinct IDs such as `call.1` and `call:1` never collide after character sanitization for Anthropic's `[A-Za-z0-9_-]` requirement).
 - Convert image blocks cleanly across formats (keeping `{"type": "image", "path": "..."}` intact), and hoist any images embedded inside Anthropic `tool_result.content` into an immediately following `user` message when targeting Responses or Chat Completions (which accept string tool outputs only).
 - Clear `cache_anchors`, `prev_cache_anchors`, `transcript_edit_pending`, `edit_grew_context`, and `rollback_tried_with_tail`, drop the in-memory pending tail, immediately overwrite `.state/transcript.last_good.json` with the converted transcript (so a later rollback never restores the old provider's schema), reload `prompt.md` so `{image_part}` reflects the new format, and queue a harness note telling the model its transcript format changed.
-- Before converting, adopt an edit of `transcript.json` made since the last sync, so it is converted too. If the file cannot be parsed, refuse the switch with an error that names it and says why, and leave the files, the provider, and the history as they were.
+- Before converting, adopt an edit of `transcript.json` made since the last sync, so it is converted too. If the file was edited after `start` and cannot be parsed, refuse the switch with an error that names it and says why, and leave the files, the provider, and the history as they were.
 
 ### Transport, unified retry loop, and immediate cancellation
 

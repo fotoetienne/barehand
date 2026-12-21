@@ -786,8 +786,11 @@ impl Agent {
         if src != dst {
             // Recovery reads the history, and repairs it in the format of the old provider.
             self.start()?;
-            // `start` does nothing on an agent that already started.
-            self.sync_transcript("between turns")?;
+            // `start` does nothing on an agent that already started. A missing file has no edit
+            // to adopt, and the note that it cannot be used would be wrong: the switch writes it.
+            if self.session.transcript_path().try_exists()? {
+                self.sync_transcript("between turns")?;
+            }
             // Asks the file, since only the first sync that finds a malformed edit reports it.
             if let Some(error) = self.store.parse_error_on_disk()? {
                 return Err(AgentError::Usage(format!(
@@ -4090,6 +4093,28 @@ mod tests {
         std::fs::write(&agent.store.path, "{broken").unwrap();
         agent.sync_transcript("between turns").unwrap();
         assert_eq!(agent.unreadable_sha, Some(sha256_hex(b"{broken")));
+    }
+
+    #[tokio::test]
+    async fn switching_the_api_writes_a_missing_transcript_anew() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let history = agent.items().to_vec();
+        std::fs::remove_file(&agent.store.path).unwrap();
+        switch_to_anthropic(&mut agent).unwrap();
+
+        let converted = crate::providers::convert::convert(
+            &history,
+            ProviderKind::OpenaiResponses,
+            ProviderKind::Anthropic,
+        );
+        assert_eq!(agent.items(), converted);
+        for path in [&agent.store.path, &agent.store.last_good_path] {
+            assert_eq!(items_of(&std::fs::read(path).unwrap()), converted);
+        }
+        // Only the note about the switch: the file is there again.
+        assert_eq!(agent.notes.len(), 1, "{:?}", agent.notes);
+        assert!(agent.notes[0].contains("the API changed"));
     }
 
     /// The undo record may have been left by another store or process.
