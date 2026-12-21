@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{IsTerminal, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -111,6 +112,12 @@ impl Printer {
     /// makes it again.
     pub(crate) fn delivered(&self) -> bool {
         self.set_aside.delivered()
+    }
+
+    /// Prints a line of the user interface. It comes after an `/output` that was stopped while
+    /// nobody read it.
+    pub(crate) fn line(&self, text: &str) {
+        self.lock().print(&format!("{text}\n"));
     }
 
     fn style(&self, style: &str, text: &str) -> String {
@@ -248,6 +255,7 @@ impl Printer {
         // The start of a control sequence whose end was not read yet.
         let mut held = String::new();
         let mut line_ended = true;
+        let stop = Arc::new(AtomicBool::new(false));
         let mut more = true;
         while more {
             let start = raw.len();
@@ -271,22 +279,26 @@ impl Printer {
                 let summary = self.style(DIM, &format!("({})", result.summary));
                 chunk.push_str(&format!("{summary}\n"));
             }
-            let mut written = self.start_print(chunk);
+            let mut written = self.start_print(chunk, (!line_ended).then(|| stop.clone()));
             let stopped = tokio::select! {
                 biased;
                 _ = signals.int.recv() => Shown::Done,
                 _ = signals.term.recv() => Shown::Terminate,
                 ok = &mut written => {
-                    if ok == Ok(true) {
+                    if ok.is_ok_and(|w| w.ok) {
                         continue;
                     }
                     return Shown::Done;
                 }
             };
-            // So that the prompt comes after this chunk, unless nobody reads it.
-            let _ = tokio::time::timeout(STOP_WAIT, written).await;
-            if !line_ended {
-                let newline = self.start_print("\n".to_string());
+            stop.store(true, Ordering::SeqCst);
+            // So that the prompt comes after this chunk, unless nobody reads it. Then the thread
+            // ends the line itself, before anything else can be printed.
+            if let Ok(Ok(done)) = tokio::time::timeout(STOP_WAIT, written).await
+                && !line_ended
+                && !done.ended_line
+            {
+                let newline = self.start_print("\n".to_string(), None);
                 let _ = tokio::time::timeout(STOP_WAIT, newline).await;
             }
             return stopped;
@@ -295,13 +307,21 @@ impl Printer {
     }
 
     /// Prints on a thread of its own, since a reader that stopped reading blocks the write.
-    /// The receiver gets whether it worked.
-    fn start_print(&self, text: String) -> oneshot::Receiver<bool> {
+    /// With `stop`, `text` ends in the middle of a line, which the thread ends too if `stop` is
+    /// set by then.
+    fn start_print(
+        &self,
+        text: String,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> oneshot::Receiver<Written> {
         let (tx, rx) = oneshot::channel();
         let state = self.state.clone();
         std::thread::spawn(move || {
-            let ok = lock(&state).print(&text);
-            let _ = tx.send(ok);
+            let mut st = lock(&state);
+            let ok = st.print(&text);
+            let ended_line = stop.is_some_and(|s| s.load(Ordering::SeqCst)) && st.print("\n");
+            drop(st);
+            let _ = tx.send(Written { ok, ended_line });
         });
         rx
     }
@@ -335,6 +355,12 @@ impl Printer {
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a thread of [`Printer::start_print`] did.
+struct Written {
+    ok: bool,
+    ended_line: bool,
 }
 
 impl State {

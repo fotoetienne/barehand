@@ -720,19 +720,19 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
     match name {
         "exit" | "quit" => Command::Exit,
         "help" | "?" => {
-            println!("{HELP}");
+            ui.printer.line(HELP);
             Command::Continue
         }
         "model" => {
-            model_command(agent, &args);
+            model_command(&ui.printer, agent, &args);
             Command::Continue
         }
         "context" => {
-            println!("{}", context_report(agent));
+            ui.printer.line(&context_report(agent));
             Command::Continue
         }
         "cost" => {
-            println!("{}", cost_report(agent));
+            ui.printer.line(&cost_report(agent));
             Command::Continue
         }
         "output" => {
@@ -751,16 +751,17 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
             None => {
                 let sessions = list_sessions(&ui.sessions.root);
                 if sessions.is_empty() {
-                    println!("no sessions yet");
+                    ui.printer.line("no sessions yet");
                 }
                 for s in sessions.iter().take(10) {
-                    println!("{}  {}  turn {}", s.id, s.status, s.turn);
+                    ui.printer
+                        .line(&format!("{}  {}  turn {}", s.id, s.status, s.turn));
                 }
                 Command::Continue
             }
             Some(prefix) => match find_by_prefix(&ui.sessions.root, prefix) {
                 Ok(s) if s.dir == agent.session().dir => {
-                    println!("already in session {}", s.id);
+                    ui.printer.line(&format!("already in session {}", s.id));
                     Command::Continue
                 }
                 // The current session stays open until the new one is built, so a failure
@@ -779,17 +780,17 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
     }
 }
 
-fn model_command(agent: &mut Agent, args: &[&str]) {
+fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
     let (provider, model) = match args {
         [] => {
-            println!(
+            printer.line(&format!(
                 "{} ({})",
                 agent.config().effective_model(),
                 serde_json::to_value(agent.config().provider)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default()
-            );
+            ));
             return;
         }
         [model] => (None, (*model).to_string()),
@@ -810,9 +811,9 @@ fn model_command(agent: &mut Agent, args: &[&str]) {
         }
     };
     match agent.switch_model(provider, Some(model.clone())) {
-        Ok(()) => println!(
+        Ok(()) => printer.line(&format!(
             "model is now {model} for this run; pass --model or set it in config.json to keep it"
-        ),
+        )),
         Err(e) => eprintln!("barehand: {e}"),
     }
 }
