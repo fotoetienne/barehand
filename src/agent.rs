@@ -1199,10 +1199,12 @@ impl Agent {
     /// `TranscriptStore::recover_on_start` classifies and saves the files (falling back to
     /// `last_good` and clearing a pending rollback state). The items of `inflight.json`, the
     /// tool calls of a batch the previous process started, are merged into the transcript
-    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them
-    /// (except a batch whose results `last_good` holds, see [`Self::batch_finished`]),
+    /// and the pending tail so `repair_tool_pairs` can answer them (except a batch whose
+    /// results `last_good` holds, see [`Self::batch_finished`]),
     /// then one `commit(false)` saves the repairs and the harness note and removes
-    /// `inflight.json`.
+    /// `inflight.json`. The tail keeps the calls and the note until a request is accepted, also
+    /// when no edit is pending: `last_good` lacks them, so the rollback of an edit made before
+    /// then would lose them.
     pub fn start(&mut self) -> Result<(), AgentError> {
         if self.started {
             return Ok(());
@@ -1258,6 +1260,9 @@ impl Agent {
             });
         }
 
+        // Only an earlier attempt of this agent, whose save failed after it replaced
+        // `transcript.json`, leaves a tail here. The file then holds the calls and their note.
+        let already_merged = !self.store.pending_tail().is_empty();
         let mut changed = false;
         let mut note = None;
         if self.batch_finished(&recovered.interrupted)? {
@@ -1281,7 +1286,7 @@ impl Agent {
                     ),
                 ));
             }
-        } else if !recovered.interrupted.is_empty() {
+        } else if !recovered.interrupted.is_empty() && !already_merged {
             let known_calls: HashSet<String> = self
                 .store
                 .items
@@ -1355,7 +1360,7 @@ impl Agent {
                             && let Some(restored) =
                                 strip_known_tool_uses(item, &item_calls, &known_calls)
                         {
-                            self.push_item(restored);
+                            self.store.append_pending_tail(&restored);
                         }
                     }
                 }
@@ -1379,7 +1384,7 @@ impl Agent {
                 message: note.clone(),
             });
             let item = self.provider.user_message(&[&note]);
-            self.push_item(item);
+            self.store.append_pending_tail(&item);
             changed = true;
         }
         if changed || !recovered.interrupted.is_empty() {
@@ -2173,7 +2178,7 @@ impl Agent {
             CascadeStep::RollbackEdit => {
                 let note = if kept_tail {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results from this turn were kept."
+                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results since the last accepted request were kept."
                     )
                 } else {
                     format!(
@@ -3978,6 +3983,108 @@ mod tests {
         agent.start().unwrap();
         assert_eq!(agent.meta().cache_anchors, [1, 3]);
         agent
+    }
+
+    /// A session whose process died while it ran the call `c1`.
+    fn session_with_an_interrupted_call() -> Crashable {
+        let mut session = session_with_two_turns();
+        session.restore();
+        write_c1_inflight(&session.dir);
+        session.save();
+        session
+    }
+
+    fn write_c1_inflight(dir: &Path) {
+        let c1 = json!([{"type": "function_call", "call_id": "c1", "name": "bash",
+            "arguments": "{\"command\":\"make deploy\"}", "status": "completed"}]);
+        std::fs::write(dir.join(".state/inflight.json"), c1.to_string()).unwrap();
+    }
+
+    fn append_to_file(agent: &Agent, text: &str) {
+        let mut items = items_of(&std::fs::read(&agent.store.path).unwrap());
+        items.push(agent.provider.user_message(&[text]));
+        std::fs::write(&agent.store.path, json!({"items": items}).to_string()).unwrap();
+    }
+
+    /// Adopts a bad edit and rolls it back. The recovered call must then be there once, with
+    /// one result and one note.
+    fn assert_a_rollback_keeps_c1_once(agent: &mut Agent, case: &str) {
+        append_to_file(agent, "BADEDIT");
+        assert!(agent.sync_transcript("between turns").unwrap(), "{case}");
+        let meta = &mut agent.session.meta;
+        agent.store.rollback_pending(meta).unwrap();
+        let of_type = |kind: &str| agent.items().iter().filter(|i| i["type"] == kind).count();
+        assert_eq!(of_type("function_call"), 1, "{case}");
+        assert_eq!(of_type("function_call_output"), 1, "{case}");
+        let text = json!(agent.items()).to_string();
+        let notes = text.matches("results are lost: bash: make deploy").count();
+        assert_eq!(notes, 1, "{case}");
+        assert!(!text.contains("BADEDIT"), "{case}");
+    }
+
+    #[tokio::test]
+    async fn a_start_repeated_after_a_failed_write_keeps_the_recovered_call_for_a_rollback() {
+        let session = session_with_an_interrupted_call();
+        for (edited, renamed) in [(false, false), (false, true), (true, false), (true, true)] {
+            for fail_at in 0.. {
+                let case = format!("edited {edited}, failed write {fail_at} (renamed: {renamed})");
+                session.restore();
+                let mut agent = session.open(false, None).unwrap();
+                if edited {
+                    append_to_file(&agent, "edited before the restart");
+                }
+                arm_switch(fail_at, renamed, usize::MAX);
+                let started = agent.start();
+                let writes = failpoint::disarm();
+                if writes <= fail_at {
+                    started.unwrap();
+                    assert!(fail_at >= 3, "{case}");
+                    break;
+                }
+                started.unwrap_err();
+                agent.start().unwrap();
+                assert_a_rollback_keeps_c1_once(&mut agent, &case);
+            }
+        }
+
+        // Everything was saved, but `inflight.json` could not be removed.
+        session.restore();
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        write_c1_inflight(&session.dir);
+        agent.started = false;
+        agent.start().unwrap();
+        assert_a_rollback_keeps_c1_once(&mut agent, "inflight.json not removed");
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_that_fails_at_any_write_never_restores_the_recovered_call_twice() {
+        let session = session_with_an_interrupted_call();
+        for (edited, renamed) in [(false, false), (false, true), (true, false), (true, true)] {
+            for fail_at in 0.. {
+                let case = format!("edited {edited}, failed write {fail_at} (renamed: {renamed})");
+                session.restore();
+                let mut agent = session.open(false, None).unwrap();
+                if edited {
+                    append_to_file(&agent, "edited before the restart");
+                }
+                agent.start().unwrap();
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                let meta_path = agent.session.meta_path();
+                arm_switch(fail_at, renamed, usize::MAX);
+                let meta = &mut agent.session.meta;
+                let accepted = agent.store.confirm_accepted(meta, &meta_path);
+                let writes = failpoint::disarm();
+                if writes <= fail_at {
+                    accepted.unwrap();
+                    assert!(fail_at >= 3, "{case}");
+                    break;
+                }
+                accepted.unwrap_err();
+                agent.commit(false).unwrap();
+                assert_a_rollback_keeps_c1_once(&mut agent, &case);
+            }
+        }
     }
 
     /// The transcripts that undoing a switch saved instead of keeping them.
