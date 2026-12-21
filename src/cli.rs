@@ -549,7 +549,7 @@ async fn run_async(opts: Options) -> i32 {
         let line = match initial.take().or_else(|| pending.take()) {
             Some(line) => {
                 eprint!("> ");
-                input.remember(&line);
+                input.remember(&line).await;
                 line
             }
             None => match input.message(&mut signals).await {
@@ -576,7 +576,9 @@ async fn run_async(opts: Options) -> i32 {
         if line.trim().is_empty() {
             continue;
         }
-        // Commands take one line, so pasted text that starts with a path is a message.
+        // Commands take one line, so pasted text that starts with a path is a message. A line
+        // end after the only line does not count: it comes with a copied command, and with one
+        // typed before the editor was open.
         let is_message = is_initial || line.contains('\n');
         if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_message) {
             match command(&ui, &mut agent, cmd) {

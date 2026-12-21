@@ -6,7 +6,7 @@
 mod mock_server;
 
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -510,4 +510,85 @@ async fn an_unusable_history_file_is_reported_once() {
     assert_eq!(env.finish(&term).await, 0);
     let out = term.output();
     assert_eq!(out.matches("cannot use the prompt history").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_single_pasted_line_can_be_a_command() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.paste("/exit\rnow");
+    term.keys("\r");
+    term.prompt(2).await;
+    assert!(env.user_text(0).ends_with("/exit\nnow"));
+    // A copied command often brings its line end along.
+    term.paste("/exit\r");
+    term.keys("\r");
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_the_trust_prompt_can_be_recalled_without_a_history_file() {
+    let env = Env::new(
+        vec![say("ok"), say("ok")],
+        json!({"projects": {}, "prompt_history": false}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.keys(&format!("{UP}\r"));
+    term.prompt(3).await;
+    assert!(env.user_text(1).ends_with("hello"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("home/history").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_history_file_does_not_block_the_session() {
+    let env = Env::new(vec![say("ok"), say("ok")], json!({"projects": {}})).await;
+    let history = std::fs::File::create(env.path("home/history")).unwrap();
+    history.lock().unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.keys(&format!("{UP}\r"));
+    term.prompt(3).await;
+    assert!(env.user_text(1).ends_with("hello"));
+    env.kill(libc::SIGTERM);
+    assert_eq!(env.finish(&term).await, 143);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fatal_signal_restores_the_latest_terminal_settings() {
+    let env = Env::new(vec![say("ok").delay(Duration::from_secs(1))], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    wait_until("the turn", &term, || env.server.request_count() == 1).await;
+    // As `stty -echo` would during the turn.
+    let fd = term.writer.lock().unwrap().as_raw_fd();
+    // SAFETY: the calls get a valid fd and termios.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(fd, &mut t), 0);
+        assert_ne!(t.c_lflag & libc::ICANON, 0, "not raw during a turn");
+        t.c_lflag &= !libc::ECHO;
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &t), 0);
+    }
+    term.prompt(2).await;
+    term.keys("draft");
+    term.shows("draft").await;
+    env.kill(libc::SIGHUP);
+    wait_until("the exit code", &term, || env.read("code").ends_with('\n')).await;
+    let after = env.read("after");
+    let flags: Vec<&str> = after.split_whitespace().collect();
+    assert!(
+        flags.contains(&"icanon") && flags.contains(&"-echo"),
+        "{after}"
+    );
 }

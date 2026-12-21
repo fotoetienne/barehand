@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::io::{IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Duration;
 
 use reedline::{
@@ -23,6 +23,12 @@ use crate::cli::Signals;
 
 /// Prompts kept in the history file.
 const HISTORY_LIMIT: usize = 10_000;
+
+/// How long to wait for another process that is using the history file.
+const HISTORY_LOCK: Duration = Duration::from_secs(1);
+
+/// How long the loop waits for a message to reach the history file.
+const HISTORY_SAVE: Duration = Duration::from_secs(2);
 
 /// How long an interrupted editor may take to give the terminal back. It looks for the
 /// interruption every 100 ms, but a terminal that does not answer its queries holds it up for
@@ -60,6 +66,7 @@ impl Input {
         Self::Editor(Box::new(Editor {
             history: home.join("history"),
             history_on: false,
+            unsaved: Vec::new(),
             message: None,
             answer: None,
             stop: Arc::default(),
@@ -76,15 +83,29 @@ impl Input {
         }
     }
 
-    /// Adds a message that [`Input::message`] did not read to the history file.
-    pub(crate) fn remember(&self, text: &str) {
-        if let Self::Editor(e) = self
-            && e.history_on
-            && !text.trim().is_empty()
-            && let Err(err) = append_history(&e.history, text)
-        {
-            warn_history(&e.history, &err);
+    /// Adds a message that [`Input::message`] did not read to the history.
+    pub(crate) async fn remember(&mut self, text: &str) {
+        let Self::Editor(e) = self else { return };
+        if text.trim().is_empty() {
+            return;
         }
+        if e.history_on {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (path, owned) = (e.history.clone(), text.to_string());
+            // On a thread, so a file held by another process cannot block the loop.
+            std::thread::spawn(move || {
+                let saved = append_history(&path, &owned);
+                if let Err(err) = &saved {
+                    warn_history(&path, err);
+                }
+                let _ = tx.send(saved.is_ok());
+            });
+            if matches!(tokio::time::timeout(HISTORY_SAVE, rx).await, Ok(Ok(true))) {
+                return;
+            }
+        }
+        // Not in the file, so hand it to the editor when it next reads.
+        e.unsaved.push(text.to_string());
     }
 
     /// Reads the next message.
@@ -140,8 +161,7 @@ fn stdin_cannot_be_polled() -> bool {
     // SAFETY: fstat fills a zeroed stat.
     let mut stdin: libc::stat = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::fstat(0, &mut stdin) } == 0;
-    // `st_rdev` is signed on macOS.
-    ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() == stdin.st_rdev as u64)
+    ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() as libc::dev_t == stdin.st_rdev)
 }
 
 /// Whether the terminal on stdin is gone. The editor would never notice.
@@ -191,6 +211,8 @@ fn spawn_stdin_reader() -> UnboundedReceiver<String> {
 pub(crate) struct Editor {
     history: PathBuf,
     history_on: bool,
+    /// Messages to recall that are not in the history file.
+    unsaved: Vec<String>,
     /// Built on first use, because that asks the terminal what it supports. `None` as well
     /// while a thread is reading with it.
     message: Option<Reedline>,
@@ -214,6 +236,11 @@ impl Editor {
         };
         let editor = slot.take();
         let history = (message && self.history_on).then(|| self.history.clone());
+        let unsaved = if message {
+            std::mem::take(&mut self.unsaved)
+        } else {
+            Vec::new()
+        };
         let stop = self.stop.clone();
         stop.store(false, Ordering::Relaxed);
         let prompt = PlainPrompt(prompt.to_string());
@@ -224,6 +251,11 @@ impl Editor {
             let history = history.as_deref();
             let limit = if message { HISTORY_LIMIT } else { 0 };
             let mut editor = editor.unwrap_or_else(|| build_editor(history, limit, stop.clone()));
+            for text in unsaved {
+                let _ = editor
+                    .history_mut()
+                    .save(HistoryItem::from_command_line(text));
+            }
             let read = read_with(&mut editor, history, &prompt, &stop);
             let _ = tx.send((editor, read));
         });
@@ -327,6 +359,8 @@ fn read_with(
                 println!();
                 suspend(stop);
                 if !stop.load(Ordering::Relaxed) {
+                    // The shell may have changed them meanwhile.
+                    save_normal_mode()?;
                     continue;
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
@@ -385,14 +419,30 @@ impl Prompt for PlainPrompt {
 
 // ----- history file -----
 
-/// Makes sure the history file exists, is UTF-8, and only its owner can read it. `reedline`
-/// would create it with the default permissions, and refuse to use it over one bad byte.
+/// Takes the lock `reedline` takes, but gives up after [`HISTORY_LOCK`]. `reedline` would wait
+/// for as long as another process holds it.
+fn lock_history(file: &std::fs::File) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + HISTORY_LOCK;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::other("another process keeps it locked"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Makes sure the history file exists, only its owner can read it, and no other process holds
+/// it. `reedline` would create it with the default permissions.
 fn prepare_history(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
+    let file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
@@ -405,8 +455,17 @@ fn prepare_history(path: &Path) -> std::io::Result<()> {
     if meta.permissions().mode() & 0o777 != 0o600 {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    // The lock `reedline` takes, held until `file` is dropped.
-    file.lock()?;
+    // Released when `file` is dropped.
+    lock_history(&file)
+}
+
+/// Replaces bytes that are not UTF-8. `reedline` refuses the whole file over one of them.
+fn repair_history(path: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)?;
+    lock_history(&file)?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
     if let Cow::Owned(repaired) = String::from_utf8_lossy(&raw) {
@@ -418,7 +477,15 @@ fn prepare_history(path: &Path) -> std::io::Result<()> {
 
 fn open_history(path: &Path) -> std::io::Result<FileBackedHistory> {
     prepare_history(path)?;
-    FileBackedHistory::with_file(HISTORY_LIMIT, path.to_path_buf()).map_err(std::io::Error::other)
+    let open = || FileBackedHistory::with_file(HISTORY_LIMIT, path.to_path_buf());
+    // The error does not say whether the text was the problem. If not, the repair changes
+    // nothing and the second attempt fails alike.
+    open()
+        .or_else(|_| {
+            repair_history(path)?;
+            open()
+        })
+        .map_err(std::io::Error::other)
 }
 
 fn append_history(path: &Path, text: &str) -> std::io::Result<()> {
@@ -430,9 +497,15 @@ fn append_history(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn sync_history(editor: &mut Reedline, path: Option<&Path>) {
-    if let Some(path) = path
-        && let Err(e) = prepare_history(path).and_then(|()| editor.sync_history())
-    {
+    let Some(path) = path else { return };
+    let synced = prepare_history(path).and_then(|()| match editor.sync_history() {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            repair_history(path)?;
+            editor.sync_history()
+        }
+        synced => synced,
+    });
+    if let Err(e) = synced {
         warn_history(path, &e);
     }
 }
@@ -450,8 +523,26 @@ fn warn_history(path: &Path, e: &std::io::Error) {
 
 // ----- terminal state -----
 
-/// The terminal settings from before the first prompt.
-static NORMAL_MODE: OnceLock<libc::termios> = OnceLock::new();
+/// The terminal settings from before the editor last took over; null before the first time. A
+/// signal handler reads it, so replaced settings are leaked, not freed.
+static NORMAL_MODE: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Records the current settings. Only call it while the editor is not reading.
+fn save_normal_mode() -> std::io::Result<()> {
+    // SAFETY: tcgetattr fills a zeroed termios.
+    let mut now: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut now) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let key = |t: &libc::termios| (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag, t.c_cc);
+    // SAFETY: null, or a leaked box that is never written again.
+    let saved = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() };
+    // Leaks only when something changed, not at every prompt.
+    if saved.is_none_or(|t| key(t) != key(&now)) {
+        NORMAL_MODE.store(Box::into_raw(Box::new(now)), Ordering::Release);
+    }
+    Ok(())
+}
 
 /// Signals that end the process at once by default, which would leave the terminal raw.
 /// `SIGINT` and `SIGTERM` have handlers of their own.
@@ -462,14 +553,7 @@ struct TerminalGuard([libc::sighandler_t; FATAL.len()]);
 
 impl TerminalGuard {
     fn new() -> std::io::Result<Self> {
-        if NORMAL_MODE.get().is_none() {
-            // SAFETY: tcgetattr fills a zeroed termios.
-            let mut t: libc::termios = unsafe { std::mem::zeroed() };
-            if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let _ = NORMAL_MODE.set(t);
-        }
+        save_normal_mode()?;
         Ok(Self(FATAL.map(|sig| {
             // SAFETY: the handler only makes async-signal-safe calls.
             let old =
@@ -497,7 +581,8 @@ impl Drop for TerminalGuard {
 /// a hidden cursor. Async-signal-safe.
 fn restore_terminal() {
     const RESET: &[u8] = b"\x1b[?2004l\x1b[<1u\x1b[?25h\r\n";
-    if let Some(t) = NORMAL_MODE.get()
+    // SAFETY: as in `save_normal_mode`.
+    if let Some(t) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }
         && in_foreground()
     {
         // SAFETY: `t` is a valid termios and `RESET` a valid buffer.
