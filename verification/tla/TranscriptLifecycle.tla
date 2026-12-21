@@ -50,6 +50,7 @@ VARIABLES
     s1_restored_side_fx,     \* Ghost: TRUE unless Stage 1 lost live side effects
     procB_sha,               \* Process B in-memory transcript_sha
     procB_false_edit,        \* Ghost: TRUE if Process B misclassified a committed turn
+    anchors_dropped,         \* Ghost: a recovery left meta.json without cache anchors
     accepted                 \* Ghost: set of transcript versions accepted by API or harness
 
 vars == <<
@@ -59,7 +60,7 @@ vars == <<
     mem_tr, mem_grew, mem_prev_anchor,
     call_started, call_in_doubt,
     side_effects_live, s1_restored_side_fx,
-    procB_sha, procB_false_edit, accepted
+    procB_sha, procB_false_edit, anchors_dropped, accepted
 >>
 
 metaVars   == <<d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
@@ -80,15 +81,21 @@ Corrupt == T("corrupt", 0, 0)
 \* meta.json's transcript_sha while a pending save is in progress: matches no transcript.
 BlankSha == T("blank", 0, 0)
 
-Edits       == {"e_shrink", "e_grow", "e_2"}
+Edits       == {"e_shrink", "e_grow", "e_2", "e_crash"}
 Transcripts == [base : {"v0", "v1", "s1", "corrupt"} \cup Edits, calls : 0..2, note : 0..2]
 
 AddCall(tr)   == [tr EXCEPT !.calls = IF @ = 2 THEN 2 ELSE @ + 1]
 AddNote(tr)   == [tr EXCEPT !.note = IF @ = 1 THEN 2 ELSE 1]
 EditTo(tr, b) == [tr EXCEPT !.base = b]
 
-\* The cache anchor that is valid for an accepted transcript.
+\* The newest cache anchor of an accepted transcript.
 AnchorOf(good) == IF good.base = "v0" THEN 1 ELSE 2
+\* The anchors that fit an accepted transcript. v1 extends v0, so v0's anchor still marks a
+\* prefix of it. A crash after last_good became v1 but before meta.json leaves that older
+\* anchor, and an edit made then is rolled back to it: a shorter cached prefix, not a wrong one.
+\* Without an anchor (0) the next request only misses the cache. That is allowed once a
+\* recovery has dropped the anchors, and never as the result of an edit or a rollback.
+ValidAnchors(good) == (1..AnchorOf(good)) \cup (IF anchors_dropped THEN {0} ELSE {})
 
 \* edit_grew_context of an unconfirmed transcript, as recover_on_start compares its size
 \* with last_good: v0 and v1 (merged or turn output appended) and s1 (last_good plus the
@@ -121,6 +128,7 @@ Init ==
     /\ s1_restored_side_fx = TRUE
     /\ procB_sha = V0
     /\ procB_false_edit = FALSE
+    /\ anchors_dropped = FALSE
     /\ accepted = {V0, V1}
 
 \* ---------------------------------------------------------------------------
@@ -137,7 +145,7 @@ AcquireLockProcA ==
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
                    side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 ReleaseLockOnCommit ==
     /\ lock_holder = "procA"
@@ -149,7 +157,7 @@ ReleaseLockOnCommit ==
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
                    side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 SyncOtherProcess ==
     \* Process B acquires SessionLock (when free), runs sync(&SessionLock), releases it.
@@ -167,7 +175,7 @@ SyncOtherProcess ==
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
-                   side_effects_live, s1_restored_side_fx, accepted>>
+                   side_effects_live, s1_restored_side_fx, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Step 9: Checkpoint .state/inflight.json atomically BEFORE spawning bash
@@ -186,7 +194,7 @@ WriteInflightAndStartBash ==
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch A: Bash finishes without editing transcript.json (normal save)
@@ -203,7 +211,7 @@ BashFinishNoEdit ==
                    mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
                    side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 WriteGoodTranscript ==
     /\ lock_holder = "procA"
@@ -215,7 +223,7 @@ WriteGoodTranscript ==
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 PromoteLastGood ==
     \* Atomic temp-file + sync_all + rename for .state/transcript.last_good.json.
@@ -230,7 +238,7 @@ PromoteLastGood ==
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
                    side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 WriteGoodMeta ==
     /\ lock_holder = "procA"
@@ -243,7 +251,7 @@ WriteGoodMeta ==
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
                    side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch B: Bash edits transcript.json mid-turn (with side effects)
@@ -266,7 +274,7 @@ BashFinishWithEditShrink ==
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    call_started, call_in_doubt,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 BashFinishWithEditGrow ==
     /\ lock_holder = "procA"
@@ -282,7 +290,7 @@ BashFinishWithEditGrow ==
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    call_started, call_in_doubt,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 WritePendingMetaFirst ==
     /\ lock_holder = "procA"
@@ -297,7 +305,7 @@ WritePendingMetaFirst ==
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 WritePendingTranscript ==
     /\ lock_holder = "procA"
@@ -309,7 +317,7 @@ WritePendingTranscript ==
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 WritePendingMetaSha ==
     /\ lock_holder = "procA"
@@ -320,7 +328,7 @@ WritePendingMetaSha ==
                    d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 \* The last step of either save. A crash before it leaves inflight.json next to a
 \* transcript that already holds its calls.
@@ -332,7 +340,7 @@ ClearInflight ==
     /\ call_started' = (call_started /\ ~(d_tr.calls > 0 /\ d_meta_sha = d_tr))
     /\ phase' = IF phase = "saving_good_clear" THEN "committed" ELSE "ready_api"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_report_all, metaVars, memVars,
-                   call_in_doubt, sideFxVars, procBVars, accepted>>
+                   call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch C: Between-turn edit (initial or consecutive while edit is pending)
@@ -355,7 +363,7 @@ BetweenTurnEdit ==
                    d_meta_sha, d_meta_pending, d_meta_grew,
                    d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, accepted>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 ResumePhases ==
     {"resume_classify", "resume_fallback_meta", "resume_sha", "resume_merge",
@@ -383,7 +391,7 @@ CorruptTranscriptBeforeCrash ==
     /\ d_tr' = Corrupt
     /\ LoseProcess(Corrupt)
     /\ UNCHANGED <<d_lg, d_inflight, d_report_all, metaVars, call_started,
-                   s1_restored_side_fx, procBVars, accepted>>
+                   s1_restored_side_fx, procBVars, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch D: Crash during bash, during a model call, or between any two file writes of
@@ -401,7 +409,23 @@ CrashMidTurn ==
                  \cup ResumePhases
     /\ LoseProcess(d_tr)
     /\ UNCHANGED <<d_tr, d_lg, d_inflight, d_report_all, metaVars, call_started,
-                   s1_restored_side_fx, procBVars, accepted>>
+                   s1_restored_side_fx, procBVars, anchors_dropped, accepted>>
+
+\* An edit between a crash and the restart: someone, or a job the dead process left behind,
+\* replaces transcript.json. The new file keeps or drops the call and the note, or equals
+\* last_good or the transcript that meta.json describes, or is unusable.
+EditAfterCrash ==
+    /\ phase = "crashed"
+    /\ d_tr' \in {T("e_crash", c, n) : c \in 0..d_tr.calls, n \in {0, d_tr.note}}
+                   \cup {d_lg, Corrupt} \cup ({d_meta_sha} \ {BlankSha})
+    /\ mem_tr' = d_tr'
+    \* Recovery removes inflight.json only once its save is finished, with the call and the
+    \* note. What an edit does to them afterwards is an edit of ordinary history.
+    /\ LET settled == ~d_inflight /\ d_tr.calls > 0
+       IN /\ call_started' = (call_started /\ ~settled)
+          /\ call_in_doubt' = (call_in_doubt /\ ~settled)
+    /\ UNCHANGED <<lock_holder, phase, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
+                   mem_grew, mem_prev_anchor, sideFxVars, procBVars, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Agent::start: recovery, one action per file write. CrashMidTurn can fire between
@@ -424,7 +448,7 @@ StartResume ==
     /\ d_report_all' = (d_report_all \/ (d_inflight /\ d_tr # d_meta_sha))
     /\ phase' = "resume_classify"
     /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_inflight, metaVars, memVars, call_started,
-                   call_in_doubt, sideFxVars, procBVars, accepted>>
+                   call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted>>
 
 ResumeClassify ==
     \* recover_on_start: pick the branch and make its first write.
@@ -453,7 +477,7 @@ ResumeClassify ==
                     /\ d_meta_grew' = FALSE
                     /\ d_meta_tried_s1' = FALSE
                     /\ d_meta_prev_anchor' = 0
-                    /\ d_meta_anchor' = AnchorOf(d_lg)
+                    /\ d_meta_anchor' = 0  \* it described another transcript
                     /\ phase' = "resume_merge"
                ELSE \* Unconfirmed transcript distinct from last_good: mark pending.
                     /\ d_meta_sha' = BlankSha
@@ -463,6 +487,7 @@ ResumeClassify ==
                     /\ d_meta_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
                     /\ d_meta_anchor' = 0
                     /\ phase' = "resume_sha"
+    /\ anchors_dropped' = (anchors_dropped \/ (d_tr # Corrupt /\ d_tr # d_meta_sha /\ d_tr = d_lg))
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, mem_grew,
                    mem_prev_anchor, call_started, call_in_doubt, sideFxVars,
                    procBVars, accepted>>
@@ -479,6 +504,8 @@ ResumeWriteMeta ==
             /\ d_meta_tried_s1' = FALSE
             /\ d_meta_prev_anchor' = 0
        ELSE UNCHANGED <<d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_prev_anchor>>
+    \* A pending edit had pruned the anchors, and the fallback does not bring them back.
+    /\ anchors_dropped' = (anchors_dropped \/ (phase = "resume_fallback_meta" /\ d_meta_anchor = 0))
     /\ phase' = "resume_merge"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_anchor, memVars, call_started, call_in_doubt, sideFxVars,
@@ -489,10 +516,13 @@ ResumeMergeInflight ==
     \* the harness note, both also to the tail while an edit is pending. The note is due
     \* for calls that were missing, and for all of them if the marker exists. (The code
     \* also reports on every branch but Consistent; those always have the marker.)
+    \* A call that last_good holds is finished (Agent::batch_finished): its turn's save died
+    \* after it wrote last_good. It is neither merged nor reported, whatever an edit did.
     /\ lock_holder = "procA"
     /\ phase = "resume_merge"
-    /\ LET missing == d_inflight /\ mem_tr.calls = 0
-           report  == d_inflight /\ (missing \/ d_report_all)
+    /\ LET finished == d_lg.calls > 0
+           missing == d_inflight /\ ~finished /\ mem_tr.calls = 0
+           report  == d_inflight /\ ~finished /\ (missing \/ d_report_all)
            merged  == IF missing THEN AddCall(mem_tr) ELSE mem_tr
        IN /\ mem_tr' = IF report THEN AddNote(merged) ELSE merged
           /\ mem_pt' = IF d_meta_pending
@@ -505,7 +535,7 @@ ResumeMergeInflight ==
                 ELSE IF d_meta_pending THEN "resume_commit_meta" ELSE "resume_commit_tr"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_inflight, d_report_all, metaVars,
                    mem_grew, mem_prev_anchor, call_started, call_in_doubt,
-                   s1_restored_side_fx, procBVars, accepted>>
+                   s1_restored_side_fx, procBVars, anchors_dropped, accepted>>
 
 \* The one commit(false) of Agent::start. Pending: meta.json (blank sha), transcript.json,
 \* meta.json. Clean: transcript.json, meta.json. Then inflight.json is removed.
@@ -518,7 +548,7 @@ ResumeCommitPendingMeta ==
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor,
                    d_meta_prev_anchor, memVars, call_started, call_in_doubt, sideFxVars,
-                   procBVars, accepted>>
+                   procBVars, anchors_dropped, accepted>>
 
 ResumeCommitTranscript ==
     /\ lock_holder = "procA"
@@ -526,7 +556,7 @@ ResumeCommitTranscript ==
     /\ d_tr' = mem_tr
     /\ phase' = "resume_commit_sha"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
-                   call_started, call_in_doubt, sideFxVars, procBVars, accepted>>
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted>>
 
 ResumeCommitMeta ==
     /\ lock_holder = "procA"
@@ -536,7 +566,7 @@ ResumeCommitMeta ==
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor,
                    d_meta_prev_anchor, memVars, call_started, call_in_doubt, sideFxVars,
-                   procBVars, accepted>>
+                   procBVars, anchors_dropped, accepted>>
 
 ResumeClearInflight ==
     /\ lock_holder = "procA"
@@ -544,7 +574,7 @@ ResumeClearInflight ==
     /\ d_inflight' = FALSE
     /\ phase' = "resume_finish"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_report_all, metaVars, memVars,
-                   call_started, call_in_doubt, sideFxVars, procBVars, accepted>>
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted>>
 
 FinishResume ==
     \* Remove the marker. The session goes on with the pending edit, or is committed.
@@ -557,7 +587,7 @@ FinishResume ==
                 ELSE IF d_meta_sha # procB_sha THEN "committed" ELSE "done"
     /\ lock_holder' = IF phase' = "done" THEN "none" ELSE lock_holder
     /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_inflight, metaVars, memVars, sideFxVars,
-                   procBVars, accepted>>
+                   procBVars, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
 \* Branch E: API responses and two-stage rollback from ready_api
@@ -579,7 +609,7 @@ ApiAccept ==
     /\ phase' = "done"
     /\ UNCHANGED <<d_tr, d_inflight, d_report_all, d_meta_sha, mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, s1_restored_side_fx,
-                   procB_sha, procB_false_edit>>
+                   procB_sha, procB_false_edit, anchors_dropped>>
 
 ApiRejectConfig ==
     /\ lock_holder = "procA"
@@ -590,7 +620,7 @@ ApiRejectConfig ==
                    d_meta_grew, d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor, call_started,
                    call_in_doubt, side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 ApiRejectOverflowShrink ==
     /\ lock_holder = "procA"
@@ -602,7 +632,7 @@ ApiRejectOverflowShrink ==
                    d_meta_grew, d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor, call_started,
                    call_in_doubt, side_effects_live, s1_restored_side_fx,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 RollbackStage1 ==
     /\ lock_holder = "procA"
@@ -625,7 +655,7 @@ RollbackStage1 ==
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, d_meta_pending,
                    d_meta_grew, d_meta_prev_anchor, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 RollbackStage2 ==
     /\ lock_holder = "procA"
@@ -647,7 +677,7 @@ RollbackStage2 ==
     /\ phase' = "done"
     /\ UNCHANGED <<d_lg, d_inflight, d_report_all, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
-                   procB_sha, procB_false_edit, accepted>>
+                   procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 Done ==
     /\ phase \in {"done", "stopped_error", "stopped_overflow"}
@@ -671,6 +701,7 @@ Next ==
     \/ BetweenTurnEdit
     \/ CorruptTranscriptBeforeCrash
     \/ CrashMidTurn
+    \/ EditAfterCrash
     \/ StartResume
     \/ ResumeClassify
     \/ ResumeWriteMeta
@@ -709,6 +740,7 @@ TypeOK ==
     /\ d_report_all \in BOOLEAN
     /\ call_started \in BOOLEAN
     /\ call_in_doubt \in BOOLEAN
+    /\ anchors_dropped \in BOOLEAN
     /\ d_meta_pending \in BOOLEAN
     /\ d_meta_grew \in BOOLEAN
     /\ d_meta_tried_s1 \in BOOLEAN
@@ -729,9 +761,10 @@ LastGoodAlwaysAccepted ==
     d_lg \in accepted
 
 \* 3. After a crash and restart, the saved transcript has a harness note about every bash
-\*    call that started, unless a finished save had already stored that call's result.
+\*    call that started, unless a finished save had already stored that call's result, or
+\*    last_good holds it (it is written only once the turn's results are in).
 StartedCallsReportedAfterRestart ==
-    (phase = "resume_finish" /\ call_in_doubt) => (d_tr.note # 0)
+    (phase = "resume_finish" /\ call_in_doubt /\ d_lg.calls = 0) => (d_tr.note # 0)
 
 \* 4. Within one process, mid-turn bash side effects, and the calls and note that this
 \*    process's own recovery added to a pending edit, always reach Stage 1 rollback
@@ -751,25 +784,38 @@ NonHistoryErrorsPreserveEdit ==
 SyncNoFalseEdit ==
     ~procB_false_edit
 
-\* 8. Pending edits prune anchors and keep prev_cache_anchors; rollback restores them.
+\* 8. Pending edits prune anchors and keep prev_cache_anchors; rollback restores them. They
+\*    must be valid for last_good, not the newest: see ValidAnchors.
 AnchorsConsistent ==
     /\ (phase = "ready_api" /\ d_meta_pending /\ ~d_meta_tried_s1) =>
-         (d_meta_anchor = 0 /\ d_meta_prev_anchor = AnchorOf(d_lg))
+         (d_meta_anchor = 0 /\ d_meta_prev_anchor \in ValidAnchors(d_lg))
     /\ (phase = "ready_api" /\ d_meta_tried_s1) =>
-         (d_meta_anchor = d_meta_prev_anchor /\ d_meta_anchor = AnchorOf(d_lg))
+         (d_meta_anchor = d_meta_prev_anchor /\ d_meta_anchor \in ValidAnchors(d_lg))
+
+\*    The first snapshot stays while the edit is pending, whatever edits, crashes and
+\*    recoveries follow, and Stage 2 restores exactly that one (Stage 1: see above).
+AnchorSnapshotKept ==
+    [][ /\ d_meta_pending' =>
+             d_meta_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
+        /\ (phase = "ready_api" /\ d_meta_pending /\ ~d_meta_pending' /\ d_tr' = d_lg) =>
+             d_meta_anchor' = d_meta_prev_anchor
+      ]_vars
 
 \* 9. A started call never loses its last record on disk: until its turn or its recovery
-\*    is finished, it is in inflight.json or in transcript.json. In particular, a crash at
-\*    any point of recovery leaves the next recovery something to restore it from.
+\*    is finished, it is in inflight.json, in transcript.json or, with its result, in
+\*    last_good. In particular, a crash at any point of recovery leaves the next recovery
+\*    something to restore it from.
 StartedCallsStayOnDisk ==
-    call_started => (d_inflight \/ d_tr.calls > 0)
+    call_started => (d_inflight \/ d_tr.calls > 0 \/ d_lg.calls > 0)
 
 \* 10. Once recovery is finished, however many crashes it took, the recovered transcript,
-\*     on disk and in memory, holds every started call. This says nothing about a later
+\*     on disk and in memory, holds every started call, except one that last_good holds with
+\*     its result: an edit may remove that, as any finished call. This says nothing about a later
 \*     rollback: the model has no edit after a recovery that leaves no edit pending, and
 \*     rejecting one loses the call (issue #104).
 RecoveredTranscriptHoldsStartedCalls ==
-    (phase = "resume_finish" /\ call_started) => (d_tr.calls > 0 /\ mem_tr.calls > 0)
+    (phase = "resume_finish" /\ call_started /\ d_lg.calls = 0) =>
+        (d_tr.calls > 0 /\ mem_tr.calls > 0)
 
 \* 11. What recovery adds to a pending edit is also in the tail, so Stage 1 restores it.
 RecoveryTailHoldsMerge ==
@@ -777,9 +823,12 @@ RecoveryTailHoldsMerge ==
         /\ (mem_tr.calls > d_tr.calls => "call" \in mem_pt)
         /\ (mem_tr.note # d_tr.note => "note" \in mem_pt)
 
-\* 12. No transcript ever holds a started call twice. The model has no edit between a crash
-\*     and the restart, which can break this (issue #99).
+\* 12. No transcript ever holds a started call twice.
 StartedCallsNeverDuplicated ==
     d_tr.calls <= 1 /\ d_lg.calls <= 1 /\ mem_tr.calls <= 1
+
+\* 13. Recovery never tells the model that a result is lost while last_good holds it.
+FinishedCallsNeverReported ==
+    (phase = "resume_finish" /\ d_lg.calls > 0) => (mem_tr.note = 0 /\ "note" \notin mem_pt)
 
 =============================================================================

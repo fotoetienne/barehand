@@ -2072,6 +2072,9 @@ async fn a_pending_report_marker_keeps_answered_calls_in_the_warning() {
     let batch = vec![bash_item("c1", "make deploy", "completed")];
     let result = json!({"type": "function_call_output", "call_id": "c1", "output": "done"});
     let dir = saved_session(&env, &[user_text("task"), batch[0].clone(), result]);
+    // Recovery never writes `last_good`, so it does not hold the call.
+    let good = TranscriptStore::serialize_items(&[user_text("task")]).unwrap();
+    write_bytes_atomic(&dir.join(".state/transcript.last_good.json"), &good).unwrap();
     write_inflight(&dir, &batch);
     // A start that died after saving the recovered transcript left this marker.
     std::fs::write(dir.join(".state/inflight.report_all"), "1").unwrap();
@@ -2658,6 +2661,235 @@ async fn a_second_crash_after_recovery_saved_keeps_the_note_and_does_not_duplica
     );
     assert_eq!(agent.items(), after_first.as_slice());
     assert!(!dir.join(".state/inflight.json").exists());
+}
+
+/// A session whose process died in the save of a finished turn: `transcript.json` and
+/// `last_good` hold the call `c1` and its result, `meta.json` does not describe them yet, and
+/// `inflight.json` is still there. `transcript.json` is then replaced by `edited`.
+fn edited_after_finished_save(env: &Env, edited: Option<&[Value]>) -> (PathBuf, Vec<Value>) {
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let saved = vec![
+        user_text("task"),
+        c1.clone(),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "deployed"}),
+    ];
+    let dir = saved_session(env, &saved);
+    change_meta(&dir, |meta| meta["transcript_sha"] = json!("stale"));
+    write_inflight(&dir, &[c1]);
+    if let Some(edited) = edited {
+        let bytes = TranscriptStore::serialize_items(edited).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+    }
+    (dir, saved)
+}
+
+#[tokio::test]
+async fn an_edit_after_a_crash_does_not_duplicate_a_call_last_good_holds() {
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let result = json!({"type": "function_call_output", "call_id": "c1", "output": "deployed"});
+    for (case, edited, queued) in [
+        ("removed", vec![user_text("task"), bad_item()], false),
+        // With a message in the tail, the first rollback is Stage 1.
+        (
+            "removed, Stage 1",
+            vec![user_text("task"), bad_item()],
+            true,
+        ),
+        (
+            "kept",
+            vec![user_text("task"), c1, result, bad_item()],
+            true,
+        ),
+    ] {
+        let env = Env::new(vec![http_error(400, BAD_HISTORY), say("ok")]).await;
+        let (dir, saved) = edited_after_finished_save(&env, Some(&edited));
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.start().unwrap();
+        // The finished call is ordinary history, so the edit stands as it was made.
+        assert_eq!(agent.items(), edited.as_slice(), "{case}");
+        assert!(agent.meta().transcript_edit_pending, "{case}");
+        assert!(!dir.join(".state/inflight.json").exists(), "{case}");
+
+        if queued {
+            agent.submit_user_message("QUEUED").unwrap();
+        }
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "{case}: {}", out.text);
+        assert_eq!(env.server.request_count(), 2, "{case}");
+        let sent = env.server.requests()[1].json();
+        let sent = sent["input"].as_array().unwrap();
+        let text = flat(sent);
+        assert_eq!(
+            text.matches("\"type\":\"function_call\"").count(),
+            1,
+            "{case}"
+        );
+        assert_eq!(outputs(sent), ["deployed"], "{case}");
+        assert_eq!(item_types(&sent[..3]), item_types(&saved), "{case}");
+        assert_eq!(text.contains("QUEUED"), queued, "{case}");
+        assert!(!text.contains("results are lost"), "{case}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_save_cut_short_reports_no_lost_results() {
+    let env = Env::new(vec![]).await;
+    let (dir, saved) = edited_after_finished_save(&env, None);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert_eq!(agent.items(), saved.as_slice());
+    assert_eq!(agent.meta().crashes, 0);
+    assert!(!dir.join(".state/inflight.json").exists());
+}
+
+#[tokio::test]
+async fn an_edit_after_a_crash_does_not_bring_back_finished_calls_of_other_apis() {
+    use barehand::config::ProviderKind;
+    let tool_use = |id: &str, command: &str| json!({"type": "tool_use", "id": id, "name": "bash", "input": {"command": command}});
+    let tool_result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": id});
+    let anthropic = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+        json!({"role": "assistant", "content": [tool_use("a", "ls"), tool_use("b", "make")]}),
+        json!({"role": "user", "content": [tool_result("a"), tool_result("b")]}),
+    ];
+    let chat = vec![
+        json!({"role": "user", "content": "task"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            chat_call("a", r#"{"command":"ls"}"#), chat_call("b", r#"{"command":"make"}"#)]}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "a"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "b"}),
+    ];
+    for (provider, saved) in [
+        (ProviderKind::Anthropic, anthropic),
+        (ProviderKind::OpenaiChat, chat),
+    ] {
+        let env = Env::new(vec![]).await;
+        let dir = saved_session(&env, &saved);
+        change_meta(&dir, |meta| meta["transcript_sha"] = json!("stale"));
+        write_inflight(&dir, &saved[1..2]);
+        let edited = &saved[..1];
+        let mut bytes = TranscriptStore::serialize_items(edited).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        let mut cfg = env.cfg();
+        cfg.provider = provider;
+        let mut agent = env.reopen(&dir, cfg.clone());
+        agent.start().unwrap();
+        assert_eq!(agent.items(), edited, "{provider:?}");
+        drop(agent);
+
+        // Without a readable `last_good`, nothing shows that the calls finished.
+        std::fs::write(dir.join(".state/transcript.last_good.json"), "not json").unwrap();
+        write_inflight(&dir, &saved[1..2]);
+        bytes.push(b'\n');
+        write_bytes_atomic(&dir.join("transcript.json"), &bytes).unwrap();
+        let mut agent = env.reopen(&dir, cfg);
+        agent.start().unwrap();
+        assert!(
+            flat(agent.items()).contains("results are lost: bash: ls; bash: make"),
+            "{provider:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_edit_that_removes_only_the_result_of_a_finished_call_is_named() {
+    let env = Env::new(vec![http_error(400, BAD_HISTORY), say("ok")]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let (dir, _) = edited_after_finished_save(&env, Some(&[user_text("task"), c1]));
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |e| sink.lock().unwrap().push(serde_json::to_value(e).unwrap()))
+        .build()
+        .unwrap();
+    agent.start().unwrap();
+    let started = events.lock().unwrap().clone();
+    let actions: Vec<&str> = recoveries(&started).iter().map(|(a, _)| *a).collect();
+    assert_eq!(actions, ["resume", "finished_tool_calls"]);
+    let text = flat(agent.items());
+    assert!(outputs(agent.items())[0].contains("interrupted before it produced a result"));
+    let note = "if their results are missing above, an edit of transcript.json removed them: bash: make deploy";
+    assert!(text.contains(note), "{text}");
+    assert!(!text.contains("results are lost"), "{text}");
+    assert_eq!(agent.meta().crashes, 0);
+
+    // Stage 1 restores the call once, with its real result, and keeps the note.
+    agent.run_turn(false).await.unwrap();
+    let sent = env.server.requests()[1].json();
+    let sent = sent["input"].as_array().unwrap();
+    assert_eq!(outputs(sent), ["deployed"]);
+    assert!(flat(sent).contains(note));
+}
+
+#[tokio::test]
+async fn a_repeated_call_id_and_command_is_only_finished_as_the_last_batch() {
+    let env = Env::new(vec![]).await;
+    let c1 = bash_item("c1", "make deploy", "completed");
+    let result =
+        |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "done"});
+    let saved = [
+        user_text("task"),
+        c1.clone(),
+        result("c1"),
+        bash_item("c2", "ls", "completed"),
+        result("c2"),
+    ];
+    let dir = saved_session(&env, &saved);
+    // The server repeated `c1`, the process died while it ran, and an edit removed the old one.
+    write_inflight(&dir, &[c1]);
+    let edited = TranscriptStore::serialize_items(&saved[..1]).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(flat(agent.items()).contains("results are lost: bash: make deploy"));
+}
+
+#[tokio::test]
+async fn a_reused_call_id_with_other_calls_is_still_reported() {
+    let deploy = bash_item("c1", "make deploy", "completed");
+    // Not JSON, so the call failed; the recovery note describes it like a valid one.
+    let mut invalid = deploy.clone();
+    invalid["arguments"] = json!("make deploy");
+    let release = bash_item("c1", "make release", "completed");
+    for (case, saved, batch, lost) in [
+        (
+            "other command",
+            &deploy,
+            vec![release.clone()],
+            "bash: make release",
+        ),
+        (
+            "invalid arguments before",
+            &invalid,
+            vec![deploy.clone()],
+            "bash: make deploy",
+        ),
+        (
+            "one id twice in the batch",
+            &deploy,
+            vec![deploy.clone(), release],
+            "bash: make deploy; bash: make release",
+        ),
+    ] {
+        let env = Env::new(vec![]).await;
+        let result = json!({"type": "function_call_output", "call_id": "c1", "output": "old"});
+        let dir = saved_session(&env, &[user_text("task"), saved.clone(), result]);
+        write_inflight(&dir, &batch);
+        let edited = TranscriptStore::serialize_items(&[user_text("task")]).unwrap();
+        write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.start().unwrap();
+        let text = flat(agent.items());
+        assert!(
+            text.contains(&format!("results are lost: {lost}")),
+            "{case}: {text}"
+        );
+        for call in &batch {
+            assert!(agent.items().contains(call), "{case}: {call} is merged");
+        }
+    }
 }
 
 // ----- recovery cascade -----

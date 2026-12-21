@@ -381,7 +381,7 @@ impl TranscriptStore {
 
     /// Reads `last_good`; `None` when it is absent, may not be read, or holds no transcript,
     /// since none of these can be rolled back to. The next acceptance replaces it.
-    fn read_last_good(&self) -> Result<Option<Vec<Value>>, SessionError> {
+    pub(crate) fn read_last_good(&self) -> Result<Option<Vec<Value>>, SessionError> {
         match read_item_file(&self.last_good_path) {
             Err(SessionError::Io(e))
                 if matches!(

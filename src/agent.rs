@@ -1106,7 +1106,8 @@ impl Agent {
     /// `TranscriptStore::recover_on_start` classifies and saves the files (falling back to
     /// `last_good` and clearing a pending rollback state). The items of `inflight.json`, the
     /// tool calls of a batch the previous process started, are merged into the transcript
-    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them,
+    /// (and the pending tail when an edit is pending) so `repair_tool_pairs` can answer them
+    /// (except a batch whose results `last_good` holds, see [`Self::batch_finished`]),
     /// then one `commit(false)` saves the repairs and the harness note and removes
     /// `inflight.json`.
     pub fn start(&mut self) -> Result<(), AgentError> {
@@ -1166,7 +1167,28 @@ impl Agent {
 
         let mut changed = false;
         let mut note = None;
-        if !recovered.interrupted.is_empty() {
+        if self.batch_finished(&recovered.interrupted)? {
+            // Nothing is lost. If an edit removed only results, the repair below fills in that
+            // the calls were interrupted, so say that they were not. The note is in the tail too,
+            // so it must stay true after a rollback restores the results.
+            let open = self.provider.open_calls(&self.store.items);
+            let commands: Vec<String> = recovered
+                .interrupted
+                .iter()
+                .flat_map(calls_of)
+                .filter(|(id, _)| open.iter().any(|o| o == id))
+                .map(|(_, described)| described)
+                .collect();
+            if !commands.is_empty() {
+                note = Some((
+                    "finished_tool_calls",
+                    format!(
+                        "[harness] these tool calls finished before the agent process stopped; if their results are missing above, an edit of transcript.json removed them: {}",
+                        commands.join("; ")
+                    ),
+                ));
+            }
+        } else if !recovered.interrupted.is_empty() {
             let known_calls: HashSet<String> = self
                 .store
                 .items
@@ -1244,9 +1266,12 @@ impl Agent {
                         }
                     }
                 }
-                note = Some(format!(
-                    "[harness] the agent process stopped while these tool calls were running; they may have run, and their results are lost: {}",
-                    commands.join("; ")
+                note = Some((
+                    "interrupted_tool_calls",
+                    format!(
+                        "[harness] the agent process stopped while these tool calls were running; they may have run, and their results are lost: {}",
+                        commands.join("; ")
+                    ),
                 ));
                 changed = true;
             }
@@ -1254,10 +1279,10 @@ impl Agent {
         if self.repair_tool_pairs() {
             changed = true;
         }
-        if let Some(note) = note {
+        if let Some((action, note)) = note {
             self.event(AgentEvent::Recovery {
                 turn,
-                action: "interrupted_tool_calls",
+                action,
                 message: note.clone(),
             });
             let item = self.provider.user_message(&[&note]);
@@ -1270,6 +1295,28 @@ impl Agent {
         let _ = std::fs::remove_file(&marker);
         self.started = true;
         Ok(())
+    }
+
+    /// Whether `last_good` holds the calls of `batch` (the items of `inflight.json`) with
+    /// their results. Their turn's save wrote `last_good`, then died before it removed
+    /// `inflight.json`, so they are ordinary history: nothing is lost, an edit may remove
+    /// them, and a rollback restores them with their results. Such a save leaves the batch as
+    /// the last calls of `last_good`, unchanged, so an earlier call that a server repeats, or
+    /// one with the same id and other arguments, does not count; only an exact repeat of the
+    /// last batch cannot be told apart.
+    fn batch_finished(&self, batch: &[Value]) -> Result<bool, AgentError> {
+        let calls: Vec<&Value> = batch.iter().flat_map(raw_calls_of).collect();
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        let good = self.store.read_last_good()?.unwrap_or_default();
+        let held: Vec<&Value> = good.iter().flat_map(raw_calls_of).collect();
+        let open = self.provider.open_calls(&good);
+        let answered = !batch
+            .iter()
+            .flat_map(calls_of)
+            .any(|(id, _)| open.iter().any(|o| o == id));
+        Ok(answered && held.ends_with(&calls))
     }
 
     /// Repairs open calls and saves if that changed anything.
@@ -2737,6 +2784,27 @@ fn calls_of(item: &Value) -> Vec<(&str, String)> {
                 .map(str::to_string);
             Some((id, describe(&name_of(b), command, &input.to_string())))
         })
+        .collect()
+}
+
+/// The tool calls one transcript item holds, as they were saved: the item itself, or the call
+/// entries of an `assistant` message. [`calls_of`] only describes them, so calls that differ
+/// can read the same there.
+fn raw_calls_of(item: &Value) -> Vec<&Value> {
+    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+        return vec![item];
+    }
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+        return calls.iter().collect();
+    }
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
         .collect()
 }
 
