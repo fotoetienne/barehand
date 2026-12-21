@@ -765,7 +765,9 @@ StartedCallsStayOnDisk ==
     call_started => (d_inflight \/ d_tr.calls > 0)
 
 \* 10. Once recovery is finished, however many crashes it took, the recovered transcript,
-\*     on disk and in memory, holds every started call.
+\*     on disk and in memory, holds every started call. This says nothing about a later
+\*     rollback: the model has no edit after a recovery that leaves no edit pending, and
+\*     rejecting one loses the call (issue #104).
 RecoveredTranscriptHoldsStartedCalls ==
     (phase = "resume_finish" /\ call_started) => (d_tr.calls > 0 /\ mem_tr.calls > 0)
 
