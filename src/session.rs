@@ -18,7 +18,7 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
-use crate::switch_undo::SwitchUndo;
+use crate::switch_undo::{SwitchUndo, set_edit_aside};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
 const MAX_SESSION_ID_ATTEMPTS: usize = 8;
@@ -494,6 +494,10 @@ impl Session {
         if let Some(bytes) = parent.transcript {
             write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
         }
+        // Reported when the fork is opened. The parent keeps the edit until it is opened itself.
+        if let Some(edit) = parent.edit_set_aside {
+            set_edit_aside(&new_dir.join(".state"), &edit)?;
+        }
 
         // `prompt.md` is rendered at creation with the `transcript.json` path baked in.
         // Copying it verbatim would point the child's model at the parent's transcript,
@@ -610,6 +614,8 @@ pub(crate) struct ParentSnapshot {
     pub(crate) prompt: Option<Vec<u8>>,
     pub(crate) transcript: Option<Vec<u8>>,
     pub(crate) last_good: Option<Vec<u8>>,
+    /// An edit of `transcript.json` that undoing a provider switch replaced.
+    pub(crate) edit_set_aside: Option<Vec<u8>>,
 }
 
 impl ParentSnapshot {
@@ -648,6 +654,7 @@ impl ParentSnapshot {
                     prompt,
                     transcript,
                     last_good,
+                    edit_set_aside: None,
                 };
                 if let Some(undo) = undo {
                     this.undo_switch(&SwitchUndo::parse(&undo)?)?;
@@ -667,12 +674,17 @@ impl ParentSnapshot {
         ))))
     }
 
-    /// Puts the original files in place of the switched ones.
+    /// Puts the original files in place of the switched ones, and keeps an edit of the transcript
+    /// apart.
     pub(crate) fn undo_switch(&mut self, undo: &SwitchUndo) -> Result<(), SessionError> {
         let mut meta: Meta = serde_json::from_slice(&self.meta)?;
         undo.restore_meta(&mut meta);
         self.meta = serde_json::to_vec(&meta)?;
-        self.transcript = undo.undone_transcript(self.transcript.take()).content;
+        self.edit_set_aside = self
+            .transcript
+            .take()
+            .filter(|raw| undo.is_transcript_edit(raw));
+        self.transcript = undo.original_transcript();
         self.last_good = undo.last_good.undone(self.last_good.take());
         if let Some(prompt) = &undo.prompt {
             self.prompt = prompt.undone(self.prompt.take());

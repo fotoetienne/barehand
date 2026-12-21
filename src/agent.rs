@@ -47,6 +47,7 @@ use crate::session::{
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
     write_meta,
 };
+use crate::switch_undo::{mark_edits_reported, unreported_edits};
 use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::types::{CacheKey, SessionId};
 
@@ -353,15 +354,12 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
-        let mut edit_set_aside = None;
         let (mut session, lock) = match open_dir {
             Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
                 // Before anything reads the prompt or the metadata.
-                if let Some((_, edit)) = crate::switch_undo::recover(&dir)? {
-                    edit_set_aside = edit;
-                }
+                crate::switch_undo::recover(&dir)?;
                 let session = open_session(&dir, &cfg, self.interactive)?;
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
@@ -420,8 +418,7 @@ impl AgentBuilder {
         };
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
-        let mut store = TranscriptStore::new(&session.dir);
-        store.edit_set_aside = edit_set_aside;
+        let store = TranscriptStore::new(&session.dir);
         Ok(Agent {
             session,
             cfg,
@@ -996,7 +993,7 @@ impl Agent {
                 message: message.to_string(),
             });
         }
-        self.report_edit_set_aside();
+        self.report_edits_set_aside()?;
 
         let mut changed = false;
         let mut note = None;
@@ -2235,19 +2232,29 @@ impl Agent {
         error.to_string()
     }
 
-    /// Says where an edit went that undoing a provider switch could not keep.
-    fn report_edit_set_aside(&mut self) {
-        if let Some(path) = self.store.edit_set_aside.take() {
+    /// Says where the edits went that undoing a provider switch replaced, if anyone listens.
+    /// Otherwise that is left to a later process.
+    fn report_edits_set_aside(&self) -> Result<(), AgentError> {
+        if self.events.is_none() {
+            return Ok(());
+        }
+        let state = self.session.state_dir();
+        let edits = unreported_edits(&state)?;
+        for path in &edits {
             self.event(AgentEvent::Recovery {
                 turn: self.session.meta.turn,
                 action: "undo_switch",
                 message: format!(
                     "an unfinished provider switch was undone; transcript.json had been edited \
-                     in the new provider's format, and that edit was saved as {}",
+                     meanwhile, and that edit was saved as {}",
                     path.display()
                 ),
             });
         }
+        if !edits.is_empty() {
+            mark_edits_reported(&state)?;
+        }
+        Ok(())
     }
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
@@ -2257,7 +2264,7 @@ impl Agent {
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
-        self.report_edit_set_aside();
+        self.report_edits_set_aside()?;
         let turn = self.session.meta.turn;
         let adopted = matches!(outcome, EditOutcome::Adopted { .. });
         match outcome {
@@ -3118,6 +3125,7 @@ mod tests {
                 prompt: Some(self.prompt.clone()),
                 transcript: Some(self.transcript.clone()),
                 last_good: Some(self.last_good.clone()),
+                edit_set_aside: None,
             };
             if let Some(undo) = &self.undo {
                 let undo = SwitchUndo::parse(undo).unwrap();
@@ -3545,8 +3553,8 @@ mod tests {
                         let bytes = TranscriptStore::serialize_items(&live).unwrap();
                         std::fs::write(session.dir.join("transcript.json"), bytes).unwrap();
                     }
-                    // An edit of the converted transcript is set aside.
-                    let kept = is_responses_format(&live);
+                    // Until the switch is undone, any edit is set aside.
+                    let kept = after.undo.is_none();
                     let forks = session.root.path().join("forks");
                     let fork = Session::fork(&session.dir, &forks).expect(&case).dir;
 
@@ -3572,11 +3580,9 @@ mod tests {
                         }
                         let pending = edited && kept;
                         assert_eq!(agent.meta().transcript_edit_pending, pending, "{case}");
-                        if *dir == session.dir {
-                            let saved = edits_set_aside(dir);
-                            assert_eq!(saved.len(), usize::from(edited && !kept), "{case}");
-                            assert!(saved.iter().all(|s| *s == live), "{case}");
-                        }
+                        let saved = edits_set_aside(dir);
+                        assert_eq!(saved.len(), usize::from(edited && !kept), "{case}");
+                        assert!(saved.iter().all(|s| *s == live), "{case}");
                         if pending {
                             assert_eq!(agent.items(), live, "{case}");
                             let meta = &mut agent.session.meta;
@@ -3730,8 +3736,7 @@ mod tests {
         assert!(converted.len() < bytes.len() && bytes.len() < original.len());
         std::fs::write(&agent.store.path, &bytes).unwrap();
 
-        // It replaced the converted history, so it may be based on that. The agent goes on with
-        // its own, and measures the edit when it is made again.
+        // It was made before the switch was undone. The agent goes on with its own history, and measures the edit when it is made again.
         let before = agent.items().to_vec();
         let workdir = agent.cfg.workdir.clone();
         let meta = &mut agent.session.meta;
@@ -3821,7 +3826,7 @@ mod tests {
         let session = session_with_two_turns();
         // Write 2 is `transcript.json`. When 3 fails, 4 syncs the undo record, 5 restores the
         // file, and 6 restores `prompt.md`. An edit at 5 comes after the rollback looked at the
-        // file for the first time, and replaces the converted history.
+        // file for the first time. Only one at 6 is made after the original was restored.
         for (fail_at, edit_at) in [(2, 2), (3, 5), (3, 6)] {
             let mut agent = reopen(&session);
             let mut edited = agent.items().to_vec();
@@ -3840,7 +3845,7 @@ mod tests {
             failpoint::disarm();
             failpoint::watch(None);
             assert!(switched.is_err());
-            if edit_at == 5 {
+            if edit_at < 6 {
                 assert_eq!(edits_set_aside(&session.dir), [edited]);
                 let now = items_of(&Files::of(&session.dir).transcript);
                 assert_eq!(now, agent.items());
@@ -3874,29 +3879,41 @@ mod tests {
         live[0]["content"][0]["text"] = json!("edited");
         std::fs::write(&path, TranscriptStore::serialize_items(&live).unwrap()).unwrap();
 
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let mut cfg = Config::defaults(false);
-        cfg.auth = "none".into();
-        cfg.workdir = session.root.path().to_path_buf();
-        let mut agent = Agent::open(&session.dir)
-            .barehand_home(session.root.path().join("home"))
-            .config(cfg)
-            .on_event(move |e| sink.lock().unwrap().push(e))
-            .build()
-            .unwrap();
-        agent.start().unwrap();
-        assert_eq!(agent.items(), original);
-        assert_eq!(edits_set_aside(&session.dir), [live]);
-        let events = events.lock().unwrap();
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                AgentEvent::Recovery { action: "undo_switch", message, .. }
-                    if message.contains("switch_edit.")
-            )),
-            "{events:?}"
-        );
+        // The fork undoes the switch in its copy. In the parent, a process undoes it and stops
+        // before it told anyone.
+        let forks = session.root.path().join("forks");
+        let fork = Session::fork(&session.dir, &forks).unwrap().dir;
+        drop(session.open(false, None).unwrap());
+        assert!(Files::of(&session.dir).undo.is_none());
+
+        for dir in [&fork, &session.dir] {
+            for expected in [1, 0] {
+                let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sink = events.clone();
+                let mut cfg = Config::defaults(false);
+                cfg.auth = "none".into();
+                cfg.workdir = session.root.path().to_path_buf();
+                let mut agent = Agent::open(dir)
+                    .barehand_home(session.root.path().join("home"))
+                    .config(cfg)
+                    .on_event(move |e| sink.lock().unwrap().push(e))
+                    .build()
+                    .unwrap();
+                agent.start().unwrap();
+                assert_eq!(agent.items(), original);
+                assert_eq!(edits_set_aside(dir), [live.clone()]);
+                let saved_in = dir.join(".state/switch_edit.").display().to_string();
+                let events = events.lock().unwrap();
+                let reports = events.iter().filter(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::Recovery { action: "undo_switch", message, .. }
+                            if message.contains(&saved_in)
+                    )
+                });
+                assert_eq!(reports.count(), expected, "{events:?}");
+            }
+        }
     }
 
     /// The undo record may have been left by another store or process.
