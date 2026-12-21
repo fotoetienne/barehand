@@ -16,12 +16,16 @@ const PREVIEW_LINES: usize = 5;
 /// How many lines of longer output are shown from its start, and from its end.
 const PREVIEW_ENDS: usize = 2;
 const PREVIEW_INDENT: &str = "    ";
+const TAB: &str = "    ";
 
 /// Columns kept free after a command for its exit code and duration.
 const RESULT_WIDTH: usize = 26;
 
 /// About how much `/output` reads and prints between looks at the signals.
 const SHOW_CHUNK: usize = 64 * 1024;
+
+/// How far from the end of a chunk `/output` looks for the start of a control sequence.
+const MAX_SEQUENCE: usize = 4 * 1024;
 
 /// Prints the events of a turn. Nothing printed is ever taken back.
 pub(crate) struct Printer {
@@ -180,8 +184,8 @@ impl Printer {
                 st.print(&format!("  {result}\n"));
                 st.line_open = false;
                 let number = st.calls.len();
-                for line in preview(&output, output_path.is_some(), number) {
-                    let line = clip(&line, terminal_width().saturating_sub(5).max(20));
+                let width = terminal_width().saturating_sub(5).max(20);
+                for line in preview(&output, output_path.is_some(), number, width) {
                     let line = self.style(DIM, &line);
                     st.print(&format!("{PREVIEW_INDENT}{line}\n"));
                 }
@@ -314,12 +318,23 @@ impl State {
     }
 }
 
-/// How much of `raw` can be printed before the bytes after it are known: not a character, a
-/// control sequence, or a `\r\n` that may be cut in the middle.
+/// How much of `raw` can be printed before the bytes after it are known. No control sequence
+/// goes past a newline, so that is where to cut. In a line longer than a chunk, the rest starts
+/// at the last character, control sequence, or `\r\n` that may be cut in the middle.
 fn complete(raw: &[u8]) -> usize {
-    let tail = raw.len().saturating_sub(64);
-    if let Some(at) = raw[tail..].iter().rposition(|b| matches!(b, 0x1b | b'\r')) {
-        return tail + at;
+    if let Some(at) = raw.iter().rposition(|b| *b == b'\n') {
+        return at + 1;
+    }
+    let tail = &raw[raw.len().saturating_sub(MAX_SEQUENCE)..];
+    let skipped = raw.len() - tail.len();
+    if let Some(at) = tail.iter().rposition(|b| matches!(b, 0x1b | b'\r')) {
+        // This may be the `ESC \` that ends a string, such as the address of a hyperlink.
+        let ends_string = tail[at] == 0x1b && matches!(tail.get(at + 1), None | Some(b'\\'));
+        let start = tail[..at]
+            .iter()
+            .rposition(|b| *b == 0x1b)
+            .filter(|start| ends_string && b"]PX^_".contains(&tail[start + 1]));
+        return skipped + start.unwrap_or(at);
     }
     // The start of the last character, when it needs more bytes than there are.
     (raw.len().saturating_sub(3)..raw.len())
@@ -336,8 +351,8 @@ fn complete(raw: &[u8]) -> usize {
 }
 
 /// The lines to show below tool call `number`. With `ran`, `output` ends with a line that
-/// repeats the exit code and duration.
-fn preview(output: &str, ran: bool, number: usize) -> Vec<String> {
+/// repeats the exit code and duration. Whenever something is missing, a line says how to see it.
+fn preview(output: &str, ran: bool, number: usize, width: usize) -> Vec<String> {
     let text = sanitize(output);
     let mut lines: Vec<&str> = text.trim_end().split('\n').map(str::trim_end).collect();
     if ran {
@@ -346,17 +361,27 @@ fn preview(output: &str, ran: bool, number: usize) -> Vec<String> {
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    let mut shown: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    let mut shown: Vec<String> = lines.iter().map(|l| clip(l, width)).collect();
+    let hint = format!("… /output {number} shows everything");
     if shown.len() > PREVIEW_LINES {
-        let hint = format!("… /output {number} shows everything");
         shown.splice(PREVIEW_ENDS..lines.len() - PREVIEW_ENDS, [hint]);
+    } else {
+        // The harness marks what it left out with a line such as `…[truncated]…`.
+        let truncated = ran && lines.iter().any(|l| l.starts_with("…["));
+        let clipped = lines
+            .iter()
+            .zip(&shown)
+            .any(|(line, shown)| line.replace('\t', TAB) != *shown);
+        if truncated || clipped {
+            shown.push(hint);
+        }
     }
     shown
 }
 
 /// Cuts `text` to `width` columns, with `…` in place of what is missing.
 fn clip(text: &str, width: usize) -> String {
-    let text = text.replace('\t', "    ");
+    let text = text.replace('\t', TAB);
     let mut used = 0;
     // Where to cut so that the `…` still fits.
     let mut cut = 0;
@@ -522,6 +547,22 @@ mod tests {
             out(),
             "[2] $ seq 9  (timed out, 1.2s)\n    1\n    2\n    … /output 2 shows everything\n    8\n    9\n"
         );
+        // Few lines, but not all of the text.
+        for (output, shown) in [
+            (format!("{}\n[exit 0, 1.2s]", "y".repeat(200)), "y…"),
+            ("a\n…[truncated]…\nb\n[exit 0, 1.2s]".to_string(), "b"),
+        ] {
+            assert_eq!(
+                preview(&output, true, 7, 20).last().unwrap(),
+                "… /output 7 shows everything"
+            );
+            assert!(
+                preview(&output, true, 7, 20)
+                    .iter()
+                    .any(|l| l.ends_with(shown))
+            );
+        }
+        assert_eq!(preview("a\tb\n[exit 0, 1.2s]", true, 7, 20), ["a    b"]);
         p.event(call(&"x".repeat(500)));
         p.event(result("[exit -1, 1.2s]", None, false));
         let line = out();
@@ -552,6 +593,10 @@ mod tests {
             (b"", 0),
             (b"ab\r", 2),
             (b"ab\x1b[3", 2),
+            (b"ab\ncd\x1b[3", 3),
+            (b"ab\x1b]8;;http://a\x1b", 2),
+            (b"ab\x1b]8;;http://a\x1b\\", 2),
+            (b"ab\x1b[1mcd\x1b", 8),
             ("aé".as_bytes(), 3),
             (&"aé".as_bytes()[..2], 1),
             (&"a日".as_bytes()[..3], 1),
@@ -565,11 +610,25 @@ mod tests {
 
     #[tokio::test]
     async fn show_joins_chunks_of_a_long_line() {
-        // Characters, sequences, and line ends all fall on chunk borders somewhere.
-        let unit = "日本\x1b[31mé\r\n😀x";
-        let text = unit.repeat(20_000);
+        let link = "\x1b]8;;file:///home/u/src/main.rs\x1b\\main.rs\x1b]8;;\x1b\\";
+        // Without newlines, with them, and with a hyperlink in both.
+        for unit in [
+            "日本\x1b[31mé😀x",
+            "日本\x1b[31mé\r\n😀x",
+            link,
+            &format!("{link}\n"),
+        ] {
+            // So that every byte of the unit falls on a chunk border once.
+            for shift in 0..unit.len() {
+                let text = "x".repeat(shift) + &unit.repeat(2 * SHOW_CHUNK / unit.len());
+                shows_whole(&text).await;
+            }
+        }
+    }
+
+    async fn shows_whole(text: &str) {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), &text).unwrap();
+        std::fs::write(file.path(), text).unwrap();
         let (p, out) = printer(false);
         p.event(call("a"));
         let mut ev = result("[exit 0, 1.2s]", Some(0), false);
@@ -580,8 +639,10 @@ mod tests {
         out();
         let mut signals = Signals::new().unwrap();
         assert_eq!(p.show(None, &mut signals).await, Shown::Done);
-        let expected = format!("{}\n(exit 0, 1.2s)\n", sanitize(&text));
-        assert!(out() == expected);
+        let expected = format!("{}\n(exit 0, 1.2s)\n", sanitize(text));
+        // With a newline of its own only when the text lacks one.
+        let expected = expected.replace("\n\n(exit", "\n(exit");
+        assert!(out() == expected, "a chunk border garbled the text");
     }
 
     #[test]

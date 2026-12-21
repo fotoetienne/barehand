@@ -23,7 +23,9 @@ const RULE_WIDTH: usize = 40;
 // ----- control sequences -----
 
 /// Removes terminal control sequences and control characters, except newlines and tabs. A
-/// carriage return becomes a newline, so it cannot hide the text before it.
+/// carriage return becomes a newline, so it cannot hide the text before it. Bidirectional
+/// embeddings, overrides, and isolates go too: they can show a command in another order than
+/// it ran in.
 pub(crate) fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -40,6 +42,7 @@ pub(crate) fn sanitize(text: &str) -> String {
                 }
             }
             '\n' | '\t' => out.push(c),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -109,6 +112,8 @@ pub(crate) struct Markdown {
 struct Block {
     /// How many block quotes it is in.
     depth: usize,
+    /// The column its text starts in, quote markers aside.
+    indent: usize,
     /// Printed before its first line and before the others.
     first: String,
     others: String,
@@ -216,7 +221,9 @@ impl Markdown {
             code_line(depth, body, out);
             return;
         }
-        if let Some((fence, _)) = Fence::open(text, depth, columns) {
+        // Indented this far, a fence only continues the text above it.
+        let continues = self.block.as_ref().is_some_and(|b| columns >= b.indent + 4);
+        if !continues && let Some((fence, _)) = Fence::open(text, depth, columns) {
             self.flush(out);
             self.fence = Some(fence);
             return;
@@ -240,6 +247,7 @@ impl Markdown {
             self.in_list = false;
             self.block = Some(Block {
                 depth,
+                indent: columns,
                 first: prefix.clone(),
                 others: prefix,
                 text: title.to_string(),
@@ -265,6 +273,7 @@ impl Markdown {
             }
             self.block = Some(Block {
                 depth,
+                indent: columns + marker.len() + 1,
                 first: format!("{prefix}{bullet} "),
                 others: format!("{prefix}{}", " ".repeat(marker.len() + 1)),
                 text: rest.to_string(),
@@ -287,6 +296,7 @@ impl Markdown {
         self.in_list &= !indent.is_empty();
         self.block = Some(Block {
             depth,
+            indent: columns,
             first: prefix.clone(),
             others: prefix,
             text: text.to_string(),
@@ -600,6 +610,10 @@ mod tests {
             ("a\tb\r\nc", "a\tb\nc"),
             ("10%\r20%\r\r\n", "10%\n20%\n"),
             ("héllo 日本", "héllo 日本"),
+            (
+                "a\u{202e}b\u{202c}\u{2066}c\u{2069} שלום\u{200f}",
+                "abc שלום\u{200f}",
+            ),
             // Incomplete sequences lose what makes them one, and swallow nothing.
             ("\x1b]0;x\nkept", "0;x\nkept"),
             ("x\x1b", "x"),
@@ -725,6 +739,9 @@ mod tests {
             plain("1. a\n   - b\n\n     ```\n     *x*\n     ```\n   *c*"),
             "1. a\n   • b\n\n     *x*\n   c\n"
         );
+        assert_eq!(plain("para\n    ```\n*y*"), "para\n```\ny\n");
+        assert_eq!(plain("- a\n      ```\n*y*"), "• a\n  ```\n  y\n");
+        assert_eq!(plain("- a\n    ```\n    *x*\n    ```\n"), "• a\n    *x*\n");
         assert_eq!(plain("```inline``` code"), "inline code\n");
     }
 
