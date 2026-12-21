@@ -771,7 +771,7 @@ async fn command(ui: &Ui, agent: &mut Agent, cmd: &str, signals: &mut Signals) -
                     if i < 10 || current {
                         let mark = if current { '*' } else { ' ' };
                         ui.printer
-                                .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
+                            .line(&format!("{mark} {}  {}  turn {}", s.id, s.status, s.turn));
                     }
                 }
                 Command::Continue
