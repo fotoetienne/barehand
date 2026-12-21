@@ -31,7 +31,7 @@ use crate::config::{
     ProviderKind, SessionStatus, append_to_prompt, render_overridden_prompt,
     rerender_for_tool_mode, strip_appended,
 };
-use crate::events::{AgentEvent, UNDO_SWITCH, UsageTotals, summarize_output};
+use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -217,6 +217,57 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Says where the edits went that undoing a provider switch replaced, except those in `told`.
+/// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
+fn report_edits(
+    state: &Path,
+    turn: u64,
+    events: &EventSink,
+    confirm: Option<&ConfirmEvents>,
+    told: &mut Vec<PathBuf>,
+) {
+    let mut edits = unreported_edits(state).unwrap_or_default();
+    edits.retain(|path| !told.contains(path));
+    if edits.is_empty() {
+        return;
+    }
+    for path in &edits {
+        events(AgentEvent::Recovery {
+            turn,
+            action: UNDO_SWITCH,
+            message: format!(
+                "an unfinished provider switch was undone; transcript.json had been edited \
+                 meanwhile, and that edit was saved as {}",
+                path.display()
+            ),
+        });
+    }
+    told.append(&mut edits);
+    // Events are delivered in order, so this covers those of earlier calls.
+    let delivered = confirm.is_none_or(|f| f());
+    if delivered && mark_edits_reported(state).is_ok() {
+        told.clear();
+    }
+}
+
+/// Reports the edits that opening a session set aside if that then fails, as no [`Agent`] is
+/// there to do it. Dropped before the lock is released.
+struct ReportOnFailure {
+    state: PathBuf,
+    /// `None` when there is nothing to do.
+    events: Option<EventSink>,
+    confirm: Option<ConfirmEvents>,
+}
+
+impl Drop for ReportOnFailure {
+    fn drop(&mut self) {
+        if let Some(events) = &self.events {
+            let confirm = self.confirm.as_ref();
+            report_edits(&self.state, 0, events, confirm, &mut Vec::new());
+        }
+    }
+}
+
 enum Source {
     Create { root: PathBuf, cfg: Box<Config> },
     Open { dir: PathBuf },
@@ -302,7 +353,7 @@ impl AgentBuilder {
     ///
     /// Without a listener, an edit of `transcript.json` that was set aside when a provider switch
     /// was undone goes unreported until a later process opens the session with one. A caller that
-    /// wants no other event can pass [`crate::events::print_set_aside`].
+    /// wants no other event can use [`Self::print_edits_set_aside`].
     pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
         self.events = Some(Arc::new(f));
         self
@@ -316,6 +367,16 @@ impl AgentBuilder {
     pub fn confirm_events(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.confirm_events = Some(Arc::new(f));
         self
+    }
+
+    /// Prints a warning on stderr when an edit of `transcript.json` was set aside because a
+    /// provider switch was undone, and no other event. If it cannot be printed, the next process
+    /// reports the edit again. Replaces [`Self::on_event`] and [`Self::confirm_events`].
+    pub fn print_edits_set_aside(self) -> Self {
+        let printer = Arc::new(SetAsidePrinter::stderr());
+        let events = printer.clone();
+        self.on_event(move |e| events.event(&e))
+            .confirm_events(move || printer.delivered())
     }
 
     /// Use this provider instead of building one from the configuration.
@@ -379,12 +440,22 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
-        let (mut session, lock) = match open_dir {
-            Err(root) => Session::create_locked(&root, &cfg, self.interactive)?,
+        let (mut session, lock, mut on_failure) = match open_dir {
+            Err(root) => {
+                let (session, lock) = Session::create_locked(&root, &cfg, self.interactive)?;
+                (session, lock, None)
+            }
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
                 // Before anything reads the prompt or the metadata.
-                crate::switch_undo::recover(&dir)?;
+                let undone = crate::switch_undo::recover(&dir)?;
+                // Not for edits that were set aside before: they may be in a fork that the caller
+                // discards after a failure, and stay listed in its parent.
+                let on_failure = undone.map(|_| ReportOnFailure {
+                    state: dir.join(".state"),
+                    events: self.events.clone(),
+                    confirm: self.confirm_events.clone(),
+                });
                 let format = recorded_format(&dir)?;
                 check_format(format, cfg.provider)?;
                 check_format(format, provider.kind())?;
@@ -392,7 +463,7 @@ impl AgentBuilder {
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
                 }
-                (session, lock)
+                (session, lock, on_failure)
             }
         };
         // After the session saved its configuration, which keeps what the user wrote.
@@ -447,6 +518,10 @@ impl AgentBuilder {
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
         let store = TranscriptStore::new(&session.dir);
+        // The agent reports them from here on.
+        if let Some(report) = &mut on_failure {
+            report.events = None;
+        }
         Ok(Agent {
             session,
             cfg,
@@ -925,11 +1000,9 @@ impl Agent {
                 meta,
                 &meta_path,
             );
-            // Undoing the switch may have moved an edit out of `transcript.json`. If that is not
-            // done yet, the report waits for the attempt that finishes it.
-            if matches!(&switched, Err(e) if !matches!(e, SessionError::SwitchNotUndone { .. })) {
-                self.report_edits_set_aside();
-            }
+            // Undoing this switch, or an earlier one first, may have moved an edit out of
+            // `transcript.json`.
+            self.report_edits_set_aside();
             switched?;
             self.cfg.provider = dst;
             self.system_prompt = rendered;
@@ -1033,7 +1106,11 @@ impl Agent {
     pub fn sync_with_disk(&mut self) -> Result<bool, AgentError> {
         self.start()?;
         self.store.undo_unfinished_switch()?;
-        if !self.session.sync(&self._lock)? {
+        self.report_edits_set_aside();
+        let synced = self.session.sync(&self._lock);
+        // It undoes a switch that another process left behind.
+        self.report_edits_set_aside();
+        if !synced? {
             return Ok(false);
         }
         self.store.adopt_disk_transcript()?;
@@ -1065,6 +1142,8 @@ impl Agent {
         self.session.meta.status = SessionStatus::Idle;
         self.session.meta.elapsed_s = (now_ts() - self.session.meta.t0).max(0.0);
         self.store.persist_meta(&self.session.meta, &meta_path)?;
+        // This may have finished the undo of a switch, and be the last call.
+        self.report_edits_set_aside();
         Ok(())
     }
 
@@ -2499,34 +2578,21 @@ impl Agent {
     /// Otherwise that is left to a later process. So is a list that cannot be read: a report
     /// must not stop the caller from handling what it loaded.
     ///
+    /// Waits while a switch is still to be undone, since the report says that it was.
+    ///
     /// They stay listed until the events are known to be delivered. This agent reports each only
     /// once, but the next process does it again if that was not confirmed.
     pub(crate) fn report_edits_set_aside(&mut self) {
-        if self.events.is_none() {
-            return;
-        }
-        let state = self.session.state_dir();
-        let mut edits = unreported_edits(&state).unwrap_or_default();
-        edits.retain(|path| !self.edits_told.contains(path));
-        if edits.is_empty() {
-            return;
-        }
-        for path in &edits {
-            self.event(AgentEvent::Recovery {
-                turn: self.session.meta.turn,
-                action: UNDO_SWITCH,
-                message: format!(
-                    "an unfinished provider switch was undone; transcript.json had been edited \
-                     meanwhile, and that edit was saved as {}",
-                    path.display()
-                ),
-            });
-        }
-        self.edits_told.append(&mut edits);
-        // Events are delivered in order, so this covers those of earlier calls.
-        let delivered = self.confirm_events.as_ref().is_none_or(|f| f());
-        if delivered && mark_edits_reported(&state).is_ok() {
-            self.edits_told.clear();
+        if let Some(events) = &self.events
+            && !self.store.switch_is_unfinished()
+        {
+            report_edits(
+                &self.session.state_dir(),
+                self.session.meta.turn,
+                events,
+                self.confirm_events.as_ref(),
+                &mut self.edits_told,
+            );
         }
     }
 
@@ -4475,17 +4541,25 @@ mod tests {
         }
     }
 
-    /// Restoring the original fails after the edit was saved. The report says that the switch was
-    /// undone, so it has to wait until that is true.
-    #[tokio::test]
-    async fn an_edit_is_not_reported_before_the_switch_is_undone() {
-        let session = session_with_two_turns();
-        let mut agent = reopen(&session);
+    /// Counts the reports of edits that were set aside.
+    fn count_reports(agent: &mut Agent) -> Arc<AtomicI32> {
         let reports = Arc::new(AtomicI32::new(0));
         let seen = reports.clone();
-        agent.events = Some(Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
+        agent.events = Some(Arc::new(move |event| {
+            if let AgentEvent::Recovery {
+                action: UNDO_SWITCH,
+                ..
+            } = event
+            {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
         }));
+        reports
+    }
+
+    /// `transcript.json` is edited right before the switch replaces it, and undoing the switch
+    /// fails at write `fail_at`.
+    fn switch_and_fail_to_undo(agent: &mut Agent, fail_at: usize) {
         let path = agent.store.path.clone();
         let mut writes = 0;
         failpoint::watch(Some(Box::new(move || {
@@ -4494,18 +4568,96 @@ mod tests {
             }
             writes += 1;
         })));
-        // Write 3 syncs the undo record, 4 and 5 save the edit, and 6 restores the original.
-        failpoint::arm(Some(6), usize::MAX);
-        let error = switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::arm(Some(fail_at), usize::MAX);
+        let error = switch_to_anthropic(agent).unwrap_err();
         failpoint::disarm();
         failpoint::watch(None);
         assert!(matches!(
             error,
             AgentError::Session(SessionError::SwitchNotUndone { .. })
         ));
+    }
+
+    /// The report says that the switch was undone, so it has to wait until that is true. Whatever
+    /// finishes the undo then makes it.
+    #[tokio::test]
+    async fn an_edit_is_not_reported_before_the_switch_is_undone() {
+        let session = session_with_two_turns();
+        for next in ["load", "sync", "idle"] {
+            let mut agent = reopen(&session);
+            let reports = count_reports(&mut agent);
+            // Write 3 syncs the undo record, 4 and 5 save the edit, and 6 restores the original.
+            switch_and_fail_to_undo(&mut agent, 6);
+            assert_eq!(reports.load(Ordering::SeqCst), 0, "{next}");
+            match next {
+                "load" => drop(agent.sync_transcript("between turns").unwrap()),
+                "sync" => assert!(!agent.sync_with_disk().unwrap()),
+                _ => {
+                    agent.session.meta.status = SessionStatus::Done;
+                    agent.set_idle().unwrap();
+                }
+            }
+            assert_eq!(reports.load(Ordering::SeqCst), 1, "{next}");
+        }
+    }
+
+    /// The original file was missing, so there is nothing to load before the next attempts. The
+    /// first of them fails to finish the undo, and the second one does.
+    #[tokio::test]
+    async fn a_second_switch_reports_an_edit_only_once_the_first_is_undone() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let reports = count_reports(&mut agent);
+        std::fs::remove_file(&agent.store.path).unwrap();
+        // Write 6 removes the edited file, and 7 restores `prompt.md`.
+        switch_and_fail_to_undo(&mut agent, 7);
+        assert!(!agent.store.path.exists());
+        failpoint::arm(None, 0);
+        switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
         assert_eq!(reports.load(Ordering::SeqCst), 0);
-        agent.sync_transcript("between turns").unwrap();
+        assert!(
+            !unreported_edits(&session.dir.join(".state"))
+                .unwrap()
+                .is_empty()
+        );
+        switch_to_anthropic(&mut agent).unwrap();
         assert_eq!(reports.load(Ordering::SeqCst), 1);
+    }
+
+    /// Opening the session undoes the switch and then fails, so there is no agent to report it.
+    #[tokio::test]
+    async fn an_edit_is_reported_when_the_session_cannot_be_opened() {
+        let session = session_with_two_turns();
+        for (undo_fails, expected) in [(true, 0), (false, 1)] {
+            let mut agent = reopen(&session);
+            switch_and_fail_to_undo(&mut agent, 6);
+            drop(agent);
+            let reports = Arc::new(AtomicI32::new(0));
+            let seen = reports.clone();
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = session.root.path().to_path_buf();
+            let client = build_client("http://127.0.0.1:1").unwrap();
+            if undo_fails {
+                failpoint::arm(None, 0);
+            }
+            // A provider object that does not fit is refused under the lock.
+            let opened = Agent::open(&session.dir)
+                .barehand_home(session.root.path().join("home"))
+                .config(cfg)
+                .provider(AnyProvider::Anthropic(AnthropicProvider::new(client, None)))
+                .on_event(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .build();
+            failpoint::disarm();
+            assert!(opened.is_err());
+            assert_eq!(Files::of(&session.dir).undo.is_some(), undo_fails);
+            assert_eq!(reports.load(Ordering::SeqCst), expected);
+            let listed = unreported_edits(&session.dir.join(".state")).unwrap();
+            assert_eq!(listed.is_empty(), !undo_fails);
+        }
     }
 
     /// The edit comes after the agent looked for one and before the store reads the original.

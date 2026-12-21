@@ -820,6 +820,14 @@ impl TranscriptStore {
         Ok(None)
     }
 
+    /// Whether [`Self::undo_unfinished_switch`] still has something to do, or that is unknown.
+    pub(crate) fn switch_is_unfinished(&self) -> bool {
+        self.unfinished_switch.is_some()
+            || SwitchUndo::path(&self.session_dir().join(".state"))
+                .try_exists()
+                .unwrap_or(true)
+    }
+
     fn session_dir(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new(""))
     }
