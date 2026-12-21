@@ -316,6 +316,8 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
         builder = builder
             .on_event(move |e| queue.write(&e))
             .confirm_events(move || w.delivered(CONFIRM_LIMIT));
+    } else {
+        builder = builder.print_edits_set_aside();
     }
     if let Some(change) = cli.prompt_override() {
         builder = builder.prompt_override(change);

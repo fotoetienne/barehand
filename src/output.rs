@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::Signals;
-use crate::events::AgentEvent;
+use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, WriteWarning};
 use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize, sanitize_part};
 
 /// Output of up to this many lines is shown whole.
@@ -36,6 +36,8 @@ const STOP_WAIT: Duration = Duration::from_millis(200);
 pub(crate) struct Printer {
     styled: bool,
     state: Arc<Mutex<State>>,
+    /// Reports edits of `transcript.json` that were set aside.
+    set_aside: SetAsidePrinter<WriteWarning>,
 }
 
 struct State {
@@ -97,11 +99,18 @@ impl Printer {
                 line_open: false,
                 calls: Vec::new(),
             })),
+            set_aside: SetAsidePrinter::stderr(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// Whether every report of an edit that was set aside was printed. If not, the next process
+    /// makes it again.
+    pub(crate) fn delivered(&self) -> bool {
+        self.set_aside.delivered()
     }
 
     fn style(&self, style: &str, text: &str) -> String {
@@ -201,15 +210,12 @@ impl Printer {
                     });
                 }
             }
-            // An event counts as delivered once it was passed here, and this one is not
-            // repeated later.
-            AgentEvent::Recovery {
-                action: "undo_switch",
-                message,
+            event @ AgentEvent::Recovery {
+                action: UNDO_SWITCH,
                 ..
             } => {
                 st.end_line();
-                eprintln!("barehand: {}", sanitize(&message));
+                self.set_aside.event(&event);
             }
             _ => {}
         }
