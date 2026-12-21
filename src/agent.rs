@@ -2175,7 +2175,7 @@ impl Agent {
             CascadeStep::RollbackEdit => {
                 let note = if kept_tail {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results from this turn were kept."
+                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results since the last accepted request were kept."
                     )
                 } else {
                     format!(

@@ -774,7 +774,8 @@ StartedCallsReportedAfterRestart ==
 
 \* 4. Within one process, mid-turn bash side effects, and the calls and note that this
 \*    process's own recovery added, always reach Stage 1 rollback before Stage 2, also when
-\*    the edit is made only after a recovery that left none pending, and Stage 1 restores each of them (a restart drops the in-memory tail by design).
+\*    the edit is made only after a recovery that left none pending, and Stage 1 restores
+\*    each of them (a restart drops the in-memory tail by design).
 SideEffectsSurviveStage1 ==
     s1_restored_side_fx
 

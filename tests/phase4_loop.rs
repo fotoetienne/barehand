@@ -2726,6 +2726,11 @@ async fn a_rejected_edit_after_a_clean_recovery_keeps_the_recovered_call_and_its
         "{text}"
     );
     assert_eq!(text.matches("lost: bash: make deploy").count(), 1, "{text}");
+    // What was kept comes from the previous process, not from this turn.
+    assert!(
+        text.contains("the tool calls and results since the last accepted request were kept"),
+        "{text}"
+    );
     // Stage 2 still falls back to bare `last_good`.
     let stage2 = body_json(&env, 2);
     assert!(!stage2.contains("make deploy"), "{stage2}");
