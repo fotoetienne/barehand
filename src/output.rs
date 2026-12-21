@@ -3,13 +3,15 @@
 
 use std::fs::File;
 use std::io::{IsTerminal, Read, Write};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::Signals;
 use crate::events::AgentEvent;
-use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize};
+use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize, sanitize_part};
 
 /// Output of up to this many lines is shown whole.
 const PREVIEW_LINES: usize = 5;
@@ -24,13 +26,16 @@ const RESULT_WIDTH: usize = 26;
 /// About how much `/output` reads and prints between looks at the signals.
 const SHOW_CHUNK: usize = 64 * 1024;
 
-/// How far from the end of a chunk `/output` looks for the start of a control sequence.
-const MAX_SEQUENCE: usize = 4 * 1024;
+/// How long a control sequence `/output` recognizes. It bounds the memory for one without an end.
+const MAX_HELD: usize = 1024 * 1024;
+
+/// How long a stopped `/output` waits for a write that is still going on.
+const STOP_WAIT: Duration = Duration::from_millis(200);
 
 /// Prints the events of a turn. Nothing printed is ever taken back.
 pub(crate) struct Printer {
     styled: bool,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 struct State {
@@ -85,18 +90,18 @@ impl Printer {
     fn new(styled: bool, out: Box<dyn Write + Send>) -> Self {
         Self {
             styled,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 out,
                 reply: Markdown::new(styled),
                 streamed: false,
                 line_open: false,
                 calls: Vec::new(),
-            }),
+            })),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     fn style(&self, style: &str, text: &str) -> String {
@@ -220,10 +225,7 @@ impl Printer {
             }
         };
         let mut body: Box<dyn Read> = match &result.source {
-            Source::Text(text) => {
-                self.lock().print(&format!("{command}\n"));
-                Box::new(std::io::Cursor::new(text.clone()))
-            }
+            Source::Text(text) => Box::new(std::io::Cursor::new(format!("{command}\n{text}"))),
             // The file starts with the command.
             Source::File(path) => {
                 // A background process may still write to it, so only what is there now.
@@ -237,15 +239,11 @@ impl Printer {
             }
         };
         let mut raw = Vec::new();
+        // The start of a control sequence whose end was not read yet.
+        let mut held = String::new();
         let mut line_ended = true;
         let mut more = true;
         while more {
-            tokio::select! {
-                biased;
-                _ = signals.int.recv() => return Shown::Done,
-                _ = signals.term.recv() => return Shown::Terminate,
-                () = tokio::task::yield_now() => {}
-            }
             let start = raw.len();
             let mut limited = (&mut body).take(SHOW_CHUNK as u64);
             if let Err(e) = limited.read_to_end(&mut raw) {
@@ -253,21 +251,53 @@ impl Printer {
                 more = false;
             }
             more &= raw.len() > start;
-            // What follows may belong to the end of this chunk.
-            let rest = raw.split_off(if more { complete(&raw) } else { raw.len() });
-            let mut chunk = sanitize(&String::from_utf8_lossy(&raw));
+            let rest = raw.split_off(if more { whole_chars(&raw) } else { raw.len() });
+            held.push_str(&String::from_utf8_lossy(&raw));
             raw = rest;
+            let (mut chunk, used) = sanitize_part(&held, more && held.len() < MAX_HELD);
+            held.drain(..used);
             line_ended = chunk.chars().last().map_or(line_ended, |c| c == '\n');
-            if !more && !line_ended {
-                chunk.push('\n');
+            if !more {
+                if !line_ended {
+                    chunk.push('\n');
+                    line_ended = true;
+                }
+                let summary = self.style(DIM, &format!("({})", result.summary));
+                chunk.push_str(&format!("{summary}\n"));
             }
-            if !self.lock().print(&chunk) {
-                return Shown::Done;
+            let mut written = self.start_print(chunk);
+            let stopped = tokio::select! {
+                biased;
+                _ = signals.int.recv() => Shown::Done,
+                _ = signals.term.recv() => Shown::Terminate,
+                ok = &mut written => {
+                    if ok == Ok(true) {
+                        continue;
+                    }
+                    return Shown::Done;
+                }
+            };
+            // So that the prompt comes after this chunk, unless nobody reads it.
+            let _ = tokio::time::timeout(STOP_WAIT, written).await;
+            if !line_ended {
+                let newline = self.start_print("\n".to_string());
+                let _ = tokio::time::timeout(STOP_WAIT, newline).await;
             }
+            return stopped;
         }
-        let summary = self.style(DIM, &format!("({})", result.summary));
-        self.lock().print(&format!("{summary}\n"));
         Shown::Done
+    }
+
+    /// Prints on a thread of its own, since a reader that stopped reading blocks the write.
+    /// The receiver gets whether it worked.
+    fn start_print(&self, text: String) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        let state = self.state.clone();
+        std::thread::spawn(move || {
+            let ok = lock(&state).print(&text);
+            let _ = tx.send(ok);
+        });
+        rx
     }
 
     fn find(&self, arg: Option<&str>) -> Result<(String, CallResult), String> {
@@ -297,6 +327,10 @@ impl Printer {
     }
 }
 
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl State {
     /// Returns whether it worked.
     fn print(&mut self, text: &str) -> bool {
@@ -318,25 +352,8 @@ impl State {
     }
 }
 
-/// How much of `raw` can be printed before the bytes after it are known. No control sequence
-/// goes past a newline, so that is where to cut. In a line longer than a chunk, the rest starts
-/// at the last character, control sequence, or `\r\n` that may be cut in the middle.
-fn complete(raw: &[u8]) -> usize {
-    if let Some(at) = raw.iter().rposition(|b| *b == b'\n') {
-        return at + 1;
-    }
-    let tail = &raw[raw.len().saturating_sub(MAX_SEQUENCE)..];
-    let skipped = raw.len() - tail.len();
-    if let Some(at) = tail.iter().rposition(|b| matches!(b, 0x1b | b'\r')) {
-        // This may be the `ESC \` that ends a string, such as the address of a hyperlink.
-        let ends_string = tail[at] == 0x1b && matches!(tail.get(at + 1), None | Some(b'\\'));
-        let start = tail[..at]
-            .iter()
-            .rposition(|b| *b == 0x1b)
-            .filter(|start| ends_string && b"]PX^_".contains(&tail[start + 1]));
-        return skipped + start.unwrap_or(at);
-    }
-    // The start of the last character, when it needs more bytes than there are.
+/// Where `raw` ends without the start of a character that needs more bytes than there are.
+fn whole_chars(raw: &[u8]) -> usize {
     (raw.len().saturating_sub(3)..raw.len())
         .find(|at| {
             let needs = match raw[*at] {
@@ -412,7 +429,6 @@ fn terminal_width() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -587,16 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_ends_before_anything_cut_in_the_middle() {
+    fn whole_chars_leaves_out_a_cut_character() {
         for (raw, len) in [
             (&b"abc"[..], 3),
             (b"", 0),
-            (b"ab\r", 2),
-            (b"ab\x1b[3", 2),
-            (b"ab\ncd\x1b[3", 3),
-            (b"ab\x1b]8;;http://a\x1b", 2),
-            (b"ab\x1b]8;;http://a\x1b\\", 2),
-            (b"ab\x1b[1mcd\x1b", 8),
             ("aé".as_bytes(), 3),
             (&"aé".as_bytes()[..2], 1),
             (&"a日".as_bytes()[..3], 1),
@@ -604,13 +614,16 @@ mod tests {
             // Stray bytes are not waited for.
             (b"a\x80\x80\x80", 4),
         ] {
-            assert_eq!(complete(raw), len, "{raw:?}");
+            assert_eq!(whole_chars(raw), len, "{raw:?}");
         }
     }
 
     #[tokio::test]
     async fn show_joins_chunks_of_a_long_line() {
         let link = "\x1b]8;;file:///home/u/src/main.rs\x1b\\main.rs\x1b]8;;\x1b\\";
+        // A sequence longer than a chunk.
+        let long = format!("a\x1b]8;;{}\x1b\\b", "x".repeat(3 * SHOW_CHUNK));
+        shows_whole(&long).await;
         // Without newlines, with them, and with a hyperlink in both.
         for unit in [
             "日本\x1b[31mé😀x",

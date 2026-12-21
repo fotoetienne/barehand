@@ -100,6 +100,13 @@ impl Env {
     }
 
     fn spawn_in(&self, cwd: &Path, extra: &[&str]) -> Interactive {
+        let mut p = self.spawn_unread(cwd, extra);
+        p.read_stdout();
+        p
+    }
+
+    /// Like [`Env::spawn_in`], but nobody reads stdout until [`Interactive::read_stdout`].
+    fn spawn_unread(&self, cwd: &Path, extra: &[&str]) -> Interactive {
         let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .args(["--api-base", &self.server.api_base()])
             .args(["--api-key-env", "BH_TEST_API_KEY"])
@@ -115,7 +122,6 @@ impl Env {
             .unwrap();
         let out = Arc::new(Mutex::new(String::new()));
         let err = Arc::new(Mutex::new(String::new()));
-        pump(child.stdout.take().unwrap(), out.clone());
         pump(child.stderr.take().unwrap(), err.clone());
         let stdin = child.stdin.take();
         Interactive {
@@ -168,6 +174,10 @@ struct Interactive {
 }
 
 impl Interactive {
+    fn read_stdout(&mut self) {
+        pump(self.child.stdout.take().unwrap(), self.out.clone());
+    }
+
     fn send(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         writeln!(stdin, "{line}").unwrap();
@@ -1356,4 +1366,40 @@ async fn headless_output_shows_no_tool_lines_and_keeps_the_reply_verbatim() {
     assert_eq!(p.exit_code().await, Some(0));
     p.wait_for("done", 1).await;
     assert_eq!(p.stdout(), "**done**\u{1b}[0m\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signals_stop_output_that_nobody_reads() {
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // One line, far longer than a pipe holds.
+        let env = Env::new(vec![
+            call("c1", "seq 100000 | tr '\\n' ' '"),
+            say("turn over"),
+        ])
+        .await;
+        env.write_home_config(true);
+        let mut p = env.spawn_unread(&env.work(), &[]);
+        p.wait_for("> ", 1).await;
+        p.send("go");
+        p.wait_for("> ", 2).await;
+        p.send("/output");
+        // Long enough for the pipe to fill up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(p.stderr().matches("> ").count(), 2, "it is blocked");
+        p.signal(sig);
+        if sig == libc::SIGTERM {
+            assert_eq!(p.exit_code().await, Some(143));
+            continue;
+        }
+        p.wait_for("> ", 3).await;
+        p.read_stdout();
+        p.send("/cost");
+        p.wait_for("cost ", 1).await;
+        let out = p.stdout();
+        // What follows starts on a line of its own, and the output was cut short.
+        assert!(out.contains("\ncost "), "{}", &out[out.len() - 200..]);
+        assert_eq!(out.matches("(exit 0, ").count(), 1);
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+    }
 }

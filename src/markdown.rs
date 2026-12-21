@@ -27,68 +27,98 @@ const RULE_WIDTH: usize = 40;
 /// embeddings, overrides, and isolates go too: they can show a command in another order than
 /// it ran in.
 pub(crate) fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    sanitize_part(text, false).0
+}
+
+/// Sanitizes the start of a longer text. With `more`, it stops before a control sequence or a
+/// run of carriage returns that the text after `part` may continue. Also returns how many bytes
+/// it handled; the rest belongs in front of the next part.
+pub(crate) fn sanitize_part(part: &str, more: bool) -> (String, usize) {
+    let mut out = String::with_capacity(part.len());
+    let mut rest = part;
     while let Some(c) = rest.chars().next() {
+        let start = part.len() - rest.len();
         rest = &rest[c.len_utf8()..];
-        match c {
-            '\x1b' => rest = skip_escape(rest),
-            '\u{9b}' => rest = skip_csi(rest),
-            '\u{90}' | '\u{98}' | '\u{9d}'..='\u{9f}' => rest = skip_string(rest),
+        let skipped = match c {
+            '\x1b' => skip_escape(rest),
+            '\u{9b}' => skip_csi(rest),
+            '\u{90}' | '\u{98}' | '\u{9d}'..='\u{9f}' => skip_string(rest),
             '\r' => {
                 rest = rest.trim_start_matches('\r');
+                if rest.is_empty() && more {
+                    return (out, start);
+                }
                 if !rest.starts_with('\n') {
                     out.push('\n');
                 }
+                continue;
             }
-            '\n' | '\t' => out.push(c),
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
-            c if c.is_control() => {}
-            c => out.push(c),
+            '\n' | '\t' => {
+                out.push(c);
+                continue;
+            }
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => continue,
+            c if c.is_control() => continue,
+            c => {
+                out.push(c);
+                continue;
+            }
+        };
+        match skipped {
+            Some(after) => rest = after,
+            None if more => return (out, start),
+            // Without what makes it a sequence, the rest is plain text.
+            None => {
+                let opener = ['[', ']', 'P', 'X', '^', '_'];
+                if c == '\x1b' {
+                    rest = rest.strip_prefix(opener).unwrap_or(rest);
+                }
+            }
         }
     }
-    out
+    (out, part.len())
 }
 
-/// What follows the escape sequence whose `ESC` was just removed. An incomplete sequence is
-/// left in place: without its `ESC` it is plain text.
-fn skip_escape(after: &str) -> &str {
-    match after.bytes().next() {
-        Some(b'[') => skip_csi(&after[1..]),
-        Some(b']' | b'P' | b'X' | b'^' | b'_') => skip_string(&after[1..]),
-        Some(b' '..=b'~') => {
+/// What follows the escape sequence whose `ESC` was just removed, or `None` if the text ends
+/// inside it. A malformed sequence is left in place: without its `ESC` it is plain text.
+fn skip_escape(after: &str) -> Option<&str> {
+    match after.bytes().next()? {
+        b'[' => skip_csi(&after[1..]),
+        b']' | b'P' | b'X' | b'^' | b'_' => skip_string(&after[1..]),
+        _ => {
             let end = after.trim_start_matches(|c| matches!(c, ' '..='/'));
-            match end.bytes().next() {
-                Some(b'0'..=b'~') => &end[1..],
-                _ => after,
+            match end.bytes().next()? {
+                b'0'..=b'~' => Some(&end[1..]),
+                _ => Some(after),
             }
         }
-        _ => after,
     }
 }
 
-fn skip_csi(after: &str) -> &str {
+/// Like [`skip_escape`], for the part after `ESC [`.
+fn skip_csi(after: &str) -> Option<&str> {
     let end = after
         .trim_start_matches(|c| matches!(c, '0'..='?'))
         .trim_start_matches(|c| matches!(c, ' '..='/'));
-    match end.bytes().next() {
-        Some(b'@'..=b'~') => &end[1..],
-        _ => after,
+    match end.bytes().next()? {
+        b'@'..=b'~' => Some(&end[1..]),
+        _ => Some(after),
     }
 }
 
-/// Skips an OSC, DCS, or similar string and its terminator. The search ends at any other
-/// control character, so an unterminated string neither swallows what follows nor makes
-/// [`sanitize`] scan the same text again and again.
-fn skip_string(after: &str) -> &str {
-    let Some(at) = after.find(|c: char| c.is_control() && c != '\t') else {
-        return after;
-    };
+/// Skips an OSC, DCS, or similar string and its terminator, like [`skip_escape`]. The search
+/// ends at any other control character, so an unterminated string neither swallows what follows
+/// nor makes [`sanitize`] scan the same text again and again.
+fn skip_string(after: &str) -> Option<&str> {
+    let at = after.find(|c: char| c.is_control() && c != '\t')?;
     let end = &after[at..];
-    ["\x07", "\x1b\\", "\u{9c}"]
+    if end == "\x1b" {
+        return None;
+    }
+    let done = ["\x07", "\x1b\\", "\u{9c}"]
         .iter()
-        .find_map(|terminator| end.strip_prefix(terminator))
-        .unwrap_or(after)
+        .find_map(|terminator| end.strip_prefix(terminator));
+    Some(done.unwrap_or(after))
 }
 
 // ----- blocks -----
@@ -102,8 +132,8 @@ pub(crate) struct Markdown {
     partial: String,
     block: Option<Block>,
     fence: Option<Fence>,
-    /// Indented text belongs to a list and is not code.
-    in_list: bool,
+    /// The columns where the text of the current list item and of those around it starts.
+    items: Vec<usize>,
     /// Some text was printed.
     started: bool,
 }
@@ -112,8 +142,6 @@ pub(crate) struct Markdown {
 struct Block {
     /// How many block quotes it is in.
     depth: usize,
-    /// The column its text starts in, quote markers aside.
-    indent: usize,
     /// Printed before its first line and before the others.
     first: String,
     others: String,
@@ -138,7 +166,7 @@ impl Markdown {
             partial: String::new(),
             block: None,
             fence: None,
-            in_list: false,
+            items: Vec::new(),
             started: false,
         }
     }
@@ -217,13 +245,20 @@ impl Markdown {
             self.flush(out);
         }
         let columns = columns(indent);
-        if self.block.is_none() && !self.in_list && columns >= 4 {
+        // The list items that a block starting in this column is in.
+        let within = self.items.iter().take_while(|c| **c <= columns).count();
+        let container = within.checked_sub(1).map_or(0, |i| self.items[i]);
+        if self.block.is_none() {
+            self.items.truncate(within);
+        }
+        // Too far in to start a block: it is code, or continues the text above it.
+        let deep = columns >= container + 4;
+        if self.block.is_none() && deep {
             code_line(depth, body, out);
             return;
         }
-        // Indented this far, a fence only continues the text above it.
-        let continues = self.block.as_ref().is_some_and(|b| columns >= b.indent + 4);
-        if !continues && let Some((fence, _)) = Fence::open(text, depth, columns) {
+        if !deep && let Some((fence, _)) = Fence::open(text, depth, container) {
+            self.items.truncate(within);
             self.flush(out);
             self.fence = Some(fence);
             return;
@@ -244,10 +279,9 @@ impl Markdown {
         let prefix = format!("{}{indent}", bars(depth));
         if let Some((level, title)) = heading(text) {
             self.flush(out);
-            self.in_list = false;
+            self.items.truncate(within);
             self.block = Some(Block {
                 depth,
-                indent: columns,
                 first: prefix.clone(),
                 others: prefix,
                 text: title.to_string(),
@@ -264,7 +298,8 @@ impl Markdown {
         }
         if let Some((marker, rest)) = list_marker(text) {
             self.flush(out);
-            self.in_list = true;
+            self.items.truncate(within);
+            self.items.push(columns + marker.len() + 1);
             let bullet = if marker.len() == 1 { "•" } else { marker };
             if let Some((fence, info)) = Fence::open(rest, depth, columns + marker.len() + 1) {
                 out.push_str(&format!("{prefix}{bullet} {info}\n"));
@@ -273,7 +308,6 @@ impl Markdown {
             }
             self.block = Some(Block {
                 depth,
-                indent: columns + marker.len() + 1,
                 first: format!("{prefix}{bullet} "),
                 others: format!("{prefix}{}", " ".repeat(marker.len() + 1)),
                 text: rest.to_string(),
@@ -293,10 +327,8 @@ impl Markdown {
             b.text.push_str(text);
             return;
         }
-        self.in_list &= !indent.is_empty();
         self.block = Some(Block {
             depth,
-            indent: columns,
             first: prefix.clone(),
             others: prefix,
             text: text.to_string(),
@@ -316,8 +348,8 @@ impl Markdown {
 
 impl Fence {
     /// The fence that `text` opens, and the info string after it.
-    /// `indent` is where the text of its block starts.
-    fn open(text: &str, depth: usize, indent: usize) -> Option<(Self, &str)> {
+    /// `container` is where the text of the list item around it starts, or 0.
+    fn open(text: &str, depth: usize, container: usize) -> Option<(Self, &str)> {
         let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let info = text.trim_start_matches(mark);
         let len = text.len() - info.len();
@@ -327,7 +359,7 @@ impl Fence {
                 mark,
                 len,
                 depth,
-                max_indent: indent + 3,
+                max_indent: container + 3,
             };
             (fence, info.trim())
         })
@@ -626,6 +658,16 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_part_joins_to_the_whole() {
+        let text = "a\x1b]0;title\x1b\\b\r\r\nc\x1b[1;31md\x1b(Be\u{9d}x\u{9c}f\rg\x1b]0;x\x07h";
+        for (at, _) in text.char_indices() {
+            let (first, used) = sanitize_part(&text[..at], true);
+            assert_eq!(first + &sanitize(&text[used..]), sanitize(text), "at {at}");
+        }
+        assert_eq!(sanitize_part("a\x1b]0;x", false), ("a0;x".into(), 6));
+    }
+
+    #[test]
     fn sanitize_is_linear_in_unterminated_sequences() {
         let start = std::time::Instant::now();
         for unit in ["\x1b]", "\u{9d}", "\x1b[1", "\r", "\x1b "] {
@@ -738,6 +780,20 @@ mod tests {
         assert_eq!(
             plain("1. a\n   - b\n\n     ```\n     *x*\n     ```\n   *c*"),
             "1. a\n   • b\n\n     *x*\n   c\n"
+        );
+        // The indent of the opening fence does not count.
+        assert_eq!(
+            plain("   ```\n    ```\n*x*\n   ```\n*d*"),
+            "    ```\n*x*\nd\n"
+        );
+        // Code in a list item, as deep as its item allows.
+        assert_eq!(
+            plain("- Example:\n\n      if *a*:\n          run()\n\n  *c*\n"),
+            "• Example:\n\n      if *a*:\n          run()\n\n  c\n"
+        );
+        assert_eq!(
+            plain("- a\n  - b\n\n      *b*\n\n  *a*\n\n      *x*\n"),
+            "• a\n  • b\n\n      b\n\n  a\n\n      *x*\n"
         );
         assert_eq!(plain("para\n    ```\n*y*"), "para\n```\ny\n");
         assert_eq!(plain("- a\n      ```\n*y*"), "• a\n  ```\n  y\n");
