@@ -116,6 +116,7 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 - Runtime overrides: `--provider <openai-responses|anthropic|openai-chat>`, `--model <id>`, `--effort <level>`, `--api-base <url>`, `--api-key-env <VAR>`, `--max-turns <n>`, `--max-cost <usd>`, `--cache-ttl <5m|1h>`, `-H`/`--header "Name: Value"` (repeatable, merged on top of `extra_headers`), `--no-tools`.
 - System prompt: `--append-system-prompt <text>` adds literal text after the rendered prompt (or after a container's own `prompt.md`); `--system-prompt <text>` replaces the base template, with the same placeholders and the interactive and cache notes still appended; with `--session` it overwrites the container's `prompt.md`. The two are mutually exclusive. The change is written to `prompt.md` and recorded in `meta.json` (`prompt_override`), so resumes, forks, and provider switches keep it without the flag. Passing a different value on resume rewrites `prompt.md` and gives the session a new `cache_key`; passing the same value changes nothing, unless someone else wrote `prompt.md` since (its hash is no longer `prompt_sha`). Then `--system-prompt` overwrites it again, and `--append-system-prompt` adds its text to the new file unless the file already ends with it. A prompt written by someone else is never cut or dropped by an append. In a running REPL, `/new` uses the flags, while `/resume` and `/fork` keep that session's own prompt.
 - `barehand login <service>` (atomically creates `$BAREHAND_HOME/auth.json` with mode `0600` before writing API key secrets).
+- `barehand docs [name]` (prints `README.md` or a file from `docs/`, embedded at build time, to stdout; without a name, lists them with one-line descriptions). A unique prefix is enough and case is ignored. An unknown or ambiguous name exits `1` with the list on stderr.
 
 #### Headless JSONL events (`--json`)
 
@@ -619,6 +620,7 @@ crates/barehand-core/src/
   cache_points.rs       # Pure Anthropic 4-slot breakpoint selector (with transcript_to_wire), anchor pruning, TTL ordering
 src/
   main.rs               # CLI entrypoint (required-features = ["cli"]; headless -p, interactive, resume, fork, container mode)
+  docs.rs               # `barehand docs`: README.md and docs/*.md embedded via include_str!
   lib.rs                # Public embedding facade (Agent, AgentBuilder, Config, Session, StreamEvent) and module exports
   prompt.md             # Base system prompt template (embedded via include_str!)
   config.rs             # Config defaults, overlay loading, validation, pricing and min-cache tables

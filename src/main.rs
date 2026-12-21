@@ -1,3 +1,5 @@
+mod docs;
+
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -181,6 +183,11 @@ impl Cli {
 enum Cmd {
     /// Store an API key in $BAREHAND_HOME/auth.json.
     Login { service: String },
+    /// Print documentation built into this binary, or list it when no name is given.
+    Docs {
+        /// Document name, or the start of one.
+        name: Option<String>,
+    },
 }
 
 fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T, String> {
@@ -620,8 +627,10 @@ fn main() {
         eprintln!("barehand: --rpc cannot be combined with a subcommand");
         std::process::exit(1);
     }
-    if let Some(Cmd::Login { service }) = &cli.command {
-        std::process::exit(login(service));
+    match &cli.command {
+        Some(Cmd::Login { service }) => std::process::exit(login(service)),
+        Some(Cmd::Docs { name }) => std::process::exit(docs::run(name.as_deref())),
+        None => {}
     }
     if cli.rpc && std::io::stdin().is_terminal() {
         eprintln!("barehand: --rpc reads commands from another program, but stdin is a terminal");
