@@ -717,8 +717,10 @@ async fn switch(
             .on_event(|e| print_set_aside(&e))
     });
     match opened {
-        Ok(agent) => {
+        Ok(mut agent) => {
             banner(&agent);
+            // Opening it may have undone a switch. The user may leave without sending a message.
+            agent.report_edits_set_aside();
             input.set_history(agent.config().prompt_history);
             Switch::Opened(Box::new(agent), line, interrupted)
         }

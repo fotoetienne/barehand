@@ -925,8 +925,9 @@ impl Agent {
                 meta,
                 &meta_path,
             );
-            if switched.is_err() {
-                // Undoing the switch may have moved an edit out of `transcript.json`.
+            // Undoing the switch may have moved an edit out of `transcript.json`. If that is not
+            // done yet, the report waits for the attempt that finishes it.
+            if matches!(&switched, Err(e) if !matches!(e, SessionError::SwitchNotUndone { .. })) {
                 self.report_edits_set_aside();
             }
             switched?;
@@ -2500,7 +2501,7 @@ impl Agent {
     ///
     /// They stay listed until the events are known to be delivered. This agent reports each only
     /// once, but the next process does it again if that was not confirmed.
-    fn report_edits_set_aside(&mut self) {
+    pub(crate) fn report_edits_set_aside(&mut self) {
         if self.events.is_none() {
             return;
         }
@@ -4443,6 +4444,39 @@ mod tests {
                 assert!(!is_responses_format(agent.items()), "{case}");
             }
         }
+    }
+
+    /// Restoring the original fails after the edit was saved. The report says that the switch was
+    /// undone, so it has to wait until that is true.
+    #[tokio::test]
+    async fn an_edit_is_not_reported_before_the_switch_is_undone() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let reports = Arc::new(AtomicI32::new(0));
+        let seen = reports.clone();
+        agent.events = Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let path = agent.store.path.clone();
+        let mut writes = 0;
+        failpoint::watch(Some(Box::new(move || {
+            if writes == 2 {
+                std::fs::write(&path, "{broken").unwrap();
+            }
+            writes += 1;
+        })));
+        // Write 3 syncs the undo record, 4 and 5 save the edit, and 6 restores the original.
+        failpoint::arm(Some(6), usize::MAX);
+        let error = switch_to_anthropic(&mut agent).unwrap_err();
+        failpoint::disarm();
+        failpoint::watch(None);
+        assert!(matches!(
+            error,
+            AgentError::Session(SessionError::SwitchNotUndone { .. })
+        ));
+        assert_eq!(reports.load(Ordering::SeqCst), 0);
+        agent.sync_transcript("between turns").unwrap();
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
     }
 
     /// The edit comes after the agent looked for one and before the store reads the original.

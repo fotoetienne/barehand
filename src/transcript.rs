@@ -34,8 +34,8 @@
 //!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
 //!   While that record exists the switch did not happen, and recovery restores the original
 //!   files from it, after saving an edit of `transcript.json` as `switch_edit.<hash>.json`.
-//!   `transcript.json` is compared right before it is replaced: an edit made since the record
-//!   was saved fails the switch, and is set aside like that.
+//!   `transcript.json` is compared right before it is replaced: an edit made since the original
+//!   was read for the record fails the switch, and is set aside like that.
 //!   The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
