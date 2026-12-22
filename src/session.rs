@@ -950,6 +950,8 @@ struct SkillSummary {
     name: String,
     description: String,
     path: PathBuf,
+    /// `disable-model-invocation`: only the user starts it, so the model is not told about it.
+    user_only: bool,
 }
 
 /// Saves `no_tools: true` in the `config.json` of an existing session, leaving its other keys
@@ -1039,13 +1041,6 @@ pub fn build_context_block_in(
     trust_root: Option<&Path>,
     cfg: &Config,
 ) -> String {
-    // Trust covers `trust_root` and what is below it: a workdir outside it is untrusted.
-    let trusted = trust_root.is_some_and(|r| {
-        let root = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
-        let wd = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
-        wd.starts_with(root)
-    });
-    let trust_root = trust_root.filter(|_| trusted);
     let mut sections = Vec::new();
 
     // <environment>
@@ -1055,21 +1050,7 @@ pub fn build_context_block_in(
     let (y, mo, d, ..) = utc_civil(unix_now_secs());
     let today = format!("{y:04}-{mo:02}-{d:02}");
     let git_root = detect_git_root(workdir);
-    // Where discovery starts: the Git root when it lies inside the trusted root, else the
-    // trusted root itself.
-    let walk_root: Option<PathBuf> = trust_root.map(|r| {
-        let canon = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
-        match &git_root {
-            Some(g)
-                if std::fs::canonicalize(g)
-                    .unwrap_or_else(|_| g.clone())
-                    .starts_with(&canon) =>
-            {
-                g.clone()
-            }
-            _ => r.to_path_buf(),
-        }
-    });
+    let walk_root = project_root(workdir, trust_root, git_root.as_deref());
 
     let mut env_lines = vec![
         format!("cwd: {}", workdir.display()),
@@ -1102,8 +1083,8 @@ pub fn build_context_block_in(
     }
 
     // <project_instructions> (only if trusted, outermost first from git root to cwd)
-    if trusted {
-        for (path, content) in project_instructions(workdir, walk_root.as_deref()) {
+    if let Some(root) = &walk_root {
+        for (path, content) in project_instructions(workdir, Some(root)) {
             let body = truncate_instruction(&content, &path);
             sections.push(format!(
                 "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
@@ -1115,15 +1096,9 @@ pub fn build_context_block_in(
 
     // <skills> (user skills always; project skills only if trusted, project overrides user)
     let mut skills: BTreeMap<String, SkillSummary> = BTreeMap::new();
-    for s in scan_skills_dir(&barehand_home.join("skills")) {
-        skills.insert(collapse_newlines(&s.name), s);
-    }
-    if trusted {
-        let project_root = walk_root.as_deref().unwrap_or(workdir);
-        for rel in PROJECT_SKILL_DIRS {
-            for s in scan_skills_dir(&project_root.join(rel)) {
-                skills.insert(collapse_newlines(&s.name), s);
-            }
+    for dir in skill_dirs(barehand_home, walk_root.as_deref()) {
+        for s in scan_skills_dir(&dir).into_iter().filter(|s| !s.user_only) {
+            skills.insert(collapse_newlines(&s.name), s);
         }
     }
     if !skills.is_empty() && !cfg.no_tools {
@@ -1154,6 +1129,60 @@ pub fn build_context_block_in(
 
 /// Where a project keeps its skills, in ascending priority.
 const PROJECT_SKILL_DIRS: [&str; 2] = [".agents/skills", ".barehand/skills"];
+
+/// Where discovery of project files starts: the Git root when it lies inside `trust_root`, else
+/// `trust_root` itself. `None` if `workdir` is not trusted: trust covers `trust_root` and what is
+/// below it.
+fn project_root(
+    workdir: &Path,
+    trust_root: Option<&Path>,
+    git_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let trust_root = trust_root?;
+    let trusted = canonical(trust_root);
+    if !canonical(workdir).starts_with(&trusted) {
+        return None;
+    }
+    let root = git_root.filter(|g| canonical(g).starts_with(&trusted));
+    Some(root.unwrap_or(trust_root).to_path_buf())
+}
+
+/// The skill directories the model is told about, in ascending priority. `project_root` is
+/// [`project_root`]'s.
+fn skill_dirs(barehand_home: &Path, project_root: Option<&Path>) -> Vec<PathBuf> {
+    let project = project_root
+        .into_iter()
+        .flat_map(|root| PROJECT_SKILL_DIRS.map(|rel| root.join(rel)));
+    std::iter::once(barehand_home.join("skills"))
+        .chain(project)
+        .collect()
+}
+
+/// The `SKILL.md` of the skill the user calls `name`. User skills are those in
+/// `~/.agents/skills` (`user_home` is `~`) and in `barehand_home`; project skills go before them,
+/// and count only below `trust_root`, as in [`build_context_block_in`].
+#[cfg(feature = "cli")]
+pub(crate) fn find_skill(
+    name: &str,
+    workdir: &Path,
+    user_home: Option<&Path>,
+    barehand_home: &Path,
+    trust_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let git_root = trust_root.and_then(|_| detect_git_root(workdir));
+    let project_root = project_root(workdir, trust_root, git_root.as_deref());
+    let mut dirs: Vec<PathBuf> = user_home
+        .map(|home| home.join(".agents/skills"))
+        .into_iter()
+        .collect();
+    dirs.extend(skill_dirs(barehand_home, project_root.as_deref()));
+    dirs.iter()
+        .rev()
+        .flat_map(|dir| scan_skills_dir(dir))
+        .find(|s| collapse_newlines(&s.name) == name)
+        .map(|s| s.path)
+}
 
 /// The instruction files from `walk_root` down to `workdir` with their text, outermost first.
 fn project_instructions(workdir: &Path, walk_root: Option<&Path>) -> Vec<(PathBuf, String)> {
@@ -1214,7 +1243,7 @@ pub(crate) fn skipped_context(
         let skills = PROJECT_SKILL_DIRS
             .iter()
             .map(|rel| root.join(rel))
-            .filter(|dir| !cfg.no_tools && !scan_skills_dir(dir).is_empty());
+            .filter(|dir| !cfg.no_tools && scan_skills_dir(dir).iter().any(|s| !s.user_only));
         instructions
             .chain(skills)
             .filter(|p| !user.contains(&canonical(p)))
@@ -1450,15 +1479,13 @@ fn parse_skill_frontmatter(raw: &str, path: &Path) -> Option<SkillSummary> {
         }
     }
 
-    if disabled {
-        return None;
-    }
     let name = name.filter(|s| !s.trim().is_empty())?;
     let description = description.unwrap_or_default();
     Some(SkillSummary {
         name,
         description,
         path: path.to_path_buf(),
+        user_only: disabled,
     })
 }
 
@@ -1938,7 +1965,8 @@ disable-model-invocation: true
 disable-model-invocation:reason: keep disabled
 ---
 ";
-        assert!(parse_skill_frontmatter(key_collisions, path).is_none());
+        let summary = parse_skill_frontmatter(key_collisions, path).expect("a skill of the user");
+        assert!(summary.user_only);
 
         let key_collisions_enabled = "\
 ---
@@ -1952,6 +1980,7 @@ description:short: wrong desc
             parse_skill_frontmatter(key_collisions_enabled, path).expect("prefix keys ignored");
         assert_eq!(summary.name, "real-name");
         assert_eq!(summary.description, "real desc");
+        assert!(!summary.user_only);
 
         // Whitespace-only quoted name is rejected.
         let blank_name = "---\nname: \"   \"\ndescription: desc\n---\n";
@@ -1983,7 +2012,8 @@ disable-model-invocation: false
 
         let commented_disabled =
             "---\nname: hidden\ndisable-model-invocation: true # internal only\n---\n";
-        assert!(parse_skill_frontmatter(commented_disabled, path).is_none());
+        let summary = parse_skill_frontmatter(commented_disabled, path).expect("disabled");
+        assert!(summary.user_only);
 
         // Multi-byte UTF-8 inside literal block scalar with varying indentation.
         let utf8_literal = "---\nname: utf8\ndescription: |\n  日本語\n    絵文字🚀\n---\n";

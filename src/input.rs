@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -55,6 +56,9 @@ const EDITOR_STOP: Duration = Duration::from_secs(5);
 
 /// How long a signal that this process sent to itself may take to arrive.
 const LATE_SIGNAL: Duration = Duration::from_millis(100);
+
+/// How long a program that has the terminal may take to end when the session does.
+const PROGRAM_STOP: Duration = Duration::from_secs(1);
 
 /// How often the list of sessions looks whether it is to stop, or the terminal has another size.
 const PICKER_POLL: Duration = Duration::from_millis(100);
@@ -466,6 +470,49 @@ impl Input {
             (None, Some(Ok(Ok(Some(row))))) => Picked::Row(row),
             (None, Some(Ok(Ok(None)))) => Picked::Nothing,
         }
+    }
+
+    /// Runs `program`, which can use the terminal like this process until it ends, and gives the
+    /// terminal back as it was. Without the editor, `program` gets no input: another thread reads
+    /// that.
+    ///
+    /// `Ctrl-C` is the business of `program`. The other signals end it too.
+    pub(crate) async fn run_program(
+        &mut self,
+        mut program: tokio::process::Command,
+        signals: &mut Signals,
+    ) -> std::io::Result<Ended> {
+        let guard = if self.can_pick() {
+            Some(TerminalGuard::new()?)
+        } else {
+            program.stdin(std::process::Stdio::null());
+            None
+        };
+        let mut child = program.spawn()?;
+        let mut caught = None;
+        let status = loop {
+            tokio::select! {
+                biased;
+                status = child.wait() => break status?,
+                sig = signals.next() => if sig.ends_session() {
+                    caught = Some(sig);
+                    break end_program(&mut child).await?;
+                },
+            }
+        };
+        let code = status.code();
+        // The `Ctrl-C` that ended it must not abandon the next prompt.
+        if (status.signal() == Some(libc::SIGINT) || code == Some(128 + libc::SIGINT))
+            && let Ok(sig) = tokio::time::timeout(LATE_SIGNAL, signals.next()).await
+            && sig.ends_session()
+        {
+            caught.get_or_insert(sig);
+        }
+        if guard.is_some() {
+            // A shell reports a signal that ended its child as a code above 128.
+            take_back_terminal(code.is_none_or(|code| code > 128));
+        }
+        Ok(caught.map_or(Ended::Exited(status), Ended::Terminate))
     }
 
     /// Reads the answer to `question`, which stays out of the history.
@@ -971,6 +1018,48 @@ pub(crate) enum Picked {
     Terminate(Sig),
     /// It failed, which was printed.
     Failed,
+}
+
+/// How [`Input::run_program`] ended.
+pub(crate) enum Ended {
+    Exited(std::process::ExitStatus),
+    /// `SIGTERM` or `SIGHUP`.
+    Terminate(Sig),
+}
+
+/// Has `child` end, and kills it if it does not soon.
+async fn end_program(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(pid) = child.id() {
+        // SAFETY: the child was not waited for, so the pid is still its own.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    if let Ok(status) = tokio::time::timeout(PROGRAM_STOP, child.wait()).await {
+        return status;
+    }
+    child.start_kill()?;
+    child.wait().await
+}
+
+/// Puts back the terminal settings from before a program had the terminal. If it `crashed`, also
+/// undoes what it may have changed with control sequences.
+fn take_back_terminal(crashed: bool) {
+    if !in_foreground() {
+        return;
+    }
+    if crashed {
+        write_stdout(MOUSE_OFF);
+        OTHER_SCREEN.store(true, Ordering::SeqCst);
+        restore_terminal();
+        OTHER_SCREEN.store(false, Ordering::SeqCst);
+        return;
+    }
+    // SAFETY: as in `save_normal_mode`.
+    if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
+        // SAFETY: `normal` is a valid termios.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
+    }
 }
 
 /// Shows `picker` on the current thread until the user is done or `stop` is set. The terminal is as
@@ -1794,6 +1883,9 @@ impl Drop for RawMode {
 static OTHER_SCREEN: AtomicBool = AtomicBool::new(false);
 
 const LEAVE_OTHER_SCREEN: &[u8] = b"\x1b[?1049l";
+
+/// Has the terminal no longer report the mouse.
+const MOUSE_OFF: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l";
 
 /// The second screen of the terminal, which leaves what is on the first one and in the scrollback
 /// as it is, until this is dropped.

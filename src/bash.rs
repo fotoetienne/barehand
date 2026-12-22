@@ -117,6 +117,25 @@ fn find_in_parent_path(bin: &str) -> Option<PathBuf> {
     find_in_path_with_cwd(bin, &path_var, parent_cwd.as_deref())
 }
 
+/// `command` for the shell, in the working directory, with the environment that
+/// `shell_environment_policy` allows and no input.
+pub(crate) fn shell_command(command: &str, cfg: &Config, session_dir: &Path) -> Command {
+    let env = filter_env_os(
+        std::env::vars_os(),
+        cfg.shell_environment_policy.as_ref(),
+        session_dir,
+    );
+    let (_, shell_path, shell_flag) = detect_shell_resolved();
+    let mut cmd = Command::new(&shell_path);
+    cmd.arg(shell_flag)
+        .arg(command)
+        .current_dir(&cfg.workdir)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null());
+    cmd
+}
+
 fn create_private_output_file(path: &Path) -> Result<File, std::io::Error> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(true);
@@ -346,22 +365,8 @@ impl<'a> BashExecutor<'a> {
         let err_fd = outfile.try_clone()?;
         drop(outfile);
 
-        let env_map = filter_env_os(
-            std::env::vars_os(),
-            self.cfg.shell_environment_policy.as_ref(),
-            self.session_dir,
-        );
-
-        let (_, shell_path, shell_flag) = detect_shell_resolved();
-        let mut cmd = Command::new(&shell_path);
-        cmd.arg(shell_flag)
-            .arg(&parsed.command)
-            .current_dir(&self.cfg.workdir)
-            .env_clear()
-            .envs(env_map)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(out_fd))
-            .stderr(Stdio::from(err_fd));
+        let mut cmd = shell_command(&parsed.command, self.cfg, self.session_dir);
+        cmd.stdout(Stdio::from(out_fd)).stderr(Stdio::from(err_fd));
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -404,13 +409,7 @@ impl<'a> BashExecutor<'a> {
             format!("[exit {}, {:.1}s]", exit_code.unwrap_or(-1), duration_s)
         };
 
-        let text = if body.is_empty() {
-            trailer
-        } else if body.ends_with('\n') {
-            format!("{body}{trailer}")
-        } else {
-            format!("{body}\n{trailer}")
-        };
+        let text = with_trailer(&body, &trailer);
 
         // Run observational post_bash hooks (never failing the turn)
         if !self.hooks.post_bash.is_empty() {
@@ -437,6 +436,16 @@ impl<'a> BashExecutor<'a> {
             ran: true,
         })
     }
+}
+
+/// The output of a command, and a last line that says how it ended.
+pub(crate) fn with_trailer(body: &str, trailer: &str) -> String {
+    let newline = if body.is_empty() || body.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{body}{newline}{trailer}")
 }
 
 /// Seeks directly past `header_len` bytes, enforces the 4 MB body read cap,

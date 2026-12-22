@@ -13,7 +13,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::agent::{
-    Agent, AgentBuilder, AgentError, MessageQueue, ModelSwitch, TurnOutcome, trust_decision,
+    Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
+    trust_decision,
 };
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
@@ -21,7 +22,7 @@ use crate::attach;
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
-use crate::input::{Control, Input, Picked, Read, Typed, exit_now};
+use crate::input::{Control, Ended, Input, Picked, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
 use crate::message::{ImageAttachment, ImageError, ImageReader, UserMessage};
@@ -33,6 +34,7 @@ use crate::resume::{
 };
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{Session, write_json_atomic};
+use crate::shell::{Ran, UserCommand};
 use crate::transcript::parse_items;
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
@@ -81,6 +83,7 @@ const HELP: &str = "\
 /new                      start a new session
 /resume [prefix]          choose a session, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
+/edit                     open transcript.json in $VISUAL or $EDITOR
 /reopen                   go back to the session that a fresh one was started for
 /session                  show this session's id, directory, and cache key
 /context                  show context size and cache state
@@ -88,12 +91,15 @@ const HELP: &str = "\
 /output [n]               show the full output of tool call n, or of the last one
 /paste [message]          attach the image on the clipboard to message, or to the prompt
 /exit                     leave (Ctrl-D also works)
+/<skill> [arguments]      have the model use one of your skills, or of this project if trusted
+!<command>                run a shell command here; the model does not see it
+!!<command>               also add it and its output to your next message; !! alone drops them
 Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
 @path/to/image.png in a message, or a dropped file, attaches an image; Ctrl-V attaches the one
 on the clipboard, also while a turn runs.
 Ctrl-C interrupts the running turn; the session stays resumable.
 What you send while a turn runs is queued: the model gets it with its next call.
-Of the commands, only /help works then.";
+Of the commands, only /help works then; ! commands do not.";
 
 // ----- signals at the end -----
 
@@ -860,6 +866,8 @@ async fn run_async(opts: Options) -> i32 {
     let mut resuming = Resuming::new(cold, ColdPolicy::Auto, &agent, forked);
     let mut undo: Option<Undo> = None;
     let mut watch = ExpiryWatch::default();
+    // What `!!` ran since the last message.
+    let mut outputs: Vec<String> = Vec::new();
     loop {
         let is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
@@ -891,7 +899,15 @@ async fn run_async(opts: Options) -> i32 {
         if line.trim().is_empty() {
             continue;
         }
+        if let Some(user) = UserCommand::parse(line).filter(|_| !is_initial) {
+            if let Some(sig) = shell_command(&ui, &agent, &user, &mut outputs, &mut signals).await {
+                save_left_over(&mut agent);
+                return terminate(&mut agent, sig);
+            }
+            continue;
+        }
         let reader = agent.image_reader();
+        let mut skill = None;
         if let Some(cmd) = as_command(line, &reader).filter(|_| !is_initial) {
             let exact = resuming.exact();
             match command(&ui, &mut agent, cmd, exact, &mut input, &mut signals).await {
@@ -901,6 +917,7 @@ async fn run_async(opts: Options) -> i32 {
                     return terminate(&mut agent, sig);
                 }
                 Command::Exit => return leave(&mut agent),
+                Command::Skill(prompt) => skill = Some(prompt),
                 Command::Paste(text) => match attach::paste() {
                     Ok(image) if !text.is_empty() => pending = Some(format!("{image} {text}")),
                     Ok(image) => {
@@ -961,10 +978,12 @@ async fn run_async(opts: Options) -> i32 {
                     }
                 }
             }
-            continue;
+            if skill.is_none() {
+                continue;
+            }
         }
         // Before a fresh session is made for it.
-        let message = match attach::message(line, &reader) {
+        let mut message = match attach::message(skill.as_deref().unwrap_or(line), &reader) {
             Ok(message) => message,
             Err(e) => {
                 try_eprintln!("{}", not_attached(&e));
@@ -972,6 +991,11 @@ async fn run_async(opts: Options) -> i32 {
                 continue;
             }
         };
+        // After the text, which is what the list of sessions shows, and not searched for images.
+        for output in &outputs {
+            message.text.push_str("\n\n");
+            message.text.push_str(output);
+        }
         if let Some(note) = attached(&message) {
             try_eprintln!("{note}");
         }
@@ -1006,6 +1030,7 @@ async fn run_async(opts: Options) -> i32 {
             input.give_back(line);
             continue;
         }
+        outputs.clear();
         // They hold their images, so they are only kept while `/reopen` is possible.
         let mut sent = undo
             .as_mut()
@@ -1057,6 +1082,45 @@ fn as_command<'a>(entered: &'a str, reader: &ImageReader) -> Option<&'a str> {
     entered
         .strip_prefix('/')
         .filter(|c| !c.contains('\n') && !attach::starts_with_image(entered, &reader.workdir))
+}
+
+/// Runs a command of the user, and adds it to `outputs` if the next message is to have it. Returns
+/// the signal that ends the session, if one came.
+async fn shell_command(
+    ui: &Ui,
+    agent: &Agent,
+    user: &UserCommand<'_>,
+    outputs: &mut Vec<String>,
+    signals: &mut Signals,
+) -> Option<Sig> {
+    if agent.config().no_tools {
+        try_eprintln!("barehand: not run: this session has no tools (--no-tools)");
+        return None;
+    }
+    if user.command.is_empty() {
+        if user.attach && !outputs.is_empty() {
+            outputs.clear();
+            try_eprintln!("barehand: your next message goes out without command output");
+        } else {
+            try_eprintln!("barehand: usage: !<command>, or !!<command> to show the model too");
+        }
+        return None;
+    }
+    match crate::shell::run(user, agent, &ui.printer, signals).await {
+        Ok(Ran::Finished(None)) => {}
+        Ok(Ran::Finished(Some(output))) => {
+            outputs.push(output);
+            try_eprintln!("barehand: your next message will have this command and its output");
+        }
+        Ok(Ran::Stopped(sig)) if sig.ends_session() => return Some(sig),
+        Ok(Ran::Stopped(_)) if user.attach => {
+            try_eprintln!("barehand: stopped; your next message will not have it");
+        }
+        Ok(Ran::Stopped(_)) => try_eprintln!("barehand: stopped"),
+        Ok(Ran::Unread) => try_eprintln!("barehand: stopped, because stdout is closed"),
+        Err(e) => try_eprintln!("barehand: cannot run the command: {e}"),
+    }
+    None
 }
 
 /// What to print when an image in a message cannot be attached.
@@ -1762,6 +1826,17 @@ impl Ui {
         if text.is_empty() {
             return Ok(None);
         }
+        if UserCommand::parse(text).is_some() {
+            self.printer.note(&format!(
+                "barehand: the ! command was not run: {}",
+                if late {
+                    "it came just as the turn ended; enter it again"
+                } else {
+                    "a turn is running; wait for its end, or stop it with Ctrl-C"
+                }
+            ));
+            return Ok(None);
+        }
         if let Some(cmd) = as_command(text, reader) {
             match cmd.split_whitespace().next().unwrap_or("") {
                 "help" | "?" => self.printer.line(HELP),
@@ -1839,6 +1914,8 @@ enum Command {
     Reopen,
     /// Attach the image on the clipboard to this message, or to the next one if it is empty.
     Paste(String),
+    /// Send this, which tells the model to use a skill.
+    Skill(String),
 }
 
 /// Whether the session in `dir` is the one `agent` has open. Compares directory names: the listed path
@@ -1908,6 +1985,11 @@ async fn command(
                 Shown::Terminate(sig) => Command::Terminate(sig),
             }
         }
+        "edit" if args.is_empty() => edit_command(agent, input, signals).await,
+        "edit" => {
+            try_eprintln!("barehand: usage: /edit");
+            Command::Continue
+        }
         "new" => Command::Switch(Target::New),
         "fork" => Command::Switch(Target::Fork {
             dir: agent.session().dir.clone(),
@@ -1959,11 +2041,95 @@ async fn command(
                 }
             },
         },
-        other => {
-            try_eprintln!("barehand: unknown command /{other}; /help lists them");
-            Command::Continue
+        // Last, so that a skill cannot take the place of a command.
+        other => match agent.find_skill(other) {
+            Some(path) => {
+                let args = cmd.trim_start()[name.len()..].trim();
+                Command::Skill(skill_prompt(other, &path, args))
+            }
+            None => {
+                try_eprintln!("barehand: unknown command /{other}; /help lists them");
+                Command::Continue
+            }
+        },
+    }
+}
+
+/// Tells the model to use the skill `name`, whose `SKILL.md` is at `path`.
+fn skill_prompt(name: &str, path: &Path, args: &str) -> String {
+    // The model works in another directory if `BAREHAND_HOME` is relative.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let prompt = format!(
+        "Use the skill `{name}`: read {} and follow it.",
+        path.display()
+    );
+    if args.is_empty() {
+        prompt
+    } else {
+        format!("{prompt}\n\nArguments: {args}")
+    }
+}
+
+/// `/edit`: has the user edit `transcript.json`, and loads what changed. A file that cannot be
+/// used stays as the user left it.
+async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signals) -> Command {
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|editor| !editor.to_string_lossy().trim().is_empty());
+    let Some(editor) = editor else {
+        try_eprintln!("barehand: no editor is set; put one in $VISUAL or $EDITOR");
+        return Command::Continue;
+    };
+    match agent.sync_with_disk() {
+        Ok(true) => try_eprintln!("barehand: {RELOADED}"),
+        Ok(false) => {}
+        Err(e) => {
+            try_eprintln!("barehand: cannot sync with disk: {e}");
+            return Command::Continue;
         }
     }
+    if agent.items().is_empty() {
+        try_eprintln!("barehand: nothing to edit: this session has no messages yet");
+        return Command::Continue;
+    }
+    let path = agent.session().dir.join("transcript.json");
+    let path = std::path::absolute(&path).unwrap_or(path);
+    // The variable can have arguments, such as `code --wait`.
+    let mut script = editor.clone();
+    script.push(" \"$@\"");
+    let mut program = tokio::process::Command::new("sh");
+    program.arg("-c").arg(script).arg(&editor).arg(&path);
+    match input.run_program(program, signals).await {
+        Ok(Ended::Exited(status)) if status.success() => {}
+        Ok(Ended::Exited(status)) => {
+            let editor = sanitize(&editor.to_string_lossy());
+            try_eprintln!("barehand: the editor {editor} failed ({status})");
+        }
+        Ok(Ended::Terminate(sig)) => return Command::Terminate(sig),
+        Err(e) => try_eprintln!("barehand: cannot start the editor: {e}"),
+    }
+    // Also after a failure: it may have saved something before.
+    match agent.adopt_user_edit() {
+        Ok(EditSeen::Unchanged) => try_eprintln!("barehand: the transcript is unchanged"),
+        Ok(EditSeen::Adopted {
+            items_before,
+            items_after,
+        }) => try_eprintln!(
+            "barehand: the transcript was edited ({items_before} items before, {items_after} \
+             after); your next message goes out with it"
+        ),
+        Ok(EditSeen::Unusable(why)) => try_eprintln!(
+            "barehand: the edited transcript cannot be used: {}; the session goes on with the \
+             previous one, and {} stays as it is, so /edit can repair it",
+            sanitize(&why),
+            path.display()
+        ),
+        // Reported as an event.
+        Ok(EditSeen::SetAside) => {}
+        Err(e) => try_eprintln!("barehand: cannot load the edited transcript: {e}"),
+    }
+    Command::Continue
 }
 
 const MODEL_USAGE: &str = "usage: /model [provider] <name> [--api-base <url>] \

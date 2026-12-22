@@ -2796,3 +2796,112 @@ async fn a_message_during_a_turn_comes_back_if_its_image_cannot_be_stored() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+// ----- !cmd and /edit -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_stops_a_shell_command_and_the_prompt_works_again() {
+    let env = Env::new(vec![say("a reply")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // It has no terminal, so it cannot wait there for a password.
+    term.keys("!(: < /dev/tty) || echo no terminal; sleep 60; echo not reached\r");
+    term.shows("\nno terminal").await;
+    term.keys(CTRL_C);
+    term.shows("barehand: stopped").await;
+    term.prompt(2).await;
+    term.keys("hello\r");
+    term.prompt(3).await;
+    assert!(env.user_text(0).ends_with("hello"));
+    assert!(!term.output().contains("\nnot reached"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_command_during_a_turn_is_not_sent() {
+    let env = Env::new(vec![sleep_call()], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("sleep 60").await;
+    term.keys("!touch ran\r");
+    term.shows("the ! command was not run: a turn is running")
+        .await;
+    term.keys(CTRL_C);
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("work/ran").exists());
+    assert_eq!(env.server.request_count(), 1);
+}
+
+/// What the editor leaves behind, and what is printed then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_terminal_works_after_an_editor() {
+    const LEAVE_SCREEN: &str = "\x1b[?1049l";
+    for (editor, printed) in [
+        // Reads a line from the terminal, as an editor does.
+        (
+            "read line; echo got $line; :",
+            "the transcript is unchanged",
+        ),
+        ("stty raw -echo; false", "failed (exit status: 1)"),
+        (
+            r#"stty raw -echo; printf "\\033[?1049h\\033[?25l"; kill -9 $$; :"#,
+            "failed (signal: 9",
+        ),
+        ("/nonexistent/editor", "failed (exit status: 127)"),
+        ("", "no editor is set"),
+    ] {
+        let env = Env::new(vec![say("one"), say("two")], json!({})).await;
+        std::fs::write(env.path("editor"), editor).unwrap();
+        let term = env
+            .spawn_as(r#"unset VISUAL; export EDITOR="$(cat "$OUT/editor")"; run "$@"; code=$?"#);
+        term.prompt(1).await;
+        term.keys("first\r");
+        term.prompt(2).await;
+        term.keys("/edit\r");
+        if editor.starts_with("read") {
+            wait_until("the editor", &term, || {
+                term.output().matches("/edit").count() > 0
+                    && term.output().rfind(PASTE_OFF) > term.output().rfind(PASTE_ON)
+            })
+            .await;
+            term.keys("typed\r");
+            term.shows("got typed").await;
+        }
+        term.shows(printed).await;
+        term.prompt(3).await;
+        let out = term.output();
+        assert_eq!(
+            out.contains(LEAVE_SCREEN),
+            editor.contains("1049"),
+            "{editor}"
+        );
+        assert!(!term.screen.lock().unwrap().screen().alternate_screen());
+        term.keys("second\r");
+        term.prompt(4).await;
+        assert!(env.user_text(1).ends_with("second"), "{editor}");
+        term.keys(CTRL_D);
+        assert_eq!(env.finish(&term).await, 0, "{editor}");
+    }
+}
+
+/// `Ctrl-C` belongs to the editor.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_an_editor_does_not_end_the_session() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    let term =
+        env.spawn_as(r#"unset VISUAL; export EDITOR="echo open; sleep 60; :"; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    term.keys("first\r");
+    term.prompt(2).await;
+    term.keys("/edit\r");
+    term.shows("open").await;
+    term.keys(CTRL_C);
+    term.shows("the transcript is unchanged").await;
+    term.prompt(3).await;
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+}

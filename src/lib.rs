@@ -31,6 +31,8 @@ pub mod resume;
 pub mod rpc;
 pub mod savepoint;
 pub mod session;
+#[cfg(feature = "cli")]
+mod shell;
 pub mod shellenv;
 mod switch_undo;
 #[cfg(feature = "cli")]

@@ -927,6 +927,22 @@ impl MessageQueue {
     }
 }
 
+/// What [`Agent::load_edit`] found in `transcript.json`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EditSeen {
+    /// Also if only the formatting changed.
+    Unchanged,
+    Adopted {
+        items_before: usize,
+        items_after: usize,
+    },
+    /// This is why. The file stays as it is, and the previous history stays in effect.
+    Unusable(String),
+    /// It was in the format of an earlier provider and is in a file of its own now, which an event
+    /// reports.
+    SetAside,
+}
+
 /// The answer to [`Agent::request_aside`].
 #[cfg(feature = "cli")]
 pub(crate) struct Aside {
@@ -3338,18 +3354,55 @@ impl Agent {
         self.edits_told.len() > told
     }
 
+    /// [`Agent::load_edit`]. Returns whether an edit was adopted.
+    pub(crate) fn sync_transcript(&mut self, when: &str) -> Result<bool, AgentError> {
+        Ok(matches!(self.load_edit(when)?, EditSeen::Adopted { .. }))
+    }
+
+    /// Loads what the user changed in `transcript.json` at the prompt, and saves it, so that it
+    /// also lasts if no message follows.
+    #[cfg(feature = "cli")]
+    pub(crate) fn adopt_user_edit(&mut self) -> Result<EditSeen, AgentError> {
+        let seen = self.load_edit("between turns")?;
+        match seen {
+            EditSeen::Adopted { .. } => self.commit(false)?,
+            // It was reported before.
+            EditSeen::Unchanged if self.holding_unreadable_edit() => {
+                return Ok(EditSeen::Unusable("it was not repaired".to_string()));
+            }
+            _ => {}
+        }
+        Ok(seen)
+    }
+
+    /// The `SKILL.md` of the skill the user calls `name`, if the session can use it: without
+    /// tools, the model cannot open it.
+    #[cfg(feature = "cli")]
+    pub(crate) fn find_skill(&self, name: &str) -> Option<PathBuf> {
+        if self.cfg.no_tools {
+            return None;
+        }
+        let user_home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+        crate::session::find_skill(
+            name,
+            &self.cfg.workdir,
+            user_home.as_deref().map(Path::new),
+            &self.home,
+            trusted_root(&self.cfg).as_deref(),
+        )
+    }
+
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
     /// file is unusable.
-    pub(crate) fn sync_transcript(&mut self, when: &str) -> Result<bool, AgentError> {
+    fn load_edit(&mut self, when: &str) -> Result<EditSeen, AgentError> {
         let max = self.max_image_bytes();
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
         self.report_edits_set_aside();
         let turn = self.session.meta.turn;
-        let adopted = matches!(outcome, EditOutcome::Adopted { .. });
-        match outcome {
-            EditOutcome::Unchanged | EditOutcome::NoOpReformat => {}
+        Ok(match outcome {
+            EditOutcome::Unchanged | EditOutcome::NoOpReformat => EditSeen::Unchanged,
             EditOutcome::Invalid { error } => {
                 self.unreadable_sha = std::fs::read(self.session.dir.join("transcript.json"))
                     .ok()
@@ -3357,12 +3410,14 @@ impl Agent {
                 self.notes.push(format!(
                     "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
                 ));
+                EditSeen::Unusable(error)
             }
             EditOutcome::SetAside { error, saved_as } => {
                 self.notes.push(format!(
                     "[harness] transcript.json was edited but cannot be used ({error}); the edit was saved as {} and the previous transcript was put back.",
                     saved_as.display()
                 ));
+                EditSeen::SetAside
             }
             EditOutcome::Adopted {
                 old_items,
@@ -3414,9 +3469,12 @@ impl Agent {
                         "viewed": viewed,
                     }),
                 );
+                EditSeen::Adopted {
+                    items_before: old_items.len(),
+                    items_after: new_items.len(),
+                }
             }
-        }
-        Ok(adopted)
+        })
     }
 
     /// The `cache_expired` event, once per expiry, if a request sent at `sent_at` finds the

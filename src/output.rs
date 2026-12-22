@@ -386,15 +386,12 @@ impl Printer {
                 error,
                 ..
             } => {
-                let ending = match exit_code {
-                    _ if error.is_some() => "failed".to_string(),
-                    _ if killed => "timed out".to_string(),
-                    Some(code) => format!("exit {code}"),
-                    None => "killed by a signal".to_string(),
+                let summary = match exit_code {
+                    _ if error.is_some() => format!("failed, {duration_s:.1}s"),
+                    _ if killed => format!("timed out, {duration_s:.1}s"),
+                    code => summary(code, duration_s),
                 };
-                let summary = format!("{ending}, {duration_s:.1}s");
-                let style = if exit_code == Some(0) { DIM } else { RED };
-                let result = self.style(style, &format!("({summary})"));
+                let result = self.result(exit_code, &summary);
                 st.print(&format!("  {result}\n"));
                 st.line_open = false;
                 let number = st.calls.len();
@@ -437,61 +434,82 @@ impl Printer {
                 }
             }
         };
-        let mut raw = Vec::new();
-        // The start of a control sequence whose end was not read yet.
-        let mut held = String::new();
-        let mut line_ended = true;
-        let stop = Arc::new(AtomicBool::new(false));
+        let mut parts = Parts::new();
         let mut more = true;
         while more {
-            let start = raw.len();
+            let mut raw = Vec::new();
             let mut limited = (&mut body).take(SHOW_CHUNK as u64);
             if let Err(e) = limited.read_to_end(&mut raw) {
                 try_eprintln!("barehand: cannot read the output: {e}");
                 more = false;
             }
-            more &= raw.len() > start;
-            let rest = raw.split_off(if more { whole_chars(&raw) } else { raw.len() });
-            held.push_str(&String::from_utf8_lossy(&raw));
-            raw = rest;
-            let (mut chunk, used) = sanitize_part(&held, more && held.len() < MAX_HELD);
-            held.drain(..used);
-            line_ended = chunk.chars().last().map_or(line_ended, |c| c == '\n');
+            more &= !raw.is_empty();
+            let mut chunk = parts.push(&raw, more);
             if !more {
-                if !line_ended {
+                if !parts.line_ended {
                     chunk.push('\n');
-                    line_ended = true;
+                    parts.line_ended = true;
                 }
                 let summary = self.style(DIM, &format!("({})", result.summary));
                 chunk.push_str(&format!("{summary}\n"));
             }
-            let mut written = self.start_print(chunk, (!line_ended).then(|| stop.clone()));
-            let stopped = tokio::select! {
-                biased;
-                sig = signals.next() => match sig {
-                    Sig::Int => Shown::Done,
-                    Sig::Term | Sig::Hup => Shown::Terminate(sig),
-                },
-                ok = &mut written => {
-                    if ok.is_ok_and(|w| w.ok) {
-                        continue;
-                    }
-                    return Shown::Done;
-                }
-            };
-            stop.store(true, Ordering::SeqCst);
-            // So that the prompt comes after this chunk, unless nobody reads it. Then the thread
-            // ends the line itself, before anything else can be printed.
-            if let Ok(Ok(done)) = tokio::time::timeout(STOP_WAIT, written).await
-                && !line_ended
-                && !done.ended_line
-            {
-                let newline = self.start_print("\n".to_string(), None);
-                let _ = tokio::time::timeout(STOP_WAIT, newline).await;
+            match self.print_part(chunk, parts.line_ended, signals).await {
+                Printed::Yes => {}
+                Printed::Stopped(sig) if sig.ends_session() => return Shown::Terminate(sig),
+                Printed::Stopped(_) | Printed::Failed => return Shown::Done,
             }
-            return stopped;
         }
         Shown::Done
+    }
+
+    /// Prints a part of an output. `line_ended`: it does not end in the middle of a line. If a
+    /// signal stops it, that line is ended.
+    pub(crate) async fn print_part(
+        &self,
+        text: String,
+        line_ended: bool,
+        signals: &mut Signals,
+    ) -> Printed {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut written = self.start_print(text, (!line_ended).then(|| stop.clone()));
+        let sig = tokio::select! {
+            biased;
+            sig = signals.next() => sig,
+            ok = &mut written => {
+                return if ok.is_ok_and(|w| w.ok) {
+                    Printed::Yes
+                } else {
+                    Printed::Failed
+                };
+            }
+        };
+        stop.store(true, Ordering::SeqCst);
+        // So that the prompt comes after this chunk, unless nobody reads it. Then the thread
+        // ends the line itself, before anything else can be printed.
+        if let Ok(Ok(done)) = tokio::time::timeout(STOP_WAIT, written).await
+            && !line_ended
+            && !done.ended_line
+        {
+            self.end_line_soon().await;
+        }
+        Printed::Stopped(sig)
+    }
+
+    /// Ends the line, but does not wait long for that.
+    pub(crate) async fn end_line_soon(&self) {
+        let newline = self.start_print("\n".to_string(), None);
+        let _ = tokio::time::timeout(STOP_WAIT, newline).await;
+    }
+
+    /// Prints how a command of the user ended, after its output.
+    pub(crate) fn command_ended(&self, exit_code: Option<i32>, seconds: f64) {
+        self.line(&self.result(exit_code, &summary(exit_code, seconds)));
+    }
+
+    /// How a command ended, as it is printed.
+    fn result(&self, exit_code: Option<i32>, summary: &str) -> String {
+        let style = if exit_code == Some(0) { DIM } else { RED };
+        self.style(style, &format!("({summary})"))
     }
 
     /// Prints on a thread of its own, since a reader that stopped reading blocks the write.
@@ -543,6 +561,62 @@ impl Printer {
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Such as `exit 0, 1.2s`.
+fn summary(exit_code: Option<i32>, seconds: f64) -> String {
+    match exit_code {
+        Some(code) => format!("exit {code}, {seconds:.1}s"),
+        None => format!("killed by a signal, {seconds:.1}s"),
+    }
+}
+
+/// How [`Printer::print_part`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Printed {
+    Yes,
+    /// Nobody reads it any more.
+    Failed,
+    Stopped(Sig),
+}
+
+/// Makes the output of a command safe to print, part by part.
+pub(crate) struct Parts {
+    /// The start of a character whose end was not read yet.
+    raw: Vec<u8>,
+    /// The start of a control sequence whose end was not read yet.
+    held: String,
+    /// What was returned so far does not end in the middle of a line.
+    pub(crate) line_ended: bool,
+}
+
+impl Parts {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw: Vec::new(),
+            held: String::new(),
+            line_ended: true,
+        }
+    }
+
+    /// What can be printed after `bytes` were read. Without `more`, they were the last ones.
+    pub(crate) fn push(&mut self, bytes: &[u8], more: bool) -> String {
+        self.raw.extend_from_slice(bytes);
+        let whole = if more {
+            whole_chars(&self.raw)
+        } else {
+            self.raw.len()
+        };
+        self.held
+            .push_str(&String::from_utf8_lossy(&self.raw[..whole]));
+        self.raw.drain(..whole);
+        let (text, used) = sanitize_part(&self.held, more && self.held.len() < MAX_HELD);
+        self.held.drain(..used);
+        if let Some(last) = text.chars().last() {
+            self.line_ended = last == '\n';
+        }
+        text
+    }
 }
 
 /// What a thread of [`Printer::start_print`] did.

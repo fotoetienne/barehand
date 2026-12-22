@@ -65,13 +65,17 @@ In interactive mode, use these slash commands:
 - `/resume`: choose a session from a list. Type to filter it by title, directory, or ID (letters may be left out), `Enter` opens the selected one, and `Esc` or `Ctrl-C` goes back. Without a terminal, it prints the latest sessions.
 - `/resume <prefix>`: open the session whose ID starts with `prefix`.
 - `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
+- `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported, and the session goes on with the old history.
+- `/<skill> [arguments]`: have the model use one of your skills, or one of the project if you trust the folder. Built-in commands win over a skill with the same name.
 - `/exit`: save the session as idle and quit.
+
+Start a line with `!` to run a shell command yourself, such as `!git status`. It runs in the session's working directory with the same environment as the model's commands (see `shell_environment_policy`), and the model does not see it. `!!git diff` also adds the command and its output to your next message; `!!` alone drops what is waiting. `Ctrl-C` stops the command. It gets no input, so programs that ask for something, such as a password, do not work. With `--no-tools`, these commands are refused.
 
 `Enter` sends the prompt. `Ctrl+J` or `Shift+Enter` starts a new line (not every terminal reports `Shift+Enter`), and a multiline paste stays one message. `Up` and `Ctrl+R` bring back earlier prompts, which `barehand` keeps across sessions in `$BAREHAND_HOME/history` (the last 10,000, readable only by you). To turn the file off, set `"prompt_history": false` in `$BAREHAND_HOME/config.json`; delete the file to clear it.
 
 To show the model an image (PNG, JPEG, GIF, or WEBP), name it in the prompt as `@path/to/image.png`, or drop the file on the terminal. Quote a path with spaces (`@"my shot.png"`) or put a backslash in front of them. `Ctrl+V` puts the image on the clipboard into the prompt, and `/paste [message]` does the same as a command. On Linux that needs `wl-paste` (Wayland, in the package `wl-clipboard`) or `xclip` (X11). The session keeps a copy, so you can delete the file afterwards. A pasted image is also saved in the system's temporary folder, readable only by you. If an image is missing, unsupported, or too large (5 MB for Anthropic, 20 MB for the others, or `image_max_bytes`), nothing is sent and your text stays in the prompt. To mention such a file without attaching it, put its name in backquotes. With `-p`, `@path` is plain text.
 
-You can also type while a turn runs. What you send then is queued, and the model gets it with its next call; if the turn ends before that, it is answered in a turn of its own. Of the slash commands, only `/help` works during a turn. `Ctrl-C` stops the turn: your draft stays, and queued messages are saved, but not answered until you send the next one.
+You can also type while a turn runs. What you send then is queued, and the model gets it with its next call; if the turn ends before that, it is answered in a turn of its own. Of the slash commands, only `/help` works during a turn, and `!` commands do not. `Ctrl-C` stops the turn: your draft stays, and queued messages are saved, but not answered until you send the next one.
 
 Pass `-c` to continue the most recent session in the current directory, or `--resume <prefix>` (optionally with `--fork`) to reopen a specific session. Both also work with `-p`, which appends the prompt to that session and runs headless.
 
