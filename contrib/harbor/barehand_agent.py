@@ -160,7 +160,9 @@ class BarehandAgent(BaseAgent):
             await self._upload(environment, Path(shutil.copyfile(binary, Path(tmp) / "barehand")), 0o755)
         out = await self._sh(environment, f"cd {shlex.quote(self.root)} && cp -f .stage/barehand barehand && "
                              "chmod 755 barehand && ./barehand --version", "installing the binary")
-        self._version = out.split()[-1]
+        # The last line, in case the environment printed something first. It has the commit, if the
+        # binary names one.
+        self._version = out.splitlines()[-1].removeprefix("barehand ")
 
     async def _upload(self, environment: BaseEnvironment, path: Path, mode: int) -> None:
         path.chmod(mode)  # `docker cp` keeps the host's mode, which may shut out the agent user

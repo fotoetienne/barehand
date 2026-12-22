@@ -8,6 +8,9 @@
  * two-stage rollback with an in-memory tail, cache anchor snapshotting/pruning,
  * and lock-guarded cross-process sync.
  *
+ * What a recovery adds stays in the tail until a request is accepted, also when no edit is
+ * pending: last_good lacks it, and an edit made before then may be rejected.
+ *
  * The pending edit's tail lives only in process memory (mem_pt): a crash loses
  * it, so a rejection after a restart rolls back to last_good plus only what the
  * recovery itself added (the merged calls and the harness note). That is a design
@@ -151,12 +154,15 @@ ReleaseLockOnCommit ==
     /\ lock_holder = "procA"
     /\ phase = "committed"
     /\ lock_holder' = "none"
-    /\ UNCHANGED <<phase, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
+    \* The agent holds the lock as long as it exists, so its memory goes with it.
+    /\ mem_pt' = {}
+    /\ side_effects_live' = FALSE
+    /\ UNCHANGED <<phase, d_tr, d_lg, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt,
-                   side_effects_live, s1_restored_side_fx,
+                   s1_restored_side_fx,
                    procB_sha, procB_false_edit, anchors_dropped, accepted>>
 
 SyncOtherProcess ==
@@ -343,21 +349,23 @@ ClearInflight ==
                    call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted>>
 
 \* ---------------------------------------------------------------------------
-\* Branch C: Between-turn edit (initial or consecutive while edit is pending)
-\* Preserves the in-memory tail and prev_cache_anchors when pending.
+\* Branch C: Between-turn edit (initial, after a finished turn or a clean recovery, or
+\* consecutive while an edit is pending). Preserves the in-memory tail, and
+\* prev_cache_anchors when pending.
 \* ---------------------------------------------------------------------------
 
 BetweenTurnEdit ==
     /\ lock_holder = "procA"
-    /\ phase \in {"idle", "ready_api"}
+    /\ phase \in {"idle", "committed", "ready_api"}
     /\ d_tr.base # "e_2"
     /\ ~d_meta_tried_s1
     /\ d_tr' = EditTo(d_tr, "e_2")
     /\ mem_tr' = EditTo(d_tr, "e_2")
     /\ mem_grew' = FALSE
     /\ mem_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
-    \* A consecutive edit adds nothing to the tail and keeps the existing one.
-    /\ mem_pt' = IF d_meta_pending THEN mem_pt ELSE {}
+    \* The edit adds nothing to the tail and keeps what is there: that of an earlier pending
+    \* edit, or what a clean recovery added.
+    /\ mem_pt' = mem_pt
     /\ phase' = "saving_pend_meta"
     /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew,
@@ -513,7 +521,7 @@ ResumeWriteMeta ==
 
 ResumeMergeInflight ==
     \* In memory only: append the calls of inflight.json that the transcript lacks, then
-    \* the harness note, both also to the tail while an edit is pending. The note is due
+    \* the harness note, both also to the tail, pending edit or not. The note is due
     \* for calls that were missing, and for all of them if the marker exists. (The code
     \* also reports on every branch but Consistent; those always have the marker.)
     \* A call that last_good holds is finished (Agent::batch_finished): its turn's save died
@@ -525,12 +533,10 @@ ResumeMergeInflight ==
            report  == d_inflight /\ ~finished /\ (missing \/ d_report_all)
            merged  == IF missing THEN AddCall(mem_tr) ELSE mem_tr
        IN /\ mem_tr' = IF report THEN AddNote(merged) ELSE merged
-          /\ mem_pt' = IF d_meta_pending
-                       THEN mem_pt \cup (IF missing THEN {"call"} ELSE {})
-                                   \cup (IF report THEN {"note"} ELSE {})
-                       ELSE mem_pt
+          /\ mem_pt' = mem_pt \cup (IF missing THEN {"call"} ELSE {})
+                              \cup (IF report THEN {"note"} ELSE {})
           \* The merged calls may have run: Stage 1 has to keep a record of them.
-          /\ side_effects_live' = (d_meta_pending /\ report)
+          /\ side_effects_live' = report
     /\ phase' = IF ~d_inflight THEN "resume_finish"
                 ELSE IF d_meta_pending THEN "resume_commit_meta" ELSE "resume_commit_tr"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_inflight, d_report_all, metaVars,
@@ -767,8 +773,9 @@ StartedCallsReportedAfterRestart ==
     (phase = "resume_finish" /\ call_in_doubt /\ d_lg.calls = 0) => (d_tr.note # 0)
 
 \* 4. Within one process, mid-turn bash side effects, and the calls and note that this
-\*    process's own recovery added to a pending edit, always reach Stage 1 rollback
-\*    before Stage 2, and Stage 1 restores each of them (a restart drops the in-memory tail by design).
+\*    process's own recovery added, always reach Stage 1 rollback before Stage 2, also when
+\*    the edit is made only after a recovery that left none pending, and Stage 1 restores
+\*    each of them (a restart drops the in-memory tail by design).
 SideEffectsSurviveStage1 ==
     s1_restored_side_fx
 
@@ -810,16 +817,16 @@ StartedCallsStayOnDisk ==
 
 \* 10. Once recovery is finished, however many crashes it took, the recovered transcript,
 \*     on disk and in memory, holds every started call, except one that last_good holds with
-\*     its result: an edit may remove that, as any finished call. This says nothing about a later
-\*     rollback: the model has no edit after a recovery that leaves no edit pending, and
-\*     rejecting one loses the call (issue #104).
+\*     its result: an edit may remove that, as any finished call. For a later rollback, see
+\*     SideEffectsSurviveStage1, RecoveryTailHoldsMerge and EditKeepsTail.
 RecoveredTranscriptHoldsStartedCalls ==
     (phase = "resume_finish" /\ call_started /\ d_lg.calls = 0) =>
         (d_tr.calls > 0 /\ mem_tr.calls > 0)
 
-\* 11. What recovery adds to a pending edit is also in the tail, so Stage 1 restores it.
+\* 11. What recovery adds is also in the tail, whether or not an edit is pending, so Stage 1
+\*     restores it.
 RecoveryTailHoldsMerge ==
-    (phase = "resume_commit_meta") =>
+    (phase \in {"resume_commit_meta", "resume_commit_tr"}) =>
         /\ (mem_tr.calls > d_tr.calls => "call" \in mem_pt)
         /\ (mem_tr.note # d_tr.note => "note" \in mem_pt)
 
@@ -830,5 +837,9 @@ StartedCallsNeverDuplicated ==
 \* 13. Recovery never tells the model that a result is lost while last_good holds it.
 FinishedCallsNeverReported ==
     (phase = "resume_finish" /\ d_lg.calls > 0) => (mem_tr.note = 0 /\ "note" \notin mem_pt)
+
+\* 14. Adopting an edit never removes anything from the tail.
+EditKeepsTail ==
+    [][phase' = "saving_pend_meta" => mem_pt \subseteq mem_pt']_vars
 
 =============================================================================

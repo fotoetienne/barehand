@@ -744,6 +744,57 @@ fn acceptance_retry_after_its_own_rename_is_not_an_edit() {
 }
 
 #[test]
+fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
+    for pending in [false, true] {
+        let mut env = Env::standard();
+        if pending {
+            env.external_write(&[user("a"), user("edited")]);
+            adopted(env.load("between turns"));
+        }
+        // What crash recovery adds, or turn output while an edit is pending.
+        env.store.append_pending_tail(&assistant("recovered"));
+        env.commit(false).unwrap();
+        assert_eq!(env.tail(), [assistant("recovered")], "pending={pending}");
+        let sent = env.store.items.clone();
+
+        env.store.set_crash_hook(|p| p == CrashPoint::LastGood);
+        env.accept().unwrap_err();
+        env.store.clear_crash_hook();
+        assert_eq!(env.last_good(), sent, "pending={pending}");
+        // The process goes on, and the next edit is rejected.
+        env.commit(false).unwrap();
+        env.external_write(&[user("bad")]);
+        adopted(env.load("between turns"));
+        env.store.rollback_pending(&mut env.meta).unwrap();
+        assert_eq!(env.store.items, sent, "pending={pending}");
+    }
+}
+
+#[test]
+fn a_repair_without_a_pending_edit_also_repairs_the_tail_and_survives_a_rollback() {
+    let mut env = Env::standard();
+    env.store.append_pending_tail(&assistant("image"));
+    env.store.append_pending_tail(&user("note"));
+    env.commit(false).unwrap();
+    let strip = |items: &mut Vec<Value>| {
+        for item in items.iter_mut().filter(|i| **i == assistant("image")) {
+            *item = assistant("placeholder");
+        }
+    };
+    assert!(env.store.rewrite_items(&mut env.meta, strip));
+    assert!(!env.meta.transcript_edit_pending);
+    let repaired = vec![assistant("placeholder"), user("note")];
+    assert_eq!(env.tail(), repaired);
+    env.commit(false).unwrap();
+    assert_eq!(env.tail(), repaired);
+
+    env.external_write(&[user("bad")]);
+    adopted(env.load("between turns"));
+    assert!(env.store.rollback_pending(&mut env.meta).unwrap());
+    assert_eq!(env.store.items, [env.last_good(), repaired].concat());
+}
+
+#[test]
 fn a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted() {
     let (mut dry, _, _) = edited_during_request();
     let log = install_hook(&mut dry, None);
@@ -1194,6 +1245,8 @@ enum Op {
     Reformat,
     Corrupt(u8),
     Queued(u8),
+    /// Crash recovery adds an item while no edit is pending.
+    Recovered(u8),
     Rollback,
     Accept,
     /// A harness repair of the history, with turn output that is not saved yet.
@@ -1270,6 +1323,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => Just(Op::Reformat),
         1 => (0..3u8).prop_map(Op::Corrupt),
         2 => (0..3u8).prop_map(Op::Queued),
+        3 => (0..3u8).prop_map(Op::Recovered),
         3 => Just(Op::Rollback),
         2 => Just(Op::Accept),
         3 => (0..3u8, any::<bool>(), prop::option::of(0..3u8))
@@ -1288,6 +1342,9 @@ struct Model {
     pending: bool,
     tried: bool,
     tail: Vec<Value>,
+    /// No edit is pending, but `items` holds what crash recovery added and `last_good` does
+    /// not. A restart keeps this and empties the tail.
+    recovered: bool,
     anchors: Vec<usize>,
     prev: Vec<usize>,
     corrupt_disk: bool,
@@ -1305,6 +1362,7 @@ impl Model {
             pending: false,
             tried: false,
             tail: Vec::new(),
+            recovered: false,
             anchors,
             prev: Vec::new(),
             corrupt_disk: false,
@@ -1314,6 +1372,8 @@ impl Model {
 
     fn accept_current(&mut self) {
         self.last_good = self.items.clone();
+        self.tail.clear();
+        self.recovered = false;
         if !self.accepted.contains(&self.items) {
             self.accepted.push(self.items.clone());
         }
@@ -1336,6 +1396,7 @@ impl Model {
         self.pending = false;
         self.tried = false;
         self.tail.clear();
+        self.recovered = false;
         self.prev.clear();
     }
 }
@@ -1394,19 +1455,22 @@ fn check(env: &Env, model: &Model, label: &str) {
 
     // CleanTerminalState: no pending state without an edit.
     if !model.pending {
-        assert!(env.tail().is_empty(), "{label}: stray tail");
+        assert!(
+            env.tail().is_empty() || model.recovered,
+            "{label}: stray tail"
+        );
         assert!(
             !disk_meta.edit_grew_context && !disk_meta.rollback_tried_with_tail,
             "{label}"
         );
         assert!(disk_meta.prev_cache_anchors.is_empty(), "{label}");
     }
-    // An unaccepted transcript is always pending.
+    // An unaccepted transcript is always pending, unless crash recovery made it.
     if !model.corrupt_disk {
         let disk_items = read_items(&env.dir().join("transcript.json"));
         assert_eq!(disk_items, env.store.items, "{label}: disk items");
         assert!(
-            disk_items == last_good || model.pending,
+            disk_items == last_good || model.pending || model.recovered,
             "{label}: unaccepted transcript with transcript_edit_pending = false"
         );
     }
@@ -1459,11 +1523,8 @@ fn apply_edit(env: &mut Env, model: &mut Model, m: &Mutation, tail: &[u8], bare:
             model.prev = model.anchors.clone();
         }
         model.anchors.retain(|a| *a <= first);
-        if model.pending {
-            model.tail.extend(tail.clone());
-        } else {
-            model.tail = tail.clone();
-        }
+        // Without a pending edit, the tail holds what crash recovery added.
+        model.tail.extend(tail.clone());
         model.pending = true;
         model.tried = false;
         model.items = [mutated, tail].concat();
@@ -1502,9 +1563,10 @@ fn resync(env: &Env, model: &mut Model, label: &str) {
     let tr = read_items(&env.dir().join("transcript.json"));
     assert_eq!(env.store.items, tr, "{label}");
     assert!(
-        tr == last_good || env.meta.transcript_edit_pending,
+        tr == last_good || env.meta.transcript_edit_pending || model.recovered,
         "{label}: unaccepted transcript not pending after recovery"
     );
+    model.recovered = tr != last_good && !env.meta.transcript_edit_pending;
     model.items = env.store.items.clone();
     model.last_good = last_good;
     model.pending = env.meta.transcript_edit_pending;
@@ -1596,6 +1658,18 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             env.commit(true).unwrap();
             model.saved();
         }
+        Op::Recovered(t) => {
+            if model.pending {
+                return;
+            }
+            let item = assistant(letter(*t));
+            env.store.append_pending_tail(&item);
+            model.tail.push(item.clone());
+            model.items.push(item);
+            model.recovered = true;
+            env.commit(false).unwrap();
+            model.saved();
+        }
         Op::Rollback => {
             if !model.pending {
                 return;
@@ -1615,7 +1689,7 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             model.saved();
         }
         Op::Accept => {
-            if !model.pending {
+            if !model.pending && !model.recovered {
                 return;
             }
             env.accept().unwrap();
@@ -1631,14 +1705,20 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             drop,
             unsaved,
         } => {
-            if !model.pending {
+            if !model.pending && !model.recovered {
                 return;
             }
+            // Joins the tail with the repair while an edit is pending, else with the note.
+            let mut late = Vec::new();
             if let Some(t) = unsaved {
                 let item = assistant(letter(*t));
                 env.store.items.push(item.clone());
                 model.items.push(item.clone());
-                model.tail.push(item);
+                if model.pending {
+                    model.tail.push(item);
+                } else {
+                    late.push(item);
+                }
             }
             let before = model.items.clone();
             repair(&mut model.items, *target, *drop);
@@ -1648,12 +1728,15 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             assert_eq!(changed, model.items != before, "{label}: changed");
             if changed {
                 repair(&mut model.tail, *target, *drop);
+                repair(&mut late, *target, *drop);
+                assert_eq!(env.tail(), model.tail, "{label}: repaired tail");
                 let first = first_diff(&before, &model.items);
                 model.anchors.retain(|a| *a <= first);
             }
             // Added before the save: it joins the tail once, and nothing else does.
             let note = user("note");
             env.store.append_pending_tail(&note);
+            model.tail.extend(late);
             model.tail.push(note.clone());
             model.items.push(note);
             env.commit(false).unwrap();
@@ -1823,6 +1906,40 @@ fn state_machine_smoke_sequences() {
         },
         Rollback,
         Reformat,
+    ]);
+    // What crash recovery adds without a pending edit, through a repair, an edit and its
+    // rollback, a restart, and an acceptance.
+    run_ops(&[
+        Recovered(0),
+        Rewrite {
+            target: 0,
+            drop: false,
+            unsaved: Some(0),
+        },
+        Edit {
+            m: Append(1),
+            tail: vec![2],
+            bare: false,
+        },
+        Rollback,
+        Rollback,
+        Recovered(1),
+        Accept,
+        Edit {
+            m: Append(2),
+            tail: vec![],
+            bare: false,
+        },
+        Rollback,
+        Recovered(2),
+        Restart { inflight: false },
+        Recovered(0),
+        Edit {
+            m: DropLast(1),
+            tail: vec![],
+            bare: false,
+        },
+        Rollback,
     ]);
     // Reformatting an emptied transcript leaves its canonical digest unchanged: Consistent.
     run_ops(&[

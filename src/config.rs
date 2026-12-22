@@ -352,6 +352,12 @@ pub struct Meta {
     /// the two files leaves no doubt about which prompt is on disk.
     #[serde(default)]
     pub prompt_pending: Option<PendingPrompt>,
+    /// What the sessions this one continues have cost. Counts towards `max_cost_usd`.
+    #[serde(default)]
+    pub prior_cost_usd: f64,
+    /// Whether the price of every call in those sessions is known.
+    #[serde(default = "default_true")]
+    pub prior_cost_known: bool,
     /// The provider whose format the transcript is in, once a provider switch converted it or
     /// was undone. It then takes precedence over `provider` in `config.json`, which a switch
     /// leaves alone. `None` for a session that never switched.
@@ -417,6 +423,8 @@ impl Meta {
             prompt_sha: None,
             prompt_no_tools: None,
             prompt_pending: None,
+            prior_cost_usd: 0.0,
+            prior_cost_known: true,
             transcript_format: None,
             provider_settings: BTreeMap::new(),
             session_id,
@@ -449,6 +457,16 @@ impl Meta {
                 .map(|last| *last == CachedRequest::new(cfg, prompt)),
         }
         .state(now)
+    }
+
+    /// What this session and the ones it continues have cost.
+    pub fn chain_cost_usd(&self) -> f64 {
+        self.prior_cost_usd + self.cost_usd
+    }
+
+    /// Whether [`Self::chain_cost_usd`] is complete.
+    pub fn chain_cost_known(&self) -> bool {
+        self.prior_cost_known && self.cost_known
     }
 
     /// Whether the token counters cover every response so far.
@@ -685,6 +703,11 @@ pub struct Config {
     #[serde(with = "cache_ttl_serde")]
     pub cache_ttl: CacheTtl,
     pub cache_stride: usize,
+    /// A session with an expired prompt cache is continued in a fresh one if its context is
+    /// larger than this many tokens.
+    pub resume_fresh_tokens: u64,
+    /// The same for a session with a savepoint, which a fresh one can start from.
+    pub resume_fresh_tokens_with_savepoint: u64,
     pub min_cache_tokens: Option<u64>,
     pub prompt_cache_retention: Option<String>,
     pub prompt_cache_hint: bool,
@@ -747,8 +770,15 @@ impl Config {
             auth: "api_key".to_string(),
             stream: true,
             prompt_cache_key: true,
-            cache_ttl: CacheTtl::FiveMin,
+            // A user often takes longer than 5 minutes to answer.
+            cache_ttl: if interactive {
+                CacheTtl::OneHour
+            } else {
+                CacheTtl::FiveMin
+            },
             cache_stride: 20,
+            resume_fresh_tokens: 150_000,
+            resume_fresh_tokens_with_savepoint: 100_000,
             min_cache_tokens: None,
             prompt_cache_retention: None,
             prompt_cache_hint: interactive,

@@ -83,3 +83,21 @@ fn config_cache_ttl_serde_round_trip() {
     bad["cache_ttl"] = "10m".into();
     assert!(serde_json::from_value::<Config>(bad).is_err());
 }
+
+/// Interactive sessions wait for a user, who often takes longer than 5 minutes.
+#[test]
+fn only_interactive_sessions_default_to_the_long_ttl() {
+    use barehand::config::{CacheTtl, Config};
+    for (interactive, ttl) in [(true, CacheTtl::OneHour), (false, CacheTtl::FiveMin)] {
+        let load = |user| {
+            Config::load_from_json(user, None, interactive)
+                .unwrap()
+                .config
+        };
+        assert_eq!(load(None).cache_ttl, ttl);
+        let set = load(Some(r#"{"cache_ttl": "5m"}"#));
+        assert_eq!(set.cache_ttl, CacheTtl::FiveMin);
+        assert_eq!(set.resume_fresh_tokens, 150_000);
+        assert_eq!(set.resume_fresh_tokens_with_savepoint, 100_000);
+    }
+}

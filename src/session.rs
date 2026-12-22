@@ -18,10 +18,13 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
+use crate::resume::{PriorSession, SAVED_SETTINGS, dir_name, update_session_json};
 use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
 const MAX_SESSION_ID_ATTEMPTS: usize = 8;
+/// In `.state/`, see [`Session::prior_session_path`].
+const PRIOR_SESSION_FILE: &str = "prior_session.txt";
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -308,6 +311,12 @@ fn utc_civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     (year, month, day, hour, minute, second)
 }
 
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn utc_timestamp(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = utc_civil(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 /// Generates a 32-hex UUID v4 cache routing key.
 pub fn generate_cache_key() -> CacheKey {
     CacheKey(Uuid::new_v4().simple().to_string())
@@ -350,6 +359,11 @@ impl Session {
         self.state_dir().join("meta.json")
     }
 
+    /// The `<prior_session>` section for the first message, in a session that continues another.
+    pub(crate) fn prior_session_path(&self) -> PathBuf {
+        self.state_dir().join(PRIOR_SESSION_FILE)
+    }
+
     /// Creates a new session directory with distinct `session_id` and `cache_key`,
     /// writing `config.json`, `prompt.md`, initial `transcript.json`, atomic
     /// `.state/transcript.last_good.json`, and `.state/meta.json`.
@@ -368,7 +382,30 @@ impl Session {
         cfg: &Config,
         interactive: bool,
     ) -> Result<(Self, SessionLock), SessionError> {
-        Self::create_locked_with_id_source(sessions_root, cfg, interactive, generate_session_id)
+        Self::create_locked_with_id_source(
+            sessions_root,
+            cfg,
+            interactive,
+            None,
+            generate_session_id,
+        )
+    }
+
+    /// [`Self::create_locked`] for a session that continues `prior`. What it takes over is saved
+    /// before `meta.json`, so a session that can be found has all of it.
+    pub(crate) fn create_locked_continuing(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+        prior: Option<&PriorSession>,
+    ) -> Result<(Self, SessionLock), SessionError> {
+        Self::create_locked_with_id_source(
+            sessions_root,
+            cfg,
+            interactive,
+            prior,
+            generate_session_id,
+        )
     }
 
     fn create_with_id_source(
@@ -377,7 +414,7 @@ impl Session {
         interactive: bool,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<Self, SessionError> {
-        Self::create_locked_with_id_source(sessions_root, cfg, interactive, next_id)
+        Self::create_locked_with_id_source(sessions_root, cfg, interactive, None, next_id)
             .map(|(session, _lock)| session)
     }
 
@@ -385,6 +422,7 @@ impl Session {
         sessions_root: &Path,
         cfg: &Config,
         interactive: bool,
+        prior: Option<&PriorSession>,
         next_id: impl FnMut() -> SessionId,
     ) -> Result<(Self, SessionLock), SessionError> {
         let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
@@ -416,11 +454,37 @@ impl Session {
 
         let transcript_path = dir.join("transcript.json");
         let transcript_path_str = transcript_path.to_string_lossy().into_owned();
-        let rendered_prompt =
-            render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive);
+        let rendered_prompt = match prior {
+            Some(prior) => {
+                let mut old = prior.meta.clone();
+                let prompt = move_prompt(&mut old, &prior.prompt, &prior.dir, &transcript_path_str);
+                meta.prompt_override = old.prompt_override;
+                meta.prompt_sha = old.prompt_sha;
+                meta.prompt_no_tools = old.prompt_no_tools;
+                prompt
+            }
+            None => render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive),
+        };
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
-        let session_config = cfg.to_session_json()?;
+        let mut session_config = cfg.to_session_json()?;
+        if let Some(prior) = prior {
+            if let Some(config) = session_config.as_object_mut() {
+                for key in SAVED_SETTINGS {
+                    config.shift_remove(*key);
+                }
+                config.extend(prior.saved_settings.clone());
+            }
+            meta.prior_cost_usd = prior.meta.chain_cost_usd();
+            meta.prior_cost_known = prior.meta.chain_cost_known();
+            write_bytes_atomic(
+                &dir.join(".state").join(PRIOR_SESSION_FILE),
+                prior.section.as_bytes(),
+            )?;
+            update_session_json(&dir, |map| {
+                map.insert("resumed_from".into(), dir_name(&prior.dir).into());
+            })?;
+        }
         write_json_atomic(&dir.join("config.json"), &session_config)?;
 
         let initial_transcript = b"{\n \"items\": []\n}\n";
@@ -537,6 +601,14 @@ impl Session {
         if let Some(bytes) = parent.transcript {
             write_bytes_atomic(&new_dir.join("transcript.json"), &bytes)?;
         }
+        // Not in the transcript yet if the parent has no message.
+        match std::fs::read(parent_dir.join(".state").join(PRIOR_SESSION_FILE)) {
+            Ok(bytes) => {
+                write_bytes_atomic(&new_dir.join(".state").join(PRIOR_SESSION_FILE), &bytes)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(SessionError::Io(err)),
+        }
         // Reported when the fork is opened. The parent keeps its own copies and reports them too.
         for (kind, edit) in parent.edits_set_aside {
             set_edit_aside(&new_dir.join(".state"), kind, &edit)?;
@@ -556,34 +628,8 @@ impl Session {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(prompt) = parent_prompt {
             meta.settle_prompt(prompt.as_bytes());
-            // A prompt changed behind the parent's back stays recognizable in the child.
-            let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
-            let retarget = |text: &str| {
-                retarget_transcript_path(
-                    text,
-                    meta.prompt_transcript_path.as_deref(),
-                    parent_dir,
-                    &child_transcript,
-                )
-            };
-            // The caller's text is recorded, so it is not searched for paths: appended text is
-            // literal, and a template says itself where the path goes (`file://{...}` too).
-            let retargeted = match &meta.prompt_override {
-                Some(PromptOverride::Append(text)) => {
-                    strip_appended(&prompt, text).map(|base| append_to_prompt(retarget(base), text))
-                }
-                Some(PromptOverride::Replace(template)) => meta
-                    .prompt_transcript_path
-                    .as_deref()
-                    .and_then(|old| retarget_replacement(&prompt, template, old, &child_transcript))
-                    .map(|(text, notes)| text + &retarget(notes)),
-                None => None,
-            };
-            let prompt = retargeted.unwrap_or_else(|| retarget(&prompt));
+            let prompt = move_prompt(&mut meta, &prompt, parent_dir, &child_transcript);
             write_bytes_atomic(&new_dir.join("prompt.md"), prompt.as_bytes())?;
-            if ours {
-                meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
-            }
         }
         meta.prompt_transcript_path = Some(child_transcript);
 
@@ -777,6 +823,39 @@ fn create_unique_session_dir(
             sessions_root.display()
         ),
     )))
+}
+
+/// The system prompt `prompt` of the session in `parent_dir`, for one whose transcript is
+/// `child_transcript`. `meta` is the parent's, and its `prompt_sha` is changed to match.
+fn move_prompt(meta: &mut Meta, prompt: &str, parent_dir: &Path, child_transcript: &str) -> String {
+    // A prompt changed behind the parent's back stays recognizable in the child.
+    let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(prompt.as_bytes()).as_str());
+    let retarget = |text: &str| {
+        retarget_transcript_path(
+            text,
+            meta.prompt_transcript_path.as_deref(),
+            parent_dir,
+            child_transcript,
+        )
+    };
+    // The caller's text is recorded, so it is not searched for paths: appended text is
+    // literal, and a template says itself where the path goes (`file://{...}` too).
+    let retargeted = match &meta.prompt_override {
+        Some(PromptOverride::Append(text)) => {
+            strip_appended(prompt, text).map(|base| append_to_prompt(retarget(base), text))
+        }
+        Some(PromptOverride::Replace(template)) => meta
+            .prompt_transcript_path
+            .as_deref()
+            .and_then(|old| retarget_replacement(prompt, template, old, child_transcript))
+            .map(|(text, notes)| text + &retarget(notes)),
+        None => None,
+    };
+    let prompt = retargeted.unwrap_or_else(|| retarget(prompt));
+    if ours {
+        meta.prompt_sha = Some(sha256_hex(prompt.as_bytes()));
+    }
+    prompt
 }
 
 /// Rewrites the parent's `transcript.json` path in `prompt` to `child_transcript`.

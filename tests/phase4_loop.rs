@@ -2684,6 +2684,105 @@ async fn a_second_crash_after_recovery_saved_keeps_the_note_and_does_not_duplica
     assert!(!dir.join(".state/inflight.json").exists());
 }
 
+/// Appends a bad item to `transcript.json`, keeping everything else.
+fn append_bad_item(dir: &Path) {
+    let path = dir.join("transcript.json");
+    let mut items = disk_items(&path);
+    items.push(bad_item());
+    let bytes = TranscriptStore::serialize_items(&items).unwrap();
+    write_bytes_atomic(&path, &bytes).unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_edit_after_a_clean_recovery_keeps_the_recovered_call_and_its_note() {
+    let env = Env::new(vec![
+        http_error(400, BAD_HISTORY),
+        http_error(400, BAD_HISTORY),
+        say("ok"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    write_inflight(&dir, &[bash_item("c1", "make deploy", "completed")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.start().unwrap();
+    assert!(!agent.meta().transcript_edit_pending);
+    append_bad_item(&dir);
+
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done);
+    assert!(body_json(&env, 0).contains("BADEDIT"));
+    let stage1 = env.server.requests()[1].json();
+    let stage1 = stage1["input"].as_array().unwrap();
+    let text = flat(stage1);
+    assert!(!text.contains("BADEDIT"), "{text}");
+    assert_eq!(
+        item_types(stage1)[..4],
+        [
+            "message",
+            "function_call",
+            "function_call_output",
+            "message"
+        ],
+        "{text}"
+    );
+    assert_eq!(text.matches("lost: bash: make deploy").count(), 1, "{text}");
+    // What was kept comes from the previous process, not from this turn.
+    assert!(
+        text.contains("the tool calls and results since the last accepted request were kept"),
+        "{text}"
+    );
+    // Stage 2 still falls back to bare `last_good`.
+    let stage2 = body_json(&env, 2);
+    assert!(!stage2.contains("make deploy"), "{stage2}");
+}
+
+#[tokio::test]
+async fn recovered_calls_leave_the_tail_once_a_request_is_accepted() {
+    let env = Env::new(vec![say("ok"), http_error(400, BAD_HISTORY), say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    write_inflight(&dir, &[bash_item("c1", "make deploy", "completed")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.run_turn(false).await.unwrap();
+    append_bad_item(&dir);
+    agent.run_turn(false).await.unwrap();
+    // `last_good` holds them now, so the rollback must not add them again.
+    let restored = body_json(&env, 2);
+    assert!(!restored.contains("BADEDIT"), "{restored}");
+    assert_eq!(restored.matches("function_call_output").count(), 1);
+    assert_eq!(restored.matches("lost: bash: make deploy").count(), 1);
+}
+
+#[tokio::test]
+async fn recovered_images_stripped_before_an_edit_stay_out_of_its_rollback() {
+    let env = Env::new(vec![
+        http_error(
+            422,
+            r#"{"error":{"message":"Model does not support vision input"}}"#,
+        ),
+        http_error(500, "down"),
+        http_error(400, BAD_HISTORY),
+        say("ok"),
+    ])
+    .await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    write_inflight(
+        &dir,
+        &[image_message(), bash_item("c1", "make deploy", "completed")],
+    );
+    let mut agent = env.reopen(&dir, env.cfg());
+    // The images are stripped, then the turn fails before any request is accepted.
+    let out = agent.run_turn(false).await.unwrap();
+    assert_eq!(out.status, SessionStatus::Error);
+    assert_eq!(env.server.request_count(), 2);
+    assert!(!flat(agent.items()).contains("base64,AAAA"));
+    append_bad_item(&dir);
+    agent.run_turn(false).await.unwrap();
+    let stage1 = body_json(&env, 3);
+    assert!(!stage1.contains("BADEDIT"), "{stage1}");
+    assert!(!stage1.contains("base64,AAAA"), "{stage1}");
+    assert!(stage1.contains("lost: bash: make deploy"), "{stage1}");
+}
+
 /// A session whose process died in the save of a finished turn: `transcript.json` and
 /// `last_good` hold the call `c1` and its result, `meta.json` does not describe them yet, and
 /// `inflight.json` is still there. `transcript.json` is then replaced by `edited`.

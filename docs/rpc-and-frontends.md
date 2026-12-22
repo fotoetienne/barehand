@@ -61,7 +61,7 @@ JSON lines, one object per line, UTF-8, `\n` terminated. Stdout carries only pro
 
 ### Events (barehand to client)
 
-Every `--json` event is sent with the same `type`, fields, and meaning. That format is the only one to document and test; journal lines stay internal. Their order is that of `--json`: `session_start` is the first of them and `session_end` the last. Only `trust_required`, and the `response` to a command that answers it, can come before `session_start`.
+Every `--json` event is sent with the same `type`, fields, and meaning. That format is the only one to document and test; journal lines stay internal. Their order is that of `--json`: `session_start` is the first of them and `session_end` the last. With `--fresh` or `--on-cold fresh`, a second `session_start` follows when a prompt goes to a fresh session instead of the open one: from then on, everything is about that session. Only `trust_required`, and the `response` to a command that answers it, can come before `session_start`.
 
 `--rpc` adds these:
 

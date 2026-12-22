@@ -42,7 +42,8 @@
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
-//! rolls back to bare `last_good`. `inflight.json` is not merged back either: recovery
+//! rolls back to `last_good` plus only what that restart's own recovery added (through
+//! [`TranscriptStore::append_pending_tail`]). The store does not merge `inflight.json`: recovery
 //! returns the calls it records so the caller can tell the model they may have run, and
 //! the file stays until the caller's next commit, which saves that note.
 //!
@@ -72,7 +73,7 @@ use crate::switch_undo::{self, EditKind, FileUndo, SwitchUndo, set_edit_aside};
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
 /// Rough characters per token for image-stripped JSON.
-const CHARS_PER_TOKEN: u64 = 4;
+pub(crate) const CHARS_PER_TOKEN: u64 = 4;
 /// Maximum text added alongside a new image for the edit to still count as a view.
 const VIEW_LABEL_CHARS: usize = 400;
 
@@ -172,7 +173,9 @@ pub struct TranscriptStore {
     pub saved_len: usize,
     pub saved_bytes: usize,
     pub context_est: Option<u64>,
-    /// The pending edit's tail: what Stage 1 appends to `last_good`. Memory only.
+    /// The pending edit's tail: what Stage 1 appends to `last_good`. Memory only. Without a
+    /// pending edit it holds only what crash recovery added since the last accepted request,
+    /// for an edit adopted before the next one.
     tail: Vec<Value>,
     /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`, or in
     /// `last_good` when an acceptance left an edit made during the request on disk.
@@ -325,7 +328,8 @@ impl TranscriptStore {
     /// with a blank SHA goes between `transcript.json` and `last_good`, so `last_good`
     /// never changes while `meta.json` on disk is pending. Without `write_live`,
     /// `transcript.json` is left as it is and `meta.json` records the SHA of `self.items`,
-    /// which then no longer describes the file.
+    /// which then no longer describes the file. Without `good`, the tail keeps what crash
+    /// recovery added, since `last_good` still lacks it.
     fn commit_clean(
         &mut self,
         good: bool,
@@ -347,13 +351,17 @@ impl TranscriptStore {
                 meta.transcript_sha.clear();
                 self.save_meta(meta, meta_path)?;
             }
-            write_bytes_atomic(&self.last_good_path, &bytes)?;
+            let written = write_bytes_atomic(&self.last_good_path, &bytes);
+            // Once `last_good` holds the tail's items, a later Stage 1 must not add them
+            // again, also if this save fails: here after the rename, or further on.
+            if written.is_ok() || std::fs::read(&self.last_good_path).is_ok_and(|b| b == bytes) {
+                self.tail.clear();
+            }
+            written?;
             self.checkpoint(CrashPoint::LastGood)?;
         }
         meta.transcript_sha = sha256_hex(&bytes);
-        self.save_meta(meta, meta_path)?;
-        self.tail.clear();
-        Ok(())
+        self.save_meta(meta, meta_path)
     }
 
     /// Replaces the in-memory history with `transcript.json` after another process saved a
@@ -418,7 +426,8 @@ impl TranscriptStore {
         read_item_file(&self.inflight_path)
     }
 
-    /// The pending edit's tail (empty when no edit is pending or after a restart).
+    /// The pending edit's tail. A restart empties it. Without a pending edit it holds only
+    /// what [`Self::append_pending_tail`] added since the last accepted transcript.
     pub fn pending_tail(&self) -> &[Value] {
         &self.tail
     }
@@ -431,8 +440,10 @@ impl TranscriptStore {
     }
 
     /// Appends `item` to the transcript and to the pending tail, so a queued user message
-    /// submitted while an edit is pending survives Stage 1 rollback. The caller still calls
-    /// `commit` to persist `transcript.json`.
+    /// submitted while an edit is pending survives Stage 1 rollback. Without a pending edit,
+    /// the item stays in the tail until a request is accepted, so it also survives the
+    /// rollback of an edit adopted before then. The caller still calls `commit` to persist
+    /// `transcript.json`.
     pub fn append_pending_tail(&mut self, item: &Value) {
         self.items.push(item.clone());
         self.record_tail();
@@ -444,10 +455,11 @@ impl TranscriptStore {
     /// pending: the saved boundary follows items that were inserted or removed before it, and
     /// anchors past the first changed item are pruned.
     ///
-    /// While an edit is pending, `rewrite` also runs on the tail, so Stage 1 restores the
-    /// repaired turn output. `last_good` and `prev_cache_anchors` are untouched, so after a
-    /// rollback the caller repeats the repairs that the restored items still need. The edit
-    /// stays pending. The caller still calls `commit`.
+    /// `rewrite` also runs on the tail (while an edit is pending, extended with the unsaved
+    /// turn output first), so Stage 1 restores the repaired items. `last_good` and
+    /// `prev_cache_anchors` are untouched, so after a rollback the caller repeats the repairs
+    /// that the restored items still need. A pending edit stays pending. The caller still
+    /// calls `commit`.
     ///
     /// The tail and the boundary come from running `rewrite` on the turn output alone, so it
     /// must repair items one by one, or pair calls with results. If the saved part ends in an
@@ -462,8 +474,8 @@ impl TranscriptStore {
         }
         if meta.transcript_edit_pending {
             self.record_tail();
-            rewrite(&mut self.tail);
         }
+        rewrite(&mut self.tail);
         let len_after = |items: &[Value]| {
             let mut items = items.to_vec();
             rewrite(&mut items);
@@ -952,6 +964,10 @@ impl TranscriptStore {
     /// `inflight.json` is returned in [`Recovered::interrupted`], not merged. It is left in
     /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
     /// caller's note about those calls. `last_good` is never written here.
+    ///
+    /// The tail starts empty, except when this store recovers again after a failed save and
+    /// `transcript.json` holds exactly its items: what it added before is then already in the
+    /// file, so the caller does not add it again, and the tail is kept.
     pub fn recover_on_start(
         &mut self,
         meta: &mut Meta,
@@ -1046,11 +1062,13 @@ impl TranscriptStore {
                 (branch, live)
             }
         };
+        if live != self.items || last_good.as_ref() == Some(&live) {
+            self.tail.clear();
+        }
         snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
 
         self.saved_len = live.len();
         self.items = live;
-        self.tail.clear();
         self.tail_recorded = 0;
         self.context_est = None;
         // Growth of a later edit is judged against the accepted transcript.
