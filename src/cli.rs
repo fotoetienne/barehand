@@ -64,7 +64,8 @@ pub struct Options {
 }
 
 const HELP: &str = "\
-/model [provider] <name>  switch model (and provider, which converts the history)
+/model [provider] <name>  switch model (and provider, which converts the history); <name> can
+                          be a preset from config.json
       --api-base <url>    with a provider: where it is, if not at its usual address
       --api-key-env <var> with a provider: the variable with its key
       --send-headers      with a provider: also send it your custom headers
@@ -1365,8 +1366,8 @@ async fn command(
 const MODEL_USAGE: &str = "usage: /model [provider] <name> [--api-base <url>] \
                            [--api-key-env <var> | --no-key] [--send-headers]";
 
-/// The arguments of `/model`.
-fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
+/// The arguments of `/model`, with a preset of `cfg` expanded.
+fn parse_model_args(args: &[&str], cfg: &Config) -> Result<ModelSwitch, String> {
     let mut to = ModelSwitch::default();
     let mut names = Vec::new();
     let mut args = args.iter();
@@ -1388,7 +1389,9 @@ fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
         |name: &str| serde_json::from_value::<ProviderKind>(Value::String(name.to_string())).ok();
     let model = match names[..] {
         // A provider without a model.
-        [name] if provider(name).is_some() => return Err(MODEL_USAGE.to_string()),
+        [name] if provider(name).is_some() && !cfg.presets.contains_key(name) => {
+            return Err(MODEL_USAGE.to_string());
+        }
         [model] => model,
         [name, model] => {
             let kind = provider(name).ok_or_else(|| {
@@ -1400,6 +1403,7 @@ fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
         _ => return Err(MODEL_USAGE.to_string()),
     };
     to.model = Some(model.to_string());
+    to.expand_preset(cfg).map_err(|e| e.to_string())?;
     Ok(to)
 }
 
@@ -1413,7 +1417,7 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
         ));
         return;
     }
-    let to = match parse_model_args(args) {
+    let to = match parse_model_args(args, agent.config()) {
         Ok(to) => to,
         Err(e) => {
             eprintln!("barehand: {e}");
@@ -1435,15 +1439,19 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
 /// `known` are the providers the session had settings of before.
 fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String {
     let model = new.effective_model();
+    // Only a preset changes it here.
+    let effort = Some(&new.reasoning_effort).filter(|e| **e != old.reasoning_effort);
+    let with_effort = effort.map_or(String::new(), |e| format!(" with effort {e}"));
     if old.provider == new.provider {
+        let flag = effort.map_or(String::new(), |e| format!(" --effort {e}"));
         // The settings recorded for a switched session go before those in `config.json`.
         let keep = if known.is_empty() {
-            "pass --model or set it in config.json to keep it".to_string()
+            format!("pass --model {model}{flag} or set it in config.json to keep it")
         } else {
             let provider = new.provider.name();
-            format!("pass --provider {provider} --model {model} to keep it")
+            format!("pass --provider {provider} --model {model}{flag} to keep it")
         };
-        return format!("model is now {model} for this run; {keep}");
+        return format!("model is now {model}{with_effort} for this run; {keep}");
     }
     let key = if new.auth == "none" {
         "without a key".to_string()
@@ -1451,7 +1459,7 @@ fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String
         format!("with the key {}", new.effective_api_key_env())
     };
     let mut report = format!(
-        "model is now {model} ({}); requests go to {} {key}",
+        "model is now {model} ({}){with_effort}; requests go to {} {key}",
         new.provider.name(),
         redact_url(new.effective_api_base()),
     );
@@ -1479,7 +1487,7 @@ fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String
     if known.contains(&new.provider) {
         report.push_str(
             "\nif config.json names this provider, a resumed session or a fork uses the model, \
-             address, and key set there",
+             effort, address, and key set there",
         );
     }
     report

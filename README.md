@@ -57,6 +57,7 @@ In interactive mode, use these slash commands:
 
 - `/model <name>`: switch models for the current run.
 - `/model <provider> <name>`: also switch to another provider (`openai-responses`, `anthropic`, or `openai-chat`). See [Switching the provider](#switching-the-provider).
+- `/model <preset>`: switch to a provider, model, and effort you gave a name. See [Presets](#presets).
 - `/session`: show the current session's ID, directory, and cache key.
 - `/context` and `/cost`: show context usage and session cost.
 - `/output [n]`: show the full output of tool call `n`, or of the last one.
@@ -96,7 +97,7 @@ Custom headers can hold a key too. If any are set, the switch is refused until y
 
 A `prompt.md` you wrote or changed is kept. Web searches the old provider ran are kept as text. If the history has an image or file that only the old provider can look up (by a file id, for example), the switch is refused until you remove it.
 
-The session remembers the provider, model, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. barehand warns if a flag may have been meant for the old provider; add `--provider` to say that it is not. If its `config.json` names the provider in use, as after switching back, the settings there apply.
+The session remembers the provider, model, reasoning effort, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. barehand warns if a flag may have been meant for the old provider; add `--provider` to say that it is not. If its `config.json` names the provider in use, as after switching back, the settings there apply.
 
 ## Configuration and gateways
 
@@ -114,6 +115,37 @@ User-level defaults live in `$BAREHAND_HOME/config.json` (default `~/.barehand/c
   }
 }
 ```
+
+### Presets
+
+A preset is a name for a provider, a model, and a reasoning effort. There are none built in; add your own to `$BAREHAND_HOME/config.json`:
+
+```json
+{
+  "presets": {
+    "sonnet": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "reasoning_effort": "medium"
+    },
+    "gpt": {
+      "provider": "openai-responses",
+      "model": "gpt-5.4",
+      "reasoning_effort": "high"
+    }
+  }
+}
+```
+
+Then start with `barehand -m sonnet` (`-m` is short for `--model`), or type `/model gpt` in a session. `provider` and `model` are required; without `reasoning_effort` the effort stays as it is.
+
+- `--effort` replaces the preset's effort. A `--provider` other than the preset's is an error, and so is one in `/model <provider> <preset>`.
+- A preset goes before a model with the same name. `model` in `config.json` is always a model, never a preset.
+- With a preset for another provider than the one in `config.json`, `api_base`, `api_key_env`, `auth`, `request_extra`, `service_tier`, `max_output_tokens`, and `context_window` start with their defaults, so your key does not go to the wrong address. Pass `--api-base` and `--api-key-env` for a gateway. `extra_headers` go to every provider; `barehand` warns when a preset sends them to another one.
+- The session saves the provider, model, and effort, not the name, so changing a preset later does not change old sessions. As with any `/model` that stays with the provider, that choice lasts for the current run.
+- To use a preset for another provider in an existing session, open the session without it and type `/model <preset>`.
+
+### Headers and local servers
 
 You can also pass custom headers per invocation with repeatable `-H "Name: Value"` flags. For the Anthropic provider, `barehand` also reads newline-separated `Name: Value` pairs from `ANTHROPIC_CUSTOM_HEADERS` below config and CLI headers.
 
