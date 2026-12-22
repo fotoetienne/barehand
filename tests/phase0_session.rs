@@ -112,19 +112,7 @@ fn session_lock_returns_busy_and_does_not_unlink_on_drop() {
         ".state/session.lock must not be unlinked on drop"
     );
 
-    // A child process forked by a concurrent test (the context-block test runs `git`)
-    // holds a copy of every open fd until it execs, which keeps the flock held for a
-    // moment after `drop`. Retry briefly so that race doesn't fail this test.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match SessionLock::acquire(dir.path()) {
-            Ok(_lock2) => break,
-            Err(SessionError::SessionBusy) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => panic!("lock reacquirable after drop: {err:?}"),
-        }
-    }
+    SessionLock::acquire(dir.path()).expect("lock reacquirable after drop");
 }
 
 #[test]

@@ -8,7 +8,7 @@ use barehand::bash::{
     BashError, BashExecutor, bash_tool_schema, find_in_path_with_cwd, read_and_truncate_output,
 };
 use barehand::config::{Config, HookSpec, ShellEnvironmentPolicy};
-use barehand::session::{SessionError, SessionLock, write_bytes_atomic};
+use barehand::session::{SessionLock, write_bytes_atomic};
 use barehand::shellenv::{filter_env, filter_env_os};
 use proptest::prelude::*;
 use serde_json::json;
@@ -154,21 +154,9 @@ async fn detached_background_job_returns_promptly_and_does_not_hold_session_lock
         start.elapsed()
     );
 
-    // Dropping SessionLock must free the lock even while the detached child is alive (O_CLOEXEC).
-    // Under parallel `cargo test`, another test thread may transiently hold a forked copy of the
-    // fd between `fork()` and `exec()` before `O_CLOEXEC` closes it, so allow a brief retry window
-    // (much shorter than the detached `sleep 15`).
+    // Dropping SessionLock must free the lock even while the detached child is alive.
     drop(lock);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let _reacquired = loop {
-        match SessionLock::acquire(&session_dir) {
-            Ok(reacquired) => break reacquired,
-            Err(SessionError::SessionBusy) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(err) => panic!("detached job must not inherit session.lock: {err}"),
-        }
-    };
+    let _reacquired = SessionLock::acquire(&session_dir).expect("lock is free after drop");
 
     // Confirm the detached background job is still alive after reacquiring the lock, then clean up.
     #[cfg(unix)]

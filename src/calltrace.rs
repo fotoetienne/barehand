@@ -325,7 +325,7 @@ struct Baseline {
 #[derive(Debug)]
 pub struct CallTrace {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
     blobs_file: File,
     requests_file: File,
     known_blobs: BTreeSet<String>,
@@ -339,6 +339,14 @@ pub struct CallTrace {
     baseline: Option<Baseline>,
     request_count: usize,
     last_items_hashed: usize,
+}
+
+impl Drop for CallTrace {
+    /// Unlocks before the file is closed, for the same reason as `SessionLock`.
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl CallTrace {
@@ -427,7 +435,7 @@ impl CallTrace {
 
         Ok(Self {
             dir,
-            _lock: lock,
+            lock,
             blobs_file,
             requests_file,
             known_blobs,
@@ -1727,6 +1735,21 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(summary.valid_end_offset, line1.len() as u64 + 1);
         assert_eq!(summary.truncated.map(|t| t.line), Some(2));
+    }
+
+    #[test]
+    fn a_dropped_trace_is_free_although_a_copy_of_its_lock_is_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let trace = CallTrace::open(dir.path()).unwrap();
+        // Like the copy in a child that was forked and has not called exec yet.
+        let copy = trace.lock.try_clone().unwrap();
+        assert!(matches!(
+            CallTrace::open(dir.path()),
+            Err(CallTraceError::TraceBusy)
+        ));
+        drop(trace);
+        CallTrace::open(dir.path()).unwrap();
+        drop(copy);
     }
 
     #[test]
