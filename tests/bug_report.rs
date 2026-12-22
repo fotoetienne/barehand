@@ -400,3 +400,32 @@ fn a_broken_config_leaves_the_workdir_unknown() {
     assert!(text.contains("workdir: unknown\n"), "{text}");
     assert!(!text.contains("latest_session"), "{text}");
 }
+
+#[test]
+fn a_line_break_in_a_value_cannot_end_the_block() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    let model = "m\r\n```\n# injected";
+    set_config(home.path(), "model", model.into());
+    write(
+        &home
+            .path()
+            .join("sessions/20261201-000000-abcdef/config.json"),
+        &serde_json::json!({"workdir": work.path(), "model": model}).to_string(),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_barehand"))
+        .args(["bug-report", "--session", "2026"])
+        .current_dir(work.path())
+        .env("BAREHAND_HOME", home.path())
+        .env("TERM", "x\n```\ny")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let fences = text.lines().filter(|l| l.starts_with("```")).count();
+    assert_eq!(fences, 2, "{text}");
+    let escaped = r"model: m\r\n```\n# injected";
+    assert!(text.contains(&format!("\n{escaped}\n")), "{text}");
+    assert!(text.contains(&format!("\nsession_{escaped}\n")), "{text}");
+    assert!(text.contains(r"TERM=x\n```\ny "), "{text}");
+}

@@ -141,9 +141,6 @@ fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<Str
     let named = session.map(|p| find_session_dir(&root, p)).transpose()?;
     let sessions = list_sessions(&root);
     let mut out = String::from("```\n");
-    let line = |out: &mut String, key: &str, value: &dyn std::fmt::Display| {
-        let _ = writeln!(out, "{key}: {value}");
-    };
     line(&mut out, "barehand", &env!("BAREHAND_VERSION"));
     line(
         &mut out,
@@ -210,12 +207,26 @@ fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<Str
     Ok(out)
 }
 
+/// Adds the line `key: value`. Every line goes through here: a line break in a value could
+/// otherwise end the fenced block, so control characters are escaped.
+fn line(out: &mut String, key: &str, value: &dyn std::fmt::Display) {
+    let _ = write!(out, "{key}: ");
+    for c in value.to_string().chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+}
+
 fn config_lines(out: &mut String, home: &Path, cfg: &Config) {
-    let _ = writeln!(out, "provider: {}", cfg.provider.name());
-    let _ = writeln!(out, "model: {}", cfg.request_model());
-    let _ = writeln!(out, "api_base: {}", api_base(cfg));
+    line(out, "provider", &cfg.provider.name());
+    line(out, "model", &cfg.request_model());
+    line(out, "api_base", &api_base(cfg));
     if cfg.auth == "none" {
-        let _ = writeln!(out, "api_key: not used (auth: none)");
+        line(out, "api_key", &"not used (auth: none)");
         return;
     }
     // The key is looked up only to say whether there is one.
@@ -226,7 +237,11 @@ fn config_lines(out: &mut String, home: &Path, cfg: &Config) {
         Err(AuthError::Io(e)) => format!("auth.json unreadable ({})", e.kind()),
         Err(AuthError::Json(e)) => format!("auth.json invalid ({})", json_position(&e)),
     };
-    let _ = writeln!(out, "api_key: {key} (env {})", key_env(cfg));
+    line(
+        out,
+        "api_key",
+        &format_args!("{key} (env {})", key_env(cfg)),
+    );
 }
 
 /// The name of the variable the key is read from, if it is safe to print. A key pasted where
@@ -339,21 +354,29 @@ fn session_lines(out: &mut String, home: &Path, dir: &Path, sessions: &[SessionE
         .find(|s| s.dir.file_name() == dir.file_name())
     {
         Some(s) => {
-            let _ = writeln!(out, "session: {}", summary(s));
+            line(out, "session", &summary(s));
         }
         None => {
-            let _ = writeln!(out, "session: {id} (meta.json missing or invalid)");
+            line(
+                out,
+                "session",
+                &format_args!("{id} (meta.json missing or invalid)"),
+            );
         }
     }
     match Config::load(home, Some(dir), false) {
         Ok(loaded) => {
             let cfg = loaded.config;
-            let _ = writeln!(out, "session_provider: {}", cfg.provider.name());
-            let _ = writeln!(out, "session_model: {}", cfg.request_model());
-            let _ = writeln!(out, "session_api_base: {}", api_base(&cfg));
+            line(out, "session_provider", &cfg.provider.name());
+            line(out, "session_model", &cfg.request_model());
+            line(out, "session_api_base", &api_base(&cfg));
         }
         Err(e) => {
-            let _ = writeln!(out, "session_config: error: {}", config_error(&e));
+            line(
+                out,
+                "session_config",
+                &format_args!("error: {}", config_error(&e)),
+            );
         }
     }
     let meta = std::fs::read_to_string(dir.join(".state").join("meta.json"))
@@ -384,15 +407,15 @@ fn session_lines(out: &mut String, home: &Path, dir: &Path, sessions: &[SessionE
                 };
                 kept.insert("auth".into(), auth.into());
             }
-            let _ = writeln!(out, "session_meta: {}", Value::Object(kept));
+            line(out, "session_meta", &Value::Object(kept));
         }
         Ok(_) => {
-            let _ = writeln!(out, "session_meta: error: not a JSON object");
+            line(out, "session_meta", &"error: not a JSON object");
         }
         Err(e) => {
-            let _ = writeln!(out, "session_meta: error: {e}");
+            line(out, "session_meta", &format_args!("error: {e}"));
         }
     }
     let inflight = dir.join(".state").join("inflight.json").exists();
-    let _ = writeln!(out, "session_inflight: {inflight}");
+    line(out, "session_inflight", &format_args!("{inflight}"));
 }
