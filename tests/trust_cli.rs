@@ -120,6 +120,49 @@ fn a_decision_is_recorded_changed_and_removed() {
 }
 
 #[test]
+fn folders_below_with_the_opposite_decision_are_named() {
+    let env = Env::new();
+    let (work, sub) = (env.work(), env.work().join("sub"));
+    std::fs::create_dir(env.work().join("same")).unwrap();
+    std::fs::create_dir(env.root.join("work2")).unwrap();
+    let except =
+        format!("and the folders below it, except those with their own decision: {sub:?}\n");
+
+    env.trust(&["sub"]);
+    env.trust(&["../work2"]);
+    env.trust(&["--decline", "same"]);
+    let out = env.trust(&["--decline"]);
+    assert_eq!(out, format!("not trusting {work:?} {except}"));
+    assert_eq!(env.projects()[key(&sub)], true);
+
+    env.trust(&["--decline", "sub"]);
+    env.trust(&["same"]);
+    let out = env.trust(&[]);
+    assert_eq!(out, format!("trusted {work:?} {except}"));
+
+    env.trust(&["--remove", "sub"]);
+    let out = env.trust(&[]);
+    assert_eq!(out, format!("trusted {work:?} and the folders below it\n"));
+}
+
+#[test]
+fn removing_without_a_configuration_creates_nothing() {
+    let env = Env::new();
+    let out = env.trust(&["--remove"]);
+    let work = env.work();
+    assert_eq!(out, format!("no trust decision is recorded for {work:?}\n"));
+    assert!(!env.root.join("home").exists());
+}
+
+#[test]
+fn a_parent_component_after_a_missing_folder_is_resolved() {
+    let env = Env::new();
+    env.trust(&["sub"]);
+    env.trust(&["--remove", "gone/../sub"]);
+    assert_eq!(env.projects(), json!({}));
+}
+
+#[test]
 fn every_other_key_is_kept() {
     let env = Env::new();
     let config = |projects: Value| {

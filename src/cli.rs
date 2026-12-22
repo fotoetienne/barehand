@@ -5,8 +5,9 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -273,14 +274,31 @@ pub(crate) fn exit_on_after_hangup(signals: &'static [libc::c_int]) {
 /// Records a trust decision for `workdir` in `$BAREHAND_HOME/config.json`, keeping every
 /// other key.
 pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), AgentError> {
+    set_trust(home, workdir, trusted).map(drop)
+}
+
+/// [`record_trust`], which also returns the folders below `workdir` whose own entry decides
+/// otherwise.
+fn set_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<BTreeSet<PathBuf>, AgentError> {
+    let mut exceptions = BTreeSet::new();
     edit_projects(home, |projects| {
         let folder = std::fs::canonicalize(workdir)?;
         let key = folder.to_string_lossy().into_owned();
         // An entry that reaches the folder through a link could win over the new one.
         projects.retain(|path, _| *path == key || !names_folder(path, &folder));
         projects.insert(key, Value::Bool(trusted));
+        let all = projects.clone().into_iter().collect();
+        exceptions = projects
+            .keys()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .filter(|path| {
+                path.starts_with(&folder)
+                    && trust_root(&all, path) == Some((path.clone(), !trusted))
+            })
+            .collect();
         Ok(true)
-    })
+    })?;
+    Ok(exceptions)
 }
 
 /// Whether the `projects` key `path` stands for `folder`, a path from [`resolve_folder`].
@@ -288,16 +306,29 @@ fn names_folder(path: &str, folder: &Path) -> bool {
     resolve_folder(Path::new(path)).is_ok_and(|p| p == folder)
 }
 
-/// The absolute path of `dir`, which may no longer exist, without links in the part that does.
+/// The absolute path of `dir`, which may no longer exist, without `..`, and without links in the
+/// part that exists.
 fn resolve_folder(dir: &Path) -> std::io::Result<PathBuf> {
-    let path = std::path::absolute(dir)?;
-    let resolved = path.ancestors().find_map(|existing| {
-        let rest = path.strip_prefix(existing).ok()?;
-        let real = std::fs::canonicalize(existing).ok()?.join(rest);
-        // Joining an empty rest adds a slash.
-        Some(real.components().collect())
-    });
-    Ok(resolved.unwrap_or(path))
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        return Ok(real);
+    }
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(dir)?.components() {
+        match component {
+            // `resolved` has no links that this could be relative to.
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(real) = std::fs::canonicalize(&resolved) {
+                    resolved = real;
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
 }
 
 /// Runs `edit` on `projects` in `$BAREHAND_HOME/config.json`, and saves the file if it returns
@@ -381,15 +412,26 @@ fn decide_trust(home: &Path, dir: &Path, trusted: bool) -> Result<String, String
             "cannot record {folder:?}: its path is not valid UTF-8"
         ));
     }
-    record_trust(home, &folder, trusted)
+    let exceptions = set_trust(home, &folder, trusted)
         .map_err(|e| format!("cannot save the trust decision: {e}"))?;
     let done = if trusted { "trusted" } else { "not trusting" };
-    Ok(format!("{done} {folder:?} and the folders below it\n"))
+    let mut report = format!("{done} {folder:?} and the folders below it");
+    if !exceptions.is_empty() {
+        let exceptions: Vec<_> = exceptions.iter().map(|p| format!("{p:?}")).collect();
+        report.push_str(", except those with their own decision: ");
+        report.push_str(&exceptions.join(", "));
+    }
+    report.push('\n');
+    Ok(report)
 }
 
 /// Removes the decision recorded for `dir` itself, which may no longer exist.
 fn remove_trust(home: &Path, dir: &Path) -> Result<String, String> {
     let folder = resolve_folder(dir).map_err(|e| format!("cannot resolve {dir:?}: {e}"))?;
+    // Taking the lock would create `home`.
+    if !home.join("config.json").exists() {
+        return Ok(format!("no trust decision is recorded for {folder:?}\n"));
+    }
     let existing = folder.ancestors().find(|p| p.exists()).unwrap_or(&folder);
     let mut removed = false;
     let mut left = None;
