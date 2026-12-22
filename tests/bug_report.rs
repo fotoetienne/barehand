@@ -138,13 +138,36 @@ fn the_report_describes_the_setup_and_leaks_nothing() {
 fn a_key_only_in_auth_json_is_found_but_not_printed() {
     let work = tempfile::tempdir().unwrap();
     let home = home(work.path());
-    let out = bug_report(home.path(), work.path(), &[], None);
-    assert!(out.status.success(), "{out:?}");
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert_clean(&text);
-    assert!(text.contains("api_key: found"), "{text}");
+    let report = || {
+        let out = bug_report(home.path(), work.path(), &[], None);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_clean(&text);
+        text
+    };
+    // The gateway and the key variable are both custom, so a run does not send the provider's
+    // stored key there, and the report must not claim that there is one.
+    let text = report();
+    assert!(text.contains("api_key: missing"), "{text}");
     // Session details only come with --session.
     assert!(!text.contains("session_meta"), "{text}");
+
+    // A key stored under the variable's name is meant for the gateway.
+    write(
+        &home.path().join("auth.json"),
+        r#"{"keys":{"BUG_REPORT_TEST_KEY":"AUTHFILESECRET"}}"#,
+    );
+    let text = report();
+    assert!(text.contains("api_key: found"), "{text}");
+
+    // At the provider's own address, its stored key is used.
+    write(
+        &home.path().join("auth.json"),
+        r#"{"keys":{"anthropic":"AUTHFILESECRET"}}"#,
+    );
+    set_config(home.path(), "api_base", serde_json::Value::Null);
+    let text = report();
+    assert!(text.contains("api_key: found"), "{text}");
 }
 
 #[test]
