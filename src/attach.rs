@@ -18,6 +18,10 @@ const CLIPBOARD_LIMIT: Duration = Duration::from_secs(3);
 /// The most that is read from the clipboard tool. `osascript` prints two characters per byte.
 const CLIPBOARD_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The longest path that is looked for, in bytes. Without a limit, a long text without spaces would
+/// take very long.
+const LONGEST_WORD: usize = 4096;
+
 /// Extensions that mark a path as that of an image. Those after the first five are not supported,
 /// which the user should hear about.
 const EXTENSIONS: [&str; 11] = [
@@ -37,14 +41,20 @@ pub(crate) fn starts_with_image(text: &str, workdir: &Path) -> bool {
 }
 
 /// The images named in `text`, each once: `@path`, and absolute paths of files that exist, which
-/// is what terminals insert for a dropped file. Both can be quoted or escaped as in a shell.
+/// is what terminals insert for a dropped file. Both can be quoted or escaped as in a shell. Code in
+/// backquotes is left out.
 fn image_paths(text: &str, workdir: &Path) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut at_start = true;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if at_start {
-            let name = rest.strip_prefix('@');
+        if let Some(len) = code_len(rest) {
+            rest = &rest[len..];
+            at_start = false;
+            continue;
+        }
+        let name = rest.strip_prefix('@');
+        if at_start && (name.is_some() || is_absolute(rest.trim_start_matches(['\'', '"']))) {
             let (word, len) = read_word(name.unwrap_or(rest));
             if let Some(path) = image_path(&word, name.is_some(), workdir) {
                 if !found.contains(&path) {
@@ -62,32 +72,66 @@ fn image_paths(text: &str, workdir: &Path) -> Vec<String> {
     found
 }
 
+/// The length of the Markdown code at the start of `text`: up to as many backquotes as it starts
+/// with, on the same line if they are fewer than three.
+fn code_len(text: &str) -> Option<usize> {
+    let ticks = |text: &str| text.len() - text.trim_start_matches('`').len();
+    let fence = ticks(text);
+    if fence == 0 {
+        return None;
+    }
+    let mut at = fence;
+    while let Some(next) = text[at..].find(['`', '\n']) {
+        at += next;
+        match ticks(&text[at..]) {
+            0 if fence < 3 => break,
+            0 => at += 1,
+            n if n == fence => return Some(at + n),
+            n => at += n,
+        }
+    }
+    // What was not closed is ordinary text.
+    Some(fence)
+}
+
+/// Whether `word` starts like the path of a dropped file.
+fn is_absolute(word: &str) -> bool {
+    ["/", "~/", "file://"].iter().any(|p| word.starts_with(p))
+}
+
 /// The shell word at the start of `text`, without its quotes and backslashes, and its length in
 /// `text`. A quote without its counterpart on the line, or within a word, is an ordinary
 /// character.
 fn read_word(text: &str) -> (String, usize) {
+    let end = (0..=LONGEST_WORD.min(text.len()))
+        .rfind(|end| text.is_char_boundary(*end))
+        .unwrap_or(0);
+    let text = &text[..end];
     let mut word = String::new();
     let mut at = 0;
     let mut may_quote = true;
-    while let Some(c) = text[at..].chars().next() {
+    while let Some(c) = text[at..]
+        .chars()
+        .next()
+        .filter(|c| !c.is_ascii_whitespace())
+    {
         let after = &text[at + c.len_utf8()..];
-        match c {
-            c if c.is_ascii_whitespace() => break,
-            '\'' | '"' if may_quote && let Some((quoted, len)) = read_quoted(after, c) => {
-                word.push_str(&quoted);
-                at += 1 + len;
-            }
-            '\\' if let Some(escaped) = after.chars().next().filter(|c| *c != '\n') => {
-                word.push(escaped);
-                at += 1 + escaped.len_utf8();
-                // `'it'\''s.png'` is how a shell quotes an apostrophe.
-                may_quote = true;
-            }
-            c => {
-                word.push(c);
-                at += c.len_utf8();
-                may_quote = false;
-            }
+        let quoted = (may_quote && matches!(c, '\'' | '"'))
+            .then(|| read_quoted(after, c))
+            .flatten();
+        let escaped = after.chars().next().filter(|e| c == '\\' && *e != '\n');
+        if let Some((quoted, len)) = quoted {
+            word.push_str(&quoted);
+            at += 1 + len;
+        } else if let Some(escaped) = escaped {
+            word.push(escaped);
+            at += 1 + escaped.len_utf8();
+            // `'it'\''s.png'` is how a shell quotes an apostrophe.
+            may_quote = true;
+        } else {
+            word.push(c);
+            at += c.len_utf8();
+            may_quote = false;
         }
     }
     (word, at)
@@ -115,8 +159,7 @@ fn read_quoted(text: &str, quote: char) -> Option<(String, usize)> {
 /// the extension of an image is, also if there is no such file, so that a typing error is noticed.
 /// Punctuation that follows the path is left out.
 fn image_path(word: &str, named: bool, workdir: &Path) -> Option<String> {
-    let is_path = ["/", "~/", "file://"].iter().any(|p| word.starts_with(p));
-    if !is_path && (!named || word.is_empty() || word.contains("://")) {
+    if !is_absolute(word) && (!named || word.is_empty() || word.contains("://")) {
         return None;
     }
     let trimmed = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"']);
@@ -124,7 +167,7 @@ fn image_path(word: &str, named: bool, workdir: &Path) -> Option<String> {
     for candidate in [word, trimmed] {
         let path = expand(candidate)?;
         let file = workdir.join(&path);
-        if file.exists() && (has_image_extension(&path) || (named && is_image(&file))) {
+        if file.is_file() && (has_image_extension(&path) || (named && is_image(&file))) {
             return Some(path);
         }
     }
@@ -287,18 +330,21 @@ fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>, Option<String>> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => None,
             _ => failed(e),
         })?;
     let stdout = child.stdout.take().expect("it is piped");
+    let stderr = child.stderr.take().expect("it is piped");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut output = Vec::new();
         let read = stdout.take(CLIPBOARD_BYTES).read_to_end(&mut output);
-        let _ = tx.send(read.map(|_| output));
+        let mut errors = Vec::new();
+        let _ = stderr.take(4096).read_to_end(&mut errors);
+        let _ = tx.send(read.map(|_| (output, errors)));
     });
     let deadline = Instant::now() + CLIPBOARD_LIMIT;
     let output = rx.recv_timeout(CLIPBOARD_LIMIT);
@@ -315,13 +361,18 @@ fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>, Option<String>> {
     };
     match (status, output) {
         (Some(status), Ok(output)) => {
-            let output = output.map_err(failed)?;
-            // The tools fail if the clipboard has something else.
+            let (output, errors) = output.map_err(failed)?;
             if status.success() && !output.is_empty() {
-                Ok(output)
-            } else {
-                Err(Some(NO_IMAGE.to_string()))
+                return Ok(output);
             }
+            // The tools fail if the clipboard has something else, but also for other reasons.
+            let errors = String::from_utf8_lossy(&errors);
+            let why = errors.lines().map(str::trim).find(|l| !l.is_empty());
+            Err(Some(match why {
+                // What AppleScript says if it has no such data.
+                Some(why) if !why.contains("(-1700)") => format!("{NO_IMAGE} ({program}: {why})"),
+                _ => NO_IMAGE.to_string(),
+            }))
         }
         _ => Err(Some(format!("{program} does not answer"))),
     }
@@ -376,6 +427,10 @@ mod tests {
             ("@notes.txt @alice @ @/ '@", &[]),
             ("me@a.png `@a.png` @https://x.org/a.png", &[]),
             ("@don't @\"open", &[]),
+            ("`cat @a.png | wc` @photo", &["photo"]),
+            ("```\n@a.png\n`x\n``` (@photo)", &["photo"]),
+            // Not closed on the line.
+            ("a ` b @a.png\n`", &["a.png"]),
             // Without the `@`, only an absolute path counts.
             ("a.png", &[]),
         ] {
@@ -406,6 +461,15 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_without_spaces_takes_no_time() {
+        let started = Instant::now();
+        for part in [r#"{"a":[1,2]},"#, "`", "é", "@"] {
+            assert!(image_paths(&part.repeat(100_000), Path::new("/")).is_empty());
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn percent_signs_that_encode_nothing_stay() {
         assert_eq!(percent_decode("/a%20b%2").as_deref(), Some("/a b%2"));
         assert_eq!(percent_decode("/100%é%zz").as_deref(), Some("/100%é%zz"));
@@ -433,6 +497,9 @@ mod tests {
         assert!(e.contains("neither WAYLAND_DISPLAY nor DISPLAY"), "{e}");
         assert_eq!(run_tool("barehand-no-such-tool", &[]), Err(None));
         assert_eq!(run_tool("false", &[]), Err(Some(NO_IMAGE.into())));
+        let script = "echo no display >&2; exit 1";
+        let e = run_tool("sh", &["-c", script]).unwrap_err().unwrap();
+        assert!(e.ends_with("(sh: no display)"), "{e}");
         let slow = run_tool("sleep", &["60"]).unwrap_err().unwrap();
         assert!(slow.contains("does not answer"), "{slow}");
     }

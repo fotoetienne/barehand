@@ -908,7 +908,12 @@ async fn run_async(opts: Options) -> i32 {
                             try_eprintln!("barehand: usage without the editor: /paste <message>");
                         }
                     }
-                    Err(e) => try_eprintln!("barehand: {}", sanitize(&e)),
+                    Err(e) => {
+                        try_eprintln!("barehand: {}", sanitize(&e));
+                        if !text.is_empty() {
+                            input.draft(line);
+                        }
+                    }
                 },
                 Command::Reopen => {
                     let old = match reopen(&ui, &mut agent, undo.as_ref()) {
@@ -991,12 +996,14 @@ async fn run_async(opts: Options) -> i32 {
                 banner(&agent);
             }
             Err(e) => {
-                try_eprintln!("barehand: {e}");
+                try_eprintln!("barehand: {}", sanitize(&e.to_string()));
+                input.draft(line);
                 continue;
             }
         }
         if let Err(e) = agent.submit_user_message(message.clone()) {
-            try_eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {}", sanitize(&e.to_string()));
+            input.draft(line);
             continue;
         }
         if let Some(undo) = &mut undo {

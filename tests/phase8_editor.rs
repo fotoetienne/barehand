@@ -2723,3 +2723,31 @@ async fn the_image_on_the_clipboard_is_attached() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clipboard_that_fails_as_the_turn_ends_does_not_block_the_prompt() {
+    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    fake_clipboard(&env, None);
+    for name in ["osascript", "wl-paste"] {
+        let script = "#!/bin/sh\ntouch \"$OUT/asked\"; sleep 2; exit 1\n";
+        std::fs::write(env.path("bin").join(name), script).unwrap();
+    }
+    let term = env.spawn_as(r#"export PATH="$OUT/bin:$PATH" WAYLAND_DISPLAY=w; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("$ while").await;
+    term.keys("dra\x16");
+    wait_until("the clipboard tool", &term, || env.path("asked").exists()).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+    term.shows_prompt(&["> dra"]).await;
+    assert!(term.output().contains("there is no image on the clipboard"));
+    // A message for `/paste` is not lost either.
+    fake_clipboard(&env, None);
+    term.keys("\x01\x0b/paste look\r");
+    term.prompt(3).await;
+    term.shows_prompt(&["> /paste look"]).await;
+    assert_eq!(env.server.request_count(), 2);
+    term.keys(&format!("\x01\x0b{CTRL_D}"));
+    assert_eq!(env.finish(&term).await, 0);
+}

@@ -1050,7 +1050,11 @@ impl TypeAhead {
     /// something is printed.
     pub(crate) fn give_back(&self, text: String) {
         let returned = self.control.returned.lock();
-        *returned.unwrap_or_else(PoisonError::into_inner) = Some(text);
+        let mut returned = returned.unwrap_or_else(PoisonError::into_inner);
+        *returned = Some(match returned.take() {
+            Some(earlier) => format!("{earlier}\n{text}"),
+            None => text,
+        });
     }
 
     /// Called before each turn, with what cancels it.
@@ -1273,6 +1277,10 @@ fn read_ahead(
                 editor = take_down(editor, prompt, control)?;
                 let lines = format!("{}{notice}\n", above.take_lines());
                 write_stdout(lines.replace('\n', "\r\n").as_bytes());
+                // It took a while, and `take_down` may have used up the wake-up.
+                if control.is_stopping() {
+                    return Ok(editor);
+                }
                 prompt.make_room(editor.current_buffer_contents());
             }
             Signal::HostCommand(_) => {
