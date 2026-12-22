@@ -277,7 +277,7 @@ fn config_error(e: &ConfigError) -> String {
         ConfigError::Io(e) => format!("cannot read config.json or meta.json ({})", e.kind()),
         ConfigError::NotAnObject => "config.json is not a JSON object".into(),
         ConfigError::Json(e) => format!("config.json invalid ({})", json_position(e)),
-        ConfigError::Validation(_) => {
+        ConfigError::Validation(_) | ConfigError::Preset(_) => {
             "invalid value in config.json; run barehand to see which".into()
         }
     }

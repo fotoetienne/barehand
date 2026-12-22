@@ -96,7 +96,8 @@ pub enum AgentError {
     Other(String),
 }
 
-/// What [`Agent::switch`] changes. `None` keeps a setting.
+/// What [`Agent::switch`] changes. `None` keeps a setting. `model` is not looked up in
+/// [`Config::presets`]; see [`ModelSwitch::expand_preset`].
 #[derive(Clone, Default)]
 pub struct ModelSwitch {
     pub provider: Option<ProviderKind>,
@@ -112,6 +113,23 @@ pub struct ModelSwitch {
     /// The new provider needs no key. Only with another provider. An `api_base` at another
     /// address than the provider's usual one needs this or `api_key_env`.
     pub no_key: bool,
+}
+
+impl ModelSwitch {
+    /// If `model` names a preset in `cfg`, replaces it with the preset's provider, model, and
+    /// effort. An `effort` already set stays. Fails for an invalid preset, and if `provider`
+    /// is another one than the preset's.
+    pub fn expand_preset(&mut self, cfg: &Config) -> Result<(), ConfigError> {
+        let Some(name) = &self.model else {
+            return Ok(());
+        };
+        if let Some(preset) = cfg.preset(name, self.provider)? {
+            self.provider = Some(preset.provider);
+            self.model = Some(preset.model);
+            self.effort = self.effort.take().or(preset.reasoning_effort);
+        }
+        Ok(())
+    }
 }
 
 /// What [`Agent::account_response`] needs to know about the call besides the response.
@@ -1445,6 +1463,8 @@ impl Agent {
     ) -> Result<ProviderSettings, AgentError> {
         let known = self.session.meta.provider_settings.get(&dst).cloned();
         let mut settings = known.unwrap_or_else(|| ProviderSettings::fresh(&self.cfg, dst));
+        // The effort in use stays. The recorded one is for reopening the session.
+        settings.reasoning_effort = None;
         if let Some(base) = &to.api_base {
             // Not echoed: it can hold a password.
             let url = reqwest::Url::parse(base)

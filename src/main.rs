@@ -3,9 +3,10 @@ mod docs;
 mod skill;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
@@ -131,8 +132,12 @@ struct Cli {
     /// openai-responses, anthropic, or openai-chat.
     #[arg(long)]
     provider: Option<String>,
-    #[arg(long)]
+    /// Model name, or a preset from $BAREHAND_HOME/config.json.
+    #[arg(short = 'm', long)]
     model: Option<String>,
+    /// Set once `model` named a preset, whose provider and model then replace those flags.
+    #[arg(skip)]
+    preset: Option<UsedPreset>,
     /// Reasoning effort.
     #[arg(long)]
     effort: Option<String>,
@@ -171,6 +176,15 @@ struct Cli {
     /// First message of an interactive session.
     #[arg(last = true, value_name = "PROMPT", conflicts_with_all = ["prompt", "session"])]
     initial_prompt: Option<String>,
+}
+
+/// What [`Cli::expand_preset`] keeps of a preset, besides the flags it sets.
+#[derive(Clone)]
+struct UsedPreset {
+    name: String,
+    effort: Option<String>,
+    /// `--provider` was given too, and agrees.
+    provider_given: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -301,12 +315,17 @@ fn warn(message: &str) {
 /// Applies the runtime-override flags on top of the loaded configuration.
 fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if let Some(p) = &cli.provider {
-        cfg.provider = parse_enum("provider", p)?;
+        let provider = parse_enum("provider", p)?;
+        if cli.preset.is_some() {
+            cfg.use_provider(provider);
+        }
+        cfg.provider = provider;
     }
     if let Some(m) = &cli.model {
         cfg.model = Some(m.clone());
     }
-    if let Some(e) = &cli.effort {
+    let preset_effort = cli.preset.as_ref().and_then(|p| p.effort.as_ref());
+    if let Some(e) = cli.effort.as_ref().or(preset_effort) {
         cfg.reasoning_effort = e.clone();
     }
     if let Some(b) = &cli.api_base {
@@ -346,17 +365,41 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())
 }
 
+/// Names the custom headers of the configuration `cfg` if the preset in `cli` sends them to
+/// another provider. That is not as plain to see as with `--provider`.
+fn preset_headers_warning(cfg: &Config, cli: &Cli) -> Option<String> {
+    let preset = cli.preset.as_ref()?;
+    let provider = cli.provider.as_deref()?;
+    if provider == cfg.provider.name() || cfg.extra_headers.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = cfg.extra_headers.keys().map(String::as_str).collect();
+    Some(format!(
+        "the preset {:?} uses the provider {provider}, which also gets the custom headers \
+         configured for {}: {}",
+        preset.name,
+        cfg.provider.name(),
+        names.join(", ")
+    ))
+}
+
 /// Names the flags that may have been meant for the provider a session had before it was
 /// switched: a model the new one does not have, or a key or address that is not for it. `None` if there are
-/// none, or if `--provider` says which provider they are for.
+/// none, or if `--provider` says which provider they are for. A preset does not say that about
+/// the other flags, but its own model is for the provider it names.
 fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
-    let old = loaded.switched_from.filter(|_| cli.provider.is_none())?;
+    let provider_given = match &cli.preset {
+        Some(preset) => preset.provider_given,
+        None => cli.provider.is_some(),
+    };
+    let old = loaded.switched_from.filter(|_| !provider_given)?;
     let cfg = &loaded.config;
     let mut flags: Vec<String> = Vec::new();
-    if cli
-        .model
-        .as_ref()
-        .is_some_and(|m| m != cfg.effective_model())
+    if cli.preset.is_none()
+        && cli
+            .model
+            .as_ref()
+            .is_some_and(|m| m != cfg.effective_model())
     {
         flags.push("--model".into());
     }
@@ -396,12 +439,58 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
 }
 
 impl Cli {
+    /// The flags with the preset that `--model` names, if it names one of `cfg`, in place of
+    /// its name.
+    fn expand_preset(&self, cfg: &Config) -> Result<Self, String> {
+        let mut flags = self.clone();
+        let Some(name) = &self.model else {
+            return Ok(flags);
+        };
+        let provider = match &self.provider {
+            // An invalid one is reported when it is applied, unless there is a preset.
+            Some(p) if cfg.presets.contains_key(name) => Some(parse_enum("provider", p)?),
+            _ => None,
+        };
+        if let Some(preset) = cfg.preset(name, provider).map_err(|e| e.to_string())? {
+            flags.provider = Some(preset.provider.name().to_string());
+            flags.model = Some(preset.model);
+            flags.preset = Some(UsedPreset {
+                name: name.clone(),
+                effort: preset.reasoning_effort,
+                provider_given: provider.is_some(),
+            });
+        }
+        Ok(flags)
+    }
+
+    /// Refuses a preset for another provider than the one of the session in `dir`, which `cfg`
+    /// was loaded for: its history would be misread. With `--provider` the user has said which
+    /// one is right. A container's configuration does not say which provider its history is for,
+    /// as nothing is saved there: like `--provider`, the preset is needed again for every run.
+    fn check_preset_fits(&self, cfg: &Config, dir: Option<&Path>) -> Result<(), String> {
+        let Some(preset) = self.preset.as_ref().filter(|p| !p.provider_given) else {
+            return Ok(());
+        };
+        if dir.is_none() || self.session.is_some() {
+            return Ok(());
+        }
+        let (name, session) = (&preset.name, cfg.provider.name());
+        match self.provider.as_deref() {
+            Some(provider) if provider != session => Err(format!(
+                "the preset {name:?} is for the provider {provider}, but the session uses \
+                 {session}; open it without the preset, then switch with /model {name}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// The flags without those that belong to one provider. Of the headers, those in
     /// `confirmed` stay.
     fn for_another_provider(&self, confirmed: &ConfirmedHeaders) -> Self {
         let mut flags = self.clone();
         flags.provider = None;
         flags.model = None;
+        flags.preset = None;
         flags.api_base = None;
         flags.api_key_env = None;
         flags.headers.retain(|raw| {
@@ -476,7 +565,12 @@ fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Co
     for w in &loaded.warnings {
         say(&format!("warning: {w}"));
     }
+    let cli = &cli.expand_preset(&loaded.config)?;
+    cli.check_preset_fits(&loaded.config, dir)?;
     if let Some(w) = switched_flags_warning(&loaded, cli) {
+        say(&format!("warning: {w}"));
+    }
+    if let Some(w) = preset_headers_warning(&loaded.config, cli) {
         say(&format!("warning: {w}"));
     }
     let mut cfg = loaded.config;
@@ -928,7 +1022,12 @@ fn run_interactive(cli: Cli) -> i32 {
     };
     let home = barehand_home();
     let start = cli.start();
+    let new_session = matches!(start, Start::New);
     let load_home = home.clone();
+    // Expanded once, so that a preset edited meanwhile does not change what the flags mean.
+    let expanded = OnceLock::new();
+    // The configuration is loaded more than once for a session.
+    let headers_warned = Cell::new(false);
     run(barehand::cli::Options {
         home,
         start,
@@ -940,7 +1039,14 @@ fn run_interactive(cli: Cli) -> i32 {
             for w in &loaded.warnings {
                 warn(w);
             }
-            let mut flags = Cow::Borrowed(&cli);
+            let cli = match expanded.get() {
+                Some(cli) => cli,
+                None => {
+                    let flags = cli.expand_preset(&loaded.config)?;
+                    expanded.get_or_init(|| flags)
+                }
+            };
+            let mut flags = Cow::Borrowed(cli);
             // Later sessions, and forks of one whose provider was switched, can use another
             // provider than the flags were written for. It must not get their key or address.
             let named = cli.provider.as_deref().filter(|_| dir.is_none());
@@ -951,7 +1057,16 @@ fn run_interactive(cli: Cli) -> i32 {
             if first_provider.is_some_and(|first| first != provider) {
                 flags = Cow::Owned(cli.for_another_provider(&loaded.confirmed_headers));
             }
+            flags.check_preset_fits(&loaded.config, dir)?;
             if let Some(w) = switched_flags_warning(&loaded, &flags) {
+                warn(&w);
+            }
+            // The first look at the configuration for `-c` only asks for the working directory.
+            let looking = dir.is_none() && first_provider.is_none() && !new_session;
+            if !looking
+                && let Some(w) = preset_headers_warning(&loaded.config, &flags)
+                && !headers_warned.replace(true)
+            {
                 warn(&w);
             }
             let mut cfg = loaded.config;

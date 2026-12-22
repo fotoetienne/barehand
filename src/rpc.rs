@@ -522,7 +522,9 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
     }
 }
 
-fn switch_model(agent: &mut Agent, to: ModelSwitch) -> Result<Value, String> {
+fn switch_model(agent: &mut Agent, mut to: ModelSwitch) -> Result<Value, String> {
+    to.expand_preset(agent.config())
+        .map_err(|e| e.to_string())?;
     agent.switch(to).map_err(|e| match e {
         AgentError::HeadersNotConfirmed { .. } => {
             format!("{e}. Set \"send_headers\": true to allow it")

@@ -50,7 +50,13 @@ const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start 
 
 /// Configuration keys honored only from the user-level `$BAREHAND_HOME/config.json`.
 /// These are never written to or loaded from a session's `config.json`.
-pub const USER_LEVEL_ONLY_KEYS: &[&str] = &["hooks", "mcp_servers", "projects", "prompt_history"];
+pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
+    "hooks",
+    "mcp_servers",
+    "projects",
+    "prompt_history",
+    "presets",
+];
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -62,6 +68,9 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
     #[error("invalid configuration value: {0}")]
     Validation(String),
+    /// A preset that is invalid, or does not fit what it was combined with.
+    #[error("{0}")]
+    Preset(String),
 }
 
 /// Effective configuration loaded from defaults, user-level config, and session config,
@@ -584,6 +593,10 @@ pub struct ProviderSettings {
     #[serde(default)]
     pub context_window: Option<u64>,
     pub request_extra: BTreeMap<String, Value>,
+    /// The reasoning effort in use. `None` keeps the one configured: for sessions switched
+    /// before this field existed, and for a provider the session has not used.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// The custom headers that may go to this provider.
     pub headers: ConfirmedHeaders,
 }
@@ -644,6 +657,7 @@ impl ProviderSettings {
             max_output_tokens: cfg.max_output_tokens,
             context_window: cfg.context_window,
             request_extra: cfg.request_extra.clone(),
+            reasoning_effort: Some(cfg.reasoning_effort.clone()),
             headers: ConfirmedHeaders::of(&cfg.extra_headers),
         }
     }
@@ -667,6 +681,7 @@ impl ProviderSettings {
             max_output_tokens: None,
             context_window: None,
             request_extra: BTreeMap::new(),
+            reasoning_effort: None,
             headers: ConfirmedHeaders::default(),
         }
     }
@@ -680,6 +695,42 @@ impl ProviderSettings {
         cfg.max_output_tokens = self.max_output_tokens;
         cfg.context_window = self.context_window;
         cfg.request_extra = self.request_extra;
+        if let Some(effort) = self.reasoning_effort {
+            cfg.reasoning_effort = effort;
+        }
+    }
+}
+
+/// A named combination of provider, model, and reasoning effort: an entry of
+/// [`Config::presets`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preset {
+    pub provider: ProviderKind,
+    pub model: String,
+    /// `None` keeps the effort in use.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+impl Preset {
+    fn parse(raw: &Value) -> Result<Self, String> {
+        // Serde would also take an array of the values.
+        if !raw.is_object() {
+            return Err("it must be an object with provider and model".to_string());
+        }
+        let preset = Self::deserialize(raw).map_err(|e| e.to_string())?;
+        if preset.model.trim().is_empty() {
+            return Err("model is empty".to_string());
+        }
+        if preset
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(|e| e.trim().is_empty())
+        {
+            return Err("reasoning_effort is empty".to_string());
+        }
+        Ok(preset)
     }
 }
 
@@ -794,6 +845,10 @@ pub struct Config {
     /// Keep the prompts typed in interactive sessions in `$BAREHAND_HOME/history`.
     #[serde(default = "default_true")]
     pub prompt_history: bool,
+    /// Presets by name, as written: one is only checked when it is used, so that a broken one
+    /// does not get in the way of other sessions. See [`Config::preset`].
+    #[serde(default)]
+    pub presets: BTreeMap<String, Value>,
 }
 
 impl Default for Config {
@@ -857,6 +912,43 @@ impl Config {
             mcp_servers: BTreeMap::new(),
             projects: BTreeMap::new(),
             prompt_history: true,
+            presets: BTreeMap::new(),
+        }
+    }
+
+    /// The preset called `name`, or `None` if there is none. `provider` is the one named along
+    /// with it, if any: another one than the preset's does not have its model, so that is an
+    /// error, as is an invalid preset.
+    pub fn preset(
+        &self,
+        name: &str,
+        provider: Option<ProviderKind>,
+    ) -> Result<Option<Preset>, ConfigError> {
+        let Some(raw) = self.presets.get(name) else {
+            return Ok(None);
+        };
+        let preset = Preset::parse(raw).map_err(|e| {
+            ConfigError::Preset(format!(
+                "the preset {name:?} in $BAREHAND_HOME/config.json is invalid: {e}"
+            ))
+        })?;
+        if let Some(other) = provider.filter(|p| *p != preset.provider) {
+            return Err(ConfigError::Preset(format!(
+                "the preset {name:?} is for the provider {}, so it cannot be used with {}",
+                preset.provider.name(),
+                other.name()
+            )));
+        }
+        Ok(Some(preset))
+    }
+
+    /// Changes the provider. As with [`crate::Agent::switch`], another one gets none of the
+    /// settings that belong to the current one ([`ProviderSettings`]), but it does get
+    /// `extra_headers`.
+    pub fn use_provider(&mut self, provider: ProviderKind) {
+        if provider != self.provider {
+            ProviderSettings::fresh(self, provider).apply_to(self);
+            self.provider = provider;
         }
     }
 
@@ -872,8 +964,9 @@ impl Config {
     /// Loads the effective configuration by layering defaults, then optional user-level
     /// JSON (`$BAREHAND_HOME/config.json`), then optional session JSON with any
     /// user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]) removed before overlaying.
-    /// `no_tools` is the exception to the layering: either file can turn it on, and neither
-    /// can turn off the other's.
+    /// `no_tools` is an exception to the layering: either file can turn it on, and neither
+    /// can turn off the other's. So is `request_extra`: that of a session for another provider
+    /// than the user's replaces it instead of adding to it.
     ///
     /// Returns a warning for each user-level-only key found in the session JSON so the
     /// caller can queue it as a harness note.
@@ -895,6 +988,13 @@ impl Config {
                     warnings.push(format!(
                         "ignored {key} in session config.json: set it in $BAREHAND_HOME/config.json"
                     ));
+                }
+                let mut base = base;
+                if let Some(provider) = overlay.get("provider")
+                    && *provider != base.provider.name()
+                {
+                    // Fields for one provider's API, which another one rejects.
+                    base.request_extra.clear();
                 }
                 base.apply_json_overlay(overlay)?
             }
@@ -1056,6 +1156,11 @@ impl Config {
     fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
         check_header_types(&overlay)?;
+        if overlay.get("presets").is_some_and(|p| !p.is_object()) {
+            return Err(ConfigError::Validation(
+                "presets must be an object that maps names to presets".to_string(),
+            ));
+        }
         drop_overridden_headers(&mut base, &overlay);
         merge_json_value(&mut base, overlay);
         let cfg: Self = serde_json::from_value(base)?;

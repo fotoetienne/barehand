@@ -2177,6 +2177,42 @@ mod binary {
         assert!(stderr.starts_with("barehand: warning: "), "{stderr}");
     }
 
+    /// The warning that a preset sends the custom headers to another provider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preset_warning_on_a_closed_stderr_does_not_stop_the_run() {
+        let reply = |text: &str| {
+            Reply::json(&json!({
+                "id": "m", "type": "message", "role": "assistant", "model": "claude",
+                "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            }))
+        };
+        let env = Env::new(vec![reply("one"), reply("two")]).await;
+        let base = env.server.root();
+        let args = ["-m", "opus", "--api-base", &base, "-p", "go"];
+        // Both first, because each writes the user's `config.json` anew.
+        let mut open = prompt_command(&env, &args);
+        let mut closed = prompt_command(&env, &args);
+        let path = env.home().join("config.json");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cfg["extra_headers"] = json!({"x-gate": "g"});
+        cfg["presets"] = json!({"opus": {"provider": "anthropic", "model": "claude-opus-4-6"}});
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        for cmd in [&mut open, &mut closed] {
+            cmd.env("ANTHROPIC_API_KEY", "sk-test");
+        }
+        let out = wait(closed.stderr(closed_pipe()).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "one\n");
+        // There was something to warn about.
+        let out = wait(open.spawn().unwrap()).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("barehand: warning: the preset \"opus\" uses the provider"),
+            "{stderr}"
+        );
+    }
+
     /// With `--json`, stdout still gets every event up to `session_end`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_closed_stderr_does_not_cut_off_the_json_events() {
