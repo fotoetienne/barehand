@@ -345,12 +345,15 @@ async fn a_queued_image_that_cannot_be_stored_is_reported() {
 #[tokio::test]
 async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
     let root = TempDir::new().unwrap();
-    for (provider, limit) in [("anthropic", 5), ("openai-responses", 20)] {
+    for (provider, limit) in [
+        ("anthropic", 5 * 1024 * 1024 / 4 * 3),
+        ("openai-responses", 20 * 1024 * 1024),
+    ] {
         let cfg = config(provider, "http://127.0.0.1:9", root.path());
         let sessions = root.path().join("sessions");
         let (agent, _) = build(Agent::create(sessions, cfg), &root.path().join("home"));
         let mut large = png(0);
-        large.resize(limit * 1024 * 1024 + 1, 0);
+        large.resize(limit + 1, 0);
         std::fs::write(root.path().join("large.png"), &large).unwrap();
         std::fs::write(root.path().join("text.png"), "text").unwrap();
         std::fs::write(root.path().join("ok.png"), png(0)).unwrap();

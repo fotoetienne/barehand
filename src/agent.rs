@@ -39,7 +39,7 @@ use crate::events::{
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
-use crate::images::{attachment_block, default_max_bytes, max_side};
+use crate::images::{attachment_block, max_side};
 use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::message::{ImageReader, UserMessage};
 use crate::meter;
@@ -1324,7 +1324,7 @@ impl Agent {
         ImageReader {
             workdir: self.cfg.workdir.clone(),
             images_dir: self.store.images_dir.clone(),
-            max_bytes: self.max_image_bytes(),
+            max_bytes: self.cfg.max_image_bytes(),
             max_side: max_side(self.cfg.provider),
         }
     }
@@ -1654,7 +1654,7 @@ impl Agent {
             return Ok(());
         }
         let meta_path = self.session.meta_path();
-        let max_image_bytes = self.max_image_bytes();
+        let max_image_bytes = self.cfg.max_image_bytes();
         // `recover_on_start` saves a transcript whose hash matches `meta.json`, so a crash
         // before the warning is committed would make the next start look `Consistent` and
         // drop the warning. A marker written first keeps the obligation: it exists while
@@ -3240,12 +3240,6 @@ impl Agent {
             .insert_tool_result(&mut self.store.items, call_id, result);
     }
 
-    fn max_image_bytes(&self) -> usize {
-        self.cfg
-            .image_max_bytes
-            .unwrap_or_else(|| default_max_bytes(self.cfg.provider))
-    }
-
     /// Whether `transcript.json` still holds the unusable edit found earlier. Clears the
     /// record once the file has changed.
     fn holding_unreadable_edit(&mut self) -> bool {
@@ -3442,7 +3436,7 @@ impl Agent {
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
     /// file is unusable.
     fn load_edit(&mut self, when: &str) -> Result<EditSeen, AgentError> {
-        let max = self.max_image_bytes();
+        let max = self.cfg.max_image_bytes();
         let outcome =
             self.store
                 .load_if_edited(&mut self.session.meta, &self.cfg.workdir, max, when)?;
@@ -4095,6 +4089,67 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn an_image_has_the_limit_of_the_api_host_wherever_it_is_checked() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut image = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".to_vec();
+        for (api_base, image_max_bytes, limit) in [
+            (None, None, 7_864_320),
+            (Some("http://127.0.0.1:9"), None, 3_932_160),
+            (None, Some(100), 100),
+            (Some("http://127.0.0.1:9"), Some(5_000_000), 5_000_000),
+        ] {
+            let mut cfg = Config::defaults(false);
+            cfg.provider = ProviderKind::Anthropic;
+            cfg.auth = "none".into();
+            cfg.api_base = api_base.map(String::from);
+            cfg.image_max_bytes = image_max_bytes;
+            cfg.workdir = root.path().to_path_buf();
+            let mut agent = Agent::create(root.path().join("sessions"), cfg)
+                .barehand_home(root.path())
+                .build()
+                .unwrap();
+            agent.start().unwrap();
+            for (size, fits) in [(limit, true), (limit + 1, false)] {
+                let case = format!("{api_base:?}, {image_max_bytes:?}, {size}");
+                image.resize(size, 0);
+                std::fs::write(root.path().join("a.png"), &image).unwrap();
+                // An attachment.
+                let read = agent.image_reader().read("a.png");
+                assert_eq!(read.is_ok(), fits, "attached: {case}");
+                // The wire copy, here of a block without a snapshot.
+                let items = [json!({"role": "user", "content": [
+                    {"type": "image", "path": "a.png"}]})];
+                let body = crate::providers::anthropic::build_body(&SendContext {
+                    cfg: &agent.cfg,
+                    meta: &agent.session.meta,
+                    system_prompt: "",
+                    tools: &[],
+                    items: &items,
+                    workdir: &agent.cfg.workdir,
+                    images_dir: &agent.store.images_dir,
+                    trace: None,
+                    observer: None,
+                    on_abandoned: None,
+                    cancel: agent.cancel.clone(),
+                });
+                let sent = &body["messages"][0]["content"][0]["type"];
+                assert_eq!(sent == "image", fits, "sent: {case}");
+                // An edit of the transcript.
+                std::fs::write(
+                    agent.session.dir.join("transcript.json"),
+                    json!(items).to_string(),
+                )
+                .unwrap();
+                let seen = agent.load_edit("mid-turn").unwrap();
+                assert!(matches!(seen, EditSeen::Adopted { .. }), "{case}");
+                let snapshot = &agent.store.items[0]["content"][0]["snapshot"];
+                assert_eq!(snapshot["sha256"].is_string(), fits, "edited: {case}");
+                assert_eq!(snapshot["error"].is_string(), !fits, "edited: {case}");
+            }
+        }
     }
 
     #[test]

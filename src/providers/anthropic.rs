@@ -23,7 +23,7 @@ use crate::config::{
     Config, ProviderKind, base_model, claude_version, default_max_output_tokens, min_cache_tokens,
 };
 use crate::headers::custom_headers;
-use crate::images::{default_max_bytes, materialize_path_image, wrap_bare_image_item};
+use crate::images::{materialize_path_image, wrap_bare_image_item};
 
 /// Why a cut-off tool call must not run.
 pub const CUT_OFF_REASON: &str = "response cut off before tool input completed";
@@ -744,10 +744,7 @@ pub(crate) fn wire_indices(ctx: &SendContext<'_>) -> Vec<Option<usize>> {
 
 /// Sanitize a clone of the transcript items for the wire.
 fn wire_messages(ctx: &SendContext<'_>) -> Wire {
-    let max_bytes = ctx
-        .cfg
-        .image_max_bytes
-        .unwrap_or_else(|| default_max_bytes(ProviderKind::Anthropic));
+    let max_bytes = ctx.cfg.max_image_bytes();
     let mut messages = Vec::with_capacity(ctx.items.len());
     let mut transcript_to_wire = Vec::with_capacity(ctx.items.len());
     for item in ctx.items {
