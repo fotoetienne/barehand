@@ -11,7 +11,7 @@ As of 2026-12-19, `barehand` ships a runnable interactive, headless, and contain
 - `crates/barehand-core`: zero-dependency pure types, cost accounting, UTF-8 middle truncation, image sniffing, retry decisions, and Anthropic cache-breakpoint selection with Kani proofs.
 - `src/providers/`: OpenAI Responses (`openai-responses`), Anthropic Messages (`anthropic`), and OpenAI Chat Completions (`openai-chat`, also for compatible hosts) providers with SSE streaming, 4-slot Anthropic prompt caching, custom HTTP headers, unified retries, and cross-provider transcript conversion.
 - `src/transcript.rs` and `src/agent.rs`: editable `transcript.json` persistence, two-stage rollback, `bash` execution, timed hooks, crash recovery, and the 8-step recovery cascade.
-- `src/cli.rs` and `src/main.rs`: interactive REPL with slash commands, headless (`-p`), and container (`--session`) modes, plus folder trust prompts and `SIGINT` and `SIGTERM` handling.
+- `src/cli.rs` and `src/main.rs`: interactive REPL with slash commands, headless (`-p`), and container (`--session`) modes, plus folder trust prompts and signal handling.
 - `verification/tla/`: TLA+ models for transcript lifecycle and recovery cascade invariants.
 
 Track remaining work in [docs/implementation-plan.md](docs/implementation-plan.md) and the repository issues.

@@ -1189,15 +1189,27 @@ mod binary {
     }
 
     fn spawn(env: &Env, dir: &Path) -> std::process::Child {
-        Command::new(env!("CARGO_BIN_EXE_barehand"))
-            .arg("--session")
+        spawn_with_sighup(env, dir, libc::SIG_DFL)
+    }
+
+    /// [`spawn`] with `SIGHUP` set to `action`, whatever the test runner inherited (`nohup`).
+    fn spawn_with_sighup(env: &Env, dir: &Path, action: libc::sighandler_t) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.arg("--session")
             .arg(dir)
             .env("BAREHAND_HOME", env.home())
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGHUP, action);
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
     }
 
     async fn wait(mut child: std::process::Child) -> std::process::Output {
@@ -1980,7 +1992,7 @@ mod binary {
         let child = spawn(&env, &dir);
         let pid = child.id() as i32;
         // Signal only once the request is in flight.
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if env.server.request_count() > 0 {
                 break;
             }
@@ -2009,6 +2021,129 @@ mod binary {
     #[tokio::test(flavor = "multi_thread")]
     async fn sigint_interrupts_and_exits_130() {
         interrupted_run(libc::SIGINT, 130).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_interrupts_and_exits_129() {
+        interrupted_run(libc::SIGHUP, 129).await;
+    }
+
+    /// A closed terminal stops the running command too, as `SIGTERM` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_kills_the_running_command() {
+        let env = Env::new(vec![
+            call("c1", "touch started; sleep 4; echo late > late"),
+            say("never asked"),
+        ])
+        .await;
+        let dir = container(&env, "run it");
+        let mut child = spawn(&env, &dir);
+        let pid = child.id() as i32;
+        let started = env.work().join("started");
+        for _ in 0..1200 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !started.exists() {
+            child.kill().unwrap();
+            panic!("the command did not start: {:?}", wait(child).await);
+        }
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after the signal");
+        assert_eq!(out.status.code(), Some(129), "{out:?}");
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+        let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+        assert!(result.starts_with("# interrupted"), "{result}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !env.work().join("late").exists(),
+            "the command outlived the run"
+        );
+    }
+
+    /// A closed terminal can send `SIGHUP` twice, from the shell and from the kernel, a few
+    /// milliseconds apart. The second one must not cut the cleanup short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_doubled_sighup_still_saves_the_session() {
+        for gap in [Duration::from_micros(500), Duration::from_millis(3)] {
+            let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+            let dir = container(&env, "wait for the signal");
+            let child = spawn(&env, &dir);
+            let pid = child.id() as i32;
+            for _ in 0..1200 {
+                if env.server.request_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(env.server.request_count() > 0, "no request arrived");
+            // SAFETY: `pid` is our own live child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            std::thread::sleep(gap);
+            // SAFETY: as above; the process cannot have been reaped yet.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+                .await
+                .expect("the process exits after the signal");
+            assert_eq!(out.status.code(), Some(129), "{gap:?}: {out:?}");
+            assert_eq!(disk_meta(&dir)["status"], "interrupted", "{gap:?}");
+            let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+            assert!(result.starts_with("# interrupted"), "{gap:?}: {result}");
+        }
+    }
+
+    /// After a hangup nothing can be written to the terminal; that must not cause a panic,
+    /// which would exit with `101`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_exits_129_when_stderr_is_gone() {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let mut child = spawn(&env, &dir);
+        for _ in 0..1200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // The session line is out by now; only the final lines are left to write.
+        drop(child.stderr.take());
+        // SAFETY: the pid is our own live child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGHUP) }, 0);
+        assert_eq!(exit_code(child).await, Some(129));
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    }
+
+    /// Under `nohup` a hangup is not an interruption.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ignored_sighup_stays_ignored() {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let mut child = spawn_with_sighup(&env, &dir, libc::SIG_IGN);
+        let pid = child.id() as i32;
+        for _ in 0..1200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(child.try_wait().unwrap().is_none(), "SIGHUP ended the run");
+        assert_eq!(disk_meta(&dir)["status"], "running");
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after SIGTERM");
+        assert_eq!(out.status.code(), Some(143), "{out:?}");
     }
 }
 

@@ -197,14 +197,17 @@ pub enum InterruptSignal {
     Int,
     /// `SIGTERM`, exit code `143`.
     Term,
+    /// `SIGHUP`, exit code `129`.
+    Hup,
 }
 
 impl SessionStatus {
     /// Returns the headless process exit code for a session that ended in `self`.
     ///
     /// `signal` is the signal that interrupted the session, if any. `Interrupted` maps to
-    /// `130` for `SIGINT` (and when no signal is given) and `143` for `SIGTERM`. A session
-    /// still marked `Running` at exit did not finish cleanly, so it maps to `1`.
+    /// `130` for `SIGINT` (and when no signal is given), `143` for `SIGTERM`, and `129` for
+    /// `SIGHUP`. A session still marked `Running` at exit did not finish cleanly, so it maps
+    /// to `1`.
     pub fn headless_exit_code(self, signal: Option<InterruptSignal>) -> i32 {
         match self {
             Self::Done | Self::Replied | Self::Idle => 0,
@@ -217,6 +220,7 @@ impl SessionStatus {
             Self::Error | Self::StoppedUsageLimit => 1,
             Self::Interrupted => match signal {
                 Some(InterruptSignal::Term) => 143,
+                Some(InterruptSignal::Hup) => 129,
                 Some(InterruptSignal::Int) | None => 130,
             },
         }
