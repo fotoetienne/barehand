@@ -604,6 +604,12 @@ mod retry_loop {
             r#"{"error":{"message":"Your credit balance is too low"}}"#,
         ] {
             assert_eq!(classify(&http(429, body)), RetryErrorClass::Fatal, "{body}");
+            let no_hint = ModelErrorKind::HttpStatus {
+                status: 429,
+                body: body.to_string(),
+                retry_after: None,
+            };
+            assert_eq!(classify(&no_hint), RetryErrorClass::Fatal, "{body}");
         }
         assert_eq!(classify(&http(402, "")), RetryErrorClass::Fatal);
         assert_eq!(
@@ -615,13 +621,37 @@ mod retry_loop {
                 retry_after_ms: Some(1000)
             }
         );
-        // A quota marker in a stream failure body, under a code that would otherwise retry.
-        let stream = ModelErrorKind::StreamFailure {
-            code: Some("server_error".into()),
-            body: r#"{"error":{"message":"You exceeded your current quota"}}"#.into(),
+        // Gemini words its per-minute limits as quota errors; they clear, so they still retry.
+        let gemini = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"7s"}]}}"#;
+        assert_eq!(
+            classify(&http(429, gemini)),
+            RetryErrorClass::StreamRetryable {
+                retry_after_ms: Some(1000)
+            }
+        );
+        let stream = |code: &str, body: &str| ModelErrorKind::StreamFailure {
+            code: Some(code.into()),
+            body: body.into(),
             retry_after: None,
         };
-        assert_eq!(classify(&stream), RetryErrorClass::Fatal);
+        // A quota marker in a stream failure's error, under a code that would otherwise retry.
+        let quota = stream(
+            "server_error",
+            r#"{"error":{"message":"You exceeded your current quota"}}"#,
+        );
+        assert_eq!(classify(&quota), RetryErrorClass::Fatal);
+        // A marker only in the echoed response (instructions, partial output) is not the error.
+        let echoed = serde_json::json!({"type": "response.failed", "response": {
+            "instructions": "Explain insufficient_quota errors.",
+            "output": [{"type": "message", "content": [{"type": "output_text",
+                "text": "You exceeded your current quota means..."}]}],
+            "error": {"code": "server_error", "message": "The server had an error."}}});
+        assert_eq!(
+            classify(&stream("server_error", &echoed.to_string())),
+            RetryErrorClass::StreamRetryable {
+                retry_after_ms: None
+            }
+        );
     }
 
     #[test]

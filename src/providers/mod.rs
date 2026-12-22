@@ -650,8 +650,7 @@ impl ModelErrorKind {
         }
     }
 
-    /// The account is out of quota or credit (not a rate limit, which clears). Retrying
-    /// cannot help, so the transport never retries it, even when it arrives as an HTTP 429.
+    /// The account is out of quota or credit (not a rate limit, which clears).
     pub fn is_quota_exhausted(&self) -> bool {
         const MARKERS: &[&str] = &[
             "insufficient_quota",
@@ -663,12 +662,44 @@ impl ModelErrorKind {
             "insufficient credits",
             "requires more credits",
         ];
+        if matches!(self, ModelErrorKind::HttpStatus { status: 402, .. }) {
+            return true;
+        }
+        self.error_text()
+            .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
+    }
+
+    /// Quota exhaustion that retrying cannot clear, so the transport never retries it, even
+    /// as an HTTP 429. Gemini words its per-minute limits as "exceeded your current quota", so
+    /// an error that also shows rate-limit evidence (a retry delay, a per-minute quota, or the
+    /// words "rate limit") still retries.
+    pub fn is_unretryable_quota(&self) -> bool {
+        const RATE_LIMIT_HINTS: &[&str] = &["retrydelay", "perminute", "per minute", "rate-limit"];
+        self.is_quota_exhausted()
+            && !self.error_text().is_some_and(|t| {
+                is_rate_limit_text(&t) || RATE_LIMIT_HINTS.iter().any(|h| t.contains(h))
+            })
+    }
+
+    /// Lowercased text of the error itself: an HTTP body, or a stream failure's code plus its
+    /// error object. A `response.failed` event echoes the whole response (instructions, partial
+    /// output), whose text must not decide what the error is.
+    fn error_text(&self) -> Option<String> {
         match self {
-            ModelErrorKind::HttpStatus { status: 402, .. } => true,
-            ModelErrorKind::HttpStatus { .. } | ModelErrorKind::StreamFailure { .. } => self
-                .text()
-                .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m))),
-            _ => false,
+            ModelErrorKind::HttpStatus { body, .. } => Some(body.to_ascii_lowercase()),
+            ModelErrorKind::StreamFailure { code, body, .. } => {
+                let detail = if serde_json::from_str::<Value>(body).is_ok() {
+                    ["code", "type", "message"]
+                        .iter()
+                        .filter_map(|k| error_field(body, k))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    body.clone()
+                };
+                Some(format!("{} {}", code.as_deref().unwrap_or(""), detail).to_ascii_lowercase())
+            }
+            _ => None,
         }
     }
 }

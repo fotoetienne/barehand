@@ -71,7 +71,7 @@ pub fn classify(kind: &ModelErrorKind) -> RetryErrorClass {
         d.map(|d| u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
     }
     // Quota exhaustion is never retried (design spec section 7, retry rule 5), even as a 429.
-    if kind.is_quota_exhausted() {
+    if kind.is_unretryable_quota() {
         return RetryErrorClass::Fatal;
     }
     match kind {
