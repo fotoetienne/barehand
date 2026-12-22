@@ -769,17 +769,23 @@ mod retry_loop {
         }
     }
 
+    /// A base URL that refuses connections: the local port of a connected client. No other test
+    /// can take the port while both returned sockets are open.
+    fn refusing_server() -> ((std::net::TcpListener, std::net::TcpStream), String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let base = format!("http://{}/", client.local_addr().unwrap());
+        ((listener, client), base)
+    }
+
     #[test]
     fn connection_error_message_redacts_url() {
-        // A closed port with a credential in the query string.
+        // A refused request with a credential in the query string.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        let base = format!("http://127.0.0.1:{port}/");
+        let (_reserved, base) = refusing_server();
         let err = rt
             .block_on(
                 barehand::providers::client::build_client(&base)
@@ -830,10 +836,7 @@ mod retry_loop {
 
     #[tokio::test]
     async fn refused_loopback_connection_is_flagged() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        let base = format!("http://127.0.0.1:{port}/");
+        let (_reserved, base) = refusing_server();
         let err = barehand::providers::client::build_client(&base)
             .unwrap()
             .get(&base)
