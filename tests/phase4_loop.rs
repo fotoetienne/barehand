@@ -2915,6 +2915,45 @@ async fn a_rejected_edit_keeps_the_output_of_an_interrupted_turn_once() {
     }
 }
 
+/// The note must say so when a rollback removes a user message: in Stage 2, or already in
+/// Stage 1 when a restart emptied the tail (which then holds only the note about the edit).
+#[tokio::test]
+async fn a_rollback_that_removes_a_user_message_says_so() {
+    for restart in [false, true] {
+        let mut replies = vec![http_error(500, "down"), http_error(400, BAD_HISTORY)];
+        if !restart {
+            replies.push(http_error(400, BAD_HISTORY));
+        }
+        replies.push(say("ok"));
+        let last = replies.len() - 1;
+        let env = Env::new(replies).await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.submit_user_message("PRECIOUS").unwrap();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Error, "restart={restart}");
+        if restart {
+            drop(agent);
+            agent = env.reopen(&dir, env.cfg());
+            agent.start().unwrap();
+        }
+        append_bad_item(&dir);
+
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "restart={restart}");
+        assert_eq!(env.server.request_count(), last + 1, "restart={restart}");
+        let sent = body_json(&env, last);
+        assert!(!sent.contains("BADEDIT"), "{sent}");
+        assert!(!sent.contains("PRECIOUS"), "{sent}");
+        let note = if restart {
+            "such as user messages saved before a restart, was removed"
+        } else {
+            "anything added since then, including user messages, was removed"
+        };
+        assert_eq!(sent.matches(note).count(), 1, "{sent}");
+    }
+}
+
 #[tokio::test]
 async fn a_user_message_leaves_the_tail_once_a_request_with_it_is_accepted() {
     let env = Env::new(vec![say("ok"), http_error(400, BAD_HISTORY), say("ok")]).await;

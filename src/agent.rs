@@ -2455,11 +2455,11 @@ impl Agent {
             CascadeStep::RollbackEdit => {
                 let note = if kept_tail {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept."
+                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
                     )
                 } else {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state."
+                        "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state; anything added since then, including user messages, was removed."
                     )
                 };
                 // Saved without the note first: after a crash, a file equal to `last_good` is
