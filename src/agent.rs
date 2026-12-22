@@ -227,6 +227,13 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     if overflow && !growth_rollback {
         return CascadeStep::ContextOverflow;
     }
+    // The history is fine without its thinking. Step 6 strips all of it, not just from the block
+    // the error names: the API counts consecutive messages of one role (harness notes make
+    // these) as one, so the position it names may not match ours. This goes before the steps that
+    // would revert the edit or, if the message names an image, drop the images.
+    if facts.has_reasoning && err.thinking_lost_its_prefix() {
+        return CascadeStep::StripReasoning;
+    }
     if facts.edit_pending
         && facts.last_good_exists
         && err.rejects_transcript_edit(facts.edit_grew_context)
@@ -2582,7 +2589,7 @@ impl Agent {
                     step,
                     step.name(),
                     &format!(
-                        "[harness] the API rejected reasoning items ({text}); they were removed (common after switching models)."
+                        "[harness] the API rejected reasoning items ({text}); they were removed (common after switching models or editing the transcript)."
                     ),
                 )
             }

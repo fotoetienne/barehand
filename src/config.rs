@@ -99,7 +99,7 @@ impl ProviderKind {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "gpt-5.4",
-            Self::Anthropic => "claude-sonnet-5-5",
+            Self::Anthropic => "claude-sonnet-5-6",
             Self::OpenaiChat => "gpt-5.4",
         }
     }
@@ -1130,6 +1130,18 @@ impl Config {
             .any(|key| self.request_extra.contains_key(*key))
     }
 
+    /// Says so when `reasoning_effort` asks for no thinking and the model cannot turn it off.
+    pub fn effort_warning(&self) -> Option<String> {
+        use crate::providers::anthropic::{always_thinks, is_effort_off};
+        let (effort, model) = (&self.reasoning_effort, self.effective_model());
+        (self.provider == ProviderKind::Anthropic && is_effort_off(effort) && always_thinks(model))
+            .then(|| {
+                format!(
+                    "{model} cannot turn thinking off (reasoning_effort \"{effort}\"); using effort \"low\""
+                )
+            })
+    }
+
     /// Drops [`Self::ignored_tool_keys`] from the configuration requests are built with.
     pub(crate) fn enforce_no_tools(&mut self) {
         for key in self.ignored_tool_keys() {
@@ -1369,7 +1381,9 @@ pub fn min_cache_tokens(cfg: &Config, model: &str) -> u64 {
         return override_tokens;
     }
     let m = base_model(model).to_ascii_lowercase();
-    if m.starts_with("claude-opus-5-5")
+    if m.starts_with("claude-opus-5-6")
+        || m.starts_with("claude-sonnet-5-6")
+        || m.starts_with("claude-opus-5-5")
         || m.starts_with("claude-sonnet-5-5")
         || m.starts_with("claude-haiku-5-5")
         || m.starts_with("claude-opus-5")
@@ -1486,7 +1500,7 @@ struct AnthropicPricingEntry {
 }
 
 // Anthropic first-party API prices (USD per million tokens), verified against
-// https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-08.
+// https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-21.
 // Columns: (base input, 5m cache write, 1h cache write, cache read, output).
 // Claude 4.6+ models (except Haiku 5.5) include the full 1M context window at
 // standard pricing; only Haiku 5.5 has a prompt-length pricing tier (> 100K).
@@ -1519,6 +1533,11 @@ const ANTHROPIC_PRICING: &[AnthropicPricingEntry] = &[
     AnthropicPricingEntry {
         prefix: "claude-mythos-5",
         standard: TierUsdPerMtok::new(10.0, 12.50, 20.0, 1.0, 50.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-opus-5-6",
+        standard: TierUsdPerMtok::new(4.0, 5.0, 8.0, 0.20, 20.0),
         long: None,
     },
     AnthropicPricingEntry {
@@ -1559,6 +1578,11 @@ const ANTHROPIC_PRICING: &[AnthropicPricingEntry] = &[
     AnthropicPricingEntry {
         prefix: "claude-opus-4",
         standard: TierUsdPerMtok::new(15.0, 18.75, 30.0, 1.50, 75.0),
+        long: None,
+    },
+    AnthropicPricingEntry {
+        prefix: "claude-sonnet-5-6",
+        standard: TierUsdPerMtok::new(2.0, 2.50, 4.0, 0.10, 10.0),
         long: None,
     },
     AnthropicPricingEntry {
@@ -1610,7 +1634,7 @@ fn is_version_tag(s: &str) -> bool {
 /// Matches an Anthropic model ID against a canonical prefix while allowing snapshot
 /// dates (`-YYYYMMDD`, `@YYYYMMDD`), Bedrock `-vN` suffixes (optionally after a date),
 /// `-latest`, and Vertex `@default`/`@latest`, without falling back across distinct
-/// minor versions or unknown variant suffixes (for example, `claude-opus-5-6` or
+/// minor versions or unknown variant suffixes (for example, `claude-opus-5-7` or
 /// `claude-opus-5-20260101-fast` will not match `claude-opus-5`).
 fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
     let Some(rest) = model.strip_prefix(prefix) else {
@@ -1660,14 +1684,16 @@ impl PricingModifiers {
 }
 
 /// Fast-mode base rates in USD per MTok as (input, output); cache rates scale with input.
-/// Verified against https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-15:
+/// Verified against https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-21:
 /// caching multipliers apply on top of fast input pricing (write 1.25x/2x; read 0.025x for
-/// Fable/Mythos 5.2, 0.05x for Opus 5.5, 0.1x for Opus 5), which the scaled standard rows match.
+/// Fable/Mythos 5.2, 0.05x for Opus 5.6/5.5, 0.1x for Opus 5), which the scaled standard rows match.
+/// Opus 5.6 has fast mode only on Google Cloud, where the listed rate is for the Anthropic-managed
+/// offering; Sonnet 5.6 has no fast mode.
 /// Fast mode does not alter any `long` tier (none of the fast-capable models has one).
 fn fast_mode_rates(prefix: &str) -> Option<(f64, f64)> {
     match prefix {
         "claude-fable-5-2" | "claude-mythos-5-2" => Some((16.0, 80.0)),
-        "claude-opus-5-5" => Some((8.0, 40.0)),
+        "claude-opus-5-6" | "claude-opus-5-5" => Some((8.0, 40.0)),
         "claude-opus-5" => Some((10.0, 50.0)),
         _ => None,
     }
@@ -2284,6 +2310,7 @@ mod tests {
             ("claude-mythos-5-1", true, true),
             ("claude-fable-5", true, true),
             ("claude-mythos-5", true, true),
+            ("claude-opus-5-6", true, true),
             ("claude-opus-5-5", true, true),
             ("claude-opus-5", true, true),
             ("claude-opus-4-8", true, true),
@@ -2292,6 +2319,7 @@ mod tests {
             ("claude-opus-4-5", true, false),
             ("claude-opus-4-1", false, false),
             ("claude-opus-4", false, false),
+            ("claude-sonnet-5-6", true, true),
             ("claude-sonnet-5-5", true, true),
             ("claude-sonnet-5", true, true),
             ("claude-sonnet-4-6", true, true),

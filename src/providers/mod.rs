@@ -676,6 +676,9 @@ impl ModelError {
 
     /// Step 6: an HTTP 400 that names reasoning items.
     pub fn rejects_reasoning(&self) -> bool {
+        if self.thinking_lost_its_prefix() {
+            return true;
+        }
         // A `thinking.budget_tokens: ...` message is a parameter error, not a bad item.
         let parameter_error = self
             .text()
@@ -687,6 +690,16 @@ impl ModelError {
                     .iter()
                     .any(|m| t.contains(m))
             })
+    }
+
+    /// Anthropic refuses a thinking block when anything before it changed (Claude 5.6 and Fable
+    /// 5.2 by default). The changed history is fine without its thinking, so step 6 handles this
+    /// even while an edit is pending. The API documents this phrase as the one to match.
+    pub fn thinking_lost_its_prefix(&self) -> bool {
+        self.http_status() == Some(400)
+            && self
+                .text()
+                .is_some_and(|t| t.contains("the block is bound to a different conversation"))
     }
 
     /// Step 7: the account is out of quota or credit (not a rate limit, which clears).

@@ -20,7 +20,7 @@ use super::{
     StreamEvent, ToolCall, Usage, canonicalize_json, send_billable,
 };
 use crate::config::{
-    Config, ProviderKind, claude_version, default_max_output_tokens, min_cache_tokens,
+    Config, ProviderKind, base_model, claude_version, default_max_output_tokens, min_cache_tokens,
 };
 use crate::headers::custom_headers;
 use crate::images::{materialize_path_image, wrap_bare_image_item};
@@ -524,6 +524,24 @@ pub fn thinking_mode(model: &str) -> ThinkingMode {
     }
 }
 
+/// Whether thinking cannot be turned off: the model rejects `thinking: {"type": "disabled"}`
+/// and thinks when the field is left out. See "Thinking types by model" in
+/// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+/// (checked 2026-12-22).
+pub fn always_thinks(model: &str) -> bool {
+    let m = base_model(model).to_ascii_lowercase();
+    if m.starts_with("claude-fable") || m.starts_with("claude-mythos") {
+        return true;
+    }
+    (m.starts_with("claude-opus") || m.starts_with("claude-sonnet"))
+        && claude_version(model).is_some_and(|v| v >= (5, 5))
+}
+
+/// Whether the configured effort asks for no thinking.
+pub fn is_effort_off(effort: &str) -> bool {
+    matches!(effort, "off" | "none")
+}
+
 /// Whether the model accepts `output_config.effort: "xhigh"`.
 fn accepts_xhigh(model: &str) -> bool {
     claude_version(model).is_some_and(|v| v >= (4, 7))
@@ -617,8 +635,12 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         }
     }
     body.insert("stream".into(), json!(stream));
-    let effort = cfg.reasoning_effort.as_str();
-    if !matches!(effort, "off" | "none") {
+    let mut effort = cfg.reasoning_effort.as_str();
+    if is_effort_off(effort) && always_thinks(model) {
+        // The least thinking these models allow. Without it they think at their default effort.
+        effort = "low";
+    }
+    if !is_effort_off(effort) {
         match thinking_mode(model) {
             ThinkingMode::Adaptive => {
                 body.insert("thinking".into(), json!({"type": "adaptive"}));
@@ -1458,12 +1480,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn models_that_cannot_turn_thinking_off() {
+        for (model, want) in [
+            ("claude-opus-5-6", true),
+            ("claude-sonnet-5-6", true),
+            ("us.anthropic.claude-sonnet-5-6", true),
+            ("claude-opus-5-5", true),
+            ("claude-sonnet-5-5", true),
+            ("claude-fable-5", true),
+            ("claude-mythos-preview", true),
+            ("claude-haiku-5-5", false),
+            ("claude-opus-5", false),
+            ("claude-sonnet-5", false),
+            ("claude-opus-4-8", false),
+            ("gpt-5.4", false),
+        ] {
+            assert_eq!(always_thinks(model), want, "{model}");
+        }
+    }
+
+    #[test]
     fn thinking_modes_follow_the_model_generation() {
         for (model, want) in [
             ("claude-sonnet-4-6", ThinkingMode::Adaptive),
             ("claude-opus-4-6", ThinkingMode::Adaptive),
             ("claude-opus-4-7", ThinkingMode::Adaptive),
-            ("claude-sonnet-5-5", ThinkingMode::Adaptive),
+            ("claude-sonnet-5-6", ThinkingMode::Adaptive),
+            ("claude-opus-5-6", ThinkingMode::Adaptive),
             ("claude-opus-5", ThinkingMode::Adaptive),
             ("claude-fable-5-2", ThinkingMode::Adaptive),
             ("claude-sonnet-4-5-20250929", ThinkingMode::Budget),

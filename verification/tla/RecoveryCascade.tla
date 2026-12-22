@@ -30,6 +30,8 @@ VARIABLES
     tried_s1,                \* meta.rollback_tried_with_tail
     has_pending_tail,        \* in-memory pending tail non-empty
     edit_unsent,             \* The edit was adopted after the rejected request went out
+    err_bound,               \* The request failed because thinking lost its prefix ("bound to a
+                             \* different conversation"), and no step has handled that yet
     compacted_this_turn,     \* Compaction already ran on this turn
     has_unpaired,            \* Transcript has unpaired tool calls
     has_images,              \* Transcript has image parts
@@ -41,7 +43,7 @@ VARIABLES
 vars == <<
     interactive, status, turn, cost, tool_turns_left,
     inner_recoveries, empty_replies, incomplete_streak,
-    edited_pending, edit_grew, tried_s1, has_pending_tail, edit_unsent,
+    edited_pending, edit_grew, tried_s1, has_pending_tail, edit_unsent, err_bound,
     compacted_this_turn, has_unpaired, has_images, has_reasoning,
     refusal_pure, precedence_ok, last_was_recovery
 >>
@@ -91,6 +93,7 @@ Init ==
     /\ refusal_pure = TRUE
     /\ precedence_ok = TRUE
     /\ last_was_recovery = FALSE
+    /\ err_bound = FALSE
 
 CanCall ==
     /\ status = "running"
@@ -98,7 +101,7 @@ CanCall ==
     /\ cost < MaxCost
 
 \* A request whose edits, if any, were all in it.
-CanReply == CanCall /\ ~edit_unsent
+CanReply == CanCall /\ ~edit_unsent /\ ~err_bound
 
 \* ---------------------------------------------------------------------------
 \* Budget stop checks (Step 1)
@@ -107,6 +110,7 @@ CanReply == CanCall /\ ~edit_unsent
 StopMaxTurns ==
     /\ status = "running"
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ ~interactive
     /\ turn >= MaxTurnsHeadless
     /\ status' = "stopped_max_turns"
@@ -119,6 +123,7 @@ StopMaxTurns ==
 StopMaxCost ==
     /\ status = "running"
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ cost >= MaxCost
     /\ status' = "stopped_max_cost"
     /\ last_was_recovery' = FALSE
@@ -134,6 +139,7 @@ StopMaxCost ==
 ApiReplyDone ==
     /\ CanReply
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ turn' = turn + 1
     /\ cost' = cost + 1
     /\ status' = IF interactive THEN "replied" ELSE "done"
@@ -152,6 +158,7 @@ ApiReplyDone ==
 ApiToolCallTurn ==
     /\ CanReply
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ tool_turns_left > 0
     /\ turn' = turn + 1
     /\ cost' = cost + 1
@@ -172,6 +179,7 @@ ApiRefusal ==
     \* Step 6: immediately terminal, never appends items, never runs tools, never retries.
     /\ CanReply
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ status' = "stopped_refusal"
     /\ refusal_pure' = TRUE
     /\ last_was_recovery' = FALSE
@@ -184,6 +192,7 @@ ApiEmptyReply ==
     \* Step 8: inner retry up to 2 times without incrementing turn; 3rd -> error.
     /\ CanReply
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ IF empty_replies < MaxEmptyRetries
        THEN /\ empty_replies' = empty_replies + 1
             /\ status' = "running"
@@ -199,6 +208,7 @@ ApiIncompleteNoTools ==
     \* Step 11: allow up to 4 continuations; 5th consecutive cutoff -> stopped_incomplete.
     /\ CanReply
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ empty_replies' = 0
     /\ inner_recoveries' = 0
     /\ edited_pending' = FALSE
@@ -227,7 +237,9 @@ ApiIncompleteNoTools ==
 ErrStep1Config400 ==
     \* Non-history config error fails immediately without mutating history.
     /\ CanCall
+    /\ ~err_bound
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ status' = "error"
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
@@ -238,8 +250,10 @@ ErrStep1Config400 ==
 ErrStep2OverflowCompactOrStop ==
     \* Overflow when NOT (edited_pending /\ edit_grew): compact once or stop context_full.
     /\ CanCall
+    /\ ~err_bound
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ ~(edited_pending /\ edit_grew)
     /\ IF ~compacted_this_turn /\ inner_recoveries < MaxInnerRecoveries
        THEN /\ compacted_this_turn' = TRUE
@@ -254,6 +268,18 @@ ErrStep2OverflowCompactOrStop ==
                    incomplete_streak, edited_pending, edit_grew, tried_s1,
                    has_pending_tail, has_images, has_reasoning,
                    refusal_pure, precedence_ok>>
+
+ApiBoundThinkingError ==
+    \* Something before a thinking block changed, so the API refuses the block. Only step 6 may
+    \* handle this while there is reasoning to strip. With none, it is an ordinary rejection.
+    /\ CanReply
+    /\ has_reasoning
+    /\ err_bound' = TRUE
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left, inner_recoveries,
+                   empty_replies, incomplete_streak, edited_pending, edit_grew,
+                   tried_s1, has_pending_tail, edit_unsent, compacted_this_turn,
+                   has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok>>
 
 AdoptEditInFlight ==
     \* A request failed, and transcript.json was edited while it ran: the cascade adopts the
@@ -271,7 +297,7 @@ AdoptEditInFlight ==
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    inner_recoveries, empty_replies, incomplete_streak,
-                   compacted_this_turn, refusal_pure, precedence_ok>>
+                   compacted_this_turn, refusal_pure, precedence_ok, err_bound>>
 
 ErrStep3SendNewEdit ==
     \* The rejected request did not hold the edit, so it is sent before steps 2 to 6 may stop
@@ -280,6 +306,7 @@ ErrStep3SendNewEdit ==
     /\ inner_recoveries < MaxInnerRecoveries
     /\ edit_unsent
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ has_unpaired' = FALSE  \* finish_recovery closes every open call
     /\ has_pending_tail' = TRUE  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
@@ -292,7 +319,9 @@ ErrStep3SendNewEdit ==
 ErrStep3RollbackStage1 ==
     \* History rejection or growth-edit overflow with pending_tail: Stage 1 rollback.
     /\ CanCall
+    /\ ~err_bound
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ edited_pending
     /\ ~edit_unsent
@@ -313,7 +342,9 @@ ErrStep3RollbackStage1 ==
 ErrStep3RollbackStage2 ==
     \* History rejection or growth-edit overflow when Stage 1 tried or tail empty: Stage 2.
     /\ CanCall
+    /\ ~err_bound
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ edited_pending
     /\ ~edit_unsent
@@ -338,8 +369,10 @@ ErrStep3RollbackStage2 ==
 
 ErrStep4RepairToolPairs ==
     /\ CanCall
+    /\ ~err_bound
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ has_unpaired
     /\ has_unpaired' = FALSE
@@ -353,8 +386,10 @@ ErrStep4RepairToolPairs ==
 
 ErrStep5StripImages ==
     /\ CanCall
+    /\ ~err_bound
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ has_images
     /\ has_images' = FALSE
@@ -371,6 +406,7 @@ ErrStep6StripReasoning ==
     /\ CanCall
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ inner_recoveries < MaxInnerRecoveries
     /\ has_reasoning
     /\ has_reasoning' = FALSE
@@ -385,7 +421,9 @@ ErrStep6StripReasoning ==
 
 ErrStep7Quota ==
     /\ CanCall
+    /\ ~err_bound
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ status' = "stopped_usage_limit"
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
@@ -395,7 +433,9 @@ ErrStep7Quota ==
 
 ErrStep8OtherOrRecoveryCap ==
     /\ CanCall
+    /\ err_bound => inner_recoveries = MaxInnerRecoveries
     /\ edit_unsent' = FALSE
+    /\ err_bound' = FALSE
     /\ status' = "error"
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
@@ -417,6 +457,7 @@ Next ==
     \/ ApiIncompleteNoTools
     \/ ErrStep1Config400
     \/ ErrStep2OverflowCompactOrStop
+    \/ ApiBoundThinkingError
     \/ AdoptEditInFlight
     \/ ErrStep3SendNewEdit
     \/ ErrStep3RollbackStage1
@@ -437,6 +478,7 @@ FairSpec == Spec /\ WF_vars(Next)
 
 TypeOK ==
     /\ interactive \in BOOLEAN
+    /\ err_bound \in BOOLEAN
     /\ status \in ({"running"} \cup TerminalStatuses)
     /\ turn \in 0..MaxTurnsHeadless
     /\ cost \in 0..MaxCost
@@ -482,6 +524,14 @@ RecoveryStrictlyDecreases ==
 RecoverySpendsBudget ==
     [][/\ (last_was_recovery' => inner_recoveries' = inner_recoveries + 1)
        /\ (edit_unsent' => inner_recoveries' = inner_recoveries)]_vars
+
+\* Action property: thinking that lost its prefix is stripped, and the edit and the images are
+\* kept, unless the budget is spent or an edit the server has not seen goes first.
+BoundThinkingKeepsEdit ==
+    [][(err_bound /\ ~edit_unsent /\ ~err_bound' /\ inner_recoveries < MaxInnerRecoveries)
+         => /\ last_was_recovery'
+            /\ ~has_reasoning'
+            /\ UNCHANGED <<edited_pending, edit_grew, tried_s1, has_images>>]_vars
 
 \* Liveness property: every run (including interactive mode with max_turns = null)
 \* eventually reaches a terminal status under weak fairness.

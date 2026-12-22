@@ -1423,7 +1423,12 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
     let old = agent.config().clone();
     let known: Vec<_> = agent.meta().provider_settings.keys().copied().collect();
     match agent.switch(to) {
-        Ok(()) => printer.line(&switched_report(&old, agent.config(), &known)),
+        Ok(()) => {
+            printer.line(&switched_report(&old, agent.config(), &known));
+            if let Some(w) = agent.config().effort_warning() {
+                eprintln!("barehand: warning: {w}");
+            }
+        }
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
             eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }

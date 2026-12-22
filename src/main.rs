@@ -333,6 +333,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
             "ignored request_extra.{key}: tools are disabled (no_tools)"
         ));
     }
+    if let Some(w) = cfg.effort_warning() {
+        warn(&w);
+    }
     cfg.validate().map_err(|e| e.to_string())
 }
 
