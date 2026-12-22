@@ -213,11 +213,66 @@ fn a_broken_config_is_reported_without_its_values() {
 fn a_key_pasted_as_the_variable_name_is_hidden() {
     let work = tempfile::tempdir().unwrap();
     let home = home(work.path());
-    set_config(home.path(), "api_key_env", "sk-ant-ENVKEYSECRET".into());
+    // The second looks like a variable name: a Groq-style key.
+    for key in [
+        "sk-ant-ENVKEYSECRET",
+        "gsk_ENVKEYSECRETabcdefghijklmnopqrstuvwxyz0123456789",
+    ] {
+        set_config(home.path(), "api_key_env", key.into());
+        let out = bug_report(home.path(), work.path(), &[], None);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_clean(&text);
+        assert!(
+            text.contains("(env custom name, not set, hidden)"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_default_variable_name_is_printed_set_or_not() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    set_config(home.path(), "api_key_env", "ANTHROPIC_API_KEY".into());
+    let out = Command::new(env!("CARGO_BIN_EXE_barehand"))
+        .arg("bug-report")
+        .current_dir(work.path())
+        .env("BAREHAND_HOME", home.path())
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("(env ANTHROPIC_API_KEY)\n"), "{text}");
+}
+
+#[test]
+fn the_default_api_base_is_printed_whole() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    let path = home.path().join("config.json");
+    write(&path, r#"{"provider": "openai-responses"}"#);
     let out = bug_report(home.path(), work.path(), &[], None);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_clean(&text);
-    assert!(text.contains("(env not a variable name, hidden)"), "{text}");
+    assert!(
+        text.contains("api_base: https://api.openai.com/v1\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_closed_pipe_is_not_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_barehand"))
+        .arg("bug-report")
+        .current_dir(work.path())
+        .env("BAREHAND_HOME", home.path())
+        .stdout(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
 }
 
 #[test]
@@ -253,4 +308,35 @@ fn a_meta_that_is_not_an_object_is_reported() {
         text.contains("session_meta: error: not a JSON object"),
         "{text}"
     );
+}
+
+#[test]
+fn a_session_with_a_truncated_meta_can_still_be_reported() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    let meta = home
+        .path()
+        .join("sessions/20261201-000000-abcdef/.state/meta.json");
+    write(&meta, r#"{"status": "ru"#);
+    let out = bug_report(home.path(), work.path(), &["--session", "20261201"], None);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_clean(&text);
+    assert!(
+        text.contains("session: 20261201-000000-abcdef (meta.json missing or invalid)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("session_meta: error: invalid (unexpected end"),
+        "{text}"
+    );
+    // Loading the session's configuration reads its transcript format from meta.json too.
+    assert!(
+        text.contains("session_config: error: cannot read config.json or meta.json"),
+        "{text}"
+    );
+    // Without --session the report says that a session was left out.
+    let out = bug_report(home.path(), work.path(), &[], None);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("unreadable_sessions: 1 "), "{text}");
 }

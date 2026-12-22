@@ -5,11 +5,11 @@
 //! scheme, host, and port, and an error names its kind and position, never a value.
 
 use std::fmt::Write as _;
-use std::io::IsTerminal;
-use std::path::Path;
+use std::io::{IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
 
 use barehand::auth::AuthError;
-use barehand::cli::{SessionEntry, find_by_prefix, latest_in};
+use barehand::cli::{SessionEntry, latest_in, list_sessions};
 use barehand::config::{Config, ConfigError};
 use serde_json::Value;
 
@@ -52,8 +52,16 @@ const AUTH_MODES: &[&str] = &["api_key", "none"];
 pub fn run(home: &Path, session: Option<&str>) -> i32 {
     match report(home, session, &Terminal::detect()) {
         Ok(text) => {
-            print!("{text}");
-            0
+            let mut out = std::io::stdout().lock();
+            match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+                Ok(()) => 0,
+                // The reader, such as `head`, has seen enough.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+                Err(e) => {
+                    eprintln!("barehand: cannot write to stdout: {e}");
+                    1
+                }
+            }
         }
         Err(e) => {
             eprintln!("barehand: {e}");
@@ -87,7 +95,8 @@ impl Terminal {
 fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<String, String> {
     let root = home.join("sessions");
     // Fails early on a bad prefix, before anything is printed.
-    let named = session.map(|p| find_by_prefix(&root, p)).transpose()?;
+    let named = session.map(|p| find_session_dir(&root, p)).transpose()?;
+    let sessions = list_sessions(&root);
     let mut out = String::from("```\n");
     let line = |out: &mut String, key: &str, value: &dyn std::fmt::Display| {
         let _ = writeln!(out, "{key}: {value}");
@@ -137,6 +146,15 @@ fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<Str
         }
         None => line(&mut out, "workdir", &"unknown"),
     }
+    // Sessions without a readable meta.json are not listed, so the latest one may be among them.
+    let unreadable = session_dirs(&root).len().saturating_sub(sessions.len());
+    if unreadable > 0 {
+        line(
+            &mut out,
+            "unreadable_sessions",
+            &format_args!("{unreadable} (meta.json missing or invalid; not searched)"),
+        );
+    }
     let mut term = terminal
         .vars
         .iter()
@@ -145,8 +163,8 @@ fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<Str
     term.push(format!("stdin_tty={}", terminal.stdin_tty));
     term.push(format!("stdout_tty={}", terminal.stdout_tty));
     line(&mut out, "terminal", &term.join(" "));
-    if let Some(s) = named {
-        session_lines(&mut out, home, &s);
+    if let Some(dir) = named {
+        session_lines(&mut out, home, &dir, &sessions);
     }
     out.push_str("```\n");
     Ok(out)
@@ -168,19 +186,27 @@ fn config_lines(out: &mut String, home: &Path, cfg: &Config) {
         Err(AuthError::Io(e)) => format!("auth.json unreadable ({})", e.kind()),
         Err(AuthError::Json(e)) => format!("auth.json invalid ({})", json_position(&e)),
     };
+    let _ = writeln!(out, "api_key: {key} (env {})", key_env(cfg));
+}
+
+/// The name of the variable the key is read from, if it is safe to print. A key pasted where
+/// the name belongs can look like a name, so a custom one is printed only if it is set.
+fn key_env(cfg: &Config) -> &str {
     let env = cfg.effective_api_key_env();
-    // A key pasted where the variable's name belongs is not printed.
-    let env = if is_env_name(env) {
+    let set = std::env::var_os(env).is_some_and(|v| !v.is_empty());
+    if env == cfg.provider.default_api_key_env() || set {
         env
     } else {
-        "not a variable name, hidden"
-    };
-    let _ = writeln!(out, "api_key: {key} (env {env})");
+        "custom name, not set, hidden"
+    }
 }
 
 /// The API base reduced to scheme, host, and port, saying so when something was cut.
 fn api_base(cfg: &Config) -> String {
     let url = cfg.effective_api_base();
+    if url == cfg.provider.default_api_base() {
+        return url.to_string();
+    }
     let shown = barehand::config::redact_url(url);
     if shown == url {
         shown
@@ -189,19 +215,11 @@ fn api_base(cfg: &Config) -> String {
     }
 }
 
-fn is_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && name.len() <= 64
-}
-
 /// A configuration error without its message, which may quote a value from the file.
 fn config_error(e: &ConfigError) -> String {
     match e {
-        ConfigError::Io(e) => format!("cannot read config.json ({})", e.kind()),
+        // Also raised for a session's meta.json, which records its transcript format.
+        ConfigError::Io(e) => format!("cannot read config.json or meta.json ({})", e.kind()),
         ConfigError::NotAnObject => "config.json is not a JSON object".into(),
         ConfigError::Json(e) => format!("config.json invalid ({})", json_position(e)),
         ConfigError::Validation(_) => {
@@ -229,10 +247,55 @@ fn summary(s: &SessionEntry) -> String {
     text
 }
 
-/// The named session: its configuration and the allowed fields of its meta.
-fn session_lines(out: &mut String, home: &Path, s: &SessionEntry) {
-    let _ = writeln!(out, "session: {}", summary(s));
-    match Config::load(home, Some(&s.dir), false) {
+/// Every directory under `root`, which holds one per session, readable or not.
+fn session_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    read.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// The one session directory whose name starts with `prefix`. Matches names rather than
+/// listed sessions, so a session with a broken meta.json can still be reported.
+fn find_session_dir(root: &Path, prefix: &str) -> Result<PathBuf, String> {
+    // Every name starts with "", so an unset shell variable would select the only session.
+    if prefix.trim().is_empty() {
+        return Err("the session id prefix is empty".into());
+    }
+    let mut found: Vec<PathBuf> = session_dirs(root)
+        .into_iter()
+        .filter(|d| {
+            d.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+        })
+        .collect();
+    match found.len() {
+        0 => Err(format!("no session starts with {prefix:?}")),
+        1 => Ok(found.remove(0)),
+        n => Err(format!(
+            "{n} sessions start with {prefix:?}; type more of the id"
+        )),
+    }
+}
+
+/// The session in `dir`: its configuration and the allowed fields of its meta.
+fn session_lines(out: &mut String, home: &Path, dir: &Path, sessions: &[SessionEntry]) {
+    let id = dir.file_name().unwrap_or_default().to_string_lossy();
+    match sessions
+        .iter()
+        .find(|s| s.dir.file_name() == dir.file_name())
+    {
+        Some(s) => {
+            let _ = writeln!(out, "session: {}", summary(s));
+        }
+        None => {
+            let _ = writeln!(out, "session: {id} (meta.json missing or invalid)");
+        }
+    }
+    match Config::load(home, Some(dir), false) {
         Ok(loaded) => {
             let cfg = loaded.config;
             let _ = writeln!(out, "session_provider: {}", cfg.provider.name());
@@ -243,7 +306,7 @@ fn session_lines(out: &mut String, home: &Path, s: &SessionEntry) {
             let _ = writeln!(out, "session_config: error: {}", config_error(&e));
         }
     }
-    let meta = std::fs::read_to_string(s.dir.join(".state").join("meta.json"))
+    let meta = std::fs::read_to_string(dir.join(".state").join("meta.json"))
         .map_err(|e| format!("unreadable ({})", e.kind()))
         .and_then(|raw| {
             serde_json::from_str::<Value>(&raw)
@@ -272,21 +335,6 @@ fn session_lines(out: &mut String, home: &Path, s: &SessionEntry) {
             let _ = writeln!(out, "session_meta: error: {e}");
         }
     }
-    let inflight = s.dir.join(".state").join("inflight.json").exists();
+    let inflight = dir.join(".state").join("inflight.json").exists();
     let _ = writeln!(out, "session_inflight: {inflight}");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_variable_names_are_printed() {
-        assert!(is_env_name("ANTHROPIC_API_KEY"));
-        assert!(is_env_name("_key1"));
-        assert!(!is_env_name("sk-ant-abc123"));
-        assert!(!is_env_name("1KEY"));
-        assert!(!is_env_name(""));
-        assert!(!is_env_name(&"K".repeat(65)));
-    }
 }
