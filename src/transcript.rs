@@ -43,9 +43,15 @@
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
 //! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
 //! rolls back to `last_good` plus only what that restart's own recovery added (through
-//! [`TranscriptStore::append_pending_tail`]). The store does not merge `inflight.json`: recovery
-//! returns the calls it records so the caller can tell the model they may have run, and
-//! the file stays until the caller's next commit, which saves that note.
+//! [`TranscriptStore::append_pending_tail`]). The store itself does not merge `inflight.json`:
+//! recovery returns the calls it records, and `Agent::start` then merges those the transcript
+//! lacks into the transcript and the tail, with their synthetic results and a harness note
+//! telling the model they may have run. The tail keeps them until a request is accepted, also
+//! when no edit is pending, so a rejected edit rolls back to `last_good` plus them (Stage 1),
+//! not to bare `last_good`. A batch that `last_good` already ends with, results included, is
+//! neither merged nor reported as lost; if an edit removed some of its results, the note says
+//! instead that those calls finished. The file stays until the caller's next commit, which
+//! saves any note.
 //!
 //! [`TranscriptStore::recover_on_start`] classifies what is on disk into the
 //! `StartResume` branches of the TLA+ model and takes that branch's one action.
@@ -154,8 +160,9 @@ pub enum StartRecovery {
 pub struct Recovered {
     pub branch: StartRecovery,
     /// The items of `inflight.json`: tool calls of a batch the previous process started and
-    /// may not have finished. They are not merged into the transcript; the caller should
-    /// tell the model these commands may have run.
+    /// may not have finished. The store does not merge them into the transcript;
+    /// `Agent::start` merges the items the transcript lacks into the transcript and the
+    /// pending tail and adds a harness note telling the model these commands may have run.
     pub interrupted: Vec<Value>,
 }
 
@@ -961,7 +968,9 @@ impl TranscriptStore {
     /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
     ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
     ///
-    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged. It is left in
+    /// `inflight.json` is returned in [`Recovered::interrupted`], not merged here (the caller,
+    /// `Agent::start`, merges the batch items the transcript lacks into the items and the tail,
+    /// unless `last_good` already holds the batch with its results). It is left in
     /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
     /// caller's note about those calls. `last_good` is never written here.
     ///
