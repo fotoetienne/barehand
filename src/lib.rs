@@ -5,6 +5,7 @@ pub mod agent;
 mod attach;
 pub mod auth;
 pub mod bash;
+pub mod cache_entries;
 pub mod calltrace;
 #[cfg(feature = "cli")]
 pub mod cli;

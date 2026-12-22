@@ -796,6 +796,24 @@ fn wire_tool(tool: &Value) -> Value {
     json!({"type": "function", "function": function})
 }
 
+/// The wire index of each transcript item, or `None` for one that is not sent. Not for Mistral,
+/// where more messages are added.
+#[cfg(feature = "cli")]
+pub(crate) fn wire_indices(ctx: &SendContext<'_>) -> Vec<Option<usize>> {
+    let host = Host::of(ctx.cfg);
+    // The system prompt comes first.
+    let mut next = 1;
+    ctx.items
+        .iter()
+        .map(|item| {
+            wire_message(item, ctx, host).map(|_| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
+}
+
 /// Sanitize a clone of the transcript items for the wire, behind the system prompt.
 fn wire_messages(ctx: &SendContext<'_>, host: Host) -> Vec<Value> {
     let mut messages = Vec::with_capacity(ctx.items.len() + 1);

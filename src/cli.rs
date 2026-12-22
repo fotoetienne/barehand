@@ -18,7 +18,12 @@ use crate::agent::{
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::attach;
-use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
+use crate::cache_entries::{accepted_calls, live_entries};
+use crate::calltrace::{CallTraceError, TraceReader, default_trace_dir};
+use crate::config::{
+    CacheState, Config, Meta, PromptOverride, ProviderKind, SessionStatus, min_cache_tokens,
+    redact_url,
+};
 use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
 use crate::input::{Control, Input, Picked, Read, Typed, exit_now};
@@ -27,6 +32,7 @@ use crate::markdown::sanitize;
 use crate::message::{ImageAttachment, ImageError, ImageReader, UserMessage};
 use crate::output::{Printer, SessionPrinter, Shown};
 use crate::picker::{Row, one_line};
+use crate::providers::wire_indices;
 use crate::resume::{
     ColdPolicy, ResumeDecision, continued_in, end_of_chain, format_age, format_tokens,
     latest_savepoint, title_of,
@@ -1387,25 +1393,34 @@ fn read_transcript(dir: &Path) -> Result<Vec<Value>, String> {
 /// under `home`, from item `from` on. Only reads, so the session may be in use. Returns the exit
 /// code.
 pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
+    print_result(session_dir(home, session).and_then(|dir| {
+        let text = sanitize(&digest(&read_transcript(&dir)?, from));
+        Ok(text.into_bytes())
+    }))
+}
+
+/// The session `session` names: a session directory, or the start of an id under `home`.
+fn session_dir(home: &Path, session: &str) -> Result<PathBuf, String> {
+    let path = Path::new(session);
+    if path.join("transcript.json").is_file() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(find_by_prefix(&home.join("sessions"), session)?.dir)
+}
+
+/// Writes the output of a command that only reads to stdout, or its error to stderr. Returns the
+/// exit code.
+fn print_result(result: Result<Vec<u8>, String>) -> i32 {
     use std::io::Write;
-    let read = || -> Result<String, String> {
-        let path = Path::new(session);
-        let dir = if path.join("transcript.json").is_file() {
-            path.to_path_buf()
-        } else {
-            find_by_prefix(&home.join("sessions"), session)?.dir
-        };
-        Ok(sanitize(&digest(&read_transcript(&dir)?, from)))
-    };
-    let text = match read() {
-        Ok(text) => text,
+    let bytes = match result {
+        Ok(bytes) => bytes,
         Err(e) => {
             try_eprintln!("barehand: {e}");
             return 1;
         }
     };
     let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+    match out.write_all(&bytes).and_then(|()| out.flush()) {
         Ok(()) => 0,
         // The reader, such as `head`, has seen enough.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
@@ -1419,6 +1434,120 @@ pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
 /// Whether no command has run in the `fresh` session yet, after which [`reopen`] fails.
 fn can_reopen(fresh: &Agent) -> bool {
     fresh.meta().tool_calls == 0
+}
+
+// ----- call trace -----
+
+/// Prints request `n` of `session` (see [`print_digest`]) byte for byte as it was sent. Only
+/// reads. Returns the exit code.
+pub fn print_trace_body(home: &Path, session: &str, n: usize) -> i32 {
+    print_result(session_dir(home, session).and_then(|dir| {
+        let (path, trace) = open_trace(home, &read_meta(&dir)?)?;
+        trace.checked_body(n).map_err(|e| trace_error(&path, &e))
+    }))
+}
+
+/// Prints the live cache entries that the history of `session` (see [`print_digest`]) starts with,
+/// or of the one a command runs in (`BAREHAND_SESSION`). Only reads. Returns the exit code.
+pub fn print_cache_points(home: &Path, session: Option<&str>) -> i32 {
+    let session = match session {
+        Some(session) => Ok(session.to_string()),
+        None => std::env::var("BAREHAND_SESSION")
+            .map_err(|_| "name a session: BAREHAND_SESSION is not set".to_string()),
+    };
+    print_result(
+        session
+            .and_then(|session| session_dir(home, &session))
+            .and_then(|dir| cache_points(home, &dir))
+            .map(String::into_bytes),
+    )
+}
+
+fn cache_points(home: &Path, dir: &Path) -> Result<String, String> {
+    let cfg = Config::load(home, Some(dir), true)
+        .map_err(|e| e.to_string())?
+        .config;
+    let meta = read_meta(dir)?;
+    // Before the trace, which has every request that the journal names by then.
+    let path = dir.join("log").join("journal.jsonl");
+    let journal =
+        std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let accepted = accepted_calls(&journal, |model| min_cache_tokens(&cfg, model));
+    let Some(last) = accepted.last() else {
+        eprintln!("barehand: no live cache entries: the API has not accepted a request yet");
+        return Ok(String::new());
+    };
+    let (path, trace) = open_trace(home, &meta)?;
+    let sent = trace
+        .record(last.request)
+        .map_err(|e| trace_error(&path, &e))?;
+    if sent.cache_points.is_empty() {
+        eprintln!(
+            "barehand: the last request set no cache breakpoints, so its provider does not say \
+             which prefixes it caches"
+        );
+        return Ok(String::new());
+    }
+    let entries = live_entries(&trace, &accepted, now_ts()).map_err(|e| trace_error(&path, &e))?;
+    // The history that was accepted last. An edit made since is only in `transcript.json`.
+    let state = dir.join(".state");
+    let items = std::fs::read(state.join("transcript.last_good.json"))
+        .ok()
+        .and_then(|raw| parse_items(&raw).ok())
+        .map_or_else(|| read_transcript(dir), Ok)?;
+    let indices = wire_indices(&cfg, &meta, &items, &state.join("images"));
+    let first = indices.iter().flatten().next();
+    let mut out = String::new();
+    for entry in entries.iter().filter(|e| e.in_history) {
+        let item = match entry.message {
+            // The system prompt, which Chat sends as a message.
+            None => "-".to_string(),
+            Some(message) if first.is_some_and(|&first| message < first) => "-".to_string(),
+            Some(message) => match indices.iter().position(|&i| i == Some(message)) {
+                Some(item) => item.to_string(),
+                // It ends with a message that was not kept, such as a request for a savepoint.
+                None => continue,
+            },
+        };
+        out.push_str(&format!(
+            "{item:>6}  {:>13}  {:>9}\n",
+            entry.prefix_tokens, entry.secs_left as u64
+        ));
+    }
+    if out.is_empty() {
+        eprintln!("barehand: no live cache entries");
+        return Ok(out);
+    }
+    Ok(format!("  item  prefix_tokens  secs_left\n{out}"))
+}
+
+fn read_meta(dir: &Path) -> Result<Meta, String> {
+    let path = dir.join(".state").join("meta.json");
+    let raw = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("{} is damaged: {e}", path.display()))
+}
+
+/// The call trace of the session with `meta`, and its directory.
+fn open_trace(home: &Path, meta: &Meta) -> Result<(PathBuf, TraceReader), String> {
+    let id = &meta.session_id;
+    // It becomes a path.
+    let mut parts = Path::new(id).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("invalid session_id {id:?} in meta.json"));
+    }
+    let path = default_trace_dir(home, id);
+    if !path.join("requests.jsonl").is_file() {
+        return Err(format!("no call trace at {}", path.display()));
+    }
+    let trace = TraceReader::open(&path).map_err(|e| trace_error(&path, &e))?;
+    Ok((path, trace))
+}
+
+fn trace_error(path: &Path, e: &CallTraceError) -> String {
+    format!("cannot use the call trace at {}: {e}", path.display())
 }
 
 /// Opens the session that `fresh` was started for, and moves the cost of `fresh` to it.

@@ -261,6 +261,12 @@ enum Cmd {
     /// Read the transcript of a session.
     #[command(subcommand)]
     Transcript(TranscriptCmd),
+    /// Look at the prompt cache of a session.
+    #[command(subcommand)]
+    Cache(CacheCmd),
+    /// Read the call trace of a session.
+    #[command(subcommand)]
+    Trace(TraceCmd),
     /// Manage the skill that teaches other agents to use barehand.
     #[command(subcommand)]
     Skill(SkillCmd),
@@ -276,6 +282,28 @@ enum TranscriptCmd {
         /// Start at this item.
         #[arg(long, value_name = "IDX", default_value_t = 0)]
         from: usize,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum CacheCmd {
+    /// Print the live cache entries: the index of the last transcript item of each, the tokens up
+    /// to there, and the seconds left. An edit after such an item can still read the entry.
+    /// An estimate, for providers with cache breakpoints (Anthropic).
+    Points {
+        /// The start of a session id, or a session directory [default: $BAREHAND_SESSION].
+        session: Option<String>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum TraceCmd {
+    /// Print the body of a request exactly as it was sent.
+    Body {
+        /// The start of a session id, or a session directory.
+        session: String,
+        /// Which request, from 0. The journal has it as `request`.
+        n: usize,
     },
 }
 
@@ -1112,6 +1140,19 @@ fn main() {
                 &barehand_home(),
                 session,
                 *from,
+            ));
+        }
+        Some(Cmd::Cache(CacheCmd::Points { session })) => {
+            std::process::exit(barehand::cli::print_cache_points(
+                &barehand_home(),
+                session.as_deref(),
+            ));
+        }
+        Some(Cmd::Trace(TraceCmd::Body { session, n })) => {
+            std::process::exit(barehand::cli::print_trace_body(
+                &barehand_home(),
+                session,
+                *n,
             ));
         }
         Some(Cmd::Skill(SkillCmd::Install {

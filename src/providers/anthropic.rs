@@ -736,6 +736,12 @@ struct Wire {
     transcript_to_wire: Vec<Option<usize>>,
 }
 
+/// The wire index of each transcript item, or `None` for one that is not sent.
+#[cfg(feature = "cli")]
+pub(crate) fn wire_indices(ctx: &SendContext<'_>) -> Vec<Option<usize>> {
+    wire_messages(ctx).transcript_to_wire
+}
+
 /// Sanitize a clone of the transcript items for the wire.
 fn wire_messages(ctx: &SendContext<'_>) -> Wire {
     let max_bytes = ctx

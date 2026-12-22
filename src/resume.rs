@@ -458,7 +458,8 @@ impl Agent {
              latest history. `journal` logs every message, command, and result, with full outputs \
              in log/outputs/. `trace` has each request as it was sent, including what was later \
              removed from the history. If `barehand` is installed, `barehand transcript digest \
-             <dir>` prints a short version of `transcript` with the index of each item.{}\n\
+             <dir>` prints a short version of `transcript` with the index of each item, and \
+             `barehand trace body <dir> <n>` prints request <n> of `trace`, counted from 0.{}\n\
              </prior_session>",
             meta.session_id,
             session.dir.display(),
