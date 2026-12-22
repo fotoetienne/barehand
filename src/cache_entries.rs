@@ -7,7 +7,7 @@
 //! refresh the shorter entries inside it, which is not verified. If that is wrong, there are more
 //! live entries than reported.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use serde_json::{Map, Value};
 
@@ -21,12 +21,11 @@ use crate::session::sha256_hex;
 const LOOKBACK: usize = 20;
 /// What an image counts as when sizes are compared, instead of the length of its base64 text.
 const IMAGE_WEIGHT: usize = 6_000;
-/// The request fields besides the messages that an entry depends on.
-const FRAME_FIELDS: [&str; 9] = [
+/// The request fields besides the tools, the system prompt, and the messages that an entry
+/// depends on.
+const FRAME_FIELDS: [&str; 7] = [
     "model",
-    "system",
     "instructions",
-    "tools",
     "thinking",
     "output_config",
     "tool_choice",
@@ -58,8 +57,8 @@ pub struct AcceptedCall {
 pub struct LiveEntry {
     /// The last request that set a breakpoint there.
     pub request: usize,
-    /// The last message of the prefix, as an index into the messages of `request`. `None` if the
-    /// prefix ends before the first message.
+    /// The message in which the prefix ends, as an index into the messages of `request`. `None` if
+    /// it ends before the first message.
     pub message: Option<usize>,
     /// The size of the prefix. An estimate if no request ended there.
     pub prefix_tokens: u64,
@@ -85,9 +84,11 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
             continue;
         };
         let request = request as usize;
-        // A trace that was lost numbers its requests anew: the earlier calls are not in it.
-        while calls.last().is_some_and(|last| last.request >= request) {
-            calls.pop();
+        // A trace that was lost, or lost its end, numbers its requests anew. How many of the
+        // earlier calls it still has is not known: a request of the same number may be another
+        // one, which was rejected.
+        if calls.last().is_some_and(|last| last.request >= request) {
+            calls.clear();
         }
         let tokens = |key: &str| event[key].as_u64().unwrap_or(0);
         calls.push(AcceptedCall {
@@ -208,23 +209,22 @@ pub fn explain_edit_miss(
     }))
 }
 
-/// A list of messages that some request started with. Equal lists are the same node.
+/// The content of a request up to some block: tools, then the blocks of the system prompt, then
+/// those of the messages. Equal content is the same node.
 struct Node {
     parent: usize,
-    /// The number of messages.
+    /// The number of [`Piece`]s.
     depth: usize,
-    /// The size of the messages in [`weight`].
+    /// The size in [`weight`].
     weight: usize,
     /// The number of positions that count for [`LOOKBACK`].
     positions: usize,
     last_kind: BlockKind,
-    /// Whether one of the messages has an image.
-    has_image: bool,
-    /// Whether it has nothing but the system prompt, which Chat sends as a message.
+    /// Whether it has nothing but tools and the system prompt, which Chat sends as a message.
     system_only: bool,
 }
 
-/// The empty list.
+/// No content.
 const ROOT: usize = 0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -232,6 +232,17 @@ enum BlockKind {
     ToolUse,
     ToolResult,
     Other,
+}
+
+/// What one [`Node`] adds to its parent: a tool, a block of the system prompt or of a message, or
+/// the fields of a message that come after its content.
+struct Piece {
+    /// Tells apart pieces with different content.
+    key: String,
+    weight: usize,
+    kinds: Vec<BlockKind>,
+    has_image: bool,
+    system_only: bool,
 }
 
 /// A breakpoint.
@@ -250,7 +261,7 @@ struct Sent {
     /// The same for a prefix that ends with the system prompt or before: without images and
     /// [`MESSAGE_FIELDS`].
     system_frame: usize,
-    /// Its whole list of messages.
+    /// Its whole content.
     end: usize,
     marks: Vec<Mark>,
 }
@@ -264,110 +275,185 @@ struct Entry {
     tokens: u64,
 }
 
-/// The requests of a trace as paths in a tree of messages, so that equal prefixes are found
-/// without comparing them.
+/// The requests of a trace as paths in a tree of blocks, so that equal prefixes are found without
+/// comparing them.
 struct Prefixes {
     nodes: Vec<Node>,
-    /// The size of each frame in [`weight`].
-    frames: Vec<usize>,
     /// By trace index. `None` for a request that was stored as raw bytes.
     sent: Vec<Option<Sent>>,
 }
 
+/// The nodes of a trace, while it is read.
+struct Tree {
+    nodes: Vec<Node>,
+    children: BTreeMap<(usize, String), usize>,
+}
+
+impl Tree {
+    /// The node of `piece` behind `parent`. `data` is what the trace took out of the piece.
+    fn add(&mut self, parent: usize, piece: &Piece, data: Option<&String>) -> usize {
+        let key = match data {
+            None => piece.key.clone(),
+            Some(data) => format!("{} {data}", piece.key),
+        };
+        let nodes = &mut self.nodes;
+        *self.children.entry((parent, key)).or_insert_with(|| {
+            nodes.push(Node::after(parent, &nodes[parent], piece));
+            nodes.len() - 1
+        })
+    }
+}
+
+/// What a request has before its messages.
+struct Preamble {
+    /// The nodes of its tools and of the blocks of its system prompt.
+    tools: Vec<usize>,
+    system: Vec<usize>,
+    end: usize,
+    /// The other [`FRAME_FIELDS`].
+    fields: Value,
+}
+
+/// Where a breakpoint is.
+enum Place {
+    End,
+    Tool(usize),
+    System(usize),
+    /// A block of a message.
+    Block(usize, usize),
+}
+
 impl Prefixes {
     fn read(trace: &TraceReader) -> Result<Self, CallTraceError> {
-        let mut nodes = vec![Node {
-            parent: ROOT,
-            depth: 0,
-            weight: 0,
-            positions: 0,
-            last_kind: BlockKind::Other,
-            has_image: false,
-            system_only: true,
-        }];
-        let mut children: BTreeMap<(usize, String), usize> = BTreeMap::new();
-        // Keys by blob hash, and frame numbers by key.
-        let mut item_keys: BTreeMap<&str, String> = BTreeMap::new();
-        let mut frame_of: BTreeMap<(&str, Option<&str>, bool), (usize, usize)> = BTreeMap::new();
-        let mut frame_keys: BTreeMap<String, usize> = BTreeMap::new();
-        let mut frames = Vec::new();
-        let mut path: Vec<usize> = Vec::new();
+        let mut tree = Tree {
+            nodes: vec![Node {
+                parent: ROOT,
+                depth: 0,
+                weight: 0,
+                positions: 0,
+                last_kind: BlockKind::Other,
+                system_only: true,
+            }],
+            children: BTreeMap::new(),
+        };
+        let mut pieces: BTreeMap<&str, Vec<Piece>> = BTreeMap::new();
+        // By the hash of the frame and what the trace took out of it.
+        let mut preambles: BTreeMap<(&str, String), Preamble> = BTreeMap::new();
+        let mut frames: BTreeMap<String, usize> = BTreeMap::new();
+        // Of the last request: its messages, what the trace took out of them, their nodes, and the
+        // node before them.
+        let mut shas: Vec<&str> = Vec::new();
+        let mut data: BTreeMap<(usize, usize), String> = BTreeMap::new();
+        let mut path: Vec<Vec<usize>> = Vec::new();
+        let mut start = ROOT;
         let mut sent = Vec::with_capacity(trace.len());
         for (index, record) in trace.records().iter().enumerate() {
             if record.raw.is_some() {
+                shas.clear();
                 path.clear();
+                data.clear();
                 sent.push(None);
                 continue;
             }
-            if record.keep > path.len() {
+            if record.keep > shas.len() {
                 return Err(CallTraceError::InvalidDelta {
                     index,
                     keep: record.keep,
-                    prev_len: path.len(),
+                    prev_len: shas.len(),
                 });
             }
-            path.truncate(record.keep);
+            shas.truncate(record.keep);
+            shas.extend(record.add.iter().map(String::as_str));
             for sha in &record.add {
-                let parent = path.last().copied().unwrap_or(ROOT);
-                let known = item_keys
-                    .get(sha.as_str())
-                    .and_then(|key| children.get(&(parent, key.clone())));
-                let node = match known {
-                    Some(&node) => node,
-                    None => {
-                        let item = normalized(trace.blob_value(index, sha)?);
-                        let key = sha256_hex(&serde_json::to_vec(&item)?);
-                        item_keys.insert(sha, key.clone());
-                        *children.entry((parent, key)).or_insert_with(|| {
-                            nodes.push(Node::after(parent, &nodes[parent], &item));
-                            nodes.len() - 1
-                        })
-                    }
-                };
-                path.push(node);
+                if !pieces.contains_key(sha.as_str()) {
+                    pieces.insert(sha, message_pieces(trace.blob_value(index, sha)?));
+                }
             }
-            let items_key = record.items_key.as_deref();
-            let images = nodes[path.last().copied().unwrap_or(ROOT)].has_image;
-            let (frame, system_frame) =
-                match frame_of.get(&(record.frame.as_str(), items_key, images)) {
-                    Some(&known) => known,
-                    None => {
-                        let mut fields = trace.blob_value(index, &record.frame)?;
-                        if let Value::Object(map) = &mut fields {
-                            map.retain(|key, _| FRAME_FIELDS.contains(&key.as_str()));
-                        }
-                        let mut number = |scope: &str, fields: &Value| {
-                            let key = format!("{scope} {items_key:?} {fields}");
-                            *frame_keys.entry(key).or_insert_with(|| {
-                                frames.push(weight(fields));
-                                frames.len() - 1
-                            })
-                        };
-                        let scope = if images { "with images" } else { "messages" };
-                        let frame = number(scope, &fields);
-                        if let Value::Object(map) = &mut fields {
-                            map.retain(|key, _| !MESSAGE_FIELDS.contains(&key.as_str()));
-                        }
-                        let both = (frame, number("system", &fields));
-                        frame_of.insert((&record.frame, items_key, images), both);
-                        both
+
+            let taken = TakenOut::of(record);
+            let preamble = match preambles.entry((&record.frame, taken.frame)) {
+                btree_map::Entry::Occupied(known) => known.into_mut(),
+                btree_map::Entry::Vacant(new) => {
+                    let fields = trace.blob_value(index, &record.frame)?;
+                    new.insert(Preamble::read(&mut tree, fields, &taken.preamble))
+                }
+            };
+
+            // The leading messages that are the same as in the last request.
+            let mut same = record.keep.min(path.len());
+            if preamble.end != start {
+                same = 0;
+            }
+            for (&(message, block), text) in &data {
+                if taken.messages.get(&(message, block)) != Some(text) {
+                    same = same.min(message);
+                }
+            }
+            for (&(message, block), text) in &taken.messages {
+                if data.get(&(message, block)) != Some(text) {
+                    same = same.min(message);
+                }
+            }
+            start = preamble.end;
+            data = taken.messages;
+            path.truncate(same);
+            for (message, sha) in shas.iter().enumerate().skip(same) {
+                let mut node = last_node(&path, start);
+                let mut blocks = Vec::new();
+                for (block, piece) in pieces[sha].iter().enumerate() {
+                    node = tree.add(node, piece, data.get(&(message, block)));
+                    blocks.push(node);
+                }
+                path.push(blocks);
+            }
+
+            let images = shas
+                .iter()
+                .any(|sha| pieces[sha].iter().any(|p| p.has_image));
+            let mut number = |scope: &str, fields: &Value| {
+                let next = frames.len();
+                let key = format!("{scope} {:?} {fields}", record.items_key);
+                *frames.entry(key).or_insert(next)
+            };
+            let scope = if images { "with images" } else { "messages" };
+            let frame = number(scope, &preamble.fields);
+            let mut fields = preamble.fields.clone();
+            if let Value::Object(map) = &mut fields {
+                map.retain(|key, _| !MESSAGE_FIELDS.contains(&key.as_str()));
+            }
+            let system_frame = number("system", &fields);
+
+            let end = last_node(&path, start);
+            let marks = record.cache_points.iter().filter_map(|point| {
+                let (place, ttl_s) = breakpoint(point, record.items_key.as_deref())?;
+                let (message, node) = match place {
+                    Place::End => (path.len().checked_sub(1), end),
+                    Place::Tool(tool) => (None, *preamble.tools.get(tool)?),
+                    Place::System(block) => (None, *preamble.system.get(block)?),
+                    Place::Block(message, block) => {
+                        (Some(message), *path.get(message)?.get(block)?)
                     }
                 };
+                Some(Mark {
+                    message,
+                    node,
+                    ttl_s,
+                })
+            });
             sent.push(Some(Sent {
                 frame,
                 system_frame,
-                end: path.last().copied().unwrap_or(ROOT),
-                marks: marks(record, &path),
+                end,
+                marks: marks.collect(),
             }));
         }
         Ok(Self {
-            nodes,
-            frames,
+            nodes: tree.nodes,
             sent,
         })
     }
 
-    /// What an entry of `sent` at `node` depends on besides the messages.
+    /// What an entry of `sent` at `node` depends on besides the content.
     fn frame(&self, sent: &Sent, node: usize) -> usize {
         if self.nodes[node].system_only {
             sent.system_frame
@@ -376,12 +462,12 @@ impl Prefixes {
         }
     }
 
-    /// Whether `sent`, whose messages are `path`, starts with the prefix of `entry`.
+    /// Whether `sent`, whose content is `path`, starts with the prefix of `entry`.
     fn starts_with(&self, sent: &Sent, path: &BTreeSet<usize>, entry: &Entry) -> bool {
         path.contains(&entry.mark.node) && self.frame(sent, entry.mark.node) == entry.frame
     }
 
-    /// `node` and every shorter list it starts with.
+    /// `node` and every shorter prefix it starts with.
     fn path(&self, mut node: usize) -> BTreeSet<usize> {
         let mut path = BTreeSet::from([ROOT]);
         while node != ROOT {
@@ -463,7 +549,7 @@ impl Prefixes {
             .collect()
     }
 
-    /// The size of the prefix `node`, which the request `whole` (its messages and its size) starts
+    /// The size of the prefix `node`, which the request `whole` (its content and its size) starts
     /// with. Between two prefixes of known size, tokens are taken to be spread like [`weight`].
     fn tokens(
         &self,
@@ -472,7 +558,7 @@ impl Prefixes {
         node: usize,
         whole: (usize, u64),
     ) -> u64 {
-        let weight = |node: usize| self.frames[frame] + self.nodes[node].weight;
+        let weight = |node: usize| self.nodes[node].weight;
         let mut below = node;
         let (low_weight, low) = loop {
             if let Some(&tokens) = sizes.get(&(frame, below)) {
@@ -494,89 +580,207 @@ impl Prefixes {
 }
 
 impl Node {
-    fn after(parent: usize, before: &Node, item: &Value) -> Self {
+    fn after(parent: usize, before: &Node, piece: &Piece) -> Self {
         let mut node = Node {
             parent,
             depth: before.depth + 1,
-            weight: before.weight + weight(item),
+            weight: before.weight + piece.weight,
             positions: before.positions,
             last_kind: before.last_kind,
-            has_image: before.has_image || has_image(&item["content"]),
-            system_only: before.system_only && item["role"] == "system",
+            system_only: before.system_only && piece.system_only,
         };
-        let mut add = |kind: BlockKind| {
+        for &kind in &piece.kinds {
             // Consecutive tool calls count as one, and so do consecutive results.
             if kind == BlockKind::Other || kind != node.last_kind {
                 node.positions += 1;
             }
             node.last_kind = kind;
-        };
-        if item["role"] == "tool" {
-            add(BlockKind::ToolResult);
-            return node;
-        }
-        match &item["content"] {
-            Value::Array(blocks) => blocks.iter().for_each(|block| {
-                add(match block["type"].as_str() {
-                    Some("tool_use") => BlockKind::ToolUse,
-                    Some("tool_result") => BlockKind::ToolResult,
-                    _ => BlockKind::Other,
-                });
-            }),
-            Value::Null => {}
-            _ => add(BlockKind::Other),
-        }
-        for _ in item["tool_calls"].as_array().into_iter().flatten() {
-            add(BlockKind::ToolUse);
         }
         node
     }
 }
 
-/// The breakpoints of a request whose messages are `path`.
-fn marks(record: &RequestRecord, path: &[usize]) -> Vec<Mark> {
-    use PathSegment::{Index, Key};
-    let items_key = record.items_key.as_deref();
-    let mark = |point: &CachePoint| {
-        let ttl = parse_cache_ttl(&point.value)?;
-        let message = match point.path.as_slice() {
-            // The last message that can be cached, which is the last one.
-            [] => path.len().checked_sub(1),
-            [Key(key), Index(message), Key(content), Index(_)]
-                if Some(key.as_str()) == items_key && content == "content" =>
-            {
-                Some(*message)
-            }
-            [Key(key), Index(_)] if key == "tools" || key == "system" => None,
-            // A field of that name in a tool call or a tool schema.
-            _ => return None,
-        };
-        let node = match message {
-            Some(message) => *path.get(message)?,
-            None => ROOT,
-        };
-        Some(Mark {
-            message,
-            node,
-            ttl_s: cache_ttl_secs(ttl) as f64,
-        })
-    };
-    record.cache_points.iter().filter_map(mark).collect()
+/// The node behind the messages `path`, which start behind `start`.
+fn last_node(path: &[Vec<usize>], start: usize) -> usize {
+    path.last()
+        .and_then(|blocks| blocks.last())
+        .copied()
+        .unwrap_or(start)
 }
 
-/// `item` with a single text part as a plain string. In Chat requests only a message with a
-/// breakpoint has the longer form, and the provider treats both alike.
-fn normalized(mut item: Value) -> Value {
-    if let Some(content) = item.get_mut("content")
-        && let Value::Array(parts) = content
-        && let [Value::Object(part)] = parts.as_mut_slice()
-        && part.len() == 2
-        && part.get("type").and_then(Value::as_str) == Some("text")
-        && let Some(Value::String(text)) = part.get_mut("text")
-    {
-        *content = Value::String(std::mem::take(text));
+impl Preamble {
+    /// Splits the frame of a request. `taken` is what the trace took out of its tools and system
+    /// prompt.
+    fn read(tree: &mut Tree, mut frame: Value, taken: &BTreeMap<(&str, usize), String>) -> Self {
+        let mut node = ROOT;
+        let mut add = |name: &'static str| {
+            let blocks = match frame.get_mut(name).map(Value::take) {
+                None => Vec::new(),
+                Some(Value::Array(blocks)) => blocks,
+                Some(whole) => vec![whole],
+            };
+            let blocks = blocks.into_iter().enumerate();
+            blocks
+                .map(|(index, block)| {
+                    let block = plain_text(block);
+                    let piece = Piece {
+                        key: format!("{name} {}", hash(&block)),
+                        weight: weight(&block),
+                        kinds: vec![BlockKind::Other],
+                        has_image: false,
+                        system_only: true,
+                    };
+                    node = tree.add(node, &piece, taken.get(&(name, index)));
+                    node
+                })
+                .collect()
+        };
+        let (tools, system) = (add("tools"), add("system"));
+        if let Value::Object(map) = &mut frame {
+            map.retain(|key, _| FRAME_FIELDS.contains(&key.as_str()));
+        }
+        Self {
+            tools,
+            system,
+            end: node,
+            fields: frame,
+        }
     }
-    item
+}
+
+/// The parts of a message: one for each block of its content, and one for the fields behind it.
+fn message_pieces(mut message: Value) -> Vec<Piece> {
+    let role = message["role"].as_str().unwrap_or_default().to_string();
+    let blocks = match message.get_mut("content").map(Value::take) {
+        Some(Value::Array(blocks)) if !blocks.is_empty() => blocks,
+        Some(content) => vec![content],
+        None => vec![Value::Null],
+    };
+    let kind = |block: &Value| match block["type"].as_str() {
+        _ if role == "tool" => BlockKind::ToolResult,
+        Some("tool_use") => BlockKind::ToolUse,
+        Some("tool_result") => BlockKind::ToolResult,
+        _ => BlockKind::Other,
+    };
+    let mut pieces: Vec<Piece> = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let has_image = has_image(&block);
+            let kinds = match block {
+                Value::Null => Vec::new(),
+                _ => vec![kind(&block)],
+            };
+            let block = plain_text(block);
+            // The first one starts the message.
+            let start = if index == 0 { "message" } else { "block" };
+            Piece {
+                key: format!("{start} {role:?} {}", hash(&block)),
+                weight: weight(&block),
+                kinds,
+                has_image,
+                system_only: role == "system",
+            }
+        })
+        .collect();
+    if let Value::Object(rest) = &mut message {
+        rest.retain(|key, _| key != "role" && key != "content");
+        if !rest.is_empty() {
+            let calls = message["tool_calls"].as_array().map_or(0, Vec::len);
+            pieces.push(Piece {
+                key: format!("rest {}", hash(&message)),
+                weight: weight(&message),
+                kinds: vec![BlockKind::ToolUse; calls],
+                has_image: false,
+                system_only: role == "system",
+            });
+        }
+    }
+    pieces
+}
+
+/// The `cache_control` fields of a request that are no breakpoints but data, such as an argument
+/// of a tool call. The trace takes both out of the content that it stores.
+struct TakenOut<'a> {
+    /// All of those outside the messages.
+    frame: String,
+    /// Those in the tools and the system prompt, by field and index.
+    preamble: BTreeMap<(&'a str, usize), String>,
+    /// By message and block.
+    messages: BTreeMap<(usize, usize), String>,
+}
+
+impl<'a> TakenOut<'a> {
+    fn of(record: &'a RequestRecord) -> Self {
+        use PathSegment::{Index, Key};
+        let items_key = record.items_key.as_deref();
+        let mut taken = Self {
+            frame: String::new(),
+            preamble: BTreeMap::new(),
+            messages: BTreeMap::new(),
+        };
+        for point in &record.cache_points {
+            if breakpoint(point, items_key).is_some() {
+                continue;
+            }
+            let text = format!("{point:?};");
+            match point.path.as_slice() {
+                [Key(key), Index(message), rest @ ..] if Some(key.as_str()) == items_key => {
+                    let block = match rest {
+                        [Key(content), Index(block), ..] if content == "content" => *block,
+                        // Before all of the message, which can only leave out entries.
+                        _ => 0,
+                    };
+                    *taken.messages.entry((*message, block)).or_default() += &text;
+                    continue;
+                }
+                [Key(key), Index(index), ..] => {
+                    *taken.preamble.entry((key, *index)).or_default() += &text;
+                }
+                [Key(key), ..] => *taken.preamble.entry((key, 0)).or_default() += &text,
+                _ => {}
+            }
+            taken.frame += &text;
+        }
+        taken
+    }
+}
+
+/// The place and TTL of `point`, or `None` if it is not a breakpoint.
+fn breakpoint(point: &CachePoint, items_key: Option<&str>) -> Option<(Place, f64)> {
+    use PathSegment::{Index, Key};
+    let ttl_s = cache_ttl_secs(parse_cache_ttl(&point.value)?) as f64;
+    let place = match point.path.as_slice() {
+        // The last block that can be cached, which is the last one.
+        [] => Place::End,
+        [Key(key), Index(message), Key(content), Index(block)]
+            if Some(key.as_str()) == items_key && content == "content" =>
+        {
+            Place::Block(*message, *block)
+        }
+        [Key(key), Index(tool)] if key == "tools" => Place::Tool(*tool),
+        [Key(key), Index(block)] if key == "system" => Place::System(*block),
+        [Key(key)] if key == "system" => Place::System(0),
+        _ => return None,
+    };
+    Some((place, ttl_s))
+}
+
+/// `block` as a string if it is only text. In Chat requests only a message with a breakpoint has
+/// the longer form, and the provider treats both alike.
+fn plain_text(mut block: Value) -> Value {
+    if let Value::Object(map) = &mut block
+        && map.len() == 2
+        && map.get("type").and_then(Value::as_str) == Some("text")
+        && let Some(Value::String(text)) = map.get_mut("text")
+    {
+        return Value::String(std::mem::take(text));
+    }
+    block
+}
+
+fn hash(value: &Value) -> String {
+    sha256_hex(value.to_string().as_bytes())
 }
 
 fn is_image(block: &Map<String, Value>) -> bool {
@@ -586,13 +790,14 @@ fn is_image(block: &Map<String, Value>) -> bool {
     )
 }
 
-/// Whether the `content` of a message, or of a tool result in it, has an image.
-fn has_image(content: &Value) -> bool {
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|block| block.as_object().is_some_and(is_image) || has_image(&block["content"]))
+/// Whether `block` is an image, or a tool result with one.
+fn has_image(block: &Value) -> bool {
+    block.as_object().is_some_and(is_image)
+        || block["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(has_image)
 }
 
 /// Roughly the length of `value` as JSON, but an image counts [`IMAGE_WEIGHT`].

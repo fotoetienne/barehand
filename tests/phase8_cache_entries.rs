@@ -164,6 +164,114 @@ fn a_new_trace_replaces_the_calls_of_a_lost_one() {
     let calls = accepted_calls(journal.as_bytes(), |_| 0);
     let calls: Vec<_> = calls.iter().map(|c| (c.request, c.sent_at)).collect();
     assert_eq!(calls, [(0, 3.0), (1, 4.0)]);
+
+    // Request 0 of the new trace was rejected, and is not the old request 0.
+    let journal = [line(0, 1.0), line(1, 2.0), line(2, 3.0), line(1, 4.0)].concat();
+    let calls = accepted_calls(journal.as_bytes(), |_| 0);
+    let calls: Vec<_> = calls.iter().map(|c| (c.request, c.sent_at)).collect();
+    assert_eq!(calls, [(1, 4.0)]);
+}
+
+/// The trace takes every `cache_control` out of the content it compares.
+#[test]
+fn a_changed_cache_control_argument_or_schema_is_a_change() {
+    let body = |argument: &str, schema: &str| {
+        let mut messages = texts(0..3);
+        messages[1] = json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "a", "name": "t", "input": {"cache_control": argument}}]});
+        let mut body = request(&messages, &[(0, FIVE_MIN)], Some(FIVE_MIN));
+        body["tools"] = json!([{"name": "t", "input_schema": {"cache_control": schema}}]);
+        body
+    };
+    let in_history = |requests: &[Value]| {
+        let (_dir, trace) = record(requests);
+        let calls: Vec<_> = (0..requests.len())
+            .map(|n| call(n, 1000.0 + n as f64, 300))
+            .collect();
+        live_entries(&trace, &calls, 1010.0)
+            .unwrap()
+            .iter()
+            .map(|e| (e.message, e.request, e.in_history))
+            .collect::<Vec<_>>()
+    };
+    let same = [(Some(0), 1, true), (Some(2), 1, true)];
+    assert_eq!(in_history(&[body("x", "s"), body("x", "s")]), same);
+    // Message 1 is reused by the trace, but is another one.
+    assert_eq!(
+        in_history(&[body("x", "s"), body("y", "s")]),
+        [(Some(0), 1, true), (Some(2), 0, false), (Some(2), 1, true)]
+    );
+    // And back again.
+    assert_eq!(
+        in_history(&[body("x", "s"), body("y", "s"), body("x", "s")]),
+        [(Some(0), 2, true), (Some(2), 1, false), (Some(2), 2, true)]
+    );
+    assert_eq!(in_history(&[body("x", "s"), body("x", "r")]).len(), 4);
+}
+
+/// Claude on OpenRouter: the breakpoint is at the last text, which can be before an image.
+#[test]
+fn an_entry_ends_at_its_block_not_at_its_message() {
+    let body = |image: &str| {
+        json!({"model": "anthropic/claude", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "x".repeat(6_000), "cache_control": {"type": "ephemeral"}},
+            {"type": "image_url", "image_url": {"url": image}}]}]})
+    };
+    let (_dir, trace) = record(&[body("data:a"), body("data:b")]);
+    let calls = [call(0, 1000.0, 3000), call(1, 1010.0, 3000)];
+    let live = live_entries(&trace, &calls, 1020.0).unwrap();
+    // One entry for both, without the image.
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!((live[0].message, live[0].in_history), (Some(0), true));
+    assert!((1400..1600).contains(&live[0].prefix_tokens), "{live:?}");
+    let miss = explain_edit_miss(&trace, &calls, 1, 1010.0, 0).unwrap();
+    assert_eq!(miss.unwrap().cause, MissCause::Unexpected);
+}
+
+#[test]
+fn breakpoints_in_the_tools_and_the_system_prompt_are_separate_entries() {
+    let body = |system: &str| {
+        let mut body = request(&texts(0..1), &[], None);
+        body["tools"] = json!([
+            {"name": "a", "description": "d".repeat(1_000)},
+            {"name": "b", "description": "d".repeat(1_000),
+             "cache_control": {"type": "ephemeral", "ttl": ONE_HOUR}}]);
+        body["system"] = json!([
+            {"type": "text", "text": system.repeat(1_000)},
+            {"type": "text", "text": "end", "cache_control": {"type": "ephemeral"}}]);
+        body
+    };
+    let (_dir, trace) = record(&[body("x"), body("y")]);
+    let calls = [call(0, 1000.0, 3000), call(1, 1100.0, 3000)];
+    let live = live_entries(&trace, &calls[..1], 1010.0).unwrap();
+    let left: Vec<_> = live.iter().map(|e| (e.message, e.secs_left)).collect();
+    assert_eq!(left, [(None, 3590.0), (None, 290.0)]);
+    let (tools, system) = (live[0].prefix_tokens, live[1].prefix_tokens);
+    assert!((1800..2200).contains(&tools), "{tools}");
+    assert!((2800..3000).contains(&system), "{system}");
+    // Another system prompt still reads the tools.
+    let live = live_entries(&trace, &calls, 1110.0).unwrap();
+    let got: Vec<_> = live.iter().map(|e| (e.request, e.in_history)).collect();
+    assert_eq!(got, [(1, true), (0, false), (1, true)]);
+
+    // Each tool is a position of the lookback.
+    let with_tools = |count: usize, marked: usize| {
+        let mut body = request(&texts(0..1), &[], Some(FIVE_MIN));
+        let mut tools: Vec<Value> = (0..count).map(|n| json!({"name": n.to_string()})).collect();
+        if let Some(tool) = tools.get_mut(marked) {
+            tool["cache_control"] = json!({"type": "ephemeral"});
+        }
+        body["tools"] = json!(tools);
+        body
+    };
+    // The system prompt and the message come after the tools.
+    for (count, cause) in [(18, MissCause::Unexpected), (19, MissCause::OutOfLookback)] {
+        let mut second = with_tools(count, usize::MAX);
+        second["messages"] = json!([text("edited")]);
+        let (_dir, trace) = record(&[with_tools(count, 0), second]);
+        let miss = explain_edit_miss(&trace, &[call(0, 1000.0, 3000)], 1, 1001.0, 0).unwrap();
+        assert_eq!(miss.unwrap().cause, cause, "{count}");
+    }
 }
 
 #[test]
@@ -283,7 +391,7 @@ fn a_changed_model_system_prompt_or_effort_has_its_own_entries() {
 fn the_system_prompt_stays_cached_when_only_the_messages_are_dropped() {
     let mark = json!({"type": "ephemeral"});
     let system = json!({"role": "system", "content": [
-        {"type": "text", "text": "be brief", "cache_control": mark}]});
+        {"type": "text", "text": "be brief ".repeat(100), "cache_control": mark}]});
     let user = |last: Value| json!({"role": "user", "content": [last]});
     let image = json!({"type": "image_url", "image_url": {"url": "data:"}, "cache_control": mark});
     let words = json!({"type": "text", "text": "hi", "cache_control": mark});
@@ -318,7 +426,7 @@ fn the_system_prompt_stays_cached_when_only_the_messages_are_dropped() {
 fn a_breakpoint_in_the_system_field_outlives_an_image() {
     let marked = |messages: &[Value]| {
         let mut body = request(messages, &[], Some(FIVE_MIN));
-        body["system"] = json!([{"type": "text", "text": "be brief",
+        body["system"] = json!([{"type": "text", "text": "be brief ".repeat(100),
                                  "cache_control": {"type": "ephemeral"}}]);
         body
     };
