@@ -12,14 +12,24 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use nu_ansi_term::Style;
 use reedline::{
-    EditCommand, Emacs, FileBackedHistory, History, HistoryItem, KeyCode, KeyModifiers, Prompt,
-    PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, Signal,
-    default_emacs_keybindings,
+    Color, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
+    KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
+    ReedlineRawEvent, Signal, StyledText, default_emacs_keybindings,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
+use unicode_width::UnicodeWidthStr;
 
 use crate::cli::Signals;
+use crate::markdown::{BOLD, DIM, RESET, sanitize};
+use crate::output::{styled_stdout, terminal_size, terminal_width};
+
+/// In front of the first line of a message.
+const MARKER: &str = "> ";
+/// In front of its other lines.
+const INDENT: &str = "  ";
+const MARKER_STYLE: &str = "\x1b[1;32m";
 
 /// Prompts kept in the history file.
 const HISTORY_LIMIT: usize = 10_000;
@@ -49,33 +59,132 @@ pub(crate) enum Read {
     Terminate,
 }
 
+/// How prompts look, so that they are easy to find in the scrollback.
+#[derive(Clone, Copy)]
+struct Look {
+    /// A person at a terminal reads the prompts. If not, there are no separators.
+    terminal: bool,
+    styled: bool,
+}
+
+impl Look {
+    fn detect() -> Self {
+        let terminal = std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal();
+        Self {
+            terminal,
+            styled: terminal && styled_stdout(),
+        }
+    }
+
+    fn style(self, style: &str, text: &str) -> String {
+        if self.styled {
+            format!("{style}{text}{RESET}")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn marker(self) -> String {
+        self.style(MARKER_STYLE, MARKER)
+    }
+
+    /// The line between the output of a turn and the next prompt. One column stays free, because
+    /// some terminals wrap a line that fills the last one.
+    fn separator(self, width: usize) -> String {
+        let dash = if self.styled { "─" } else { "-" };
+        self.style(DIM, &dash.repeat(width.saturating_sub(1).max(1)))
+    }
+
+    /// Prints the separator for the current width of the terminal, on stderr like the prompt.
+    fn print_separator(self) {
+        if self.terminal {
+            // Not `eprintln`, which panics when the terminal is gone.
+            let _ = writeln!(std::io::stderr(), "{}", self.separator(terminal_width()));
+        }
+    }
+
+    /// Prints a submitted message again if it filled the screen. The editor then showed only its
+    /// end, over whatever was there, the separator included.
+    fn reprint_tall(self, text: &str) {
+        if self.terminal && fills_screen(text) {
+            let mut err = std::io::stderr();
+            // The whole screen belongs to the message, so it can be cleared.
+            let _ = write!(err, "\x1b[H\x1b[J");
+            self.print_separator();
+            let _ = writeln!(err, "{}", self.message(text));
+        }
+    }
+
+    /// A message as the editor would have left it on the screen.
+    fn message(self, text: &str) -> String {
+        let text = sanitize(text);
+        let lines: Vec<String> = text.split('\n').map(|l| self.style(BOLD, l)).collect();
+        format!("{}{}", self.marker(), lines.join(&format!("\n{INDENT}")))
+    }
+}
+
+/// Whether a message fills the screen, so that the editor draws over everything else on it.
+fn fills_screen(text: &str) -> bool {
+    let (columns, rows) = terminal_size();
+    editor_rows(text, columns) >= rows
+}
+
+/// The rows `reedline` counts for a message on a terminal with this many columns.
+fn editor_rows(text: &str, columns: usize) -> usize {
+    text.split('\n')
+        .map(|line| {
+            let width = INDENT.width() + mask_controls(line).width();
+            width.div_ceil(columns).max(1)
+        })
+        .sum()
+}
+
+pub(crate) struct Input {
+    source: Source,
+    look: Look,
+    /// Something was printed since the last separator, other than empty or abandoned prompts.
+    separate: bool,
+}
+
 /// Where input comes from.
-pub(crate) enum Input {
+enum Source {
     Lines(UnboundedReceiver<String>),
     Editor(Box<Editor>),
 }
 
 impl Input {
-    /// The editor needs a terminal on both ends: it reads keys from stdin and draws on stdout.
+    /// The editor reads keys from stdin and draws on stderr. It is not used when stdout is not a
+    /// terminal.
     pub(crate) fn new(home: &Path) -> Self {
+        let look = Look::detect();
         let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
         let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        if dumb || !terminal || stdin_cannot_be_polled() {
-            return Self::Lines(spawn_text_reader());
+        let source = if dumb || !terminal || stdin_cannot_be_polled() {
+            Source::Lines(spawn_text_reader())
+        } else {
+            Source::Editor(Box::new(Editor {
+                history: home.join("history"),
+                history_on: false,
+                look,
+                separator: Arc::default(),
+                unsaved: Vec::new(),
+                message: None,
+                answer: None,
+                control: Arc::default(),
+            }))
+        };
+        Self {
+            source,
+            look,
+            separate: true,
         }
-        Self::Editor(Box::new(Editor {
-            history: home.join("history"),
-            history_on: false,
-            unsaved: Vec::new(),
-            message: None,
-            answer: None,
-            control: Arc::default(),
-        }))
     }
 
     /// Turns the history file on or off, for the messages read from now on.
     pub(crate) fn set_history(&mut self, on: bool) {
-        if let Self::Editor(e) = self
+        if let Source::Editor(e) = &mut self.source
             && e.history_on != on
         {
             e.history_on = on;
@@ -85,15 +194,17 @@ impl Input {
 
     /// What sets the label at the right end of the prompt, which only the editor has.
     pub(crate) fn control(&self) -> Option<Arc<Control>> {
-        match self {
-            Self::Lines(_) => None,
-            Self::Editor(e) => Some(e.control.clone()),
+        match &self.source {
+            Source::Lines(_) => None,
+            Source::Editor(e) => Some(e.control.clone()),
         }
     }
 
     /// Adds a message that [`Input::message`] did not read to the history.
     pub(crate) async fn remember(&mut self, text: &str) {
-        let Self::Editor(e) = self else { return };
+        let Source::Editor(e) = &mut self.source else {
+            return;
+        };
         if text.trim().is_empty() {
             return;
         }
@@ -116,35 +227,70 @@ impl Input {
         e.unsaved.push(text.to_string());
     }
 
+    /// Shows a message that [`Input::message`] did not read. `initial`: it comes from the command
+    /// line, so it is not on the screen yet.
+    pub(crate) fn echo(&mut self, text: &str, initial: bool) {
+        if self.look.terminal {
+            if self.separate {
+                self.look.print_separator();
+            }
+            eprintln!("{}", self.look.message(text));
+            self.separate = true;
+        } else {
+            eprint!("{MARKER}");
+            if initial {
+                eprintln!("{text}");
+            }
+        }
+    }
+
+    /// Something was printed since the last prompt, so the next one needs a separator.
+    pub(crate) fn printed(&mut self) {
+        self.separate = true;
+    }
+
     /// Reads the next message.
     pub(crate) async fn message(&mut self, signals: &mut Signals) -> Read {
-        self.read("> ", true, signals).await
+        let read = self.read(&self.look.marker(), true, signals).await;
+        // Nothing answers an empty message or an abandoned draft.
+        self.separate = match (&read, &self.source) {
+            (Read::Text(text), _) => !text.trim().is_empty(),
+            (_, Source::Editor(e)) => e.separator.lost.load(Ordering::Relaxed),
+            _ => false,
+        };
+        read
     }
 
     /// Reads the answer to `question`, which stays out of the history.
     pub(crate) async fn answer(&mut self, question: &str, signals: &mut Signals) -> Read {
+        self.separate = true;
         self.read(question, false, signals).await
     }
 
     async fn read(&mut self, prompt: &str, message: bool, signals: &mut Signals) -> Read {
-        if let Self::Editor(e) = self {
-            match e.read(prompt, message, signals).await {
+        let mut separate = message && self.separate;
+        if let Source::Editor(e) = &mut self.source {
+            match e.read(prompt, message, separate, signals).await {
                 Ok(read) => {
                     if matches!(read, Read::Eof) {
                         // As with a pipe, every later read finds the end again.
-                        *self = Self::Lines(tokio::sync::mpsc::unbounded_channel().1);
+                        self.source = Source::Lines(tokio::sync::mpsc::unbounded_channel().1);
                     }
                     return read;
                 }
                 Err(err) => {
                     eprintln!("barehand: the prompt editor failed ({err}); reading plain lines");
-                    *self = Self::Lines(spawn_text_reader());
+                    self.source = Source::Lines(spawn_text_reader());
+                    separate = message;
                 }
             }
         }
-        let Self::Lines(lines) = self else {
+        let Source::Lines(lines) = &mut self.source else {
             unreachable!("a failed editor was just replaced");
         };
+        if separate {
+            self.look.print_separator();
+        }
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let read = tokio::select! {
@@ -238,6 +384,8 @@ fn spawn_text_reader() -> UnboundedReceiver<String> {
 pub(crate) struct Editor {
     history: PathBuf,
     history_on: bool,
+    look: Look,
+    separator: Arc<Separator>,
     /// Messages to recall that are not in the history file.
     unsaved: Vec<String>,
     /// Built on first use, because that asks the terminal what it supports. `None` as well
@@ -299,11 +447,22 @@ impl Control {
     }
 }
 
+/// The separator in front of a message. It is a part of the prompt, so that `reedline` draws it
+/// again whenever it redraws the prompt.
+#[derive(Default)]
+struct Separator {
+    shown: AtomicBool,
+    /// The editor may have drawn over an earlier separator, and the last prompt has none.
+    lost: AtomicBool,
+}
+
 impl Editor {
+    /// With `separate`, a separator goes in front of the prompt.
     async fn read(
         &mut self,
         prompt: &str,
         message: bool,
+        separate: bool,
         signals: &mut Signals,
     ) -> std::io::Result<Read> {
         let slot = if message {
@@ -320,8 +479,14 @@ impl Editor {
         };
         let control = self.control.clone();
         control.reset();
-        let prompt = PlainPrompt {
-            text: prompt.to_string(),
+        let look = self.look;
+        self.separator.shown.store(separate, Ordering::Relaxed);
+        self.separator.lost.store(false, Ordering::Relaxed);
+        let separator = (message && look.terminal).then(|| self.separator.clone());
+        let prompt = IndentedPrompt {
+            marker: prompt.to_string(),
+            look,
+            separator: separator.clone(),
             label: message.then(|| control.clone()),
         };
         let _guard = TerminalGuard::new()?;
@@ -330,14 +495,19 @@ impl Editor {
         std::thread::spawn(move || {
             let history = history.as_deref();
             let limit = if message { HISTORY_LIMIT } else { 0 };
-            let mut editor =
-                editor.unwrap_or_else(|| build_editor(history, limit, control.wake.clone()));
+            let styled = message && look.styled;
+            let mut editor = editor.unwrap_or_else(|| {
+                build_editor(history, limit, styled, separator, control.wake.clone())
+            });
             for text in unsaved {
                 let _ = editor
                     .history_mut()
                     .save(HistoryItem::from_command_line(text));
             }
             let read = read_with(&mut editor, history, &prompt, &control);
+            if let (true, Ok(Read::Text(text))) = (message, &read) {
+                look.reprint_tall(text);
+            }
             let _ = tx.send((editor, read));
         });
 
@@ -388,7 +558,13 @@ impl Editor {
     }
 }
 
-fn build_editor(history: Option<&Path>, limit: usize, wake: Arc<AtomicBool>) -> Reedline {
+fn build_editor(
+    history: Option<&Path>,
+    limit: usize,
+    styled: bool,
+    separator: Option<Arc<Separator>>,
+    wake: Arc<AtomicBool>,
+) -> Reedline {
     let mut keys = default_emacs_keybindings();
     // `Shift+Enter` and `Alt+Enter` are bound to this by default.
     keys.add_binding(
@@ -411,9 +587,16 @@ fn build_editor(history: Option<&Path>, limit: usize, wake: Arc<AtomicBool>) -> 
         .unwrap_or_else(|| FileBackedHistory::new(limit).expect("the limit is below usize::MAX"));
     Reedline::create()
         .with_history(Box::new(history))
-        .with_edit_mode(Box::new(Emacs::new(keys)))
+        .with_edit_mode(Box::new(Keys {
+            emacs: Emacs::new(keys),
+            separator: separator.clone(),
+        }))
         .with_break_signal(wake)
-        .with_ansi_colors(false)
+        .with_highlighter(Box::new(BoldText { separator }))
+        // Without colors, `reedline` removes what the highlighter adds.
+        .with_ansi_colors(styled)
+        // The default background can be as light as the text.
+        .with_visual_selection_style(Style::new().bold().reverse())
         // Lets terminals that support it report `Shift+Enter`.
         .use_kitty_keyboard_enhancement(true)
 }
@@ -422,7 +605,7 @@ fn build_editor(history: Option<&Path>, limit: usize, wake: Arc<AtomicBool>) -> 
 fn read_with(
     editor: &mut Reedline,
     history: Option<&Path>,
-    prompt: &PlainPrompt,
+    prompt: &IndentedPrompt,
     control: &Control,
 ) -> std::io::Result<Read> {
     // Picks up what other sessions added.
@@ -449,6 +632,7 @@ fn read_with(
                 if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
+                    prompt.show_separator();
                     raw = RawMode::enter()?;
                     continue;
                 }
@@ -456,6 +640,10 @@ fn read_with(
                 Read::Interrupted
             }
             Signal::ExternalBreak(_) => {
+                // The next prompt can take the place of this one.
+                if let Some(separator) = &prompt.separator {
+                    separator.lost.store(true, Ordering::Relaxed);
+                }
                 editor.run_edit_commands(&[EditCommand::Clear]);
                 println!();
                 Read::Interrupted
@@ -481,27 +669,106 @@ fn suspend(control: &Control) {
     }
 }
 
-/// `> ` in front of the first line and an indent of the same width in front of the others.
-struct PlainPrompt {
-    text: String,
+/// Replaces control characters, so that pasted ones do not reach the terminal while editing. The
+/// cursor is a byte offset, so the length stays the same. Those outside ASCII take two bytes.
+fn mask_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' => c,
+            c if c.is_ascii_control() => ' ',
+            c if c.is_control() => '\u{a0}',
+            c => c,
+        })
+        .collect()
+}
+
+/// The keys of the editor. `Ctrl-L` also removes a separator above an earlier prompt, so the prompt
+/// that is drawn next gets one. A host command could do that as well, but `reedline` drops the keys
+/// it has read together with one.
+struct Keys {
+    emacs: Emacs,
+    separator: Option<Arc<Separator>>,
+}
+
+impl EditMode for Keys {
+    fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
+        let event = self.emacs.parse_event(event);
+        if let (ReedlineEvent::ClearScreen, Some(separator)) = (&event, &self.separator) {
+            separator.shown.store(true, Ordering::Relaxed);
+        }
+        event
+    }
+
+    fn edit_mode(&self) -> PromptEditMode {
+        self.emacs.edit_mode()
+    }
+}
+
+/// Makes the text bold, so a submitted message stands out from the output around it.
+struct BoldText {
+    separator: Option<Arc<Separator>>,
+}
+
+impl Highlighter for BoldText {
+    fn highlight(&self, text: &str, _cursor: usize) -> StyledText {
+        // Called before the prompt is drawn.
+        if let Some(separator) = &self.separator {
+            let fills = fills_screen(text);
+            separator.lost.store(fills, Ordering::Relaxed);
+            separator.shown.fetch_or(fills, Ordering::Relaxed);
+        }
+        let mut styled = StyledText::new();
+        styled.push((Style::new().bold(), mask_controls(text)));
+        styled
+    }
+}
+
+/// The marker in front of the first line, [`INDENT`] in front of the others, and the separator
+/// above them.
+struct IndentedPrompt {
+    marker: String,
+    look: Look,
+    /// `None` for a question.
+    separator: Option<Arc<Separator>>,
+    /// Has the label, and learns what the editor does. `None` for a question.
     label: Option<Arc<Control>>,
 }
 
-impl PlainPrompt {
+impl IndentedPrompt {
     fn set_searching(&self, on: bool) {
         if let Some(control) = &self.label {
             control.searching.store(on, Ordering::SeqCst);
         }
     }
+
+    fn show_separator(&self) {
+        if let Some(separator) = &self.separator {
+            separator.shown.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 // `reedline` renders one of the two indicators whenever it draws the prompt.
-impl Prompt for PlainPrompt {
+impl Prompt for IndentedPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
         if let Some(control) = &self.label {
             control.waiting.store(true, Ordering::SeqCst);
         }
-        Cow::Borrowed(&self.text)
+        match &self.separator {
+            Some(separator) if separator.shown.load(Ordering::Relaxed) => {
+                // `reedline` hides the label if it does not fit next to the last line of this and
+                // the input. The reset, which has no width, makes that an empty line instead of
+                // the separator.
+                let line = self.look.separator(terminal_width());
+                Cow::Owned(format!("{line}\n{RESET}"))
+            }
+            _ => Cow::Borrowed(""),
+        }
+    }
+
+    /// Of the separator, which has a style of its own.
+    fn get_prompt_color(&self) -> Color {
+        Color::Reset
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
@@ -511,18 +778,27 @@ impl Prompt for PlainPrompt {
         })
     }
 
+    /// Next to the marker, not on the line with the separator.
+    fn right_prompt_on_last_line(&self) -> bool {
+        true
+    }
+
+    fn get_prompt_right_color(&self) -> Color {
+        Color::Reset
+    }
+
     fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
         self.set_searching(false);
-        Cow::Borrowed("")
+        Cow::Borrowed(&self.marker)
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("  ")
+        Cow::Borrowed(INDENT)
     }
 
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
         self.set_searching(true);
-        Cow::Owned(format!("(history: {}) ", search.term))
+        Cow::Owned(format!("{}(history: {}) ", self.marker, search.term))
     }
 }
 
@@ -760,6 +1036,79 @@ extern "C" fn restore_and_die(sig: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STYLED: Look = Look {
+        terminal: true,
+        styled: true,
+    };
+    const PLAIN: Look = Look {
+        terminal: true,
+        styled: false,
+    };
+
+    #[test]
+    fn separators_fit_the_terminal() {
+        for width in [2, 20, 80, 300] {
+            let line = "─".repeat(width - 1);
+            assert_eq!(STYLED.separator(width), format!("{DIM}{line}{RESET}"));
+            assert_eq!(PLAIN.separator(width), "-".repeat(width - 1));
+        }
+        assert_eq!(PLAIN.separator(1), "-");
+    }
+
+    #[test]
+    fn rows_count_wrapped_lines() {
+        for (text, rows) in [
+            ("", 1),
+            ("12345678", 1),
+            ("123456789", 2),
+            ("a\n\nb\n", 4),
+            ("日本語日", 1),
+            ("日本語日本", 2),
+        ] {
+            assert_eq!(editor_rows(text, 10), rows, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_echoed_message_has_a_marker_and_an_indent() {
+        assert_eq!(PLAIN.message("one\n  two\x1b[2J"), "> one\n    two");
+        assert_eq!(
+            STYLED.message("one\ntwo"),
+            format!("{MARKER_STYLE}> {RESET}{BOLD}one{RESET}\n  {BOLD}two{RESET}")
+        );
+    }
+
+    #[test]
+    fn the_editor_draws_bold_text_with_an_indent() {
+        let separator = Some(Arc::new(Separator::default()));
+        let prompt = IndentedPrompt {
+            marker: STYLED.marker(),
+            look: STYLED,
+            separator: separator.clone(),
+            label: None,
+        };
+        let bold = BoldText { separator };
+        assert_eq!(prompt.render_prompt_left(), "");
+        prompt.show_separator();
+        assert!(prompt.render_prompt_left().ends_with("─\x1b[0m\n\x1b[0m"));
+        let text = "a\tb\ncé\u{9b}\x1b[2J";
+        // The cursor can be after any character.
+        for (cursor, _) in text.char_indices() {
+            let render = |styled| {
+                let (before, after) = bold
+                    .highlight(text, cursor)
+                    .render_around_insertion_point(cursor, &prompt, styled, None);
+                before + &after
+            };
+            assert_eq!(render(false), "a b\n  cé\u{a0} [2J");
+            assert_eq!(sanitize(&render(true)), "a b\n  cé\u{a0} [2J");
+        }
+        let (before, _) = bold
+            .highlight("ab", 2)
+            .render_around_insertion_point(2, &prompt, true, None);
+        assert_eq!(before, format!("{BOLD}ab{RESET}"));
+    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777

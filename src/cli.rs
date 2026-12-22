@@ -617,8 +617,8 @@ async fn run_async(opts: Options) -> i32 {
         let is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
             Some(line) => {
-                eprint!("> ");
                 input.remember(&line).await;
+                input.echo(&line, is_initial);
                 line
             }
             None => match watch
@@ -637,7 +637,6 @@ async fn run_async(opts: Options) -> i32 {
         };
         // The first message goes out verbatim: its indentation may matter.
         let line = if is_initial {
-            eprintln!("{line}");
             line.as_str()
         } else if line.trim().contains('\n') {
             // So may that of a pasted first line.
@@ -806,6 +805,7 @@ impl ExpiryWatch {
             idle.over.set(true);
             if idle.asking.get() {
                 if matches!(read, Read::Text(_)) {
+                    input.printed();
                     eprintln!(
                         "barehand: a savepoint is being written, and your message goes out after \
                          it; Ctrl-C skips the savepoint"
@@ -832,7 +832,9 @@ impl ExpiryWatch {
             // A cancelled token stays cancelled.
             agent.rearm();
         }
-        agent.hold_edit_reports(false);
+        if agent.hold_edit_reports(false) || !reports.is_empty() {
+            input.printed();
+        }
         for report in reports {
             eprintln!("barehand: {report}");
         }

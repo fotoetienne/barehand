@@ -3086,13 +3086,15 @@ impl Agent {
     }
 
     /// While `hold` is set, [`Agent::report_edits_set_aside`] says nothing, because the user is
-    /// typing. Clearing it makes up for that.
+    /// typing. Clearing it makes up for that. Returns whether that reported anything.
     #[cfg(feature = "cli")]
-    pub(crate) fn hold_edit_reports(&mut self, hold: bool) {
+    pub(crate) fn hold_edit_reports(&mut self, hold: bool) -> bool {
         self.hold_edit_reports = hold;
+        let told = self.edits_told.len();
         if !hold {
             self.report_edits_set_aside();
         }
+        self.edits_told.len() > told
     }
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
