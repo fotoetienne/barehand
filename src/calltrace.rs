@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::session::sha256_hex;
+use crate::session::{LockedFile, sha256_hex};
 
 const BLOBS_FILE: &str = "blobs.jsonl";
 const REQUESTS_FILE: &str = "requests.jsonl";
@@ -325,7 +325,7 @@ struct Baseline {
 #[derive(Debug)]
 pub struct CallTrace {
     dir: PathBuf,
-    _lock: File,
+    _lock: LockedFile,
     blobs_file: File,
     requests_file: File,
     known_blobs: BTreeSet<String>,
@@ -1594,7 +1594,7 @@ fn open_private_append_repaired(
     Ok(file)
 }
 
-fn acquire_trace_lock(dir: &Path) -> Result<File, CallTraceError> {
+fn acquire_trace_lock(dir: &Path) -> Result<LockedFile, CallTraceError> {
     let lock_path = dir.join(LOCK_FILE);
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true).truncate(false);
@@ -1609,8 +1609,8 @@ fn acquire_trace_lock(dir: &Path) -> Result<File, CallTraceError> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
+    match LockedFile::try_lock(file) {
+        Ok(lock) => Ok(lock),
         Err(TryLockError::WouldBlock) => Err(CallTraceError::TraceBusy),
         Err(TryLockError::Error(err)) => Err(CallTraceError::Io(err)),
     }
@@ -1727,6 +1727,20 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(summary.valid_end_offset, line1.len() as u64 + 1);
         assert_eq!(summary.truncated.map(|t| t.line), Some(2));
+    }
+
+    #[test]
+    fn a_dropped_trace_is_free_although_a_copy_of_its_lock_is_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let trace = CallTrace::open(dir.path()).unwrap();
+        let copy = trace._lock.copy();
+        assert!(matches!(
+            CallTrace::open(dir.path()),
+            Err(CallTraceError::TraceBusy)
+        ));
+        drop(trace);
+        CallTrace::open(dir.path()).unwrap();
+        drop(copy);
     }
 
     #[test]
