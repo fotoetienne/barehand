@@ -770,7 +770,8 @@ mod retry_loop {
     }
 
     /// A base URL that refuses connections: the local port of a connected client. No other test
-    /// can take the port while both returned sockets are open.
+    /// can take the port while both returned sockets are open. (macOS ignores connections, rather
+    /// than refuse them, if a socket is only bound to the port.)
     fn refusing_server() -> ((std::net::TcpListener, std::net::TcpStream), String) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
