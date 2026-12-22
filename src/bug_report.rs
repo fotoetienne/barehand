@@ -1,15 +1,16 @@
 //! `barehand bug-report`: the environment block for an issue report.
 //!
 //! Every line is chosen field by field, never copied wholesale from a file, so API keys,
-//! `auth.json`, extra headers, prompts, and transcripts cannot get in. A URL loses its user
-//! name, password, query, and fragment, which may carry credentials.
+//! `auth.json`, extra headers, prompts, and transcripts cannot get in. A URL keeps only its
+//! scheme, host, and port, and an error names its kind and position, never a value.
 
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::Path;
 
+use barehand::auth::AuthError;
 use barehand::cli::{SessionEntry, find_by_prefix, latest_in};
-use barehand::config::Config;
+use barehand::config::{Config, ConfigError};
 use serde_json::Value;
 
 /// Fields of a session's `.state/meta.json` that hold counters, flags, and names only.
@@ -42,8 +43,10 @@ const META_FIELDS: &[&str] = &[
     "transcript_edit_pending",
     "crashes",
     "transcript_format",
-    "auth",
 ];
+
+/// The values of `auth` that are printed. It is free text, so another one could be a key.
+const AUTH_MODES: &[&str] = &["api_key", "none"];
 
 /// Prints the report on stdout. `session` is an id prefix whose meta is added.
 pub fn run(home: &Path, session: Option<&str>) -> i32 {
@@ -60,10 +63,10 @@ pub fn run(home: &Path, session: Option<&str>) -> i32 {
 }
 
 /// What is known about the terminal barehand runs in.
-pub struct Terminal {
-    pub vars: Vec<(&'static str, Option<String>)>,
-    pub stdin_tty: bool,
-    pub stdout_tty: bool,
+struct Terminal {
+    vars: Vec<(&'static str, Option<String>)>,
+    stdin_tty: bool,
+    stdout_tty: bool,
 }
 
 impl Terminal {
@@ -80,7 +83,8 @@ impl Terminal {
     }
 }
 
-pub fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<String, String> {
+/// The report as a fenced block, or why the session `session` names cannot be found.
+fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<String, String> {
     let root = home.join("sessions");
     // Fails early on a bad prefix, before anything is printed.
     let named = session.map(|p| find_by_prefix(&root, p)).transpose()?;
@@ -110,16 +114,28 @@ pub fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result
             Some(loaded.config)
         }
         Err(e) => {
-            line(&mut out, "config", &format_args!("error: {e}"));
+            line(
+                &mut out,
+                "config",
+                &format_args!("error: {}", config_error(&e)),
+            );
             None
         }
     };
-    let cwd = cfg
+    // Where `barehand -c` looks: the configured workdir, which is the current directory unless
+    // config.json sets another one.
+    match cfg
         .map(|c| c.workdir)
-        .or_else(|| std::env::current_dir().ok());
-    match cwd.as_deref().and_then(|cwd| latest_in(&root, cwd)) {
-        Some(s) => line(&mut out, "latest_session", &summary(&s)),
-        None => line(&mut out, "latest_session", &"none in this directory"),
+        .or_else(|| std::env::current_dir().ok())
+    {
+        Some(dir) => {
+            line(&mut out, "workdir", &dir.display());
+            match latest_in(&root, &dir) {
+                Some(s) => line(&mut out, "latest_session", &summary(&s)),
+                None => line(&mut out, "latest_session", &"none in this workdir"),
+            }
+        }
+        None => line(&mut out, "workdir", &"unknown"),
     }
     let mut term = terminal
         .vars
@@ -139,18 +155,70 @@ pub fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result
 fn config_lines(out: &mut String, home: &Path, cfg: &Config) {
     let _ = writeln!(out, "provider: {}", cfg.provider.name());
     let _ = writeln!(out, "model: {}", cfg.request_model());
-    let _ = writeln!(out, "api_base: {}", redact_url(cfg.effective_api_base()));
+    let _ = writeln!(out, "api_base: {}", api_base(cfg));
     if cfg.auth == "none" {
         let _ = writeln!(out, "api_key: not used (auth: none)");
         return;
     }
     // The key is looked up only to say whether there is one.
     let key = match barehand::auth::resolve_api_key(cfg, home) {
-        Ok(Some(_)) => "found",
-        Ok(None) => "not used",
-        Err(_) => "missing",
+        Ok(Some(_)) => "found".to_string(),
+        Ok(None) => "not used".to_string(),
+        Err(AuthError::MissingKey { .. }) => "missing".to_string(),
+        Err(AuthError::Io(e)) => format!("auth.json unreadable ({})", e.kind()),
+        Err(AuthError::Json(e)) => format!("auth.json invalid ({})", json_position(&e)),
     };
-    let _ = writeln!(out, "api_key: {key} (env {})", cfg.effective_api_key_env());
+    let env = cfg.effective_api_key_env();
+    // A key pasted where the variable's name belongs is not printed.
+    let env = if is_env_name(env) {
+        env
+    } else {
+        "not a variable name, hidden"
+    };
+    let _ = writeln!(out, "api_key: {key} (env {env})");
+}
+
+/// The API base reduced to scheme, host, and port, saying so when something was cut.
+fn api_base(cfg: &Config) -> String {
+    let url = cfg.effective_api_base();
+    let shown = barehand::config::redact_url(url);
+    if shown == url {
+        shown
+    } else {
+        format!("{shown} (rest hidden)")
+    }
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.len() <= 64
+}
+
+/// A configuration error without its message, which may quote a value from the file.
+fn config_error(e: &ConfigError) -> String {
+    match e {
+        ConfigError::Io(e) => format!("cannot read config.json ({})", e.kind()),
+        ConfigError::NotAnObject => "config.json is not a JSON object".into(),
+        ConfigError::Json(e) => format!("config.json invalid ({})", json_position(e)),
+        ConfigError::Validation(_) => {
+            "invalid value in config.json; run barehand to see which".into()
+        }
+    }
+}
+
+/// What kind of JSON error `e` is, and where.
+fn json_position(e: &serde_json::Error) -> String {
+    let kind = match e.classify() {
+        serde_json::error::Category::Io => "I/O error",
+        serde_json::error::Category::Syntax => "syntax error",
+        serde_json::error::Category::Data => "wrong type or value",
+        serde_json::error::Category::Eof => "unexpected end",
+    };
+    format!("{kind} at line {} column {}", e.line(), e.column())
 }
 
 fn summary(s: &SessionEntry) -> String {
@@ -169,25 +237,32 @@ fn session_lines(out: &mut String, home: &Path, s: &SessionEntry) {
             let cfg = loaded.config;
             let _ = writeln!(out, "session_provider: {}", cfg.provider.name());
             let _ = writeln!(out, "session_model: {}", cfg.request_model());
-            let _ = writeln!(
-                out,
-                "session_api_base: {}",
-                redact_url(cfg.effective_api_base())
-            );
+            let _ = writeln!(out, "session_api_base: {}", api_base(&cfg));
         }
         Err(e) => {
-            let _ = writeln!(out, "session_config: error: {e}");
+            let _ = writeln!(out, "session_config: error: {}", config_error(&e));
         }
     }
     let meta = std::fs::read_to_string(s.dir.join(".state").join("meta.json"))
-        .map_err(|e| e.to_string())
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()));
+        .map_err(|e| format!("unreadable ({})", e.kind()))
+        .and_then(|raw| {
+            serde_json::from_str::<Value>(&raw)
+                .map_err(|e| format!("invalid ({})", json_position(&e)))
+        });
     match meta {
         Ok(Value::Object(meta)) => {
-            let kept: serde_json::Map<String, Value> = META_FIELDS
+            let mut kept: serde_json::Map<String, Value> = META_FIELDS
                 .iter()
                 .filter_map(|&k| Some((k.to_string(), meta.get(k)?.clone())))
                 .collect();
+            if let Some(auth) = meta.get("auth").and_then(Value::as_str) {
+                let auth = if AUTH_MODES.contains(&auth) {
+                    auth
+                } else {
+                    "hidden"
+                };
+                kept.insert("auth".into(), auth.into());
+            }
             let _ = writeln!(out, "session_meta: {}", Value::Object(kept));
         }
         Ok(_) => {
@@ -201,47 +276,17 @@ fn session_lines(out: &mut String, home: &Path, s: &SessionEntry) {
     let _ = writeln!(out, "session_inflight: {inflight}");
 }
 
-/// `url` without user name, password, query, or fragment. Text that does not parse as a URL is
-/// hidden, since it cannot be cleaned.
-pub fn redact_url(url: &str) -> String {
-    let Ok(mut parsed) = reqwest::Url::parse(url) else {
-        return "(set, not a URL)".into();
-    };
-    let mut hidden = Vec::new();
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        hidden.push("credentials");
-    }
-    if parsed.query().is_some() {
-        parsed.set_query(None);
-        hidden.push("query");
-    }
-    if parsed.fragment().is_some() {
-        parsed.set_fragment(None);
-        hidden.push("fragment");
-    }
-    if hidden.is_empty() {
-        parsed.to_string()
-    } else {
-        format!("{parsed} ({} hidden)", hidden.join(", "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn urls_lose_what_may_be_secret() {
-        assert_eq!(
-            redact_url("https://api.example.com/v1"),
-            "https://api.example.com/v1"
-        );
-        assert_eq!(
-            redact_url("https://user:hunter2@api.example.com/v1?key=abc#x"),
-            "https://api.example.com/v1 (credentials, query, fragment hidden)"
-        );
-        assert_eq!(redact_url("hunter2"), "(set, not a URL)");
+    fn only_variable_names_are_printed() {
+        assert!(is_env_name("ANTHROPIC_API_KEY"));
+        assert!(is_env_name("_key1"));
+        assert!(!is_env_name("sk-ant-abc123"));
+        assert!(!is_env_name("1KEY"));
+        assert!(!is_env_name(""));
+        assert!(!is_env_name(&"K".repeat(65)));
     }
 }

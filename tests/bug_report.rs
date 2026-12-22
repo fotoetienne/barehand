@@ -13,6 +13,8 @@ const SECRETS: &[&str] = &[
     "PROMPTSECRET",
     "SUMMARYSECRET",
     "CACHEKEYSECRET",
+    "PATHSECRET",
+    "AUTHMODESECRET",
 ];
 
 fn write(path: &Path, text: &str) {
@@ -29,7 +31,7 @@ fn home(workdir: &Path) -> tempfile::TempDir {
         &serde_json::json!({
             "provider": "anthropic",
             "model": "claude-test",
-            "api_base": "https://user:URLPASSWORD@api.example.com/v1?token=QUERYSECRET",
+            "api_base": "https://user:URLPASSWORD@api.example.com/PATHSECRET/v1?token=QUERYSECRET",
             "api_key_env": "BUG_REPORT_TEST_KEY",
             "extra_headers": {"X-Secret": "HEADERSECRET"},
         })
@@ -55,6 +57,8 @@ fn home(workdir: &Path) -> tempfile::TempDir {
             "crashes": 1,
             "finish_summary": "SUMMARYSECRET",
             "cache_key": "CACHEKEYSECRET",
+            "auth": "AUTHMODESECRET",
+            "save_id": "SAVEID",
             "prompt_override": {"Replace": "PROMPTSECRET"},
             "prompt_transcript_path": "/TRANSCRIPTSECRET/transcript.json",
         })
@@ -111,7 +115,7 @@ fn the_report_describes_the_setup_and_leaks_nothing() {
     assert!(text.contains("provider: anthropic\n"), "{text}");
     assert!(text.contains("model: claude-test\n"), "{text}");
     assert!(
-        text.contains("api_base: https://api.example.com/v1 (credentials, query hidden)\n"),
+        text.contains("api_base: https://api.example.com/ (rest hidden)\n"),
         "{text}"
     );
     assert!(
@@ -125,6 +129,8 @@ fn the_report_describes_the_setup_and_leaks_nothing() {
     assert!(text.contains("terminal: TERM="), "{text}");
     assert!(text.contains("session_model: claude-session\n"), "{text}");
     assert!(text.contains(r#""crashes":1"#), "{text}");
+    assert!(text.contains(r#""auth":"hidden""#), "{text}");
+    assert!(!text.contains("SAVEID"), "{text}");
     assert!(text.contains("session_inflight: false\n"), "{text}");
 }
 
@@ -151,7 +157,7 @@ fn another_directory_has_no_latest_session() {
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.contains("latest_session: none in this directory\n"),
+        text.contains("latest_session: none in this workdir\n"),
         "{text}"
     );
     assert!(text.contains("api_key: missing"), "{text}");
@@ -165,4 +171,86 @@ fn an_unknown_session_fails_without_output() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no session starts with"));
+}
+
+/// Replaces `key` in `$BAREHAND_HOME/config.json`.
+fn set_config(home: &Path, key: &str, value: serde_json::Value) {
+    let path = home.join("config.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg[key] = value;
+    write(&path, &cfg.to_string());
+}
+
+#[test]
+fn a_broken_config_is_reported_without_its_values() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    // serde quotes a string found where a boolean belongs.
+    set_config(home.path(), "stream", "AUTHFILESECRET".into());
+    write(
+        &home
+            .path()
+            .join("sessions/20261201-000000-abcdef/config.json"),
+        r#"{"no_tools": "PROMPTSECRET"}"#,
+    );
+    let out = bug_report(home.path(), work.path(), &["--session", "2026"], None);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_clean(&text);
+    assert!(
+        text.contains("config: error: config.json invalid (wrong type or value at line"),
+        "{text}"
+    );
+    assert!(
+        text.contains("session_config: error: config.json invalid"),
+        "{text}"
+    );
+    assert!(text.contains("session_meta: {"), "{text}");
+}
+
+#[test]
+fn a_key_pasted_as_the_variable_name_is_hidden() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    set_config(home.path(), "api_key_env", "sk-ant-ENVKEYSECRET".into());
+    let out = bug_report(home.path(), work.path(), &[], None);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_clean(&text);
+    assert!(text.contains("(env not a variable name, hidden)"), "{text}");
+}
+
+#[test]
+fn a_corrupt_auth_json_is_named_but_not_quoted() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    write(
+        &home.path().join("auth.json"),
+        r#"{"keys": {"anthropic": ["AUTHFILESECRET"]}}"#,
+    );
+    let out = bug_report(home.path(), work.path(), &[], None);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_clean(&text);
+    assert!(
+        text.contains("api_key: auth.json invalid (wrong type or value"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_meta_that_is_not_an_object_is_reported() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    let meta = home
+        .path()
+        .join("sessions/20261201-000000-abcdef/.state/meta.json");
+    write(&meta, r#"["TRANSCRIPTSECRET"]"#);
+    let out = bug_report(home.path(), work.path(), &["--session", "2026"], None);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_clean(&text);
+    assert!(
+        text.contains("session_meta: error: not a JSON object"),
+        "{text}"
+    );
 }

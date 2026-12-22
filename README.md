@@ -126,7 +126,7 @@ Reasoning effort with `openai-chat`:
 
 `barehand bug-report` prints a block to paste into an issue: the version and commit, OS and architecture, the configured provider, model, and API base, where `BAREHAND_HOME` is, whether an API key was found, the latest session in the current directory and its status, and terminal details. Add `--session <id>` to include that session's provider, model, and counters (turns, tokens, cost, crashes).
 
-It never prints API keys, `auth.json`, extra headers, prompts, or transcripts. A user name, password, or query string in the API base is replaced by a note that it was hidden.
+It never prints API keys, `auth.json`, extra headers, prompts, or transcripts. The API base is cut to its scheme, host, and port, and a broken config file is reported by the kind and position of the error, without its values. The report does show paths, such as your home directory.
 
 ## Development
 
