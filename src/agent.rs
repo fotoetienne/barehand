@@ -1774,8 +1774,10 @@ impl Agent {
     /// or [`Agent::stop_handling_signals`] is called, so a signal is never ignored while a run
     /// is being wrapped up. Call it again after [`Agent::rearm`] or on a reopened agent. A
     /// second `SIGINT` or `SIGTERM` after the first signal ends the process with
-    /// `128 + signal`; a further `SIGHUP` is ignored, because a closed terminal often sends it
-    /// twice (from the shell and from the kernel). Call inside the Tokio runtime.
+    /// `128 + signal`, unless it comes within 100 ms after a `SIGHUP`: then the two were
+    /// probably sent together. A further `SIGHUP` never ends the process, because a closed
+    /// terminal often sends it twice (from the shell and from the kernel); after a `SIGINT` it
+    /// makes the exit code 129. Call inside the Tokio runtime.
     pub fn handle_signals(&self) -> Result<(), AgentError> {
         let task = watch_signals(self.cancel.clone(), self.signal.clone())?;
         if let Some(old) = self
@@ -1809,12 +1811,24 @@ impl Agent {
         }
     }
 
+    /// The signal that [`Agent::handle_signals`] caught and that decides the exit code, also
+    /// when the run then failed instead of ending as `interrupted`.
+    pub fn caught_signal(&self) -> Option<InterruptSignal> {
+        match self.signal.load(Ordering::SeqCst) {
+            libc::SIGTERM => Some(InterruptSignal::Term),
+            libc::SIGINT => Some(InterruptSignal::Int),
+            // Windows has no `SIGHUP`.
+            #[cfg(unix)]
+            libc::SIGHUP => Some(InterruptSignal::Hup),
+            _ => None,
+        }
+    }
+
     /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
     /// task, write `log/result.md`, and map the status to an exit code. After
     /// [`Agent::handle_signals`], `SIGINT`, `SIGTERM`, and `SIGHUP` cancel the turn, close
     /// open tool calls, and end the run as `interrupted`.
     pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
-        let signal = self.signal.clone();
         self.failure_recorded = false;
         self.result_error = None;
         let result = self.run_headless_inner().await;
@@ -1822,15 +1836,7 @@ impl Agent {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
         };
-        let sig = match signal.load(Ordering::SeqCst) {
-            libc::SIGTERM => Some(InterruptSignal::Term),
-            libc::SIGINT => Some(InterruptSignal::Int),
-            // Windows has no `SIGHUP`.
-            #[cfg(unix)]
-            libc::SIGHUP => Some(InterruptSignal::Hup),
-            _ => None,
-        };
-        let exit_code = outcome.status.headless_exit_code(sig);
+        let exit_code = outcome.status.headless_exit_code(self.caught_signal());
         Ok(HeadlessOutcome {
             status: outcome.status,
             summary: outcome.text,
@@ -3497,6 +3503,40 @@ fn strip_known_tool_uses(
     Some(restored)
 }
 
+/// How long after a `SIGHUP` a `SIGINT` or `SIGTERM` still counts as sent together with it.
+#[cfg(unix)]
+pub(crate) const HANGUP_WINDOW: Duration = Duration::from_millis(100);
+
+/// The time after a `SIGHUP` in which a `SIGINT` or `SIGTERM` is no request to hurry. Signals
+/// sent together can arrive in any order, so one sent before the `SIGHUP` can come after it.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct HangupWindow(Option<tokio::time::Instant>);
+
+#[cfg(unix)]
+impl HangupWindow {
+    pub fn open(&mut self) {
+        self.0 = Some(tokio::time::Instant::now() + HANGUP_WINDOW);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Closes the window when its time is over; never resolves without an open one. Poll it
+    /// after the signals: one that arrived in time then still counts as such if the task was
+    /// blocked for longer. One that arrived late during such a block looks the same, since Tokio
+    /// does not tell when, and is dropped too: the user can send it again, but a cleanup that
+    /// was cut off is lost.
+    pub async fn close(&mut self) {
+        match self.0 {
+            Some(end) => tokio::time::sleep_until(end).await,
+            None => std::future::pending().await,
+        }
+        self.0 = None;
+    }
+}
+
 /// A running [`watch_signals`] task.
 struct SignalWatcher {
     task: tokio::task::JoinHandle<()>,
@@ -3522,8 +3562,9 @@ impl SignalWatcher {
 /// the process. `SIGHUP` is not handled when it is ignored (`nohup`): a closed terminal must
 /// not interrupt a run its caller detached from it.
 /// Tokio's handlers are never reset (it installs each only once per process); a second
-/// `SIGINT` or `SIGTERM` while the run is being cancelled ends the process. A `SIGHUP` after
-/// any earlier signal is ignored: a hangup often arrives twice, so it is no request to hurry.
+/// `SIGINT` or `SIGTERM` while the run is being cancelled ends the process, unless it comes
+/// within [`HANGUP_WINDOW`] after a `SIGHUP`. A `SIGHUP` never does: a hangup often arrives
+/// twice, so it is no request to hurry. After a `SIGINT` it only replaces the recorded signal.
 #[cfg(unix)]
 fn watch_signals(
     cancel: CancellationToken,
@@ -3542,9 +3583,10 @@ fn watch_signals(
     let stopped = Arc::new(std::sync::Mutex::new(false));
     let gate = stopped.clone();
     let task = tokio::spawn(async move {
+        let mut window = HangupWindow::default();
         loop {
             let got = tokio::select! {
-                // `SIGHUP` last: after it, the others would end the process at once.
+                // `SIGHUP` after the others, so that it does not hide an earlier one.
                 biased;
                 _ = sigint.recv() => libc::SIGINT,
                 _ = sigterm.recv() => libc::SIGTERM,
@@ -3554,6 +3596,7 @@ fn watch_signals(
                         None => std::future::pending().await,
                     }
                 } => libc::SIGHUP,
+                () = window.close() => continue,
             };
             {
                 let stopped = gate
@@ -3562,9 +3605,19 @@ fn watch_signals(
                 if *stopped {
                     return;
                 }
-                // A hangup often arrives twice: from the shell and from the kernel. Checked
-                // before the swap, so the recorded signal and the exit code stay.
-                if got == libc::SIGHUP && signal.load(Ordering::SeqCst) != 0 {
+                let earlier = signal.load(Ordering::SeqCst);
+                if got == libc::SIGHUP {
+                    window.open();
+                    // A hangup often arrives twice: from the shell and from the kernel. The
+                    // recorded signal decides the exit code. It stays, except that `SIGINT` and
+                    // `SIGHUP` together give the same one in either order.
+                    if earlier != 0 {
+                        if earlier == libc::SIGINT {
+                            signal.store(got, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                } else if window.is_open() {
                     continue;
                 }
                 // Only an earlier signal counts: the host may have cancelled the token itself.

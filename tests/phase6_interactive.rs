@@ -381,6 +381,8 @@ async fn sigterm_and_sighup_interrupt_persist_and_exit() {
         (&[libc::SIGTERM][..], 143),
         (&[libc::SIGHUP], 129),
         (&[libc::SIGHUP, libc::SIGHUP], 129),
+        // `Ctrl-C` while it closes.
+        (&[libc::SIGHUP, libc::SIGINT], 129),
     ] {
         let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
         env.write_home_config(true);

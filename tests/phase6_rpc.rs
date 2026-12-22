@@ -181,6 +181,13 @@ impl Env {
         until("bash to start", || file.exists()).await;
     }
 
+    /// Lets [`HARD_TO_KILL`] end and waits for that: nobody else ends it once `barehand` is gone.
+    async fn release(&self) {
+        self.go();
+        let file = self.work().join("ended");
+        until("the command to end", || file.exists()).await;
+    }
+
     fn go(&self) {
         std::fs::write(self.work().join("go"), "").unwrap();
     }
@@ -199,6 +206,19 @@ fn set_sighup(cmd: &mut Command, action: libc::sighandler_t) {
             Ok(())
         });
     }
+}
+
+/// Stops the process and waits until it is stopped: `SIGCONT` would undo a `SIGSTOP` that is
+/// still pending.
+fn stop(pid: i32) {
+    let mut status = 0;
+    // SAFETY: `pid` is our own child, not reaped yet, and `status` outlives the call. A stopped
+    // child is reported but not reaped.
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+    }
+    assert!(libc::WIFSTOPPED(status), "{status}");
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -750,17 +770,116 @@ async fn a_first_sighup_ends_the_wait_for_unread_output() {
     assert_eq!(status(&dir), "idle");
 }
 
-/// `SIGINT` alone only cancels the turn.
+/// `Ctrl-C` while the terminal closes. The kernel may deliver the two in any order; `SIGINT`
+/// alone would only cancel the turn.
 #[tokio::test(flavor = "multi_thread")]
-async fn sighup_right_after_sigint_ends_the_session() {
-    let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
-    let mut p = env.ready(&[]).await;
-    p.submit("first");
-    env.bash_started().await;
-    p.signal(libc::SIGINT);
+async fn sigint_and_sighup_together_save_and_end_the_session() {
+    async fn round(stopped: bool, signals: [i32; 2]) {
+        let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
+        let mut p = env.ready(&[]).await;
+        p.submit("first");
+        env.bash_started().await;
+        if stopped {
+            stop(p.child.id() as i32);
+        }
+        for sig in signals {
+            p.signal(sig);
+        }
+        if stopped {
+            p.signal(libc::SIGCONT);
+        }
+        assert_eq!(p.ended(129).await["status"], "interrupted", "{signals:?}");
+        let dir = env.session();
+        assert_eq!(status(&dir), "interrupted", "{signals:?}");
+        assert!(dir.join("log/result.md").exists(), "{signals:?}");
+    }
+    for _ in 0..5 {
+        tokio::join!(
+            round(false, [libc::SIGINT, libc::SIGHUP]),
+            round(false, [libc::SIGHUP, libc::SIGINT]),
+            // Both are pending before either is delivered.
+            round(true, [libc::SIGINT, libc::SIGHUP]),
+            round(true, [libc::SIGHUP, libc::SIGINT]),
+        );
+    }
+}
+
+/// Moves to the process group of `barehand`, so the end of the turn waits for it.
+const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) } open(F, ">ended")'"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_right_after_sighup_does_not_cut_off_a_slow_cleanup() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts <= 10, "too busy to send two signals within 50 ms");
+            let env = Env::new(vec![call(HARD_TO_KILL)]).await;
+            let mut p = env.ready(&[]).await;
+            p.submit("first");
+            env.bash_started().await;
+            let start = Instant::now();
+            p.signal(libc::SIGHUP);
+            // Time for the turn to take the `SIGHUP` first.
+            std::thread::sleep(Duration::from_millis(3));
+            p.signal(signal);
+            if start.elapsed() > Duration::from_millis(50) {
+                // A busy machine held this thread up, so the two were not sent together.
+                env.release().await;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(p.child.try_wait().unwrap(), None);
+            env.release().await;
+            let code = p.exit_code().await.unwrap();
+            // `SIGTERM` ends the session too, and may be the first to arrive.
+            let term_first = signal == libc::SIGTERM && code == 143;
+            assert!(code == 129 || term_first, "{signal}: {code}");
+            assert_eq!(p.ended(code).await["status"], "interrupted");
+            assert_eq!(status(&env.session()), "interrupted");
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_signal_still_ends_the_process_at_once() {
+    for (first, second) in [
+        (libc::SIGHUP, libc::SIGINT),
+        (libc::SIGHUP, libc::SIGTERM),
+        (libc::SIGINT, libc::SIGINT),
+    ] {
+        let env = Env::new(vec![call(HARD_TO_KILL)]).await;
+        let mut p = env.ready(&[]).await;
+        p.submit("first");
+        env.bash_started().await;
+        p.signal(first);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(p.child.try_wait().unwrap(), None, "the cleanup is slow");
+        p.signal(second);
+        assert_eq!(p.exit_code().await, Some(128 + second));
+        assert_eq!(status(&env.session()), "running", "nothing was awaited");
+        env.release().await;
+    }
+}
+
+/// Also when the session is saved and only unread output is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_after_sighup_cuts_off_unread_output_only_later() {
+    let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+    let mut p = env.spawn_unread(&[]);
+    p.submit("hi");
+    env.requests(1).await;
+    let dir = env.session();
+    until("the reply", || status(&dir) == "replied").await;
     p.signal(libc::SIGHUP);
-    assert_eq!(p.ended(129).await["status"], "interrupted");
-    assert_eq!(status(&env.session()), "interrupted");
+    p.signal(libc::SIGINT);
+    until("the save", || status(&dir) == "interrupted").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(p.child.try_wait().unwrap(), None);
+    p.signal(libc::SIGINT);
+    assert_eq!(p.exit_code().await, Some(130));
+    assert_eq!(status(&dir), "interrupted");
 }
 
 #[tokio::test(flavor = "multi_thread")]
