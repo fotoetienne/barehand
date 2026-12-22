@@ -546,8 +546,8 @@ async fn only_a_request_that_was_sent_leaves_the_usage_incomplete() {
     for connects in [true, false] {
         let env = Env::new(vec![]).await;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut cfg = env.cfg();
-        cfg.api_base = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let mut addr = listener.local_addr().unwrap();
+        let mut _client = None;
         if connects {
             // Takes each request and hangs up without an answer.
             std::thread::spawn(move || {
@@ -556,8 +556,14 @@ async fn only_a_request_that_was_sent_leaves_the_usage_incomplete() {
                 }
             });
         } else {
-            drop(listener);
+            // The local port of a connected client: connections to it are refused, and no other
+            // test can take it while the client is open.
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            addr = client.local_addr().unwrap();
+            _client = Some(client);
         }
+        let mut cfg = env.cfg();
+        cfg.api_base = Some(format!("http://{addr}/v1"));
         let (out, agent) = run(&env, cfg).await;
         assert_eq!(out.status, SessionStatus::Error);
         let meta = disk_meta(&agent.session().dir);
