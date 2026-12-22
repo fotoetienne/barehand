@@ -184,20 +184,25 @@ fn non_blank(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-/// A `-p` text may start with `-`, but one of barehand's own flags is a forgotten prompt.
+/// A `-p` text may start with `-`, but one of barehand's own flags, alone or as `--flag=value`,
+/// is a forgotten prompt.
 fn not_a_flag(raw: &str) -> Result<String, String> {
     use clap::CommandFactory;
     let mut cmd = Cli::command();
     // Adds `--help` and `--version`.
     cmd.build();
     // `--` starts the interactive PROMPT, which `-p` excludes.
-    let is_flag = raw == "--"
-        || cmd.get_arguments().any(|a| {
-            let longs = a.get_long_and_visible_aliases().unwrap_or_default();
-            let shorts = a.get_short_and_visible_aliases().unwrap_or_default();
-            longs.iter().any(|l| raw == format!("--{l}"))
-                || shorts.iter().any(|c| raw == format!("-{c}"))
-        });
+    if raw == "--" {
+        return Err("`--` is not a prompt; `-p -` reads a prompt like that from stdin".into());
+    }
+    let long = raw
+        .strip_prefix("--")
+        .map(|l| l.split_once('=').map_or(l, |(name, _)| name));
+    let is_flag = cmd.get_arguments().any(|a| {
+        let longs = a.get_long_and_visible_aliases().unwrap_or_default();
+        let shorts = a.get_short_and_visible_aliases().unwrap_or_default();
+        longs.iter().any(|l| long == Some(l)) || shorts.iter().any(|c| raw == format!("-{c}"))
+    });
     if is_flag {
         return Err(format!(
             "`{raw}` is a barehand flag, not a prompt; `-p -` reads a prompt like that from stdin"
@@ -879,7 +884,7 @@ mod tests {
     fn a_prompt_may_start_with_a_hyphen_unless_it_is_a_flag() {
         let prompt =
             |args: &[&str]| Cli::try_parse_from([&["barehand"], args].concat()).map(|c| c.prompt);
-        for text in ["- fix the bug", "-", "-x", "--jsonl", "--json=1"] {
+        for text in ["- fix the bug", "-", "-x", "--jsonl", "--=x"] {
             assert_eq!(prompt(&["-p", text]).unwrap().as_deref(), Some(text));
         }
         assert_eq!(
@@ -894,7 +899,8 @@ mod tests {
             "-h",
             "--version",
             "-p",
-            "--",
+            "--json=1",
+            "--max-cost=1",
         ] {
             let err = prompt(&["-p", flag]).unwrap_err();
             assert!(err.use_stderr(), "{flag}");
@@ -902,6 +908,10 @@ mod tests {
                 err.to_string().contains("is a barehand flag"),
                 "{flag}: {err}"
             );
+        }
+        for args in [&["-p", "--"][..], &["--prompt=--json"]] {
+            let err = prompt(args).unwrap_err();
+            assert!(err.to_string().contains("not a prompt"), "{args:?}: {err}");
         }
     }
 

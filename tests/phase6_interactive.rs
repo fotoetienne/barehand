@@ -982,13 +982,11 @@ async fn a_prompt_may_start_with_a_hyphen_but_not_be_a_flag() {
         &["-p", "-c"],
         &["--prompt", "--help"],
         &["-p", "--"],
+        &["-p", "--max-cost=1", "--json"],
     ] {
         let (code, out, err) = env.run_to_exit(&env.work(), args).await;
         assert_eq!(code, Some(1), "{args:?}: {err}");
-        assert!(
-            err.contains("is a barehand flag, not a prompt"),
-            "{args:?}: {err}"
-        );
+        assert!(err.contains("not a prompt"), "{args:?}: {err}");
         assert!(out.is_empty(), "{args:?}: {out}");
     }
     assert!(env.session_dirs().is_empty());
