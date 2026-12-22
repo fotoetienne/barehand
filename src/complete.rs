@@ -42,7 +42,7 @@ const LIST_ROWS: usize = 10;
 /// separator, the line of a running tool call, and one below everything.
 const OTHER_ROWS: usize = 4;
 
-const INCOMPLETE: &str = "(not all files of this folder were looked at)";
+const INCOMPLETE: &str = "(not all files were looked at)";
 
 /// What can be completed in a session.
 #[derive(Clone)]
@@ -100,9 +100,7 @@ impl Completion {
         let mut names: BTreeSet<String> = builtin_names().map(str::to_string).collect();
         names.extend(self.skills.iter().flat_map(SkillPlaces::names));
         // Others cannot be entered, see `command` in `cli.rs`.
-        names.retain(|n| {
-            n.starts_with(typed) && !n.contains(|c: char| c.is_whitespace() || c.is_control())
-        });
+        names.retain(|n| n.starts_with(typed) && !n.contains(char::is_whitespace) && is_plain(n));
         let names: Vec<String> = names.into_iter().collect();
         let mut text = common_prefix(&names)?.to_string();
         let choices = if names.len() > 1 {
@@ -241,6 +239,12 @@ fn quoted(name: &str, quote: Option<char>) -> String {
     }
 }
 
+/// Whether `name` has nothing that could disguise it on the terminal, such as control characters. A
+/// repository chooses the names of its files.
+fn is_plain(name: &str) -> bool {
+    sanitize(name) == name && !name.contains(char::is_control)
+}
+
 /// The space that ends a completed word, unless there is one.
 fn space_before(after: &str) -> &'static str {
     if after.starts_with(char::is_whitespace) {
@@ -285,7 +289,7 @@ fn list(folder: &Path, typed: &str, deadline: Instant) -> (Vec<Match>, bool) {
         if !name.starts_with(typed)
             || name == ".git"
             || (name.starts_with('.') && !typed.starts_with('.'))
-            || name.contains(char::is_control)
+            || !is_plain(&name)
         {
             continue;
         }
@@ -307,6 +311,26 @@ fn list(folder: &Path, typed: &str, deadline: Instant) -> (Vec<Match>, bool) {
 /// Those of `entries` in `folder` that git ignores: none outside of a repository, or without git.
 /// `None` if git is not done at the `deadline`.
 fn ignored(folder: &Path, entries: &[Match], deadline: Instant) -> Option<BTreeSet<String>> {
+    let names = entries.iter().map(|m| m.name.as_str());
+    let matching = check_ignore(folder, &["--no-index"], names, deadline)?;
+    if matching.is_empty() {
+        return Some(matching);
+    }
+    // Tracked files are not ignored. Only for these, because git compares each name with the whole
+    // index, which takes seconds for a large folder of a large repository.
+    let names = matching.iter().map(String::as_str);
+    check_ignore(folder, &[], names, deadline)
+}
+
+/// The `names` in `folder` that `git check-ignore` reports. See [`ignored`].
+fn check_ignore<'a>(
+    folder: &Path,
+    options: &[&str],
+    names: impl Iterator<Item = &'a str>,
+    deadline: Instant,
+) -> Option<BTreeSet<String>> {
+    // With `./`, no name is taken for pathspec magic.
+    let input: String = names.map(|name| format!("./{name}\0")).collect();
     let child = Command::new("git")
         .args([
             "-c",
@@ -315,6 +339,7 @@ fn ignored(folder: &Path, entries: &[Match], deadline: Instant) -> Option<BTreeS
             "-z",
             "--stdin",
         ])
+        .args(options)
         // In a partial clone, git could run a command from the configuration of the repository to
         // get a missing `.gitignore`.
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -329,8 +354,6 @@ fn ignored(folder: &Path, entries: &[Match], deadline: Instant) -> Option<BTreeS
     };
     let mut stdin = child.stdin.take().expect("it is piped");
     let mut stdout = child.stdout.take().expect("it is piped");
-    // With `./`, no name is taken for pathspec magic.
-    let input: String = entries.iter().map(|m| format!("./{}\0", m.name)).collect();
     std::thread::spawn(move || {
         // It fails if git has ended, as it does outside of a repository.
         let _ = stdin.write_all(input.as_bytes());
@@ -363,6 +386,8 @@ pub(crate) struct Shared {
     pub completion: Mutex<Option<Completion>>,
     /// The list is on the screen.
     pub open: AtomicBool,
+    /// A lookup is running, maybe one that nobody waits for any more.
+    busy: AtomicBool,
 }
 
 /// `reedline` has menus of its own, but in those `Enter` picks an entry instead of sending the
@@ -437,11 +462,18 @@ impl Menu for CompletionList {
         let menu = ColumnarMenu::default();
         let (_, cursor) =
             menu_functions::resolve_completer_input(editor, &mut None, menu.settings());
+        if self.shared.busy.swap(true, Ordering::SeqCst) {
+            // The file system does not answer. Another thread would get stuck as well.
+            return false;
+        }
         let (tx, rx) = mpsc::channel();
+        let shared = self.shared.clone();
         // On a thread, because nothing limits how long a file system takes.
         std::thread::spawn(move || {
             let deadline = Instant::now() + LIMIT - AFTER_GIT;
-            let _ = tx.send(completion.complete(&text, cursor, deadline));
+            let done = completion.complete(&text, cursor, deadline);
+            shared.busy.store(false, Ordering::SeqCst);
+            let _ = tx.send(done);
         });
         let Ok(Some(done)) = rx.recv_timeout(LIMIT) else {
             return false;
@@ -523,7 +555,9 @@ fn lay_out(choices: &[String], incomplete: bool, columns: usize, room: usize) ->
         .collect();
     let missing = names.len() - shown;
     if room > 0 && missing > 0 {
-        rows.push(cut(&format!("... and {missing} more"), line));
+        let note = if incomplete { INCOMPLETE } else { "" };
+        let last = format!("... and {missing} more {note}");
+        rows.push(cut(last.trim_end(), line));
     } else if room > 0 && incomplete {
         rows.push(cut(INCOMPLETE, line));
     }
@@ -616,6 +650,8 @@ mod tests {
             "größe.txt",
             ".hidden",
             "$HOME.txt",
+            "zz\u{202e}gnp.sh",
+            "zz\x1b[2J",
         ]);
         let done = |text: &str| tab(dir.path(), text);
         for (text, expected) in [
@@ -644,6 +680,8 @@ mod tests {
             ("a@sr|", "a@sr|"),
             ("@src |", "@src |"),
             ("@none|", "@none|"),
+            // A name that would look like another one.
+            ("@zz|", "@zz|"),
             ("@http://sr|", "@http://sr|"),
         ] {
             assert_eq!(done(text), (expected.to_string(), vec![]), "{text}");
@@ -698,11 +736,15 @@ mod tests {
         git(&["init", "-q"]);
         std::fs::write(dir.path().join(".gitignore"), "build/\n*.log\n").unwrap();
         std::fs::write(dir.path().join("sub/.gitignore"), "*.tmp\n").unwrap();
+        // A tracked file is not ignored.
+        std::fs::write(dir.path().join("kept.log"), "").unwrap();
+        git(&["add", "-f", "kept.log"]);
         // It must not run.
         let hook = format!("touch '{}'; false", dir.path().join("ran").display());
         git(&["config", "core.fsmonitor", &hook]);
         let done = |text: &str| tab(dir.path(), text);
         assert_eq!(done("@b|"), ("@built.txt |".to_string(), vec![]));
+        assert_eq!(done("@k|"), ("@kept.log |".to_string(), vec![]));
         assert_eq!(done("@sub/b|"), ("@sub/bc |".to_string(), vec![]));
         assert_eq!(done("@build/|"), ("@build/|".to_string(), vec![]));
         let choices = vec![".git2".to_string(), ".gitignore".to_string()];
@@ -739,6 +781,8 @@ mod tests {
         );
         assert_eq!(lay_out(&names(2), true, 80, 10), ["f0  f1", INCOMPLETE]);
         assert_eq!(lay_out(&[], true, 80, 10), [INCOMPLETE]);
+        let last = lay_out(&names(99), true, 80, 2).pop().unwrap();
+        assert_eq!(last, format!("... and 83 more {INCOMPLETE}"));
         assert!(lay_out(&[], false, 80, 10).is_empty());
         assert!(lay_out(&names(3), true, 80, 0).is_empty());
         let long = vec!["x".repeat(50), "y\x1b[2J".to_string()];
