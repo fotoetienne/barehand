@@ -44,6 +44,25 @@ const NO_SAVEPOINT_KEYS: &[&str] = &[
     "plugins",
 ];
 
+/// `request_extra` keys, besides those in [`TOOL_REQUEST_KEYS`] and [`NO_SAVEPOINT_KEYS`], that are
+/// about the conversation and not the endpoint, so a request for a title goes without them.
+#[cfg(feature = "cli")]
+const CONVERSATION_KEYS: &[&str] = &[
+    "system",
+    "instructions",
+    "previous_response_id",
+    "cache_control",
+    "prompt_cache_key",
+    "response_format",
+    "text",
+    "stop",
+    "stop_sequences",
+];
+
+/// Room for a title and a little thinking.
+#[cfg(feature = "cli")]
+const TITLE_MAX_OUTPUT_TOKENS: u64 = 2_048;
+
 const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
@@ -55,6 +74,7 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "mcp_servers",
     "projects",
     "prompt_history",
+    "auto_title",
     "presets",
 ];
 
@@ -355,6 +375,9 @@ pub struct Meta {
     /// it, or 0. It is not asked again before there was another turn.
     #[serde(default)]
     pub savepoint_attempt_turn: u64,
+    /// The model was asked for a title, whatever came of it. It is asked once.
+    #[serde(default)]
+    pub title_attempted: bool,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -449,6 +472,7 @@ impl Meta {
             stream_options_rejected_by: None,
             cache_expiry_logged: None,
             savepoint_attempt_turn: 0,
+            title_attempted: false,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -845,6 +869,10 @@ pub struct Config {
     /// Keep the prompts typed in interactive sessions in `$BAREHAND_HOME/history`.
     #[serde(default = "default_true")]
     pub prompt_history: bool,
+    /// In interactive mode, ask the model for a title after the first reply of a session. This is a
+    /// paid model call that the user did not type.
+    #[serde(default)]
+    pub auto_title: bool,
     /// Presets by name, as written: one is only checked when it is used, so that a broken one
     /// does not get in the way of other sessions. See [`Config::preset`].
     #[serde(default)]
@@ -912,6 +940,7 @@ impl Config {
             mcp_servers: BTreeMap::new(),
             projects: BTreeMap::new(),
             prompt_history: true,
+            auto_title: false,
             presets: BTreeMap::new(),
         }
     }
@@ -1233,6 +1262,34 @@ impl Config {
             // It only limits the tools there are.
             .filter(|key| **key != "parallel_tool_calls")
             .any(|key| self.request_extra.contains_key(*key))
+    }
+
+    /// The configuration for a request that asks for a title: the same model and endpoint, without
+    /// what is about the conversation of the session, and with little thinking.
+    #[cfg(feature = "cli")]
+    pub(crate) fn for_title(&self) -> Self {
+        use crate::providers::anthropic::is_effort_off;
+        let mut cfg = self.clone();
+        cfg.request_extra.retain(|key, _| {
+            let mut dropped = TOOL_REQUEST_KEYS
+                .iter()
+                .chain(NO_SAVEPOINT_KEYS)
+                .chain(CONVERSATION_KEYS);
+            !dropped.any(|k| k == key)
+        });
+        cfg.no_tools = true;
+        cfg.prompt_cache_key = false;
+        cfg.prompt_cache_retention = None;
+        cfg.reasoning_summary = None;
+        if !is_effort_off(&cfg.reasoning_effort) && cfg.reasoning_effort != "minimal" {
+            cfg.reasoning_effort = "low".to_string();
+        }
+        // A thinking budget has to be smaller than the limit.
+        if !cfg.request_extra.contains_key("thinking") {
+            let max = cfg.max_output_tokens.unwrap_or(TITLE_MAX_OUTPUT_TOKENS);
+            cfg.max_output_tokens = Some(max.min(TITLE_MAX_OUTPUT_TOKENS));
+        }
+        cfg
     }
 
     /// Says so when `reasoning_effort` asks for no thinking and the model cannot turn it off.

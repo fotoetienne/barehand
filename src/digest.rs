@@ -51,6 +51,25 @@ pub fn digest(items: &[Value], from: usize) -> String {
     out
 }
 
+/// The first prompt of the user among `items`, without what the harness wrote.
+#[cfg(feature = "cli")]
+pub(crate) fn first_prompt(items: &[Value]) -> Option<&str> {
+    items.iter().enumerate().find_map(|(index, item)| {
+        if item["role"] != "user" {
+            return None;
+        }
+        let texts = texts(item);
+        let only = texts.len() == 1;
+        texts
+            .into_iter()
+            .filter_map(|text| match index {
+                0 => without_context(text, only),
+                _ => Some(text),
+            })
+            .find(|text| !text.starts_with("[harness] "))
+    })
+}
+
 fn shorten(text: &str) -> String {
     middle_truncate_utf8(text, MAX_CHARS, "\n…[truncated]…\n")
 }

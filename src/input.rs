@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crossterm::event::{self, Event};
 use nu_ansi_term::Style;
 use reedline::{
     Color, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
@@ -29,6 +30,7 @@ use crate::cli::{Sig, Signals};
 use crate::events::{try_eprint, try_eprintln};
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{Above, Printer, styled_stdout, terminal_size, terminal_width};
+use crate::picker::{Picker, Row, Step};
 
 /// In front of the first line of a message.
 const MARKER: &str = "> ";
@@ -52,6 +54,9 @@ const EDITOR_STOP: Duration = Duration::from_secs(5);
 
 /// How long a signal that this process sent to itself may take to arrive.
 const LATE_SIGNAL: Duration = Duration::from_millis(100);
+
+/// How often the list of sessions looks whether it is to stop, or the terminal has another size.
+const PICKER_POLL: Duration = Duration::from_millis(100);
 
 /// How often to look whether the terminal is gone. The editor does not notice it, and `SIGHUP`
 /// may be ignored or come late.
@@ -391,6 +396,52 @@ impl Input {
             _ => false,
         };
         read
+    }
+
+    /// Whether [`Input::pick`] can be used: only where the editor is.
+    pub(crate) fn can_pick(&self) -> bool {
+        matches!(self.source, Source::Editor(_)) && in_foreground() && !hung_up()
+    }
+
+    /// Lets the user pick one of `rows`, on a screen of its own.
+    pub(crate) async fn pick(&mut self, rows: Vec<Row>, signals: &mut Signals) -> Picked {
+        let failed = |e: std::io::Error| {
+            try_eprintln!("barehand: the list of sessions failed ({e})");
+            Picked::Failed
+        };
+        let _guard = match TerminalGuard::new() {
+            Ok(guard) => guard,
+            Err(e) => return failed(e),
+        };
+        let mut picker = Picker::new(rows, self.look.styled);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = oneshot::channel();
+        let stopped = stop.clone();
+        // As in [`Editor::read`].
+        std::thread::spawn(move || {
+            let _ = tx.send(pick_with(&mut picker, &stopped));
+        });
+        let stop = || stop.store(true, Ordering::SeqCst);
+        let (done, caught) = match wait_for_thread(&mut rx, signals, stop).await {
+            Waited::Over(done, caught) => (done, caught),
+            Waited::HungUp => {
+                stop();
+                return Picked::Nothing;
+            }
+        };
+        if done.is_none() {
+            restore_terminal();
+        }
+        match (caught, done) {
+            (Some(sig), _) if sig.ends_session() => Picked::Terminate(sig),
+            (_, None) => failed(std::io::Error::other("the terminal does not respond")),
+            (Some(_), _) => Picked::Nothing,
+            // The thread panicked; unwinding restored the terminal.
+            (None, Some(Err(_))) => failed(std::io::Error::other("it stopped unexpectedly")),
+            (None, Some(Ok(Err(e)))) => failed(e),
+            (None, Some(Ok(Ok(Some(row))))) => Picked::Row(row),
+            (None, Some(Ok(Ok(None)))) => Picked::Nothing,
+        }
     }
 
     /// Reads the answer to `question`, which stays out of the history.
@@ -742,39 +793,10 @@ impl Editor {
             let _ = tx.send((editor, read));
         });
 
-        // The signal that ends the wait. The thread still has to give the terminal back.
-        let mut caught: Option<Sig> = None;
-        let deadline = tokio::time::sleep(Duration::MAX);
-        tokio::pin!(deadline);
-        let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
-        let done = loop {
-            let sig = tokio::select! {
-                done = &mut rx => break Some(done),
-                sig = signals.next() => sig,
-                () = &mut deadline => break None,
-                _ = hangup_check.tick() => {
-                    if !hung_up() {
-                        continue;
-                    }
-                    if caught.is_none() {
-                        return Ok(read_hung_up(signals));
-                    }
-                    break None;
-                }
-            };
-            if caught.is_none() {
-                deadline
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + EDITOR_STOP);
-            }
-            if !caught.is_some_and(Sig::ends_session) {
-                caught = Some(sig);
-            }
-            self.control.stop();
-            if hung_up() {
-                // The editor never stops then, and there is no terminal to give back.
-                break None;
-            }
+        let control = &self.control;
+        let (done, caught) = match wait_for_thread(&mut rx, signals, || control.stop()).await {
+            Waited::Over(done, caught) => (done, caught),
+            Waited::HungUp => return Ok(read_hung_up(signals)),
         };
         let result = match done {
             Some(Ok((editor, read))) => {
@@ -847,6 +869,98 @@ impl Editor {
             _guard: guard,
         })
     }
+}
+
+/// How [`wait_for_thread`] ended.
+enum Waited<T> {
+    /// What the thread sent, or `None` if it does not stop, and the signal that came meanwhile.
+    Over(Option<Result<T, oneshot::error::RecvError>>, Option<Sig>),
+    /// The terminal is gone, and no signal had come.
+    HungUp,
+}
+
+/// Waits for what a thread that has the terminal sends to `rx`. A signal has it stopped with `stop`,
+/// and it still has to give the terminal back then.
+async fn wait_for_thread<T>(
+    rx: &mut oneshot::Receiver<T>,
+    signals: &mut Signals,
+    stop: impl Fn(),
+) -> Waited<T> {
+    let mut caught: Option<Sig> = None;
+    let deadline = tokio::time::sleep(Duration::MAX);
+    tokio::pin!(deadline);
+    let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
+    loop {
+        let sig = tokio::select! {
+            done = &mut *rx => return Waited::Over(Some(done), caught),
+            sig = signals.next() => sig,
+            () = &mut deadline => return Waited::Over(None, caught),
+            _ = hangup_check.tick() => {
+                if !hung_up() {
+                    continue;
+                }
+                if caught.is_none() {
+                    return Waited::HungUp;
+                }
+                return Waited::Over(None, caught);
+            }
+        };
+        if caught.is_none() {
+            deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + EDITOR_STOP);
+        }
+        if !caught.is_some_and(Sig::ends_session) {
+            caught = Some(sig);
+        }
+        stop();
+        if hung_up() {
+            // The thread never stops then, and there is no terminal to give back.
+            return Waited::Over(None, caught);
+        }
+    }
+}
+
+// ----- picker -----
+
+/// How [`Input::pick`] ended.
+pub(crate) enum Picked {
+    Row(usize),
+    /// The user went back, or the terminal is gone, which the next prompt notices.
+    Nothing,
+    /// `SIGTERM` or `SIGHUP`.
+    Terminate(Sig),
+    /// It failed, which was printed.
+    Failed,
+}
+
+/// Shows `picker` on the current thread until the user is done or `stop` is set. The terminal is as
+/// it was before afterwards.
+fn pick_with(picker: &mut Picker, stop: &AtomicBool) -> std::io::Result<Option<usize>> {
+    let _raw = RawMode::enter()?;
+    let _screen = OtherScreen::enter();
+    let mut drawn = None;
+    while !stop.load(Ordering::SeqCst) {
+        let size = terminal_size();
+        if drawn != Some(size) {
+            write_stdout(picker.draw(size.0, size.1).as_bytes());
+            drawn = Some(size);
+        }
+        if !event::poll(PICKER_POLL)? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) => match picker.key(key) {
+                Step::Stay => {}
+                Step::Open(row) => return Ok(Some(row)),
+                Step::Cancel => return Ok(None),
+            },
+            Event::Paste(text) => picker.insert(&text),
+            _ => {}
+        }
+        drawn = None;
+    }
+    Ok(None)
 }
 
 /// The editor while a turn runs.
@@ -1564,6 +1678,30 @@ impl Drop for RawMode {
     }
 }
 
+/// [`OtherScreen`] is on.
+static OTHER_SCREEN: AtomicBool = AtomicBool::new(false);
+
+const LEAVE_OTHER_SCREEN: &[u8] = b"\x1b[?1049l";
+
+/// The second screen of the terminal, which leaves what is on the first one and in the scrollback
+/// as it is, until this is dropped.
+struct OtherScreen;
+
+impl OtherScreen {
+    fn enter() -> Self {
+        OTHER_SCREEN.store(true, Ordering::SeqCst);
+        write_stdout(b"\x1b[?1049h\x1b[H\x1b[J");
+        Self
+    }
+}
+
+impl Drop for OtherScreen {
+    fn drop(&mut self) {
+        write_stdout(LEAVE_OTHER_SCREEN);
+        OTHER_SCREEN.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A terminal that is gone is noticed elsewhere.
 fn write_stdout(sequence: &[u8]) {
     let mut out = std::io::stdout();
@@ -1604,7 +1742,7 @@ impl Drop for TerminalGuard {
 }
 
 /// Undoes everything the editor changes: raw mode, bracketed paste, the keyboard protocol, and
-/// a hidden cursor. Does not wait for a terminal that takes no more output. Async-signal-safe.
+/// a hidden cursor. Also leaves [`OtherScreen`]. Does not wait for a terminal that takes no more output. Async-signal-safe.
 fn restore_terminal() {
     const RESET: &[u8] = b"\x1b[?2004l\x1b[<1u\x1b[?25h\r\n";
     // SAFETY: as in `save_normal_mode`.
@@ -1616,6 +1754,10 @@ fn restore_terminal() {
             libc::tcsetattr(0, libc::TCSANOW, t);
             let flags = libc::fcntl(1, libc::F_GETFL);
             if flags != -1 && libc::fcntl(1, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1 {
+                if OTHER_SCREEN.load(Ordering::SeqCst) {
+                    let leave = LEAVE_OTHER_SCREEN;
+                    libc::write(1, leave.as_ptr().cast(), leave.len());
+                }
                 libc::write(1, RESET.as_ptr().cast(), RESET.len());
                 // Others, such as the shell, can share it.
                 libc::fcntl(1, libc::F_SETFL, flags);

@@ -18,7 +18,7 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
-use crate::resume::{PriorSession, SAVED_SETTINGS, dir_name, update_session_json};
+use crate::resume::{PriorSession, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json};
 use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -486,6 +486,9 @@ impl Session {
             )?;
             update_session_json(&dir, |map| {
                 map.insert("resumed_from".into(), dir_name(&prior.dir).into());
+                if let Some(title) = title_of(&prior.dir) {
+                    map.insert(TITLE.into(), title.into());
+                }
             })?;
         }
         write_json_atomic(&dir.join("config.json"), &session_config)?;
@@ -661,6 +664,12 @@ impl Session {
                     )?;
                 }
             }
+        }
+
+        if let Some(title) = title_of(parent_dir) {
+            update_session_json(&new_dir, |map| {
+                map.insert(TITLE.into(), title.into());
+            })?;
         }
 
         meta.session_id = new_session_id.as_str().to_string();

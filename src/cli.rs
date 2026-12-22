@@ -18,15 +18,16 @@ use crate::agent::{
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
-use crate::digest::digest;
+use crate::digest::{digest, first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
-use crate::input::{Control, Input, Read, Typed, exit_now};
+use crate::input::{Control, Input, Picked, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
 use crate::output::{Printer, SessionPrinter, Shown};
+use crate::picker::{Row, one_line};
 use crate::resume::{
     ColdPolicy, ResumeDecision, continued_in, end_of_chain, format_age, format_tokens,
-    latest_savepoint,
+    latest_savepoint, title_of,
 };
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{Session, write_json_atomic};
@@ -76,7 +77,7 @@ const HELP: &str = "\
       --send-headers      with a provider: also send it your custom headers
       --no-key            with a provider: send it no key
 /new                      start a new session
-/resume [prefix]          list sessions, or switch to the one starting with prefix
+/resume [prefix]          choose a session, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
 /reopen                   go back to the session that a fresh one was started for
 /session                  show this session's id, directory, and cache key
@@ -254,6 +255,10 @@ pub struct SessionEntry {
     pub workdir: Option<PathBuf>,
     /// The session that continues this one, if its cache had expired.
     pub continued_in: Option<String>,
+    /// The title in `session.json`, as it is there: it can have control characters.
+    pub title: Option<String>,
+    /// What the session has cost, or `None` if that is not known.
+    pub cost_usd: Option<f64>,
 }
 
 /// Every session directory under `root`, newest first.
@@ -282,6 +287,11 @@ pub fn list_sessions(root: &Path) -> Vec<SessionEntry> {
                     .to_string(),
                 turn: meta.get("turn").and_then(Value::as_u64).unwrap_or(0),
                 continued_in: continued_in(&dir),
+                title: title_of(&dir),
+                cost_usd: meta
+                    .get("cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|_| meta["cost_known"] != false),
                 dir,
                 modified,
                 workdir,
@@ -290,6 +300,81 @@ pub fn list_sessions(root: &Path) -> Vec<SessionEntry> {
         .collect();
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.id.cmp(&a.id)));
     out
+}
+
+/// The start of the first prompt in the session in `dir`, as far as its files can be read.
+fn first_message(dir: &Path) -> Option<String> {
+    // The journal starts with it, while the transcript is one large document.
+    journaled_message(&dir.join("log").join("journal.jsonl")).or_else(|| {
+        let path = dir.join("transcript.json");
+        let items = path.is_file().then(|| read_transcript(dir).ok())??;
+        first_prompt(&items).map(str::to_string)
+    })
+}
+
+/// The prompt that the journal at `path` starts with. `None` for a fork, whose journal starts later
+/// than its history.
+fn journaled_message(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    /// Bytes to look at.
+    const START: u64 = 256 * 1024;
+    if !path.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    for line in BufReader::new(file.take(START)).lines() {
+        let event: Value = serde_json::from_str(&line.ok()?).ok()?;
+        if event["turn"] != 0 {
+            return None;
+        }
+        if event["kind"] == "user" && event["context_only"] != true {
+            let text = event["text"].as_str()?;
+            return (!text.trim().is_empty()).then(|| text.to_string());
+        }
+    }
+    None
+}
+
+/// The sessions as `/resume` shows them on a terminal.
+fn picker_rows(sessions: &[SessionEntry], agent: &Agent) -> Vec<Row> {
+    /// More does not fit on most terminals, but can be searched for.
+    const MAX_TITLE: usize = 200;
+    const MAX_PATH: usize = 1_000;
+    let user_home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    let now = std::time::SystemTime::now();
+    let row = |s: &SessionEntry| {
+        let title = [
+            &s.title,
+            &s.title.is_none().then(|| first_message(&s.dir)).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|text| one_line(text, MAX_TITLE))
+        .find(|line| !line.is_empty());
+        let dir = s.workdir.as_ref().map_or("?".to_string(), |dir| {
+            match user_home.as_ref().and_then(|h| dir.strip_prefix(h).ok()) {
+                Some(rest) => Path::new("~").join(rest).display().to_string(),
+                None => dir.display().to_string(),
+            }
+        });
+        let age = now.duration_since(s.modified).unwrap_or_default();
+        let next = match &s.continued_in {
+            Some(id) => format!(", continued in {id}"),
+            None => String::new(),
+        };
+        Row {
+            current: is_open(agent, &s.dir),
+            title: title.unwrap_or_else(|| "(no message)".to_string()),
+            dir: one_line(&dir, MAX_PATH),
+            age: format_age(age.as_secs_f64()),
+            cost: s
+                .cost_usd
+                .map_or("?".to_string(), |usd| format!("${usd:.2}")),
+            id: one_line(&s.id, MAX_TITLE),
+            details: one_line(&format!("{}, turn {}{next}", s.status, s.turn), MAX_TITLE),
+        }
+    };
+    sessions.iter().map(row).collect()
 }
 
 /// The one session whose id starts with `prefix`.
@@ -822,7 +907,8 @@ async fn run_async(opts: Options) -> i32 {
             continue;
         }
         if let Some(cmd) = as_command(line).filter(|_| !is_initial) {
-            match command(&ui, &mut agent, cmd, resuming.exact(), &mut signals).await {
+            let exact = resuming.exact();
+            match command(&ui, &mut agent, cmd, exact, &mut input, &mut signals).await {
                 Command::Continue => {}
                 Command::Terminate(sig) => {
                     save_left_over(&mut agent);
@@ -853,7 +939,7 @@ async fn run_async(opts: Options) -> i32 {
                     }
                     if submitted {
                         match run_turns(&ui, &mut agent, &mut input, &mut signals, None).await {
-                            TurnEnd::Finished => {}
+                            TurnEnd::Finished => watch.turn_ended(&agent),
                             TurnEnd::Terminated(sig) => return sig.exit_code(),
                         }
                     }
@@ -911,7 +997,7 @@ async fn run_async(opts: Options) -> i32 {
         }
         let sent = undo.as_mut().map(|u| &mut u.prompts);
         match run_turns(&ui, &mut agent, &mut input, &mut signals, sent).await {
-            TurnEnd::Finished => {}
+            TurnEnd::Finished => watch.turn_ended(&agent),
             TurnEnd::Terminated(sig) => return sig.exit_code(),
         }
     }
@@ -968,16 +1054,26 @@ const RELOADED: &str = "reloaded changes made by another process";
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
 /// Follows the prompt cache of the open session while it waits for the user: shows when it
-/// expires, and has the session ask for a savepoint before that.
+/// expires, and has the session ask for a savepoint before that. Also has it ask for a title after
+/// a turn.
 #[derive(Default)]
 struct ExpiryWatch {
     /// The session and its `last_call_ts` whose expiry was handled, so that this happens once.
     /// A fork has the `last_call_ts` of its parent.
     checked: Option<(PathBuf, f64)>,
+    /// The session that may want a title: one that had a reply since the last look.
+    replied: Option<PathBuf>,
 }
 
 impl ExpiryWatch {
-    /// Reads the next message. If a savepoint is being written when it arrives, waits for that.
+    /// Called after the turns of `agent`. A session that was only opened gets no title.
+    fn turn_ended(&mut self, agent: &Agent) {
+        if agent.meta().status == SessionStatus::Replied {
+            self.replied = Some(agent.session().dir.clone());
+        }
+    }
+
+    /// Reads the next message. If a savepoint or a title is being written when it arrives, waits for that.
     async fn message(
         &mut self,
         input: &mut Input,
@@ -1011,12 +1107,12 @@ impl ExpiryWatch {
                 }
             };
             idle.over.set(true);
-            if idle.asking.get() {
+            if let Some(what) = idle.asking.get() {
                 if matches!(read, Read::Text(_)) {
                     input.printed();
                     try_eprintln!(
-                        "barehand: a savepoint is being written, and your message goes out after \
-                         it; Ctrl-C skips the savepoint"
+                        "barehand: a {what} is being written, and your message goes out after \
+                         it; Ctrl-C skips the {what}"
                     );
                 } else {
                     cancel.cancel();
@@ -1049,7 +1145,7 @@ impl ExpiryWatch {
         read
     }
 
-    /// Runs until `idle.over` is set while a savepoint is asked for. Otherwise the caller drops
+    /// Runs until `idle.over` is set while a savepoint or a title is asked for. Otherwise the caller drops
     /// it. What the user should know goes to `reports`, because the editor owns the terminal.
     async fn while_away(
         &mut self,
@@ -1072,6 +1168,22 @@ impl ExpiryWatch {
             // read it, so nothing is sent until the prompt was idle at two looks in a row.
             let waiting = control.is_none_or(Control::is_waiting);
             let settled = std::mem::replace(&mut was_waiting, waiting) && waiting;
+            if settled && let Some(dir) = self.replied.take() {
+                if dir == agent.session().dir && agent.wants_title() {
+                    if matches!(agent.sync_with_disk(), Ok(true)) {
+                        reports.push(RELOADED.to_string());
+                    }
+                    let ask = agent.write_title();
+                    idle.ask("title", ask, || set_label(control, "writing a title"))
+                        .await;
+                    if idle.over.get() {
+                        return;
+                    }
+                    idle.asking.set(None);
+                    limit = resume_limit(agent);
+                }
+                continue;
+            }
             let cfg = agent.config();
             let last_call = agent.meta().last_call_ts;
             let checked = (agent.session().dir.clone(), last_call);
@@ -1102,16 +1214,9 @@ impl ExpiryWatch {
             let context = format_tokens(agent.context_tokens());
             let result = {
                 let check = agent.check_savepoint(may_resume_fresh);
-                tokio::pin!(check);
-                // It is only pending while it waits for the model.
-                std::future::poll_fn(|cx| {
-                    let polled = check.as_mut().poll(cx);
-                    if polled.is_pending() && !idle.asking.replace(true) {
-                        set_label(control, &format!("writing a savepoint | context {context}"));
-                    }
-                    polled
-                })
-                .await
+                let label = format!("writing a savepoint | context {context}");
+                idle.ask("savepoint", check, || set_label(control, &label))
+                    .await
             };
             match result {
                 Ok(Some(attempt)) => reports.push(savepoint_report(&attempt)),
@@ -1124,7 +1229,7 @@ impl ExpiryWatch {
             if idle.over.get() {
                 return;
             }
-            idle.asking.set(false);
+            idle.asking.set(None);
             limit = resume_limit(agent);
             set_label(control, &cache_label(agent, limit));
         }
@@ -1135,10 +1240,31 @@ impl ExpiryWatch {
 /// other.
 #[derive(Default)]
 struct Idle {
-    /// The model is writing a savepoint.
-    asking: Cell<bool>,
+    /// What the model is writing.
+    asking: Cell<Option<&'static str>>,
     /// The message is there.
     over: Cell<bool>,
+}
+
+impl Idle {
+    /// Runs `request`, which is only pending while it waits for the model to write `what`. Then
+    /// this is noted in `asking`, and `started` is called.
+    async fn ask<T>(
+        &self,
+        what: &'static str,
+        request: impl Future<Output = T>,
+        started: impl Fn(),
+    ) -> T {
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| {
+            let polled = request.as_mut().poll(cx);
+            if polled.is_pending() && self.asking.replace(Some(what)).is_none() {
+                started();
+            }
+            polled
+        })
+        .await
+    }
 }
 
 fn savepoint_report(attempt: &SavepointAttempt) -> String {
@@ -1647,12 +1773,29 @@ fn is_open(agent: &Agent, dir: &Path) -> bool {
     agent.session().dir.file_name() == dir.file_name()
 }
 
+/// Switches to the session in `dir`, which the user chose. `exact` is [`Start::Resume`]'s.
+fn open_listed(ui: &Ui, agent: &Agent, dir: PathBuf, exact: bool) -> Command {
+    let dir = if exact || is_open(agent, &dir) {
+        dir
+    } else {
+        follow_chain(dir)
+    };
+    if is_open(agent, &dir) {
+        let id = dir.file_name().unwrap_or_default().display();
+        ui.printer.line(&format!("already in session {id}"));
+        return Command::Continue;
+    }
+    // The current session stays open until the new one is built, so a failure leaves it running.
+    Command::Switch(Target::Dir(dir))
+}
+
 /// `exact` is [`Start::Resume`]'s, for `/resume`.
 async fn command(
     ui: &Ui,
     agent: &mut Agent,
     cmd: &str,
     exact: bool,
+    input: &mut Input,
     signals: &mut Signals,
 ) -> Command {
     let mut parts = cmd.split_whitespace();
@@ -1701,6 +1844,18 @@ async fn command(
                 let sessions = list_sessions(&ui.sessions.root);
                 if sessions.is_empty() {
                     ui.printer.line("no sessions yet");
+                } else if input.can_pick() {
+                    let rows = picker_rows(&sessions, agent);
+                    match input.pick(rows, signals).await {
+                        Picked::Row(row) => {
+                            let dir = sessions[row].dir.clone();
+                            return open_listed(ui, agent, dir, exact);
+                        }
+                        Picked::Nothing => return Command::Continue,
+                        Picked::Terminate(sig) => return Command::Terminate(sig),
+                        // The printed list is still there.
+                        Picked::Failed => {}
+                    }
                 }
                 // Opening a session does not make it recent, so the open one may be further down.
                 for (i, s) in sessions.iter().enumerate() {
@@ -1721,21 +1876,7 @@ async fn command(
                 Command::Continue
             }
             Some(prefix) => match find_by_prefix(&ui.sessions.root, prefix) {
-                Ok(s) => {
-                    let dir = if exact || is_open(agent, &s.dir) {
-                        s.dir
-                    } else {
-                        follow_chain(s.dir)
-                    };
-                    if is_open(agent, &dir) {
-                        let id = dir.file_name().unwrap_or_default().display();
-                        ui.printer.line(&format!("already in session {id}"));
-                        return Command::Continue;
-                    }
-                    // The current session stays open until the new one is built, so a failure
-                    // leaves it running.
-                    Command::Switch(Target::Dir(dir))
-                }
+                Ok(s) => open_listed(ui, agent, s.dir, exact),
                 Err(e) => {
                     try_eprintln!("barehand: {e}");
                     Command::Continue

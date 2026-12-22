@@ -37,6 +37,27 @@ pub fn account(
     retry_sleep_s: f64,
     now_ts: f64,
 ) -> CallAccount {
+    let account = account_aside(meta, cfg, model, usage, latency_s, retry_sleep_s);
+    meta.last_context_tokens = usage.input_tokens;
+    meta.last_cached_tokens = usage.cached_tokens;
+    meta.last_cache_write_tokens = usage.cache_write_tokens;
+    meta.last_call_ts = now_ts;
+    meta.last_cache_ttl_s = Some(written_cache_ttl_s(cfg, usage));
+    // The cache now holds what this version sent.
+    meta.version = env!("CARGO_PKG_VERSION").to_string();
+    account
+}
+
+/// [`account`] for a call that did not send the history: adds to the totals only, and leaves alone
+/// what is known about the context and the prompt cache.
+pub(crate) fn account_aside(
+    meta: &mut Meta,
+    cfg: &Config,
+    model: &str,
+    usage: &Usage,
+    latency_s: f64,
+    retry_sleep_s: f64,
+) -> CallAccount {
     let latency = (latency_s - retry_sleep_s).max(0.0);
     meta.model_calls += 1;
     meta.usage_complete &= usage.reported;
@@ -47,13 +68,6 @@ pub fn account(
     meta.cache_write_1h_tokens += usage.cache_write_1h_tokens;
     meta.output_tokens += usage.output_tokens;
     meta.reasoning_tokens += usage.reasoning_tokens;
-    meta.last_context_tokens = usage.input_tokens;
-    meta.last_cached_tokens = usage.cached_tokens;
-    meta.last_cache_write_tokens = usage.cache_write_tokens;
-    meta.last_call_ts = now_ts;
-    meta.last_cache_ttl_s = Some(written_cache_ttl_s(cfg, usage));
-    // The cache now holds what this version sent.
-    meta.version = env!("CARGO_PKG_VERSION").to_string();
     meta.model_latency_s += latency;
     if retry_sleep_s > 0.0 {
         meta.throttle_waits += 1;

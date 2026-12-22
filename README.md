@@ -61,7 +61,9 @@ In interactive mode, use these slash commands:
 - `/session`: show the current session's ID, directory, and cache key.
 - `/context` and `/cost`: show context usage and session cost.
 - `/output [n]`: show the full output of tool call `n`, or of the last one.
-- `/new`, `/resume [prefix]`, and `/fork`: start, list, reopen, or branch sessions.
+- `/new` and `/fork`: start a session, or go on in a copy of this one.
+- `/resume`: choose a session from a list. Type to filter it by title, directory, or ID (letters may be left out), `Enter` opens the selected one, and `Esc` or `Ctrl-C` goes back. Without a terminal, it prints the latest sessions.
+- `/resume <prefix>`: open the session whose ID starts with `prefix`.
 - `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
 - `/exit`: save the session as idle and quit.
 
@@ -74,6 +76,8 @@ Pass `-c` to continue the most recent session in the current directory, or `--re
 When you return to a large session after its prompt cache has expired, resending it all is expensive. In interactive mode, `barehand` then continues in a fresh session that can read the old one, tells you so, and keeps counting towards the same `--max-cost`. `/reopen` undoes that until the fresh session has run a command, `--full` always resends, and `--fresh` starts fresh right away. Headless runs resend unless you pass `--on-cold fresh` or `--on-cold fail`. The limits and details are in [docs/design-spec.md](docs/design-spec.md#cold-sessions).
 
 For such a session, the prompt shows how long the cache will last (`cache warm 12 min | context 310k`). To have the model write a savepoint shortly before it expires, from which a fresh session then starts, set `"auto_savepoint": true` in `$BAREHAND_HOME/config.json`. It is off by default because it costs one model call that you did not type. It never happens in headless runs. `barehand transcript digest <session>` prints a short version of any session. See [Savepoints before the expiry](docs/design-spec.md#savepoints-before-the-expiry).
+
+The list of `/resume` shows the start of the first message of each session. To have the model write a short title instead, set `"auto_title": true` in `$BAREHAND_HOME/config.json`. It is off by default because it costs one small model call per session that you did not type. It never happens in headless runs, and the conversation does not contain it. See [Session list and titles](docs/design-spec.md#session-list-and-titles).
 
 Each command the model runs is shown as one numbered line with its exit code and duration, and a short preview of its output. On a terminal, replies are formatted as Markdown, one block at a time as they arrive. A line across the terminal separates each prompt from the output before it, and your own text is bold, so prompts are easy to find when you scroll back. When stdout is not a terminal, or `NO_COLOR` is set, everything is plain text.
 
