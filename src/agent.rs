@@ -3904,7 +3904,8 @@ impl HangupWindow {
     /// after the signals: one that arrived in time then still counts as such if the task was
     /// blocked for longer. One that arrived late during such a block looks the same, since Tokio
     /// does not tell when, and is dropped too: the user can send it again, but a cleanup that
-    /// was cut off is lost.
+    /// was cut off is lost. In headless and RPC mode, `cli::LateSignals` knows when it arrived,
+    /// and acts on it once a session that a `SIGHUP` ended is saved.
     pub async fn close(&mut self) {
         match self.0 {
             Some(end) => tokio::time::sleep_until(end).await,

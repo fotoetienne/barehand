@@ -258,11 +258,20 @@ pub struct LateSignals(#[cfg(unix)] Arc<Late>);
 #[cfg(unix)]
 struct Late {
     start: Instant,
-    /// When the last `SIGHUP` arrived, in nanoseconds since `start`; 0 before the first.
+    /// When the last `SIGHUP` arrived, in nanoseconds since `start`; 0 before the first. A
+    /// repeated one restarts the window on purpose, as [`HangupWindow::open`] does: a signal can
+    /// have been sent together with that one too.
     hangup: AtomicU64,
     /// The first `SIGINT` or `SIGTERM` more than [`HANGUP_WINDOW`] after it, or 0.
     late: AtomicI32,
     saved: AtomicBool,
+}
+
+/// Whether a `SIGINT` or `SIGTERM` that arrives at `now` was sent after the `SIGHUP` that arrived
+/// at `hangup` (0: none has), and not together with it. Both as in [`Late::hangup`].
+#[cfg(unix)]
+fn is_late(hangup: u64, now: u64) -> bool {
+    hangup != 0 && now.saturating_sub(hangup) > HANGUP_WINDOW.as_nanos() as u64
 }
 
 #[cfg(unix)]
@@ -278,8 +287,9 @@ impl Late {
             self.hangup.store(self.now(), Ordering::SeqCst);
             return;
         }
+        // `hangup` first, so that `now` is not the earlier one.
         let hangup = self.hangup.load(Ordering::SeqCst);
-        if hangup == 0 || self.now().saturating_sub(hangup) <= HANGUP_WINDOW.as_nanos() as u64 {
+        if !is_late(hangup, self.now()) {
             return;
         }
         let _ = self
@@ -1088,6 +1098,43 @@ impl Signals {
 #[cfg(all(test, unix))]
 mod signal_tests {
     use super::*;
+
+    #[test]
+    fn a_signal_is_late_only_after_the_window_of_the_last_hangup() {
+        let window = HANGUP_WINDOW.as_nanos() as u64;
+        assert!(!is_late(0, 1), "no hangup yet");
+        assert!(!is_late(0, 10 * window), "no hangup yet");
+        let first = 5;
+        assert!(!is_late(first, first));
+        assert!(!is_late(first, first + window));
+        assert!(is_late(first, first + window + 1));
+        assert!(!is_late(first, first - 1), "the hangup came meanwhile");
+    }
+
+    /// Without `saved`, so that nothing ends the test process.
+    #[test]
+    fn a_repeated_hangup_restarts_the_window() {
+        let window = HANGUP_WINDOW.as_nanos() as u64;
+        let late = Late {
+            // Long enough ago for a first `SIGHUP` whose window is over.
+            start: Instant::now() - HANGUP_WINDOW * 100,
+            hangup: AtomicU64::new(1),
+            late: AtomicI32::new(0),
+            saved: AtomicBool::new(false),
+        };
+        assert!(is_late(late.hangup.load(Ordering::SeqCst), late.now()));
+        late.arrived(libc::SIGHUP);
+        let second = late.hangup.load(Ordering::SeqCst);
+        assert!(second > window, "it replaces the first one");
+        assert!(!is_late(second, second + window));
+        assert!(is_late(second, second + window + 1));
+        assert_eq!(late.late.load(Ordering::SeqCst), 0);
+        // The window of the second one is over as well.
+        late.hangup.store(1, Ordering::SeqCst);
+        late.arrived(libc::SIGTERM);
+        late.arrived(libc::SIGINT);
+        assert_eq!(late.late.load(Ordering::SeqCst), libc::SIGTERM, "the first");
+    }
 
     /// The order that cut the cleanup short: the `SIGHUP` is taken before the other arrives.
     #[tokio::test]
