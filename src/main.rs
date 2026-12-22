@@ -288,8 +288,9 @@ enum TranscriptCmd {
 #[derive(Clone, Subcommand)]
 enum CacheCmd {
     /// Print the live cache entries: the index of the last transcript item of each, the tokens up
-    /// to there, and the seconds left. An edit after such an item can still read the entry.
-    /// An estimate, for providers with cache breakpoints (Anthropic).
+    /// to there, and the seconds left. After an edit of later items, the next request can still
+    /// read the entry, unless it is more than about 20 content blocks before each of the cache
+    /// breakpoints of that request. An estimate, for providers with cache breakpoints (Anthropic).
     Points {
         /// The start of a session id, or a session directory [default: $BAREHAND_SESSION].
         session: Option<String>,

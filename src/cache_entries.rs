@@ -34,6 +34,10 @@ const FRAME_FIELDS: [&str; 9] = [
     "reasoning_effort",
 ];
 
+/// Those of them that only the cached messages depend on. The tools and the system prompt stay
+/// cached when one of these changes.
+const MESSAGE_FIELDS: [&str; 2] = ["thinking", "tool_choice"];
+
 /// A request that the provider accepted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcceptedCall {
@@ -111,7 +115,7 @@ pub fn live_entries(
         .iter()
         .rev()
         .find_map(|call| prefixes.sent.get(call.request)?.as_ref());
-    let on_path = history.map(|sent| (sent.frame, prefixes.path(sent.end)));
+    let on_path = history.map(|sent| (sent, prefixes.path(sent.end)));
     let mut live: Vec<(usize, LiveEntry)> = prefixes
         .entries(accepted)
         .into_iter()
@@ -124,7 +128,7 @@ pub fn live_entries(
                 secs_left: (entry.expires_at - now).min(entry.expires_at - entry.call.sent_at),
                 in_history: on_path
                     .as_ref()
-                    .is_some_and(|(frame, path)| entry.is_prefix_of(*frame, path)),
+                    .is_some_and(|(sent, path)| prefixes.starts_with(sent, path, &entry)),
             };
             (prefixes.nodes[entry.mark.node].depth, live)
         })
@@ -178,7 +182,7 @@ pub fn explain_edit_miss(
     }
     let path = prefixes.path(sent.end);
     let mut before = prefixes.entries(&accepted[..end]);
-    before.retain(|entry| entry.is_prefix_of(sent.frame, &path));
+    before.retain(|entry| prefixes.starts_with(sent, &path, entry));
     before.sort_by_key(|entry| prefixes.nodes[entry.mark.node].depth);
     let alive = |entry: &Entry| sent_at < entry.expires_at;
     let in_reach = |entry: &Entry| {
@@ -216,6 +220,8 @@ struct Node {
     last_kind: BlockKind,
     /// Whether one of the messages has an image.
     has_image: bool,
+    /// Whether it has nothing but the system prompt, which Chat sends as a message.
+    system_only: bool,
 }
 
 /// The empty list.
@@ -241,6 +247,9 @@ struct Sent {
     /// that is added, or the last one that is removed, anywhere in a request makes the provider
     /// cache all messages anew.
     frame: usize,
+    /// The same for a prefix that ends with the system prompt or before: without images and
+    /// [`MESSAGE_FIELDS`].
+    system_frame: usize,
     /// Its whole list of messages.
     end: usize,
     marks: Vec<Mark>,
@@ -253,12 +262,6 @@ struct Entry {
     call: AcceptedCall,
     expires_at: f64,
     tokens: u64,
-}
-
-impl Entry {
-    fn is_prefix_of(&self, frame: usize, path: &BTreeSet<usize>) -> bool {
-        self.frame == frame && path.contains(&self.mark.node)
-    }
 }
 
 /// The requests of a trace as paths in a tree of messages, so that equal prefixes are found
@@ -280,11 +283,12 @@ impl Prefixes {
             positions: 0,
             last_kind: BlockKind::Other,
             has_image: false,
+            system_only: true,
         }];
         let mut children: BTreeMap<(usize, String), usize> = BTreeMap::new();
         // Keys by blob hash, and frame numbers by key.
         let mut item_keys: BTreeMap<&str, String> = BTreeMap::new();
-        let mut frame_of: BTreeMap<(&str, Option<&str>, bool), usize> = BTreeMap::new();
+        let mut frame_of: BTreeMap<(&str, Option<&str>, bool), (usize, usize)> = BTreeMap::new();
         let mut frame_keys: BTreeMap<String, usize> = BTreeMap::new();
         let mut frames = Vec::new();
         let mut path: Vec<usize> = Vec::new();
@@ -324,24 +328,34 @@ impl Prefixes {
             }
             let items_key = record.items_key.as_deref();
             let images = nodes[path.last().copied().unwrap_or(ROOT)].has_image;
-            let frame = match frame_of.get(&(record.frame.as_str(), items_key, images)) {
-                Some(&frame) => frame,
-                None => {
-                    let mut fields = trace.blob_value(index, &record.frame)?;
-                    if let Value::Object(map) = &mut fields {
-                        map.retain(|key, _| FRAME_FIELDS.contains(&key.as_str()));
+            let (frame, system_frame) =
+                match frame_of.get(&(record.frame.as_str(), items_key, images)) {
+                    Some(&known) => known,
+                    None => {
+                        let mut fields = trace.blob_value(index, &record.frame)?;
+                        if let Value::Object(map) = &mut fields {
+                            map.retain(|key, _| FRAME_FIELDS.contains(&key.as_str()));
+                        }
+                        let mut number = |scope: &str, fields: &Value| {
+                            let key = format!("{scope} {items_key:?} {fields}");
+                            *frame_keys.entry(key).or_insert_with(|| {
+                                frames.push(weight(fields));
+                                frames.len() - 1
+                            })
+                        };
+                        let scope = if images { "with images" } else { "messages" };
+                        let frame = number(scope, &fields);
+                        if let Value::Object(map) = &mut fields {
+                            map.retain(|key, _| !MESSAGE_FIELDS.contains(&key.as_str()));
+                        }
+                        let both = (frame, number("system", &fields));
+                        frame_of.insert((&record.frame, items_key, images), both);
+                        both
                     }
-                    let key = format!("{items_key:?} {images} {fields}");
-                    let frame = *frame_keys.entry(key).or_insert_with(|| {
-                        frames.push(weight(&fields));
-                        frames.len() - 1
-                    });
-                    frame_of.insert((&record.frame, items_key, images), frame);
-                    frame
-                }
-            };
+                };
             sent.push(Some(Sent {
                 frame,
+                system_frame,
                 end: path.last().copied().unwrap_or(ROOT),
                 marks: marks(record, &path),
             }));
@@ -351,6 +365,20 @@ impl Prefixes {
             frames,
             sent,
         })
+    }
+
+    /// What an entry of `sent` at `node` depends on besides the messages.
+    fn frame(&self, sent: &Sent, node: usize) -> usize {
+        if self.nodes[node].system_only {
+            sent.system_frame
+        } else {
+            sent.frame
+        }
+    }
+
+    /// Whether `sent`, whose messages are `path`, starts with the prefix of `entry`.
+    fn starts_with(&self, sent: &Sent, path: &BTreeSet<usize>, entry: &Entry) -> bool {
+        path.contains(&entry.mark.node) && self.frame(sent, entry.mark.node) == entry.frame
     }
 
     /// `node` and every shorter list it starts with.
@@ -389,9 +417,9 @@ impl Prefixes {
             if call.cached_tokens == 0 {
                 continue;
             }
-            sizes.insert((sent.frame, sent.end), call.input_tokens);
+            sizes.insert((self.frame(sent, sent.end), sent.end), call.input_tokens);
             for mark in &sent.marks {
-                let key = (sent.frame, mark.node);
+                let key = (self.frame(sent, mark.node), mark.node);
                 let made = (mark.ttl_s, call.sent_at + mark.ttl_s);
                 let (ttl_s, expires_at) = match last.get(&key) {
                     // Reading an entry does not change its TTL. Whether a breakpoint with a
@@ -474,6 +502,7 @@ impl Node {
             positions: before.positions,
             last_kind: before.last_kind,
             has_image: before.has_image || has_image(&item["content"]),
+            system_only: before.system_only && item["role"] == "system",
         };
         let mut add = |kind: BlockKind| {
             // Consecutive tool calls count as one, and so do consecutive results.

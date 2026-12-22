@@ -348,7 +348,8 @@ async fn live_openai_chat() {
 /// Request `k` has `2k - 1` messages. The entry behind message 22 is made by request 12 and read
 /// for the last time by request 13. The one behind message 20 is the stride milestone of all
 /// requests from 12 to 21. After more than 5 minutes of activity, the history is cut back to its
-/// first 24 items, so that it goes on after a complete turn as before. The next request has breakpoints at both, and tells which one was alive.
+/// first 24 items, so that it goes on after a complete turn as before. The next request has
+/// breakpoints at both, and tells which one was alive.
 #[tokio::test]
 #[ignore = "calls the real Anthropic Messages API for 8 minutes; needs BAREHAND_LIVE_TESTS=1"]
 async fn live_anthropic_reading_a_longer_prefix_does_not_refresh_shorter_entries() {

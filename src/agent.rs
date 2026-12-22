@@ -3103,17 +3103,11 @@ impl Agent {
         self.journal_model_call(resp, &model, request, &account);
         // A trace that lost its end, or was deleted, numbers its requests anew: then
         // the index of the previous call may name an attempt of this one.
-        if same_backend
-            && let Some(request) = request
-            && let Some(prev_request) = prev.request.filter(|&n| n < call.trace_before)
-        {
-            if edited {
-                // Earlier attempts may have failed long before.
-                let since_sent = call.latency_s - call.last_attempt_after.as_secs_f64();
-                self.journal_edit_miss(&prev, &resp.usage, request, since_sent);
-            } else if !prefix_changed {
-                self.journal_cache_miss(&prev, prev_request, &resp.usage, request);
-            }
+        let compared = request
+            .zip(prev.request.filter(|&n| n < call.trace_before))
+            .filter(|_| same_backend);
+        if !prefix_changed && let Some((request, prev_request)) = compared {
+            self.journal_cache_miss(&prev, prev_request, &resp.usage, request);
         }
         if let Some(trace) = &mut self.trace
             && request.is_some()
@@ -3125,6 +3119,12 @@ impl Agent {
         // before the fallible acceptance writes and before any tool side effect, so
         // neither a failed save nor a crash can lose them.
         self.store.persist_meta(&self.session.meta, &meta_path)?;
+        // After the save, because it reads the whole trace.
+        if edited && let Some((request, _)) = compared {
+            // Earlier attempts may have failed long before.
+            let since_sent = call.latency_s - call.last_attempt_after.as_secs_f64();
+            self.journal_edit_miss(&prev, &resp.usage, request, since_sent);
+        }
         self.event(AgentEvent::Usage {
             turn: self.session.meta.turn,
             model: model.clone(),

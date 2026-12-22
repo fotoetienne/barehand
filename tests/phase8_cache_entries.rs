@@ -278,6 +278,57 @@ fn a_changed_model_system_prompt_or_effort_has_its_own_entries() {
     }
 }
 
+/// Claude on OpenRouter has a breakpoint at the system prompt, which is a message there.
+#[test]
+fn the_system_prompt_stays_cached_when_only_the_messages_are_dropped() {
+    let mark = json!({"type": "ephemeral"});
+    let system = json!({"role": "system", "content": [
+        {"type": "text", "text": "be brief", "cache_control": mark}]});
+    let user = |last: Value| json!({"role": "user", "content": [last]});
+    let image = json!({"type": "image_url", "image_url": {"url": "data:"}, "cache_control": mark});
+    let words = json!({"type": "text", "text": "hi", "cache_control": mark});
+    let body = |last: &Value| json!({"model": "anthropic/claude", "messages": [system, user(last.clone())]});
+    let mut thinking = body(&words);
+    thinking["thinking"] = json!({"type": "adaptive"});
+    let mut choice = body(&words);
+    choice["tool_choice"] = json!({"type": "none"});
+    let mut other_model = body(&words);
+    other_model["model"] = json!("anthropic/other");
+    for (before, cause) in [
+        (body(&image), MissCause::Unexpected),
+        (thinking, MissCause::Unexpected),
+        (choice, MissCause::Unexpected),
+        (other_model, MissCause::NoEntry),
+    ] {
+        let (_dir, trace) = record(&[before, body(&words)]);
+        let calls = [call(0, 1000.0, 300), call(1, 1001.0, 300)];
+        let miss = explain_edit_miss(&trace, &calls, 1, 1001.0, 0).unwrap();
+        assert_eq!(miss.unwrap().cause, cause);
+        let live = live_entries(&trace, &calls, 1002.0).unwrap();
+        let system = live.iter().filter(|e| e.message == Some(0));
+        let expected = if cause == MissCause::NoEntry { 2 } else { 1 };
+        assert_eq!(system.count(), expected);
+        // The rest of the first request is not in the history of the second.
+        assert_eq!(live.iter().filter(|e| e.in_history).count(), 2);
+    }
+}
+
+/// The same for a breakpoint in `system` itself.
+#[test]
+fn a_breakpoint_in_the_system_field_outlives_an_image() {
+    let marked = |messages: &[Value]| {
+        let mut body = request(messages, &[], Some(FIVE_MIN));
+        body["system"] = json!([{"type": "text", "text": "be brief",
+                                 "cache_control": {"type": "ephemeral"}}]);
+        body
+    };
+    let image = json!({"role": "user", "content": [{"type": "image", "source": {}}]});
+    let (_dir, trace) = record(&[marked(&[image]), marked(&texts(0..1))]);
+    let calls = [call(0, 1000.0, 300), call(1, 1001.0, 300)];
+    let miss = explain_edit_miss(&trace, &calls, 1, 1001.0, 0).unwrap();
+    assert_eq!(miss.unwrap().cause, MissCause::Unexpected);
+}
+
 #[test]
 fn prefixes_that_were_not_cached_are_left_out() {
     let all = texts(0..4);
