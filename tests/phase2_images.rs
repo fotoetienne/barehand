@@ -6,7 +6,8 @@ use std::path::Path;
 use barehand::config::ProviderKind;
 use barehand::core::images::parse_image_dimensions;
 use barehand::images::{
-    SnapshotSummary, materialize_path_image, snapshot_path_images, wrap_bare_image_item,
+    SnapshotSummary, default_max_bytes, materialize_path_image, snapshot_path_images,
+    wrap_bare_image_item,
 };
 use base64::Engine;
 use serde_json::{Value, json};
@@ -355,6 +356,32 @@ fn corrupt_or_malformed_snapshot_never_trusts_cache() {
 }
 
 #[test]
+fn the_default_limit_of_anthropic_is_for_the_encoded_image_and_follows_the_host() {
+    let limit = |api_base| default_max_bytes(ProviderKind::Anthropic, api_base);
+    let encoded = |size| base64::encoded_len(size, true).unwrap();
+    for (api_base, mb) in [
+        ("https://api.anthropic.com", 10),
+        ("https://api.anthropic.com/", 10),
+        ("https://API.Anthropic.com:443/v1", 10),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com", 5),
+        ("https://api.anthropic.com.example.org", 5),
+        ("https://example.org/api.anthropic.com", 5),
+        ("https://api.anthropic.com@example.org", 5),
+        ("http://127.0.0.1:9", 5),
+        ("no url", 5),
+    ] {
+        let max = limit(api_base);
+        assert_eq!(encoded(max), mb * 1024 * 1024, "{api_base}");
+        assert!(encoded(max + 1) > mb * 1024 * 1024, "{api_base}");
+    }
+    for provider in [ProviderKind::OpenaiResponses, ProviderKind::OpenaiChat] {
+        for api_base in ["https://api.openai.com/v1", "https://api.anthropic.com"] {
+            assert_eq!(default_max_bytes(provider, api_base), 20 * 1024 * 1024);
+        }
+    }
+}
+
+#[test]
 fn max_bytes_rechecked_on_send() {
     let env = Env::new();
     let mut bytes = png(2, 2, 0);
@@ -364,7 +391,7 @@ fn max_bytes_rechecked_on_send() {
     // Snapshotted under a roomy provider cap...
     assert_eq!(env.snap(&mut items).snapshotted, 1);
     assert!(items[0]["snapshot"]["sha256"].is_string());
-    // ...is still sent there, but rejected under Anthropic's 5 MB cap.
+    // ...is still sent there, but rejected under a tighter cap.
     assert_eq!(
         env.mat(&items[0], ProviderKind::OpenaiResponses, MAX)["type"],
         "input_image"

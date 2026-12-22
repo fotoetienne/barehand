@@ -23,7 +23,7 @@ use super::{
 };
 use crate::config::{Config, ProviderKind, base_model};
 use crate::headers::custom_headers;
-use crate::images::{default_max_bytes, materialize_path_image};
+use crate::images::materialize_path_image;
 use crate::session::sha256_hex;
 
 /// Why a cut-off tool call must not run.
@@ -870,10 +870,7 @@ fn wire_message(item: &Value, ctx: &SendContext<'_>, host: Host) -> Option<Value
         return Some(msg);
     }
     if let Some(Value::Array(parts)) = obj.get_mut("content") {
-        let max_bytes = ctx
-            .cfg
-            .image_max_bytes
-            .unwrap_or_else(|| default_max_bytes(ProviderKind::OpenaiChat));
+        let max_bytes = ctx.cfg.max_image_bytes();
         for part in parts.iter_mut() {
             *part = wire_part(part, ctx, max_bytes);
         }

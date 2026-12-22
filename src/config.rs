@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::images::default_max_bytes;
 use crate::session::sha256_hex;
 
 use crate::headers::{ExtraHeaders, to_header_map};
@@ -1407,6 +1408,13 @@ impl Config {
         self.api_base
             .as_deref()
             .unwrap_or_else(|| self.provider.default_api_base())
+    }
+
+    /// The size limit of the file of a `path` image: `image_max_bytes`, or the default of the
+    /// provider and endpoint.
+    pub(crate) fn max_image_bytes(&self) -> usize {
+        self.image_max_bytes
+            .unwrap_or_else(|| default_max_bytes(self.provider, self.effective_api_base()))
     }
 
     /// Identifies the provider and endpoint, whose prompt cache no other one shares. A hash,

@@ -18,7 +18,7 @@ use super::{
 };
 use crate::config::{Config, ProviderKind};
 use crate::headers::custom_headers;
-use crate::images::{default_max_bytes, materialize_path_image, wrap_bare_image_item};
+use crate::images::{materialize_path_image, wrap_bare_image_item};
 
 /// Why a cut-off tool call must not run.
 pub const CUT_OFF_REASON: &str = "response cut off before tool arguments completed";
@@ -472,10 +472,7 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
 
 /// Sanitize a clone of the transcript items for the wire.
 fn wire_items(ctx: &SendContext<'_>) -> Vec<Value> {
-    let max_bytes = ctx
-        .cfg
-        .image_max_bytes
-        .unwrap_or_else(|| default_max_bytes(ProviderKind::OpenaiResponses));
+    let max_bytes = ctx.cfg.max_image_bytes();
     ctx.items
         .iter()
         .filter_map(|item| {
