@@ -21,7 +21,9 @@ use reedline::{
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use tokio_util::sync::CancellationToken;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::cli::{Sig, Signals};
 use crate::events::{try_eprint, try_eprintln};
@@ -48,6 +50,9 @@ const HISTORY_SAVE: Duration = Duration::from_secs(2);
 /// 2 s each.
 const EDITOR_STOP: Duration = Duration::from_secs(5);
 
+/// How long a signal that this process sent to itself may take to arrive.
+const LATE_SIGNAL: Duration = Duration::from_millis(100);
+
 /// How often to look whether the terminal is gone. The editor does not notice it, and `SIGHUP`
 /// may be ignored or come late.
 const HANGUP_CHECK: Duration = Duration::from_secs(1);
@@ -65,7 +70,11 @@ pub(crate) enum Read {
 
 /// What the user entered while a turn runs.
 pub(crate) enum Typed {
-    Text(String),
+    Text {
+        text: String,
+        /// The turn had been cancelled before.
+        after_cancel: bool,
+    },
     /// `Ctrl-D` on an empty prompt.
     Eof,
 }
@@ -153,10 +162,11 @@ fn editor_rows(text: &str, columns: usize) -> usize {
 }
 
 /// The rows a terminal with this many columns needs for a line. Unlike `reedline`, which only
-/// divides the width, this knows that a wide character is not split at the edge.
+/// divides the width, this knows that a wide character is not split at the edge. What is drawn as
+/// one character, such as an emoji of several code points, counts as one.
 fn wrapped_rows(line: &str, columns: usize) -> usize {
     let (mut rows, mut used) = (1, 0);
-    for width in line.chars().filter_map(UnicodeWidthChar::width) {
+    for width in line.graphemes(true).map(UnicodeWidthStr::width) {
         if used + width > columns {
             rows += 1;
             used = 0;
@@ -231,14 +241,14 @@ impl Input {
     }
 
     /// Puts the editor on the screen while a turn runs, below everything `printer` prints. `None`
-    /// if there is no editor, if it draws somewhere else because stderr is not the terminal, or if
+    /// if there is no editor, if it draws elsewhere because stderr is not the terminal on stdout, or if
     /// this process is in the background, where using the terminal would stop it.
     /// [`Input::end_type_ahead`] comes after it.
     pub(crate) fn type_ahead(&mut self, printer: &Printer, label: &str) -> Option<TypeAhead> {
         let Source::Editor(e) = &mut self.source else {
             return None;
         };
-        if !self.look.terminal || !in_foreground() || hung_up() {
+        if !self.look.terminal || !same_terminal() || !in_foreground() || hung_up() {
             return None;
         }
         e.type_ahead(printer, label).ok()
@@ -254,14 +264,26 @@ impl Input {
         signals: &mut Signals,
         mut stopped: Option<Sig>,
     ) -> (Vec<Typed>, Option<Sig>) {
-        ahead.control.stop();
+        // As in `drive_turn`: a second signal ends the process at once.
+        let caught = |stopped: &mut Option<Sig>, sig: Sig| {
+            if stopped.is_some() && sig != Sig::Hup {
+                exit_now(sig.exit_code());
+            }
+            if !stopped.is_some_and(Sig::ends_session) {
+                *stopped = Some(sig);
+            }
+        };
+        let control = ahead.control.clone();
+        control.stop();
+        // Until the editor has stopped, nothing else can use the terminal, however long that
+        // takes. Only a session that ends does not wait for it.
         let deadline = tokio::time::sleep(EDITOR_STOP);
         tokio::pin!(deadline);
         let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
         let mut editor = None;
-        let mut stuck = false;
         // `draft` is there if the editor has failed before.
         while ahead.draft.is_none() {
+            let ending = stopped.is_some_and(Sig::ends_session);
             tokio::select! {
                 biased;
                 done = &mut ahead.editor => {
@@ -272,15 +294,13 @@ impl Input {
                     break;
                 }
                 sig = signals.next() => {
-                    if !stopped.is_some_and(Sig::ends_session) {
-                        stopped = Some(sig);
-                    } else if sig != Sig::Hup {
-                        exit_now(sig.exit_code());
+                    caught(&mut stopped, sig);
+                    if !ending {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + EDITOR_STOP);
                     }
                 }
-                () = &mut deadline => {
+                () = &mut deadline, if ending => {
                     restore_terminal();
-                    stuck = true;
                     break;
                 }
                 // The editor never stops then, and there is no terminal to give back.
@@ -289,12 +309,15 @@ impl Input {
                 },
             }
         }
+        // The signal of a `Ctrl-C` in the last moment belongs to the turn too. At the prompt it
+        // would clear the draft.
+        if control.late_interrupt.swap(false, Ordering::SeqCst)
+            && let Ok(sig) = tokio::time::timeout(LATE_SIGNAL, signals.next()).await
+        {
+            caught(&mut stopped, sig);
+        }
         printer.print_directly();
-        if stuck {
-            // Its thread may still go on, so another editor would compete with it for the keys.
-            try_eprintln!("barehand: the terminal does not respond; reading plain lines");
-            self.source = Source::Lines(spawn_text_reader());
-        } else if let Source::Editor(e) = &mut self.source {
+        if let Source::Editor(e) = &mut self.source {
             // If it is lost, the next prompt builds another one, with the same draft.
             e.message = editor;
             e.draft = ahead.draft.take().unwrap_or_default();
@@ -478,6 +501,27 @@ fn read_hung_up(signals: &Signals) -> Read {
     }
 }
 
+/// Whether stdout and stderr are the same terminal.
+fn same_terminal() -> bool {
+    // SAFETY: fstat fills a zeroed stat.
+    let device = |fd| unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        (libc::fstat(fd, &mut stat) == 0).then_some(stat.st_rdev)
+    };
+    device(1).is_some() && device(1) == device(2)
+}
+
+/// Sends the `SIGINT` that `Ctrl-C` causes on a terminal in its normal mode: to the process group in
+/// the foreground. A terminal that is not the controlling one has none, and the group may have
+/// others in it, so only this process gets it then.
+fn interrupt() {
+    // SAFETY: none of the calls has preconditions.
+    unsafe {
+        let own_group = libc::tcgetpgrp(0) == libc::getpgrp();
+        libc::kill(if own_group { 0 } else { libc::getpid() }, libc::SIGINT);
+    }
+}
+
 /// Whether this process may change the terminal. From the background, that would stop it.
 /// Async-signal-safe.
 fn in_foreground() -> bool {
@@ -554,6 +598,13 @@ pub(crate) struct Control {
     in_turn: AtomicBool,
     /// Wake `reedline` when the search is over.
     wake_later: AtomicBool,
+    /// `Ctrl-C` was pressed during this turn. Its signal may arrive later than what was entered
+    /// after it.
+    interrupted: AtomicBool,
+    /// `Ctrl-C` was pressed while the editor was to stop.
+    late_interrupt: AtomicBool,
+    /// Cancelled along with the turn, by whatever signal.
+    cancel: Mutex<CancellationToken>,
 }
 
 impl Control {
@@ -574,6 +625,17 @@ impl Control {
         self.in_turn.store(false, Ordering::SeqCst);
         self.wake_later.store(false, Ordering::SeqCst);
         self.wake.store(false, Ordering::SeqCst);
+    }
+
+    fn start_turn(&self, cancel: CancellationToken) {
+        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel;
+        self.interrupted.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the turn was cancelled, or is about to be.
+    fn is_cancelled(&self) -> bool {
+        let cancel = self.cancel.lock().unwrap_or_else(PoisonError::into_inner);
+        self.interrupted.load(Ordering::SeqCst) || cancel.is_cancelled()
     }
 
     /// Wakes `reedline`, but only after a search.
@@ -739,6 +801,8 @@ impl Editor {
         let control = self.control.clone();
         control.set_label(label);
         control.reset();
+        control.late_interrupt.store(false, Ordering::SeqCst);
+        control.start_turn(CancellationToken::new());
         control.in_turn.store(true, Ordering::SeqCst);
         // There is always output above the prompt.
         self.separator.shown.store(true, Ordering::Relaxed);
@@ -817,6 +881,11 @@ impl TypeAhead {
 
     pub(crate) fn set_label(&self, text: &str) {
         self.control.set_label(text);
+    }
+
+    /// Called before each turn, with what cancels it.
+    pub(crate) fn start_turn(&self, cancel: CancellationToken) {
+        self.control.start_turn(cancel);
     }
 }
 
@@ -1003,8 +1072,10 @@ fn read_ahead(
             Signal::Success(text) => {
                 // The cursor is on the line below the text.
                 erase(prompt.rows_above_the_end(&text) + 1);
+                let after_cancel = control.is_cancelled();
+                // First, because the history file can be locked for a while.
+                let _ = typed.send(Typed::Text { text, after_cancel });
                 sync_history(&mut editor, history);
-                let _ = typed.send(Typed::Text(text));
             }
             Signal::CtrlD => {
                 erase(prompt.rows_above_the_end("") + 1);
@@ -1112,7 +1183,7 @@ fn mask_controls(text: &str) -> String {
 /// it has read together with one.
 ///
 /// During a turn, `Ctrl-C` does what it does on a terminal in its normal mode. `reedline` does not
-/// see it, because it would drop the draft. Once the turn is over, there is nothing to interrupt.
+/// see it, because it would drop the draft.
 struct Keys {
     emacs: Emacs,
     separator: Option<Arc<Separator>>,
@@ -1123,10 +1194,11 @@ impl EditMode for Keys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let event = self.emacs.parse_event(event);
         if matches!(event, ReedlineEvent::CtrlC) && self.control.in_turn.load(Ordering::SeqCst) {
-            if !self.control.is_stopping() {
-                // SAFETY: signals the caller's own process group.
-                unsafe { libc::kill(0, libc::SIGINT) };
+            self.control.interrupted.store(true, Ordering::SeqCst);
+            if self.control.is_stopping() {
+                self.control.late_interrupt.store(true, Ordering::SeqCst);
             }
+            interrupt();
             return ReedlineEvent::None;
         }
         if let (ReedlineEvent::ClearScreen, Some(separator)) = (&event, &self.separator) {
@@ -1532,7 +1604,7 @@ impl Drop for TerminalGuard {
 }
 
 /// Undoes everything the editor changes: raw mode, bracketed paste, the keyboard protocol, and
-/// a hidden cursor. Async-signal-safe.
+/// a hidden cursor. Does not wait for a terminal that takes no more output. Async-signal-safe.
 fn restore_terminal() {
     const RESET: &[u8] = b"\x1b[?2004l\x1b[<1u\x1b[?25h\r\n";
     // SAFETY: as in `save_normal_mode`.
@@ -1542,7 +1614,12 @@ fn restore_terminal() {
         // SAFETY: `t` is a valid termios and `RESET` a valid buffer.
         unsafe {
             libc::tcsetattr(0, libc::TCSANOW, t);
-            libc::write(1, RESET.as_ptr().cast(), RESET.len());
+            let flags = libc::fcntl(1, libc::F_GETFL);
+            if flags != -1 && libc::fcntl(1, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1 {
+                libc::write(1, RESET.as_ptr().cast(), RESET.len());
+                // Others, such as the shell, can share it.
+                libc::fcntl(1, libc::F_SETFL, flags);
+            }
         }
     }
 }
@@ -1621,6 +1698,9 @@ mod tests {
             // Ten columns, but one stays free at the end of each full row.
             ("日本語日本", 3),
             ("e\u{301}2345", 1),
+            // Three code points, drawn as one wide character.
+            ("123👩\u{200d}💻", 1),
+            ("1234👩\u{200d}💻", 2),
         ] {
             assert_eq!(wrapped_rows(line, 5), rows, "{line:?}");
         }

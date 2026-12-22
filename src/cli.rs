@@ -805,11 +805,11 @@ async fn run_async(opts: Options) -> i32 {
                 Read::Text(line) => line,
                 // Ctrl-C at an idle prompt only abandons what was being typed.
                 Read::Interrupted => continue,
-                Read::Terminate(sig) => return terminate(&mut agent, sig),
-                Read::Eof => {
-                    let _ = agent.set_idle();
-                    return 0;
+                Read::Terminate(sig) => {
+                    save_left_over(&mut agent);
+                    return terminate(&mut agent, sig);
                 }
+                Read::Eof => return leave(&mut agent),
             },
         };
         // The first message goes out verbatim: its indentation may matter.
@@ -824,11 +824,11 @@ async fn run_async(opts: Options) -> i32 {
         if let Some(cmd) = as_command(line).filter(|_| !is_initial) {
             match command(&ui, &mut agent, cmd, resuming.exact(), &mut signals).await {
                 Command::Continue => {}
-                Command::Terminate(sig) => return terminate(&mut agent, sig),
-                Command::Exit => {
-                    let _ = agent.set_idle();
-                    return 0;
+                Command::Terminate(sig) => {
+                    save_left_over(&mut agent);
+                    return terminate(&mut agent, sig);
                 }
+                Command::Exit => return leave(&mut agent),
                 Command::Reopen => {
                     let old = match reopen(&ui, &mut agent, undo.as_ref()) {
                         Ok(old) => old,
@@ -860,6 +860,8 @@ async fn run_async(opts: Options) -> i32 {
                 }
                 Command::Switch(target) => {
                     let forked = matches!(target, Target::Fork { .. });
+                    // Before the switch, so that a fork has them.
+                    save_left_over(&mut agent);
                     match switch(&ui, target, false, &mut input, &mut signals).await {
                         Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
@@ -885,6 +887,7 @@ async fn run_async(opts: Options) -> i32 {
             Ok(Some((fresh, decision))) => {
                 try_eprintln!("{}", decision.report());
                 try_eprintln!("barehand: /reopen goes back, until a command has run here");
+                save_left_over(&mut agent);
                 let _ = agent.set_idle();
                 undo = Some(Undo {
                     old: agent.session().dir.clone(),
@@ -912,6 +915,23 @@ async fn run_async(opts: Options) -> i32 {
             TurnEnd::Terminated(sig) => return sig.exit_code(),
         }
     }
+}
+
+/// Tries again to save queued messages that could not be saved after a turn, before `agent` is
+/// given up. Returns whether nothing is lost.
+fn save_left_over(agent: &mut Agent) -> bool {
+    let saved = agent.save_queued_messages();
+    if let Err(e) = &saved {
+        try_eprintln!("barehand: queued messages could not be saved: {e}");
+    }
+    saved.is_ok()
+}
+
+/// Ends the session at the prompt. Returns the exit code.
+fn leave(agent: &mut Agent) -> i32 {
+    let saved = save_left_over(agent);
+    let _ = agent.set_idle();
+    i32::from(!saved)
 }
 
 /// What counts of a line or a pasted text.
@@ -1430,15 +1450,16 @@ async fn run_turns(
     // The queue can also have the message the turn is for, which is the first one then.
     let typed = Cell::new(0);
     let waiting = || queue.len().min(typed.get());
-    // Returns whether a message was queued.
+    // Returns whether a message was queued that was sent after the turn was cancelled.
     let mut typed_ahead = |entered: Typed, late: bool| {
+        let after = matches!(&entered, Typed::Text { after_cancel, .. } if *after_cancel);
         let message = ui.typed_ahead(entered, late, &queue, &look);
         let queued = message.is_some();
         typed.set(typed.get() + usize::from(queued));
         if let (Some(sent), Some(message)) = (&mut sent, message) {
             sent.push(message);
         }
-        queued
+        queued && after
     };
     loop {
         let mut ahead = input.type_ahead(&ui.printer, &turn_label(waiting()));
@@ -1448,7 +1469,9 @@ async fn run_turns(
             agent.hold_edit_reports(true);
         }
         let (mut stopped, status, mut after_cancel) = loop {
-            let cancel = agent.cancel_token();
+            if let Some(ahead) = &ahead {
+                ahead.start_turn(agent.cancel_token());
+            }
             let mut after_cancel = false;
             let Driven { result, stopped } = drive_turn(agent, signals, async || {
                 let Some(ahead) = &mut ahead else {
@@ -1465,7 +1488,7 @@ async fn run_turns(
                         ahead.give_up(&ui.printer);
                         return std::future::pending().await;
                     };
-                    after_cancel |= typed_ahead(typed, false) && cancel.is_cancelled();
+                    after_cancel |= typed_ahead(typed, false);
                 }
             })
             .await;
@@ -1497,12 +1520,14 @@ async fn run_turns(
             for typed in rest {
                 after_cancel |= typed_ahead(typed, true);
             }
-            agent.hold_edit_reports(false);
+            let ending = stopped.is_some_and(Sig::ends_session);
             if !queue.is_empty() {
                 if answers_queued(status, stopped, after_cancel) {
+                    agent.hold_edit_reports(false);
                     continue;
                 }
-                ui.keep_queued(agent, waiting());
+                // A terminal that takes no more output must not keep the session from ending.
+                ui.keep_queued(agent, if ending { 0 } else { waiting() });
             }
             if let Some(sig) = stopped.filter(|sig| sig.ends_session())
                 && !in_turn.is_some_and(Sig::ends_session)
@@ -1510,6 +1535,7 @@ async fn run_turns(
                 // It came after the turn, as at the prompt.
                 terminate(agent, sig);
             }
+            agent.hold_edit_reports(false);
         }
         return match stopped {
             Some(sig) if sig.ends_session() => TurnEnd::Terminated(sig),
@@ -1529,7 +1555,7 @@ impl Ui {
         look: impl Fn(&str) -> String,
     ) -> Option<String> {
         let text = match typed {
-            Typed::Text(text) => text,
+            Typed::Text { text, .. } => text,
             Typed::Eof => {
                 self.printer.note(if late {
                     "barehand: Ctrl-D came just as the turn ended; press it again to leave"
