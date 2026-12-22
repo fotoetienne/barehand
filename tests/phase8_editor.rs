@@ -8,7 +8,7 @@ mod mock_server;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -357,6 +357,16 @@ impl Term {
         self.keys(&format!("\x1b[200~{text}\x1b[201~"));
     }
 
+    /// Pastes as a terminal does: with marks around the text only if they are turned on.
+    fn paste_if_marked(&self, text: &str) {
+        let out = self.output();
+        if out.rfind(PASTE_ON) > out.rfind(PASTE_OFF) {
+            self.paste(text);
+        } else {
+            self.keys(text);
+        }
+    }
+
     fn output(&self) -> String {
         self.out.lock().unwrap().clone()
     }
@@ -459,8 +469,8 @@ impl Term {
         .await;
     }
 
-    /// Waits until the editor has been opened again after it printed `text`. A key sent before
-    /// that may reach the terminal while it is not in raw mode, where `Ctrl-D` gets lost.
+    /// Waits until the editor has been opened again after it printed `text`. `text` must not occur
+    /// in earlier output, or a key can be sent too early, to whatever is on the screen then.
     async fn prompt_after(&self, text: &str) {
         wait_until("the next prompt", self, || {
             let out = self.output();
@@ -468,6 +478,23 @@ impl Term {
                 .is_some_and(|at| out[at..].contains(PASTE_ON))
         })
         .await;
+    }
+
+    /// Waits for the line about the session that is opened as number `count`.
+    async fn session_line(&self, count: usize) {
+        wait_until("the line about the session", self, || {
+            // Not "barehand: session is currently locked".
+            let out = self.output();
+            let mut lines = out.split("barehand: session /").skip(count);
+            lines.next().is_some_and(|line| line.contains('\n'))
+        })
+        .await;
+    }
+
+    /// Waits for the prompt of the session that is opened as number `count`.
+    async fn next_session(&self, count: usize) {
+        self.session_line(count).await;
+        self.prompt_after("barehand: session /").await;
     }
 
     async fn shows(&self, text: &str) {
@@ -1324,8 +1351,8 @@ async fn a_new_label_does_not_give_the_terminal_back() {
         out.rfind("cache warm") > out.rfind("writing a savepoint")
     })
     .await;
-    // Only after the first message and after its turn.
-    assert_eq!(term.output().matches(PASTE_OFF).count(), 2);
+    // Only before the first message, during its turn, and after it.
+    assert_eq!(term.output().matches(PASTE_ON).count(), 3);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -1522,19 +1549,20 @@ async fn a_prompt_after_a_signal_or_a_suspension_has_a_separator() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_separator_starts_a_new_line_after_echoed_keys() {
     let env = Env::new(vec![say("ok")], json!({})).await;
-    // Before each prompt, `barehand` waits a second for the lock. It warns only the first time.
-    let history = std::fs::File::create(env.path("home/history")).unwrap();
-    history.lock().unwrap();
     let term = env.spawn();
     term.prompt(1).await;
     term.keys("go\r");
-    term.shows("ok\r\n").await;
-    // The terminal echoes this, and the editor reads it later.
-    term.keys("typed");
     term.prompt(2).await;
+    // The terminal echoes this during the command, and the editor reads it later.
+    term.keys(&format!("!echo started; {}\r", wait_for("go")));
+    term.shows("started\r\n").await;
+    term.keys("typed");
+    term.shows("typed").await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(3).await;
     term.shows_prompt(&["> typed"]).await;
     term.keys(CTRL_C);
-    term.prompt(3).await;
+    term.prompt(4).await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -2444,6 +2472,10 @@ async fn the_list_of_sessions_is_filtered_and_left() {
     .await;
     on_screen(&term, "4/4").await;
     term.keys(CTRL_C);
+    wait_until("the end of the list", &term, || {
+        term.output().matches(FIRST_SCREEN).count() == 2
+    })
+    .await;
     term.prompt_after(FIRST_SCREEN).await;
     term.keys("/session\r");
     term.shows("cache    ").await;
@@ -2465,11 +2497,7 @@ async fn enter_opens_the_selected_session_unless_it_is_busy() {
     term.keys("alpha topic\r");
     term.prompt_after("first").await;
     term.keys("/new\r");
-    wait_until("the new session", &term, || {
-        term.output().matches("barehand: session ").count() == 2
-    })
-    .await;
-    term.prompt_after("barehand: session ").await;
+    term.next_session(2).await;
     term.keys("beta topic\r");
     term.prompt_after("second").await;
     let id_with = |text: &str| {
@@ -2507,13 +2535,160 @@ async fn enter_opens_the_selected_session_unless_it_is_busy() {
     // The open session is the latest, so the other one is selected already.
     term.keys(DOWN);
     term.keys("\r");
-    wait_until("the other session", &term, || {
-        term.output().matches("barehand: session ").count() == 3
-    })
-    .await;
-    term.prompt_after("barehand: session ").await;
+    term.next_session(3).await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+/// Holds `barehand` up between two prompts: it reads its configuration before it opens a session.
+struct HeldUp {
+    config: Vec<u8>,
+    path: PathBuf,
+}
+
+impl HeldUp {
+    /// The next session waits for its configuration.
+    fn new(env: &Env) -> Self {
+        let path = env.path("home/config.json");
+        let config = std::fs::read(&path).unwrap();
+        let pipe = env.path("pipe");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::fs::rename(&pipe, &path).unwrap();
+        Self { config, path }
+    }
+
+    /// Runs `meanwhile` once `barehand` waits, and lets it go on then.
+    async fn during(self, term: &Term, meanwhile: impl FnOnce()) {
+        let writer = std::cell::RefCell::new(None);
+        wait_until("the configuration to be read", term, || {
+            // Fails for as long as nothing reads.
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).custom_flags(libc::O_NONBLOCK);
+            *writer.borrow_mut() = open.open(&self.path).ok();
+            writer.borrow().is_some()
+        })
+        .await;
+        meanwhile();
+        // For whatever reads it again.
+        std::fs::remove_file(&self.path).unwrap();
+        std::fs::write(&self.path, &self.config).unwrap();
+        // The process may be gone.
+        let _ = writer.take().unwrap().write_all(&self.config);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_d_typed_after_the_list_has_closed_is_not_lost() {
+    let env = Env::new(vec![say("first")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("alpha topic\r");
+    term.prompt_after("first").await;
+    term.keys("/new\r");
+    term.next_session(2).await;
+    term.keys("/resume\r");
+    on_screen(&term, "2/2").await;
+    let held_up = HeldUp::new(&env);
+    term.keys("\r");
+    held_up.during(&term, || term.keys(CTRL_D)).await;
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_typed_before_the_prompt_opens_is_sent() {
+    let env = Env::new(vec![say("first")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    let held_up = HeldUp::new(&env);
+    term.keys("/new\r");
+    held_up.during(&term, || term.keys("typed early\r")).await;
+    term.prompt_after("first").await;
+    assert!(env.user_text(0).ends_with("typed early"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_before_the_trust_question_does_not_answer_it() {
+    let env = Env::new(vec![], json!({"projects": {}})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // No answer, so the next session asks again.
+    term.keys("\r");
+    term.prompt(2).await;
+    let held_up = HeldUp::new(&env);
+    term.keys("/new\r");
+    held_up.during(&term, || term.keys("yes\r")).await;
+    // The second question.
+    term.prompt(3).await;
+    // Nothing is left in front of this.
+    term.keys("n\r");
+    term.prompt(4).await;
+    let cfg: Value = serde_json::from_str(&env.read("home/config.json")).unwrap();
+    let work = std::fs::canonicalize(env.path("work")).unwrap();
+    assert_eq!(cfg["projects"][work.to_str().unwrap()], json!(false));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_pasted_before_the_prompt_opens_stay_one_draft() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    let held_up = HeldUp::new(&env);
+    term.keys("/new\r");
+    let paste = || term.paste_if_marked("!touch ran\rnotes\r");
+    held_up.during(&term, paste).await;
+    term.shows_prompt(&["> !touch ran", "  notes"]).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("work/ran").exists());
+    assert_eq!(env.server.request_count(), 0);
+}
+
+/// Neither what was typed before it, nor the rest of a pasted text that has it, is entered.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_before_the_prompt_opens_drops_what_was_typed() {
+    for pasted in [false, true] {
+        let env = Env::new(vec![], json!({})).await;
+        let term = env.spawn();
+        term.prompt(1).await;
+        let held_up = HeldUp::new(&env);
+        term.keys("/new\r");
+        let type_it = || {
+            if pasted {
+                term.paste_if_marked(&format!("notes{CTRL_C}\r!touch ran\r"));
+            } else {
+                term.keys(&format!("!touch ran\r{CTRL_C}"));
+            }
+        };
+        held_up.during(&term, type_it).await;
+        // The second one is abandoned.
+        term.prompt(3).await;
+        term.keys(CTRL_D);
+        assert_eq!(env.finish(&term).await, 0);
+        assert!(!env.path("work/ran").exists(), "pasted: {pasted}");
+        assert_eq!(env.server.request_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_before_the_prompt_opens_gives_the_terminal_back() {
+    for (sig, code) in [(libc::SIGTERM, 143), (libc::SIGQUIT, 128 + libc::SIGQUIT)] {
+        let env = Env::new(vec![], json!({})).await;
+        let term = env.spawn();
+        term.prompt(1).await;
+        let held_up = HeldUp::new(&env);
+        term.keys("/new\r");
+        held_up.during(&term, || env.kill(sig)).await;
+        assert_eq!(env.finish(&term).await, code);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
