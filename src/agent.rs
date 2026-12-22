@@ -47,9 +47,9 @@ use crate::providers::{
 use crate::resume::{PriorSession, latest_savepoint};
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{
-    Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
-    generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
-    write_meta,
+    Session, SessionError, SessionLock, SkippedContext, build_context_block_in, generate_cache_key,
+    generate_session_id, record_no_tools, sha256_hex, skipped_context, without_tool_hints,
+    write_bytes_atomic, write_meta,
 };
 use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore};
@@ -266,6 +266,7 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
+type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
 
 /// Says where the edits went that were set aside because of a provider switch, except those in
 /// `told`.
@@ -343,6 +344,7 @@ pub struct AgentBuilder {
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
+    context_skipped: Option<ContextSkipped>,
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
 }
@@ -359,6 +361,7 @@ impl AgentBuilder {
             observer: None,
             events: None,
             confirm_events: None,
+            context_skipped: None,
             provider: None,
             prior: None,
         }
@@ -438,6 +441,17 @@ impl AgentBuilder {
         let events = printer.clone();
         self.on_event(move |e| events.event(&e))
             .confirm_events(move || printer.delivered())
+    }
+
+    /// Called by [`Agent::run_headless`] when it writes the first message of a session without
+    /// the project instructions and skills of a folder that has no trust decision. Not called
+    /// for a declined folder, or when there is nothing to load.
+    pub fn on_context_skipped(
+        mut self,
+        f: impl Fn(&SkippedContext) + Send + Sync + 'static,
+    ) -> Self {
+        self.context_skipped = Some(Arc::new(f));
+        self
     }
 
     /// Use this provider instead of building one from the configuration.
@@ -603,6 +617,7 @@ impl AgentBuilder {
             observer: self.observer,
             events: self.events,
             confirm_events: self.confirm_events,
+            context_skipped: self.context_skipped,
             edits_told: Vec::new(),
             hold_edit_reports: false,
             partial_stream: Arc::new(AtomicBool::new(false)),
@@ -907,6 +922,7 @@ pub struct Agent {
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
+    context_skipped: Option<ContextSkipped>,
     /// Set-aside edits that were reported, but not confirmed to be delivered.
     edits_told: Vec<PathBuf>,
     /// See [`Agent::hold_edit_reports`].
@@ -1047,6 +1063,15 @@ impl Agent {
             trusted_root(&self.cfg).as_deref(),
             &self.cfg,
         )
+    }
+
+    fn report_skipped_context(&self) {
+        if let Some(report) = &self.context_skipped
+            && trust_decision(&self.cfg.projects, &self.cfg.workdir).is_none()
+            && let Some(skipped) = skipped_context(&self.cfg.workdir, &self.home, &self.cfg)
+        {
+            report(&skipped);
+        }
     }
 
     /// The `<context>` block of the first message, with the `<prior_session>` section
@@ -1865,7 +1890,10 @@ impl Agent {
     /// `(context block, task)` for the first user message.
     fn first_message(&self) -> Result<(String, String), AgentError> {
         let (task, context) = match &self.task {
-            Some(task) => (task.clone(), self.context_block()?),
+            Some(task) => {
+                self.report_skipped_context();
+                (task.clone(), self.context_block()?)
+            }
             None => {
                 let path = self.session.dir.join("task.md");
                 let task = std::fs::read_to_string(&path).map_err(|e| {

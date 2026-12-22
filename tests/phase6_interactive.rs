@@ -1054,12 +1054,62 @@ async fn a_headless_run_in_an_undecided_folder_neither_asks_nor_waits() {
     p.wait_for("barehand: done", 1).await;
     p.wait_for("ok\n", 1).await;
     assert_eq!(p.stdout(), "ok\n");
-    assert!(!p.stderr().contains("trust "), "{}", p.stderr());
+    assert!(!p.stderr().contains("[y/N]"), "{}", p.stderr());
     assert!(!first_request_text(&env).contains("FOLDER RULES"));
     assert_eq!(
         std::fs::read(env.home().join("config.json")).unwrap(),
         config
     );
+}
+
+const SKIPPED: &str = "barehand: warning: not loaded, because the folder has no trust decision: ";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder() {
+    let env = Env::new((0..6).map(|_| say("ok")).collect()).await;
+    env.write_home_config(false);
+    let work = std::fs::canonicalize(env.work()).unwrap();
+
+    // Nothing to load, nothing to say.
+    let (code, _, err) = env.run_to_exit(&env.work(), &["-p", "go"]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(SKIPPED), "{err}");
+
+    let rules = work.join("AGENTS.md");
+    std::fs::write(&rules, "FOLDER RULES").unwrap();
+    let (code, out, err) = env.run_to_exit(&env.work(), &["-p", "go"]).await;
+    assert_eq!((code, out.as_str()), (Some(0), "ok\n"), "{err}");
+    let warning = format!("{SKIPPED}{}. ", rules.display());
+    assert_eq!(err.matches(&warning).count(), 1, "{err}");
+    let entry = format!("interactive run in {}, or", json!(work.to_string_lossy()));
+    assert!(err.contains(&entry), "{err}");
+    let id = id_on_stderr(&err).unwrap();
+
+    let (code, out, err) = env.run_to_exit(&env.work(), &["--json", "-p", "go"]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&warning), "{err}");
+    assert!(!out.contains("trust decision"), "{out}");
+
+    // The first message is written already, so there is nothing to load any more.
+    let (code, _, err) = env
+        .run_to_exit(&env.work(), &["--resume", &id, "-p", "more"])
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(SKIPPED), "{err}");
+
+    // A decision, either way, ends the warning.
+    for trusted in [true, false] {
+        env.write_home_config(false);
+        let path = env.home().join("config.json");
+        let mut cfg = read_json(&path);
+        cfg["projects"] = json!({ work.to_string_lossy(): trusted });
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        let (code, _, err) = env.run_to_exit(&env.work(), &["-p", "go"]).await;
+        assert_eq!(code, Some(0), "{err}");
+        assert!(!err.contains(SKIPPED), "{err}");
+        let sent = env.server.requests().last().unwrap().json().to_string();
+        assert_eq!(sent.contains("FOLDER RULES"), trusted);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
