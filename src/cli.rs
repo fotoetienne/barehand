@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -245,28 +248,114 @@ pub(crate) fn exit_on(signals: &[libc::c_int]) {
 #[cfg(not(unix))]
 pub fn exit_on_signals() {}
 
-/// [`exit_on_signals`] after a `SIGHUP` ended the run. A signal that was sent together with it,
-/// or the second `SIGHUP` of a closed terminal, may arrive only now and must not cut off the
-/// last output, so signals end the process only after a moment. Until then Tokio's handlers
-/// take them.
+/// Takes the place of [`exit_on_signals`] when a `SIGHUP` ended the run. A `SIGINT` or `SIGTERM`
+/// that was sent together with it must not cut off the last output, but a later one ends the
+/// process as soon as everything is saved. The signal handler itself notes when a signal arrives,
+/// so none gets lost between the handlers of the run and those for the last output, however busy
+/// the machine is.
+pub struct LateSignals(#[cfg(unix)] Arc<Late>);
+
 #[cfg(unix)]
-pub fn exit_on_signals_after_hangup() {
-    exit_on_after_hangup(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
+struct Late {
+    start: Instant,
+    /// When the last `SIGHUP` arrived, in nanoseconds since `start`; 0 before the first.
+    hangup: AtomicU64,
+    /// The first `SIGINT` or `SIGTERM` more than [`HANGUP_WINDOW`] after it, or 0.
+    late: AtomicI32,
+    saved: AtomicBool,
+}
+
+#[cfg(unix)]
+impl Late {
+    /// Never 0. Async-signal-safe, as `clock_gettime` is.
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64 + 1
+    }
+
+    /// Runs in the signal handler: it may only use atomics, the clock, and `_exit`.
+    fn arrived(&self, sig: libc::c_int) {
+        if sig == libc::SIGHUP {
+            self.hangup.store(self.now(), Ordering::SeqCst);
+            return;
+        }
+        let hangup = self.hangup.load(Ordering::SeqCst);
+        if hangup == 0 || self.now().saturating_sub(hangup) <= HANGUP_WINDOW.as_nanos() as u64 {
+            return;
+        }
+        let _ = self
+            .late
+            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+        // `saved` is set before `late` is read there, so one of the two sees the signal.
+        if self.saved.load(Ordering::SeqCst) {
+            self.exit_if_late();
+        }
+    }
+
+    fn exit_if_late(&self) {
+        let sig = self.late.load(Ordering::SeqCst);
+        if sig != 0 {
+            // SAFETY: `_exit` is async-signal-safe.
+            unsafe { libc::_exit(128 + sig) }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl LateSignals {
+    /// Starts to watch, for the rest of the process. Call it once the handlers of the run are
+    /// installed: until then a signal would be noted but have no effect. Does nothing if `SIGHUP`
+    /// is ignored (`nohup`).
+    pub fn watch() -> std::io::Result<Self> {
+        let late = Arc::new(Late {
+            start: Instant::now(),
+            hangup: AtomicU64::new(0),
+            late: AtomicI32::new(0),
+            saved: AtomicBool::new(false),
+        });
+        if !crate::agent::signal_ignored(libc::SIGHUP) {
+            for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                let late = late.clone();
+                // SAFETY: `arrived` is async-signal-safe.
+                unsafe { signal_hook_registry::register(sig, move || late.arrived(sig)) }?;
+            }
+        }
+        Ok(Self(late))
+    }
+
+    /// Call it when a `SIGHUP` ended the run and everything is saved. Ends the process with
+    /// `128 + signal` if a late `SIGINT` or `SIGTERM` has arrived, and from now on at once when
+    /// one does. A repeated `SIGHUP` has no effect.
+    pub(crate) fn exit_on_late(&self) {
+        // The `SIGHUP` may have come just before `watch`.
+        let _ = self
+            .0
+            .hangup
+            .compare_exchange(0, self.0.now(), Ordering::SeqCst, Ordering::SeqCst);
+        self.0.saved.store(true, Ordering::SeqCst);
+        self.0.exit_if_late();
+    }
+
+    /// Like that, but a `SIGHUP` ends the process too after a moment. Until then it can be the
+    /// second one of a closed terminal, which must not cut off the last output.
+    pub fn exit_on_signals_after_hangup(&self) {
+        self.exit_on_late();
+        let later = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(HANGUP_WINDOW);
+            exit_on(&[libc::SIGHUP]);
+        });
+        if later.is_err() {
+            exit_on(&[libc::SIGHUP]);
+        }
+    }
 }
 
 #[cfg(not(unix))]
-pub fn exit_on_signals_after_hangup() {}
-
-/// [`exit_on_signals_after_hangup`] for `signals` only.
-#[cfg(unix)]
-pub(crate) fn exit_on_after_hangup(signals: &'static [libc::c_int]) {
-    let later = std::thread::Builder::new().spawn(move || {
-        std::thread::sleep(HANGUP_WINDOW);
-        exit_on(signals);
-    });
-    if later.is_err() {
-        exit_on(signals);
+impl LateSignals {
+    pub fn watch() -> std::io::Result<Self> {
+        Ok(Self())
     }
+
+    pub fn exit_on_signals_after_hangup(&self) {}
 }
 
 // ----- folder trust -----

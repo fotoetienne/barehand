@@ -1880,10 +1880,11 @@ mod binary {
     /// Moves to the process group of `barehand`, so the end of the run waits for it.
     const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) } open(F, ">ended")'"#;
 
-    /// Signals can still arrive when a run ended by `SIGHUP` is over: the second one of a closed
-    /// terminal, or one that was sent together with it. `session_end` must come out in any case.
+    /// The second `SIGHUP` of a closed terminal can still arrive when the run that the first one
+    /// ended is over, and must not cut off `session_end`. A `SIGINT` or `SIGTERM` as late as that
+    /// was not sent together with the `SIGHUP`, and ends the process at once.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_signal_after_a_hung_up_run_does_not_cut_off_session_end() {
+    async fn only_a_repeated_sighup_after_a_hung_up_run_waits_for_session_end() {
         use std::io::{BufRead, BufReader, Read};
         /// Sends `signal` once the run has ended with `status`. Before that, the cleanup takes
         /// longer than the time in which signals count as sent together.
@@ -1916,12 +1917,23 @@ mod binary {
                     assert!(stderr.read_line(&mut line).unwrap() > 0, "early EOF");
                 }
                 send(signal);
+                if signal != libc::SIGHUP {
+                    // Nobody reads stdout, so only the signal can end the process at once.
+                    let sent = std::time::Instant::now();
+                    let exit = child.wait().unwrap().code();
+                    assert!(sent.elapsed() < Duration::from_secs(8), "{signal} was lost");
+                    return (Vec::new(), exit);
+                }
                 std::thread::sleep(Duration::from_millis(300));
                 let mut out = Vec::new();
                 child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
                 (out, child.wait().unwrap().code())
             });
             let (out, exit) = or_kill(pid, run).await;
+            if signal != libc::SIGHUP {
+                assert_eq!(exit, Some(128 + signal), "{status}");
+                return;
+            }
             assert_eq!(exit, Some(code), "{status}, {signal}");
             let events = parse_events(&out);
             let end = events.last().unwrap();

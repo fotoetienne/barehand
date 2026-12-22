@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{
-    Start, Target, TrustChange, change_trust, exit_on_signals, exit_on_signals_after_hangup,
-    resolve_start,
+    LateSignals, Start, Target, TrustChange, change_trust, exit_on_signals, resolve_start,
 };
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -938,12 +937,17 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     // Before `session_start`, whose reader may send a signal right away.
     let handlers = {
         let _runtime = rt.enter();
-        agent.handle_signals()
+        agent
+            .handle_signals()
+            .and_then(|()| Ok(LateSignals::watch()?))
     };
-    if let Err(e) = handlers {
-        exit_on_signals();
-        return fail_headless(events, Some(&agent), &e.to_string());
-    }
+    let late = match handlers {
+        Ok(late) => late,
+        Err(e) => {
+            exit_on_signals();
+            return fail_headless(events, Some(&agent), &e.to_string());
+        }
+    };
     if let Some(w) = events {
         w.write(&AgentEvent::session_start(&agent));
     }
@@ -959,7 +963,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     if agent.caught_signal() == Some(InterruptSignal::Hup) {
         // After a slow cleanup, the watcher would end the process on the next signal.
         agent.stop_handling_signals();
-        exit_on_signals_after_hangup();
+        late.exit_on_signals_after_hangup();
     } else {
         exit_on_signals();
         // `run_headless` returned with every earlier signal recorded. One that came after that,
