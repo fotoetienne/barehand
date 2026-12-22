@@ -3810,6 +3810,66 @@ async fn an_edit_before_a_thinking_block_is_kept_and_the_thinking_removed() {
     assert!(!agent.meta().transcript_edit_pending);
 }
 
+/// The same on the Anthropic wire with the default model and signed thinking blocks.
+#[tokio::test]
+async fn an_anthropic_edit_before_signed_thinking_is_kept_and_the_thinking_removed() {
+    use barehand::config::ProviderKind;
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let bound = json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is \
+            bound to a different conversation. Remove the block, or set \
+            `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}});
+    let env = Env::new(vec![
+        http_error(400, &bound.to_string()),
+        Reply::sse("anthropic_text.sse"),
+    ])
+    .await;
+    let mut items = vec![
+        user("ORIGINAL"),
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": "SIG_ONE"},
+            {"type": "redacted_thinking", "data": "REDACTED"},
+            {"type": "text", "text": "VISIBLE-REPLY"},
+        ]}),
+        user("next"),
+        user("a second message of the same role"),
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "more", "signature": "SIG_TWO"},
+            {"type": "text", "text": "SECOND-REPLY"},
+        ]}),
+        user("go on"),
+    ];
+    let dir = saved_session(&env, &items);
+    let mut cfg = env.cfg();
+    cfg.provider = ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    let mut agent = env.reopen(&dir, cfg);
+    items[0] = user("EDITED");
+    let edited = TranscriptStore::serialize_items(&items).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 2);
+    let sent = |i: usize| env.server.requests()[i].json();
+    assert_eq!(sent(0)["model"], ProviderKind::Anthropic.default_model());
+    let (first, retry) = (
+        sent(0)["messages"].to_string(),
+        sent(1)["messages"].to_string(),
+    );
+    for thinking in ["SIG_ONE", "REDACTED", "SIG_TWO"] {
+        assert!(first.contains(thinking), "{thinking}: {first}");
+        assert!(!retry.contains(thinking), "{thinking}: {retry}");
+    }
+    for kept in ["EDITED", "VISIBLE-REPLY", "SECOND-REPLY"] {
+        assert!(retry.contains(kept), "{kept}: {retry}");
+    }
+    assert!(!retry.contains("ORIGINAL"), "{retry}");
+    assert!(!agent.meta().transcript_edit_pending);
+    let good = flat(&disk_items(&dir.join(".state/transcript.last_good.json")));
+    assert!(good.contains("EDITED"), "{good}");
+}
+
 #[tokio::test]
 async fn a_pending_edit_without_a_usable_last_good_is_repaired_in_place() {
     let reasoning =
