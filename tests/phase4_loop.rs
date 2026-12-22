@@ -2127,9 +2127,7 @@ mod binary {
 
     /// The binary with `args` and a `$BAREHAND_HOME/config.json` for the test server.
     fn prompt_command(env: &Env, args: &[&str]) -> Command {
-        let dir = container(env, "unused");
-        std::fs::create_dir_all(env.home()).unwrap();
-        std::fs::copy(dir.join("config.json"), env.home().join("config.json")).unwrap();
+        home_config(env);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
         cmd.args(args)
             .env("BAREHAND_HOME", env.home())
@@ -2161,26 +2159,19 @@ mod binary {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_config_warning_on_a_closed_stderr_does_not_stop_the_run() {
         let env = Env::new(vec![say("one"), say("two")]).await;
-        let dir = container(&env, "go");
+        let dir = env.root.path().join("container");
+        let args = ["--session", dir.to_str().unwrap(), "-p", "go"];
+        // Both first, because each writes the `config.json` in `dir` anew.
+        let mut open = prompt_command(&env, &args);
+        let mut closed = prompt_command(&env, &args);
         let path = dir.join("config.json");
         let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         cfg["projects"] = json!({});
         std::fs::write(&path, cfg.to_string()).unwrap();
-        let args = ["--session", dir.to_str().unwrap(), "-p", "go"];
-        let command = || {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
-            cmd.args(args)
-                .env("BAREHAND_HOME", env.home())
-                .env_remove("BAREHAND_SESSION")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            cmd
-        };
-        let out = wait(command().spawn().unwrap()).await;
+        let out = wait(open.spawn().unwrap()).await;
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.starts_with("barehand: warning: "), "{stderr}");
-        let out = wait(command().stderr(closed_pipe()).spawn().unwrap()).await;
+        let out = wait(closed.stderr(closed_pipe()).spawn().unwrap()).await;
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "two\n");
     }
