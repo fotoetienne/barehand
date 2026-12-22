@@ -1178,7 +1178,8 @@ impl std::fmt::Display for SkippedContext {
             f,
             "not loaded, because the folder has no trust decision: {}. To load them in new \
              sessions, answer the trust question of an interactive run in {folder:?}, or set that \
-             folder to true under \"projects\" in $BAREHAND_HOME/config.json",
+             folder to true under \"projects\" in $BAREHAND_HOME/config.json. Trust also covers \
+             every folder below it",
             paths.join(", ")
         )
     }

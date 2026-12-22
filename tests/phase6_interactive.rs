@@ -1083,6 +1083,10 @@ async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder(
     assert_eq!(err.matches(&warning).count(), 1, "{err}");
     let entry = format!("interactive run in {work:?}, or");
     assert!(err.contains(&entry), "{err}");
+    assert!(
+        err.contains("Trust also covers every folder below it"),
+        "{err}"
+    );
     let id = id_on_stderr(&err).unwrap();
 
     let (code, out, err) = env.run_to_exit(&env.work(), &["--json", "-p", "go"]).await;
@@ -1120,6 +1124,40 @@ async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder(
         let sent = env.server.requests().last().unwrap().json().to_string();
         assert_eq!(sent.contains("FOLDER RULES"), trusted);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_skipped_instructions_warning_names_the_repository_to_trust() {
+    let env = Env::new(vec![say("ok"), say("ok")]).await;
+    env.write_home_config(false);
+    let work = std::fs::canonicalize(env.work()).unwrap();
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&work)
+        .status()
+        .unwrap();
+    assert!(git.success());
+    let sub = work.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let rules = work.join("AGENTS.md");
+    std::fs::write(&rules, "REPO RULES").unwrap();
+
+    let (code, _, err) = env.run_to_exit(&sub, &["-p", "go"]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&format!("{SKIPPED}{rules:?}. ")), "{err}");
+    assert!(
+        err.contains(&format!("interactive run in {work:?}, or")),
+        "{err}"
+    );
+    assert!(!first_request_text(&env).contains("REPO RULES"));
+
+    // Trusting the folder it names loads them.
+    env.write_home_config(true);
+    let (code, _, err) = env.run_to_exit(&sub, &["-p", "go"]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(SKIPPED), "{err}");
+    let sent = env.server.requests()[1].json().to_string();
+    assert!(sent.contains("REPO RULES"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

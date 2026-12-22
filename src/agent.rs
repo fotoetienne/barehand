@@ -1890,10 +1890,7 @@ impl Agent {
     /// `(context block, task)` for the first user message.
     fn first_message(&self) -> Result<(String, String), AgentError> {
         let (task, context) = match &self.task {
-            Some(task) => {
-                self.report_skipped_context();
-                (task.clone(), self.context_block()?)
-            }
+            Some(task) => (task.clone(), self.context_block()?),
             None => {
                 let path = self.session.dir.join("task.md");
                 let task = std::fs::read_to_string(&path).map_err(|e| {
@@ -1911,6 +1908,10 @@ impl Agent {
         };
         if task.trim().is_empty() {
             return Err(AgentError::Usage("the task is empty".to_string()));
+        }
+        // The context of a `task.md` run never has project instructions.
+        if self.task.is_some() {
+            self.report_skipped_context();
         }
         Ok((context, task))
     }
@@ -3687,6 +3688,32 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn skipped_context_is_not_reported_for_a_blank_task() {
+        let root = tempfile::TempDir::new().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "rules").unwrap();
+        for (task, reports) in [(" \n", 0), ("go", 1)] {
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.api_base = Some("http://127.0.0.1:9/v1".into());
+            cfg.workdir = work.clone();
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = count.clone();
+            let agent = Agent::create(root.path().join("sessions"), cfg)
+                .barehand_home(root.path().join("home"))
+                .task(task)
+                .on_context_skipped(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .build()
+                .unwrap();
+            assert_eq!(agent.first_message().is_ok(), reports == 1);
+            assert_eq!(count.load(Ordering::SeqCst), reports, "{task:?}");
+        }
     }
 
     #[tokio::test]
