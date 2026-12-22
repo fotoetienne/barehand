@@ -115,28 +115,27 @@ pub(crate) fn exit_on(signals: &[libc::c_int]) {
 #[cfg(not(unix))]
 pub fn exit_on_signals() {}
 
-/// [`exit_on_signals`] after a `SIGHUP` ended the run. A `SIGINT` or `SIGTERM` that was sent
-/// together with it may arrive only now and must not cut off the last output, so these two end
-/// the process only after a moment. Until then Tokio's handlers take them.
+/// [`exit_on_signals`] after a `SIGHUP` ended the run. A signal that was sent together with it,
+/// or the second `SIGHUP` of a closed terminal, may arrive only now and must not cut off the
+/// last output, so signals end the process only after a moment. Until then Tokio's handlers
+/// take them.
 #[cfg(unix)]
 pub fn exit_on_signals_after_hangup() {
-    exit_on(&[libc::SIGHUP]);
-    exit_on_int_and_term_after_hangup();
+    exit_on_after_hangup(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
 }
 
 #[cfg(not(unix))]
 pub fn exit_on_signals_after_hangup() {}
 
-/// [`exit_on_signals_after_hangup`] without `SIGHUP`.
+/// [`exit_on_signals_after_hangup`] for `signals` only.
 #[cfg(unix)]
-pub(crate) fn exit_on_int_and_term_after_hangup() {
-    let arm = || exit_on(&[libc::SIGINT, libc::SIGTERM]);
+pub(crate) fn exit_on_after_hangup(signals: &'static [libc::c_int]) {
     let later = std::thread::Builder::new().spawn(move || {
         std::thread::sleep(HANGUP_WINDOW);
-        arm();
+        exit_on(signals);
     });
     if later.is_err() {
-        arm();
+        exit_on(signals);
     }
 }
 

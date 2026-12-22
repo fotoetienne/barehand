@@ -1192,6 +1192,18 @@ mod binary {
         spawn_with_sighup(env, dir, libc::SIG_DFL)
     }
 
+    /// `SIGHUP` as by default, whatever the test runner inherited (`nohup`).
+    fn default_sighup(cmd: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+    }
+
     /// [`spawn`] with `SIGHUP` set to `action`, whatever the test runner inherited (`nohup`).
     fn spawn_with_sighup(env: &Env, dir: &Path, action: libc::sighandler_t) -> std::process::Child {
         use std::os::unix::process::CommandExt;
@@ -1844,6 +1856,84 @@ mod binary {
         let events = parse_events(reading.await.unwrap().as_bytes());
         assert_eq!(events[0]["type"], "session_start");
         assert_eq!(events.last().unwrap()["status"], "interrupted");
+    }
+
+    /// The second `SIGHUP` of a closed terminal can arrive when the session is saved already.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_sighup_does_not_cut_off_session_end() {
+        use std::io::{BufRead, BufReader, Read};
+        // The message overfills the pipe, so `session_end` waits for the reader.
+        let env = Env::new(vec![completed(json!([
+            message(&"x".repeat(1 << 20)),
+            bash_item("c1", "touch started; sleep 100", "completed"),
+        ]))])
+        .await;
+        let dir = container(&env, "say a lot, then sleep");
+        let mut cmd = json_command(&env, &dir);
+        default_sighup(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as i32;
+        let started = env.work().join("started");
+        let run = tokio::task::spawn_blocking(move || {
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // SAFETY: `pid` is our own child, not reaped yet.
+            let hang_up = || assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            hang_up();
+            let mut stderr = BufReader::new(child.stderr.take().unwrap());
+            let mut line = String::new();
+            while line != "barehand: interrupted\n" {
+                line.clear();
+                assert!(stderr.read_line(&mut line).unwrap() > 0, "early EOF");
+            }
+            hang_up();
+            std::thread::sleep(Duration::from_millis(300));
+            let mut out = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+            (out, child.wait().unwrap().code())
+        });
+        let (out, code) = or_kill(pid, run).await;
+        assert_eq!(code, Some(129));
+        let events = parse_events(&out);
+        assert_eq!(events.last().unwrap()["type"], "session_end");
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    }
+
+    /// The end of the run waits for a command that left its process group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_signal_after_sighup_still_ends_the_process_at_once() {
+        const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { exit if -e "go"; select(undef, undef, undef, 0.05) }'"#;
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let env = Env::new(vec![call("c1", HARD_TO_KILL)]).await;
+            let dir = container(&env, "run it");
+            let mut child = spawn(&env, &dir);
+            let pid = child.id() as i32;
+            let started = env.work().join("started");
+            for _ in 0..1200 {
+                if started.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !started.exists() {
+                child.kill().unwrap();
+                panic!("the command did not start: {:?}", wait(child).await);
+            }
+            // SAFETY: `pid` is our own live child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(child.try_wait().unwrap(), None, "the cleanup is slow");
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+            // Before the command ends on its own, after 30 s.
+            let code = tokio::time::timeout(Duration::from_secs(15), exit_code(child))
+                .await
+                .expect("the signal ends the process");
+            std::fs::write(env.work().join("go"), "").unwrap();
+            assert_eq!(code, Some(128 + signal));
+            assert_eq!(disk_meta(&dir)["status"], "running", "nothing was awaited");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

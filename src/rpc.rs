@@ -14,7 +14,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::agent::{Agent, AgentError, ModelSwitch, trust_decision};
 use crate::cli::{
     Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on,
-    exit_on_int_and_term_after_hangup, exit_on_signals, record_trust, terminate,
+    exit_on_after_hangup, exit_on_signals, record_trust, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -219,7 +219,7 @@ pub fn run(opts: Options) -> i32 {
     // read nothing for `STALL`. After the signal that ended the session, a `SIGHUP` waits for that:
     // it can be the repeated one of a closed terminal, which must not cut off `session_end`.
     match signal {
-        Some(Sig::Hup) => exit_on_int_and_term_after_hangup(),
+        Some(Sig::Hup) => exit_on_after_hangup(&[libc::SIGINT, libc::SIGTERM]),
         Some(_) => exit_on(&[libc::SIGINT, libc::SIGTERM]),
         None => exit_on_signals(),
     }

@@ -784,7 +784,10 @@ const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or di
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_right_after_sighup_does_not_cut_off_a_slow_cleanup() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut attempts = 0;
         loop {
+            attempts += 1;
+            assert!(attempts <= 10, "too busy to send two signals within 50 ms");
             let env = Env::new(vec![call(HARD_TO_KILL)]).await;
             let mut p = env.ready(&[]).await;
             p.submit("first");
