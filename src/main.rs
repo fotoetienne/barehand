@@ -3,6 +3,7 @@ mod docs;
 mod skill;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -448,13 +449,13 @@ impl Cli {
 
     /// Refuses a preset for another provider than the one of the session in `dir`, which `cfg`
     /// was loaded for: its history would be misread. With `--provider` the user has said which
-    /// one is right.
+    /// one is right. A container's configuration does not say which provider its history is for,
+    /// as nothing is saved there: like `--provider`, the preset is needed again for every run.
     fn check_preset_fits(&self, cfg: &Config, dir: Option<&Path>) -> Result<(), String> {
         let Some(preset) = self.preset.as_ref().filter(|p| !p.provider_given) else {
             return Ok(());
         };
-        // Without it the session is a container's, and has no history yet.
-        if !dir.is_some_and(|dir| dir.join(".state/meta.json").exists()) {
+        if dir.is_none() || self.session.is_some() {
             return Ok(());
         }
         let (name, session) = (&preset.name, cfg.provider.name());
@@ -1017,6 +1018,8 @@ fn run_interactive(cli: Cli) -> i32 {
     let load_home = home.clone();
     // Expanded once, so that a preset edited meanwhile does not change what the flags mean.
     let expanded = OnceLock::new();
+    // The configuration is loaded more than once for a session.
+    let headers_warned = Cell::new(false);
     run(barehand::cli::Options {
         home,
         start,
@@ -1052,7 +1055,10 @@ fn run_interactive(cli: Cli) -> i32 {
             }
             // The first look at the configuration for `-c` only asks for the working directory.
             let looking = dir.is_none() && first_provider.is_none() && !new_session;
-            if !looking && let Some(w) = preset_headers_warning(&loaded.config, &flags) {
+            if !looking
+                && let Some(w) = preset_headers_warning(&loaded.config, &flags)
+                && !headers_warned.replace(true)
+            {
                 warn(&w);
             }
             let mut cfg = loaded.config;

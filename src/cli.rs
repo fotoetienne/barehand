@@ -1426,8 +1426,15 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
     };
     let old = agent.config().clone();
     let known: Vec<_> = agent.meta().provider_settings.keys().copied().collect();
+    // Only a preset names one.
+    let effort = to.effort.clone();
     match agent.switch(to) {
-        Ok(()) => printer.line(&switched_report(&old, agent.config(), &known)),
+        Ok(()) => printer.line(&switched_report(
+            &old,
+            agent.config(),
+            &known,
+            effort.as_deref(),
+        )),
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
             eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }
@@ -1436,11 +1443,15 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
 }
 
 /// What `/model` changed. Nothing was sent to a new provider yet, so the user can still go back.
-/// `known` are the providers the session had settings of before.
-fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String {
+/// `known` are the providers the session had settings of before, and `effort` is the one the
+/// preset named, if any.
+fn switched_report(
+    old: &Config,
+    new: &Config,
+    known: &[ProviderKind],
+    effort: Option<&str>,
+) -> String {
     let model = new.effective_model();
-    // Only a preset changes it here.
-    let effort = Some(&new.reasoning_effort).filter(|e| **e != old.reasoning_effort);
     let with_effort = effort.map_or(String::new(), |e| format!(" with effort {e}"));
     if old.provider == new.provider {
         let flag = effort.map_or(String::new(), |e| format!(" --effort {e}"));
@@ -1545,14 +1556,14 @@ mod tests {
         new.provider = ProviderKind::Anthropic;
         new.service_tier = None;
         // Restored from the time the session last used it.
-        let report = switched_report(&old, &new, &[ProviderKind::Anthropic]);
+        let report = switched_report(&old, &new, &[ProviderKind::Anthropic], None);
         assert!(
             report.contains("not used here, as set for openai-responses: service_tier\n"),
             "{report}"
         );
         assert!(!report.contains("max_output_tokens"), "{report}");
         new.max_output_tokens = Some(2_000);
-        let report = switched_report(&old, &new, &[]);
+        let report = switched_report(&old, &new, &[], None);
         assert!(
             report.contains("service_tier, max_output_tokens"),
             "{report}"

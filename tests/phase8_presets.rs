@@ -302,14 +302,22 @@ async fn slash_model_expands_a_preset_and_the_switch_outlives_its_change() {
         say("two"),
         say_anthropic("three"),
         say_anthropic("four"),
+        say_anthropic("five"),
     ])
     .await;
     let input = format!(
         "first\n/model fast\nsecond\n/model openai-chat opus\n/model opus {}\nthird\n",
         env.anthropic_flags().join(" ")
     );
+    let input = input.replace("second\n", "second\n/model quick\n");
+    env.preset(
+        "quick",
+        json!({"provider": "openai-responses", "model": "gpt-quick", "reasoning_effort": "low"}),
+    );
     let (code, out, err) = env.run(&[], &input).await;
     assert_eq!(code, 0, "{err}");
+    // Also when the effort was the same before, as a new run would not have it.
+    assert!(out.contains("pass --model gpt-quick --effort low"), "{out}");
     let kept = "model is now gpt-fast with effort low for this run; \
                 pass --model gpt-fast --effort low";
     assert!(out.contains(kept), "{out}");
@@ -336,6 +344,73 @@ async fn slash_model_expands_a_preset_and_the_switch_outlives_its_change() {
     );
     let body = env.request(&["-c"]).await;
     assert_eq!(anthropic(&body), ("claude-opus-4-6", "medium"));
+
+    // A session switched by a version that did not record the effort has the configured one.
+    let path = env.session().join(".state/meta.json");
+    let mut meta = read_json(&path);
+    for settings in meta["provider_settings"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        settings.as_object_mut().unwrap().remove("reasoning_effort");
+    }
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let body = env.request(&["-c"]).await;
+    assert_eq!(anthropic(&body), ("claude-opus-4-6", "high"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_can_run_again_with_its_preset() {
+    let env = Env::new(vec![say_anthropic("one"), say_anthropic("two")]).await;
+    let dir = env.root.path().join("box");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("task.md"), "the task").unwrap();
+    let flags = env.anthropic_flags();
+    let mut args = vec!["--session", dir.to_str().unwrap(), "-m", "opus"];
+    args.extend(flags.iter().map(String::as_str));
+    for _ in 0..2 {
+        let (code, _, err) = env.run(&args, "").await;
+        assert_eq!(code, 0, "{err}");
+        let body = env.last_request();
+        assert_eq!(anthropic(&body), ("claude-opus-4-6", "medium"));
+    }
+    assert_eq!(env.server.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_sessions_and_forks_of_a_run_get_its_preset_unless_it_switched() {
+    let env = Env::new(vec![
+        say_anthropic("one"),
+        say_anthropic("two"),
+        say_anthropic("three"),
+        say("four"),
+        say_anthropic("five"),
+    ])
+    .await;
+    env.configure("extra_headers", json!({"x-gate": "HEADER-SECRET"}));
+    let flags = env.anthropic_flags();
+    let mut args = vec!["-m", "opus"];
+    args.extend(flags.iter().map(String::as_str));
+    let input = format!(
+        "1\n/fork\n2\n/new\n3\n/model fast --api-base {} --api-key-env BH_TEST_API_KEY \
+         --send-headers\n/fork\n4\n/new\n5\n",
+        env.server.api_base()
+    );
+    let (code, out, err) = env.run(&args, &input).await;
+    assert_eq!(code, 0, "{err}");
+    let requests = env.server.requests();
+    assert_eq!(requests.len(), 5, "{out}\n{err}");
+    for i in [0, 1, 2, 4] {
+        let body = requests[i].json();
+        assert_eq!(anthropic(&body), ("claude-opus-4-6", "medium"), "{i}");
+    }
+    assert_eq!(openai(&requests[3].json()), ("gpt-fast", "low"));
+    assert_eq!(
+        err.matches("which also gets the custom").count(),
+        1,
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -362,6 +437,8 @@ async fn flags_from_a_preset_do_not_reach_a_session_of_another_provider() {
 async fn the_rpc_model_command_expands_a_preset() {
     let env = Env::new(vec![]).await;
     let commands = [
+        json!({"id": 5, "type": "model", "model": "opus", "api_base": env.server.root(),
+               "api_key_env": "BH_TEST_API_KEY"}),
         json!({"id": 1, "type": "model", "model": "fast"}),
         json!({"id": 2, "type": "model", "model": "fast", "effort": "xhigh"}),
         json!({"id": 3, "type": "model", "model": "fast", "provider": "anthropic"}),
@@ -380,6 +457,10 @@ async fn the_rpc_model_command_expands_a_preset() {
     };
     let result =
         |effort| json!({"provider": "openai-responses", "model": "gpt-fast", "effort": effort});
+    assert_eq!(
+        response(5)["result"],
+        json!({"provider": "anthropic", "model": "claude-opus-4-6", "effort": "medium"})
+    );
     assert_eq!(response(1)["result"], result("low"));
     assert_eq!(response(2)["result"], result("xhigh"));
     assert_eq!(response(3)["ok"], false);
