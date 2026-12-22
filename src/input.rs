@@ -257,6 +257,14 @@ impl Input {
         }
     }
 
+    /// Drops what was typed for the next prompt. Comes after a `Ctrl-C` between prompts, which also
+    /// abandons what was typed before it.
+    pub(crate) fn drop_keys(&self) {
+        if matches!(self.source, Source::Editor(_)) {
+            drop_keys();
+        }
+    }
+
     /// Turns the history file on or off, for the messages read from now on.
     pub(crate) fn set_history(&mut self, on: bool) {
         if let Source::Editor(e) = &mut self.source
@@ -975,7 +983,11 @@ impl Editor {
             }
         };
         match caught {
-            Some(Sig::Int) => result.map(|_| Read::Interrupted),
+            Some(Sig::Int) => result.map(|_| {
+                // The prompt itself takes `Ctrl-C` as a key, so this one came before it.
+                drop_keys();
+                Read::Interrupted
+            }),
             Some(sig) => Ok(Read::Terminate(sig)),
             None => result,
         }
@@ -1780,8 +1792,7 @@ impl Prompt for IndentedPrompt {
             control.waiting.store(true, Ordering::SeqCst);
         }
         if self.drop_keys.swap(false, Ordering::SeqCst) {
-            // Also those that `crossterm` has read already.
-            while event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok() {}
+            drop_keys();
         }
         let left = self.render_above();
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1983,6 +1994,12 @@ static HOLD: Mutex<bool> = Mutex::new(false);
 /// The terminal holds the keys: it is neither in raw mode nor in its normal one.
 static HOLDING: AtomicBool = AtomicBool::new(false);
 
+/// Drops all keys and pasted texts that were not handled yet, also those that `crossterm` has read
+/// already. Only call it while no other thread reads.
+fn drop_keys() {
+    while event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok() {}
+}
+
 fn lock_hold() -> std::sync::MutexGuard<'static, bool> {
     HOLD.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1991,7 +2008,11 @@ fn lock_hold() -> std::sync::MutexGuard<'static, bool> {
 fn release_keys() {
     let mut hold = lock_hold();
     *hold = false;
-    leave_holding();
+    let left = restore_from_holding();
+    drop(hold);
+    if left {
+        write_if_possible(PASTE_OFF);
+    }
 }
 
 /// Like raw mode, except that `Ctrl-C` and `Ctrl-\` still send their signals, and that output looks
@@ -2006,7 +2027,9 @@ fn start_holding() {
     // SAFETY: `mode` is a valid termios.
     unsafe { libc::cfmakeraw(&mut mode) };
     mode.c_oflag = normal.c_oflag;
-    mode.c_lflag |= normal.c_lflag & libc::ISIG;
+    // Without `NOFLSH`, a `Ctrl-C` in a pasted text would drop its start, with the mark that keeps the
+    // rest of it together. See [`drop_keys`].
+    mode.c_lflag |= normal.c_lflag & libc::ISIG | libc::NOFLSH;
     // The prompt suspends `barehand` itself. Now, the shell would get the terminal in this mode.
     mode.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
     #[cfg(target_os = "macos")]
@@ -2022,16 +2045,52 @@ fn start_holding() {
 /// process, so [`HOLDING`] stays set: a shell may give the terminal back in that mode, which must not
 /// be recorded as the normal one. Changes the shell makes to the settings meanwhile can be missed.
 fn leave_holding() {
-    if !HOLDING.load(Ordering::SeqCst) || !in_foreground() {
-        return;
+    if restore_from_holding() {
+        write_if_possible(PASTE_OFF);
     }
-    write_stdout(b"\x1b[?2004l");
+}
+
+/// [`leave_holding`] without turning off bracketed paste, which is left to do if this returns true.
+fn restore_from_holding() -> bool {
+    if !HOLDING.load(Ordering::SeqCst) || !in_foreground() {
+        return false;
+    }
     // SAFETY: as in `save_normal_mode`.
     if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
         // SAFETY: `normal` is a valid termios.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
     }
     HOLDING.store(false, Ordering::SeqCst);
+    true
+}
+
+const PASTE_OFF: &[u8] = b"\x1b[?2004l";
+
+/// Writes `sequence` to the terminal, unless it does not take any output for a while.
+fn write_if_possible(sequence: &[u8]) {
+    let mut fd = libc::pollfd {
+        fd: 1,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&mut fd, 1, 100) };
+    write_nonblocking(&[sequence]);
+}
+
+/// Writes to stdout as much as it takes without waiting. Async-signal-safe.
+fn write_nonblocking(sequences: &[&[u8]]) {
+    // SAFETY: the buffers are valid.
+    unsafe {
+        let flags = libc::fcntl(1, libc::F_GETFL);
+        if flags != -1 && libc::fcntl(1, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1 {
+            for sequence in sequences {
+                libc::write(1, sequence.as_ptr().cast(), sequence.len());
+            }
+            // Others, such as the shell, can share it.
+            libc::fcntl(1, libc::F_SETFL, flags);
+        }
+    }
 }
 
 /// Records the current settings, unless they are those of [`start_holding`]. Only call it while the
@@ -2105,7 +2164,7 @@ impl Drop for RawMode {
         // Writing can block, and `exit_now` must not wait for that.
         drop(hold);
         if !holds {
-            write_stdout(b"\x1b[?2004l");
+            write_stdout(PASTE_OFF);
         }
     }
 }
@@ -2184,19 +2243,12 @@ fn restore_terminal() {
     if let Some(t) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }
         && in_foreground()
     {
-        // SAFETY: `t` is a valid termios and `RESET` a valid buffer.
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, t);
-            let flags = libc::fcntl(1, libc::F_GETFL);
-            if flags != -1 && libc::fcntl(1, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1 {
-                if OTHER_SCREEN.load(Ordering::SeqCst) {
-                    let leave = LEAVE_OTHER_SCREEN;
-                    libc::write(1, leave.as_ptr().cast(), leave.len());
-                }
-                libc::write(1, RESET.as_ptr().cast(), RESET.len());
-                // Others, such as the shell, can share it.
-                libc::fcntl(1, libc::F_SETFL, flags);
-            }
+        // SAFETY: `t` is a valid termios.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+        if OTHER_SCREEN.load(Ordering::SeqCst) {
+            write_nonblocking(&[LEAVE_OTHER_SCREEN, RESET]);
+        } else {
+            write_nonblocking(&[RESET]);
         }
     }
 }

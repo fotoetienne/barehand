@@ -1349,6 +1349,7 @@ impl ExpiryWatch {
                         () = &mut away => break,
                         sig = signals.next() => {
                             cancel.cancel();
+                            input.drop_keys();
                             if sig.ends_session() && !matches!(read, Read::Terminate(_)) {
                                 read = Read::Terminate(sig);
                             }

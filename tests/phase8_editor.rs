@@ -357,6 +357,16 @@ impl Term {
         self.keys(&format!("\x1b[200~{text}\x1b[201~"));
     }
 
+    /// Pastes as a terminal does: with marks around the text only if they are turned on.
+    fn paste_if_marked(&self, text: &str) {
+        let out = self.output();
+        if out.rfind(PASTE_ON) > out.rfind(PASTE_OFF) {
+            self.paste(text);
+        } else {
+            self.keys(text);
+        }
+    }
+
     fn output(&self) -> String {
         self.out.lock().unwrap().clone()
     }
@@ -1544,10 +1554,11 @@ async fn a_separator_starts_a_new_line_after_echoed_keys() {
     term.keys("go\r");
     term.prompt(2).await;
     // The terminal echoes this during the command, and the editor reads it later.
-    term.keys("!echo started; sleep 1\r");
+    term.keys(&format!("!echo started; {}\r", wait_for("go")));
     term.shows("started\r\n").await;
     term.keys("typed");
     term.shows("typed").await;
+    std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(3).await;
     term.shows_prompt(&["> typed"]).await;
     term.keys(CTRL_C);
@@ -2630,15 +2641,7 @@ async fn lines_pasted_before_the_prompt_opens_stay_one_draft() {
     term.prompt(1).await;
     let held_up = HeldUp::new(&env);
     term.keys("/new\r");
-    let paste = || {
-        let (text, out) = ("!touch ran\rnotes\r", term.output());
-        // As a terminal does it.
-        if out.rfind(PASTE_ON) > out.rfind(PASTE_OFF) {
-            term.paste(text);
-        } else {
-            term.keys(text);
-        }
-    };
+    let paste = || term.paste_if_marked("!touch ran\rnotes\r");
     held_up.during(&term, paste).await;
     term.shows_prompt(&["> !touch ran", "  notes"]).await;
     term.keys(CTRL_C);
@@ -2647,6 +2650,32 @@ async fn lines_pasted_before_the_prompt_opens_stay_one_draft() {
     assert_eq!(env.finish(&term).await, 0);
     assert!(!env.path("work/ran").exists());
     assert_eq!(env.server.request_count(), 0);
+}
+
+/// Neither what was typed before it, nor the rest of a pasted text that has it, is entered.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_before_the_prompt_opens_drops_what_was_typed() {
+    for pasted in [false, true] {
+        let env = Env::new(vec![], json!({})).await;
+        let term = env.spawn();
+        term.prompt(1).await;
+        let held_up = HeldUp::new(&env);
+        term.keys("/new\r");
+        let type_it = || {
+            if pasted {
+                term.paste_if_marked(&format!("notes{CTRL_C}\r!touch ran\r"));
+            } else {
+                term.keys(&format!("!touch ran\r{CTRL_C}"));
+            }
+        };
+        held_up.during(&term, type_it).await;
+        // The second one is abandoned.
+        term.prompt(3).await;
+        term.keys(CTRL_D);
+        assert_eq!(env.finish(&term).await, 0);
+        assert!(!env.path("work/ran").exists(), "pasted: {pasted}");
+        assert_eq!(env.server.request_count(), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
