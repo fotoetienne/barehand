@@ -1568,8 +1568,8 @@ impl Agent {
     /// for the old agent, and end the process. Once this returns, the old watcher takes no
     /// further signal and cannot end the process, whichever thread it runs on; a signal it had
     /// already taken may still cancel this agent, and only this one. The default action of
-    /// `SIGINT`, `SIGTERM`, and `SIGHUP` does not come back: while no agent handles them, they are lost, not deferred, unless the
-    /// host handles them itself. To keep that gap short, build the next agent first, then call
+    /// `SIGINT`, `SIGTERM`, and `SIGHUP` does not come back: while no agent handles them, they
+    /// are lost, not deferred, unless the host handles them itself. To keep that gap short, build the next agent first, then call
     /// this right before its [`Agent::handle_signals`].
     pub fn stop_handling_signals(&self) {
         if let Some(task) = self

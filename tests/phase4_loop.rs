@@ -1189,15 +1189,27 @@ mod binary {
     }
 
     fn spawn(env: &Env, dir: &Path) -> std::process::Child {
-        Command::new(env!("CARGO_BIN_EXE_barehand"))
-            .arg("--session")
+        spawn_with_sighup(env, dir, libc::SIG_DFL)
+    }
+
+    /// [`spawn`] with `SIGHUP` set to `action`, whatever the test runner inherited (`nohup`).
+    fn spawn_with_sighup(env: &Env, dir: &Path, action: libc::sighandler_t) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.arg("--session")
             .arg(dir)
             .env("BAREHAND_HOME", env.home())
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGHUP, action);
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
     }
 
     async fn wait(mut child: std::process::Child) -> std::process::Output {
@@ -2057,24 +2069,9 @@ mod binary {
     /// Under `nohup` a hangup is not an interruption.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ignored_sighup_stays_ignored() {
-        use std::os::unix::process::CommandExt;
         let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
         let dir = container(&env, "wait for the signal");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
-        cmd.arg("--session")
-            .arg(&dir)
-            .env("BAREHAND_HOME", env.home())
-            .env_remove("BAREHAND_SESSION")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // SAFETY: `signal` is async-signal-safe.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().unwrap();
+        let mut child = spawn_with_sighup(&env, &dir, libc::SIG_IGN);
         let pid = child.id() as i32;
         for _ in 0..200 {
             if env.server.request_count() > 0 {
@@ -2085,7 +2082,7 @@ mod binary {
         assert!(env.server.request_count() > 0, "no request arrived");
         // SAFETY: `pid` is our own live child.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(child.try_wait().unwrap().is_none(), "SIGHUP ended the run");
         assert_eq!(disk_meta(&dir)["status"], "running");
         // SAFETY: as above.
