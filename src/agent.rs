@@ -29,7 +29,8 @@ use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
     ProviderKind, ProviderSettings, SessionStatus, append_to_prompt, is_generated_prompt,
-    read_optional_file, render_overridden_prompt, rerender_for_tool_mode, strip_appended,
+    read_optional_file, redact_url, render_overridden_prompt, rerender_for_tool_mode,
+    strip_appended,
 };
 use crate::events::{
     AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output,
@@ -107,6 +108,9 @@ pub struct ModelSwitch {
     pub api_key_env: Option<String>,
     /// The custom headers (`extra_headers`) may go to the new provider.
     pub send_headers: bool,
+    /// The new provider needs no key. Only with another provider. An `api_base` at another
+    /// address than the provider's usual one needs this or `api_key_env`.
+    pub no_key: bool,
 }
 
 /// How one `run_turn` ended.
@@ -1355,12 +1359,17 @@ impl Agent {
         if to.model.as_ref().is_some_and(|m| m.trim().is_empty()) {
             return Err(AgentError::Usage("the model is empty".to_string()));
         }
-        if dst == src && (to.api_base.is_some() || to.api_key_env.is_some()) {
+        if dst == src && (to.api_base.is_some() || to.api_key_env.is_some() || to.no_key) {
             return Err(AgentError::Usage(format!(
-                "the API base and the key variable can only be set when changing the provider, \
-                 which is {} already",
+                "the API base and the key can only be set when changing the provider, which is \
+                 {} already",
                 src.name()
             )));
+        }
+        if to.no_key && to.api_key_env.is_some() {
+            return Err(AgentError::Usage(
+                "a key variable and no key cannot both be given".to_string(),
+            ));
         }
         let mut cfg = self.cfg.clone();
         if dst != src {
@@ -1415,7 +1424,6 @@ impl Agent {
         to: &ModelSwitch,
     ) -> Result<ProviderSettings, AgentError> {
         let known = self.session.meta.provider_settings.get(&dst).cloned();
-        let first_use = known.is_none();
         let mut settings = known.unwrap_or_else(|| ProviderSettings::fresh(&self.cfg, dst));
         if let Some(base) = &to.api_base {
             // Not echoed: it can hold a password.
@@ -1442,10 +1450,22 @@ impl Agent {
             settings.api_base = Some(base.clone());
             // A key named for another address is not for this one.
             settings.api_key_env = None;
-            if first_use {
-                // A gateway that needs no key for one provider needs none for the other.
-                settings.auth.clone_from(&self.cfg.auth);
+            // Nor is the provider's usual key, unless the user says so.
+            let usual = base.trim_end_matches('/') == dst.default_api_base();
+            if !usual && !to.no_key && to.api_key_env.is_none() {
+                return Err(AgentError::Usage(format!(
+                    "{} is not the usual address of {}, so its usual key is not sent there \
+                     unasked: name the variable with the key for it in --api-key-env (also \
+                     {} for the usual one), or add --no-key",
+                    redact_url(base),
+                    dst.name(),
+                    dst.default_api_key_env()
+                )));
             }
+        }
+        if to.no_key {
+            settings.api_key_env = None;
+            settings.auth = "none".to_string();
         }
         if let Some(var) = &to.api_key_env {
             settings.api_key_env = Some(var.clone());

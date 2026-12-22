@@ -1647,6 +1647,7 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
         say_anthropic("sixth reply"),
         say_anthropic("seventh reply"),
         say_anthropic("eighth reply"),
+        say_anthropic("ninth reply"),
     ])
     .await;
     env.write_home_config(true);
@@ -1727,9 +1728,16 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
     );
     let (_, stderr) = resume(&["--model", "gpt-first"]);
     assert!(stderr.contains("which is used with --model ("), "{stderr}");
+    // Together they may be the old provider's gateway and its key just as well.
+    let gateway = format!("{}/", env.server.root());
+    let (_, stderr) = resume(&["--api-base", &gateway, "--api-key-env", "BH_TEST_OTHER_KEY"]);
+    assert!(
+        stderr.contains("which is used with --api-base, --api-key-env ("),
+        "{stderr}"
+    );
 
     let requests = env.server.requests();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 10);
     assert_eq!(requests[8].json()["model"], "gpt-first");
     for (i, request) in requests.iter().enumerate().take(7).skip(2) {
         let body = request.json();

@@ -5818,6 +5818,8 @@ mod provider_switch {
             provider: Some(kind),
             model: Some(model.into()),
             api_base: Some(base(env, kind)),
+            // The mock server takes none.
+            no_key: true,
             ..ModelSwitch::default()
         }
     }
@@ -5954,6 +5956,7 @@ mod provider_switch {
             (
                 ModelSwitch {
                     api_key_env: Some("BH_TEST_UNSET_KEY".into()),
+                    no_key: false,
                     ..anthropic()
                 },
                 "BH_TEST_UNSET_KEY",
@@ -5986,6 +5989,21 @@ mod provider_switch {
                     ..anthropic()
                 },
                 "must not hold a user or password",
+            ),
+            // Not the usual address, and nothing said about the key: the usual one stays home.
+            (
+                ModelSwitch {
+                    no_key: false,
+                    ..anthropic()
+                },
+                "add --no-key",
+            ),
+            (
+                ModelSwitch {
+                    api_key_env: Some("BH_TEST_API_KEY".into()),
+                    ..anthropic()
+                },
+                "cannot both be given",
             ),
             (to(&env, OpenaiResponses, "gpt"), "openai-responses already"),
         ];
@@ -6145,12 +6163,13 @@ mod provider_switch {
         let error = agent
             .switch(ModelSwitch {
                 api_key_env: Some("BH_TEST_UNSET_KEY".into()),
+                no_key: false,
                 ..to(&env, OpenaiChat, "other")
             })
             .unwrap_err();
         assert!(error.to_string().contains("BH_TEST_UNSET_KEY"), "{error}");
 
-        // A server that needed no key still gets none at another address.
+        // A server that needs no key gets none.
         let keyless = |port: u16| ModelSwitch {
             api_base: Some(format!("http://localhost:{port}/v1")),
             ..to(&env, OpenaiChat, "local")

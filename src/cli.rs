@@ -59,6 +59,7 @@ const HELP: &str = "\
       --api-base <url>    with a provider: where it is, if not at its usual address
       --api-key-env <var> with a provider: the variable with its key
       --send-headers      with a provider: also send it your custom headers
+      --no-key            with a provider: send it no key
 /new                      start a new session
 /resume [prefix]          list sessions, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
@@ -1052,7 +1053,7 @@ async fn command(
 }
 
 const MODEL_USAGE: &str = "usage: /model [provider] <name> [--api-base <url>] \
-                           [--api-key-env <var>] [--send-headers]";
+                           [--api-key-env <var> | --no-key] [--send-headers]";
 
 /// The arguments of `/model`.
 fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
@@ -1068,6 +1069,7 @@ fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
             "--api-base" => to.api_base = value()?,
             "--api-key-env" => to.api_key_env = value()?,
             "--send-headers" => to.send_headers = true,
+            "--no-key" => to.no_key = true,
             flag if flag.starts_with("--") => return Err(MODEL_USAGE.to_string()),
             name => names.push(name),
         }
@@ -1143,17 +1145,18 @@ fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String
         new.provider.name(),
         redact_url(new.effective_api_base()),
     );
+    // Those the new provider has too, from the time the session last used it, are kept.
     let mut unused = Vec::new();
-    if !old.request_extra.is_empty() {
+    if !old.request_extra.is_empty() && old.request_extra != new.request_extra {
         unused.push("request_extra");
     }
-    if old.service_tier.is_some() {
+    if old.service_tier.is_some() && old.service_tier != new.service_tier {
         unused.push("service_tier");
     }
-    if old.max_output_tokens.is_some() {
+    if old.max_output_tokens.is_some() && old.max_output_tokens != new.max_output_tokens {
         unused.push("max_output_tokens");
     }
-    if old.context_window.is_some() {
+    if old.context_window.is_some() && old.context_window != new.context_window {
         unused.push("context_window");
     }
     if !unused.is_empty() {
@@ -1214,6 +1217,29 @@ fn cost_report(agent: &Agent) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_switch_report_names_only_settings_the_new_provider_lacks() {
+        let mut old = Config::defaults(true);
+        old.service_tier = Some("flex".into());
+        old.max_output_tokens = Some(1_000);
+        let mut new = old.clone();
+        new.provider = ProviderKind::Anthropic;
+        new.service_tier = None;
+        // Restored from the time the session last used it.
+        let report = switched_report(&old, &new, &[ProviderKind::Anthropic]);
+        assert!(
+            report.contains("not used here, as set for openai-responses: service_tier\n"),
+            "{report}"
+        );
+        assert!(!report.contains("max_output_tokens"), "{report}");
+        new.max_output_tokens = Some(2_000);
+        let report = switched_report(&old, &new, &[]);
+        assert!(
+            report.contains("service_tier, max_output_tokens"),
+            "{report}"
+        );
+    }
     use super::*;
 
     #[test]

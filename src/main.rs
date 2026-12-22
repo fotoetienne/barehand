@@ -279,13 +279,20 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     {
         flags.push("--model".into());
     }
-    // Both together are a key and the address it is for.
-    match (&cli.api_base, &cli.api_key_env) {
-        (Some(base), None) if base != cfg.effective_api_base() => flags.push("--api-base".into()),
-        (None, Some(var)) if var != cfg.effective_api_key_env() => {
-            flags.push("--api-key-env".into());
-        }
-        _ => {}
+    // Also together: they may be the old provider's gateway and its key.
+    if cli
+        .api_base
+        .as_ref()
+        .is_some_and(|base| base != cfg.effective_api_base())
+    {
+        flags.push("--api-base".into());
+    }
+    if cli
+        .api_key_env
+        .as_ref()
+        .is_some_and(|var| var != cfg.effective_api_key_env())
+    {
+        flags.push("--api-key-env".into());
     }
     for raw in &cli.headers {
         // An invalid one is reported when it is applied.

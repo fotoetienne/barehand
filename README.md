@@ -86,7 +86,7 @@ The new provider does not get the settings of the old one: `api_base`, `api_key_
 /model anthropic claude-sonnet-4-6 --api-base https://gateway.example.com --api-key-env GATEWAY_KEY
 ```
 
-The address is saved in the session, so it must not hold a user or password: put the key in a variable and name it with `--api-key-env`. With `--api-base` alone, the new provider's usual key goes to that address, or none if `auth` was `"none"` when the session last used that provider (if it never did: if `auth` is `"none"` now).
+The address is saved in the session, so it must not hold a user or password: put the key in a variable and name it with `--api-key-env`. An `--api-base` other than the provider's usual address needs `--api-key-env` or `--no-key` as well, so that the usual key does not go there unasked. To send it anyway, name its variable, such as `--api-key-env ANTHROPIC_API_KEY`.
 
 Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well. Switching back to a provider that already got the same headers with the same values needs no confirmation. Only those values count as confirmed: another value under the same name is warned about when the session is reopened.
 

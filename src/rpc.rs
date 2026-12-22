@@ -70,6 +70,8 @@ enum Command {
         api_key_env: Option<String>,
         #[serde(default)]
         send_headers: bool,
+        #[serde(default)]
+        no_key: bool,
     },
     Trust {
         trusted: bool,
@@ -374,6 +376,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                 api_base,
                 api_key_env,
                 send_headers,
+                no_key,
             } => match switch_model(
                 &mut agent,
                 ModelSwitch {
@@ -383,6 +386,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                     api_base,
                     api_key_env,
                     send_headers,
+                    no_key,
                 },
             ) {
                 Ok(result) => client.confirm(id, result),
@@ -575,6 +579,7 @@ mod tests {
                 api_base: None,
                 api_key_env: None,
                 send_headers: false,
+                no_key: false,
             })
         );
     }
