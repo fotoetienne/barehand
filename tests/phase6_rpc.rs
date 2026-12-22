@@ -733,6 +733,23 @@ async fn a_repeated_sighup_does_not_cut_off_unread_output() {
     p.ended(129).await;
 }
 
+/// After an ordinary end, the first `SIGHUP` ends the wait for a slow client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_sighup_ends_the_wait_for_unread_output() {
+    let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+    let mut p = env.spawn_unread(&[]);
+    p.submit("hi");
+    env.requests(1).await;
+    let dir = env.session();
+    until("the reply", || status(&dir) == "replied").await;
+    p.send(json!({"type": "shutdown"}));
+    until("the save", || status(&dir) == "idle").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.signal(libc::SIGHUP);
+    assert_eq!(p.exit_code().await, Some(129));
+    assert_eq!(status(&dir), "idle");
+}
+
 /// `SIGINT` alone only cancels the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn sighup_right_after_sigint_ends_the_session() {

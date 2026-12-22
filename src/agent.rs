@@ -3602,18 +3602,18 @@ fn trusted_root(cfg: &Config) -> Option<PathBuf> {
     trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
 }
 
+/// Held by tests that raise a signal. `cargo test` runs tests as threads of one process,
+/// so every live watcher sees the signal, and a second one ends the process. Take it
+/// before creating the agent, so that the agent is dropped first.
+#[cfg(all(test, unix))]
+pub(crate) static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::providers::ModelErrorKind;
     use crate::session::{ParentSnapshot, failpoint};
     use crate::switch_undo::SwitchUndo;
-
-    /// Held by tests that raise a signal. `cargo test` runs tests as threads of one process,
-    /// so every live watcher sees the signal, and a second one ends the process. Take it
-    /// before creating the agent, so that the agent is dropped first.
-    #[cfg(unix)]
-    static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// The loop closes open calls before every request, so this cascade step is only a
     /// safety net and cannot be reached through a session.

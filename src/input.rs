@@ -302,15 +302,17 @@ impl Input {
         try_eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let read = tokio::select! {
+            // Whoever ends this process may close its input at the same time.
+            biased;
+            sig = signals.next() => match sig {
+                Sig::Int => Read::Interrupted,
+                Sig::Term | Sig::Hup => return Read::Terminate(sig),
+            },
             line = lines.recv() => match line {
                 Some(line) => Read::Text(line),
                 // A pipe whose writer is done looks the same.
                 None if self.from_terminal && hung_up() => return read_hung_up(signals),
                 None => Read::Eof,
-            },
-            sig = signals.next() => match sig {
-                Sig::Int => Read::Interrupted,
-                Sig::Term | Sig::Hup => return Read::Terminate(sig),
             },
         };
         if !matches!(read, Read::Text(_)) {
@@ -1086,6 +1088,23 @@ mod tests {
         terminal: true,
         styled: false,
     };
+
+    #[tokio::test]
+    async fn a_pending_hangup_comes_before_the_end_of_input() {
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
+        // Without the priority, each round fails half of the time.
+        for _ in 0..20 {
+            let mut signals = Signals::with_pending_hangup().await;
+            let mut input = Input {
+                source: Source::Lines(tokio::sync::mpsc::unbounded_channel().1),
+                from_terminal: false,
+                look: PLAIN,
+                separate: false,
+            };
+            let read = input.message(&mut signals).await;
+            assert!(matches!(read, Read::Terminate(Sig::Hup)));
+        }
+    }
 
     #[test]
     fn separators_fit_the_terminal() {

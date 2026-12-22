@@ -13,8 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::{Agent, AgentError, ModelSwitch, trust_decision};
 use crate::cli::{
-    Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on, record_trust,
-    terminate,
+    Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on,
+    exit_on_signals, record_trust, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -214,11 +214,15 @@ pub fn run(opts: Options) -> i32 {
             return 1;
         }
     };
-    let end = rt.block_on(run_async(opts, out.clone()));
+    let (end, signalled) = rt.block_on(run_async(opts, out.clone()));
     // Everything is saved, and only a slow reader can keep the process from ending, until it has
-    // read nothing for `STALL`. A `SIGHUP` waits for that: it can be the repeated one of a closed
-    // terminal, which must not cut off `session_end`.
-    exit_on(&[libc::SIGINT, libc::SIGTERM]);
+    // read nothing for `STALL`. After the signal that ended the session, a `SIGHUP` waits for that:
+    // it can be the repeated one of a closed terminal, which must not cut off `session_end`.
+    if signalled {
+        exit_on(&[libc::SIGINT, libc::SIGTERM]);
+    } else {
+        exit_on_signals();
+    }
     let last = AgentEvent::session_end(
         end.agent.as_deref(),
         end.status,
@@ -233,8 +237,9 @@ pub fn run(opts: Options) -> i32 {
     end.exit_code
 }
 
-async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
-    let mut client = Client {
+/// Also returns whether a signal ended the session.
+async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> (End, bool) {
+    let client = Client {
         lines: spawn_stdin_reader(Some),
         out,
         gone: false,
@@ -242,13 +247,28 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
     let mut signals = match Signals::new() {
         Ok(s) => s,
         Err(e) => {
-            return End::failed(
-                &client,
-                None,
-                format!("cannot install signal handlers: {e}"),
-            );
+            let message = format!("cannot install signal handlers: {e}");
+            return (End::failed(&client, None, message), false);
         }
     };
+    let end = run_session(opts, client, &mut signals).await;
+    (end, signals.ended())
+}
+
+/// The next command, `None` once the client is gone, or the signal that came first. A pending
+/// signal has priority: whoever ends this process may close its stdin at the same time.
+async fn next_input(
+    signals: &mut Signals,
+    client: &mut Client,
+) -> Result<Option<(Option<Value>, Command)>, Sig> {
+    tokio::select! {
+        biased;
+        sig = signals.next() => Err(sig),
+        input = client.next() => Ok(input),
+    }
+}
+
+async fn run_session(opts: Options, mut client: Client, signals: &mut Signals) -> End {
     let sessions = Sessions {
         root: opts.home.join("sessions"),
         home: opts.home,
@@ -271,14 +291,10 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
             .out
             .write(&RpcEvent::TrustRequired { workdir: &workdir });
         loop {
-            let input = tokio::select! {
-                sig = signals.next() => match sig {
-                    Sig::Int => continue,
-                    Sig::Term | Sig::Hup => {
-                        return End::early(SessionStatus::Interrupted, sig.exit_code());
-                    }
-                },
-                input = client.next() => input,
+            let input = match next_input(signals, &mut client).await {
+                Ok(input) => input,
+                Err(Sig::Int) => continue,
+                Err(sig) => return End::early(SessionStatus::Interrupted, sig.exit_code()),
             };
             match input {
                 None => return End::early(SessionStatus::Idle, 0),
@@ -328,16 +344,14 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
     let mut resuming = Resuming::new(opts.cold, ColdPolicy::Reopen, &agent, forked);
 
     loop {
-        let input = tokio::select! {
-            sig = signals.next() => match sig {
-                // No turn to cancel.
-                Sig::Int => continue,
-                Sig::Term | Sig::Hup => {
-                    let exit_code = terminate(&mut agent, sig);
-                    return End::saved(&client, agent, exit_code);
-                }
-            },
-            input = client.next() => input,
+        let input = match next_input(signals, &mut client).await {
+            Ok(input) => input,
+            // No turn to cancel.
+            Err(Sig::Int) => continue,
+            Err(sig) => {
+                let exit_code = terminate(&mut agent, sig);
+                return End::saved(&client, agent, exit_code);
+            }
         };
         let Some((id, command)) = input else {
             break;
@@ -369,7 +383,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                     continue;
                 }
                 client.confirm(id, json!({"queued": false}));
-                if let Next::Exit(sig) = run_turns(&mut agent, &mut signals, &mut client).await {
+                if let Next::Exit(sig) = run_turns(&mut agent, signals, &mut client).await {
                     return End::saved(&client, agent, sig.exit_code());
                 }
             }
@@ -539,6 +553,23 @@ fn state(agent: &Agent) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_pending_hangup_comes_before_a_disconnect() {
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
+        // Without the priority, each round fails half of the time.
+        for _ in 0..20 {
+            let mut signals = Signals::with_pending_hangup().await;
+            let mut client = Client {
+                lines: tokio::sync::mpsc::unbounded_channel().1,
+                out: Arc::new(JsonlWriter::new(std::io::sink())),
+                gone: false,
+            };
+            let input = next_input(&mut signals, &mut client).await;
+            assert_eq!(input, Err(Sig::Hup));
+            assert!(signals.ended());
+        }
+    }
 
     #[test]
     fn a_bad_line_keeps_the_id_it_has() {

@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -32,7 +32,7 @@ const SHOW_CHUNK: usize = 64 * 1024;
 /// How long a control sequence `/output` recognizes. It bounds the memory for one without an end.
 const MAX_HELD: usize = 1024 * 1024;
 
-/// How long a stopped `/output` waits for a write that is still going on.
+/// How long a stopped `/output`, or a session that ends, waits for a write that is still going on.
 const STOP_WAIT: Duration = Duration::from_millis(200);
 
 /// Prints the events of a turn. Nothing printed is ever taken back.
@@ -79,6 +79,61 @@ impl<W: Fn(&str) -> std::io::Result<()>> SessionPrinter<W> {
     }
 }
 
+/// Writes on a thread of its own and waits for it, as events are printed while the turn is
+/// polled: a write that blocks would keep a signal from being handled.
+struct Abandonable {
+    chunks: mpsc::Sender<Vec<u8>>,
+    results: mpsc::Receiver<std::io::Result<()>>,
+    /// The session is about to end.
+    ending: Arc<AtomicBool>,
+    /// A write was not waited for, so nothing after it can be printed either.
+    gave_up: bool,
+}
+
+impl Abandonable {
+    fn new(mut out: impl Write + Send + 'static, ending: Arc<AtomicBool>) -> Self {
+        let (chunks, queue) = mpsc::channel::<Vec<u8>>();
+        let (done, results) = mpsc::channel();
+        std::thread::spawn(move || {
+            for chunk in queue {
+                let result = out.write_all(&chunk).and_then(|()| out.flush());
+                if done.send(result).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            chunks,
+            results,
+            ending,
+            gave_up: false,
+        }
+    }
+}
+
+impl Write for Abandonable {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if self.gave_up || self.chunks.send(chunk.to_vec()).is_err() {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        loop {
+            match self.results.recv_timeout(STOP_WAIT) {
+                Ok(result) => return result.map(|()| chunk.len()),
+                Err(mpsc::RecvTimeoutError::Timeout) if !self.ending.load(Ordering::SeqCst) => {}
+                Err(_) => {
+                    self.gave_up = true;
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
+    }
+
+    /// Every write is flushed.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct State {
     out: Box<dyn Write + Send>,
     reply: Markdown,
@@ -121,8 +176,10 @@ pub(crate) enum Shown {
 
 impl Printer {
     /// Prints to stdout: formatted on a terminal unless `NO_COLOR` is set, else plain text.
-    pub(crate) fn stdout() -> Self {
-        Self::new(styled_stdout(), Box::new(std::io::stdout()))
+    /// Once `ending` is set, a reader that stopped reading is not waited for any more.
+    pub(crate) fn stdout(ending: Arc<AtomicBool>) -> Self {
+        let out = Abandonable::new(std::io::stdout(), ending);
+        Self::new(styled_stdout(), Box::new(out))
     }
 
     fn new(styled: bool, out: Box<dyn Write + Send>) -> Self {
@@ -747,6 +804,7 @@ mod tests {
         }
         p.event(ev);
         out();
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
         let mut signals = Signals::new().unwrap();
         assert_eq!(p.show(None, &mut signals).await, Shown::Done);
         let expected = format!("{}\n(exit 0, 1.2s)\n", sanitize(text));

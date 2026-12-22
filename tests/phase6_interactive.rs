@@ -425,6 +425,26 @@ async fn an_ignored_sighup_stays_ignored() {
     assert_eq!(p.exit_code().await, Some(0));
 }
 
+/// A reply that nobody reads blocks its write while the turn runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn signals_end_a_turn_whose_output_nobody_reads() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        // More than a pipe holds.
+        let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+        env.write_home_config(true);
+        let mut p = env.spawn_unread(&env.work(), &["--", "hello"]);
+        env.wait_for_request(1).await;
+        // Long enough for the pipe to fill up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let dir = env.session_dirs().remove(0);
+        assert_eq!(meta(&dir)["status"], "running");
+        p.signal(sig);
+        assert_eq!(p.exit_code().await, Some(128 + sig));
+        assert_eq!(meta(&dir)["status"], "interrupted");
+        assert!(dir.join("log/result.md").exists());
+    }
+}
+
 /// When the terminal is gone, the prompt cannot be written. That must not end the process with
 /// a panic before the session is saved.
 #[tokio::test(flavor = "multi_thread")]

@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -541,6 +542,8 @@ pub(crate) struct Signals {
     term: tokio::signal::unix::Signal,
     /// `None` when `SIGHUP` was ignored at the start (`nohup`), and stays so.
     hup: Option<tokio::signal::unix::Signal>,
+    /// [`Signals::next`] returned one that ends the session.
+    ended: bool,
 }
 
 #[cfg(unix)]
@@ -557,6 +560,7 @@ impl Signals {
             int: signal(SignalKind::interrupt())?,
             term: signal(SignalKind::terminate())?,
             hup,
+            ended: false,
         })
     }
 
@@ -565,10 +569,15 @@ impl Signals {
         self.hup.is_some()
     }
 
+    /// Whether a signal ended the session.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
     /// Cancel-safe. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
     /// handling of an earlier one, but the others do.
     pub async fn next(&mut self) -> Sig {
-        tokio::select! {
+        let sig = tokio::select! {
             biased;
             _ = self.int.recv() => Sig::Int,
             _ = self.term.recv() => Sig::Term,
@@ -578,7 +587,26 @@ impl Signals {
                     None => std::future::pending().await,
                 }
             } => Sig::Hup,
-        }
+        };
+        self.ended |= sig.ends_session();
+        sig
+    }
+}
+
+#[cfg(test)]
+impl Signals {
+    /// With a `SIGHUP` that [`Signals::next`] has not returned yet. The caller holds
+    /// `SIGNAL_TESTS`.
+    pub async fn with_pending_hangup() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut signals = Self::new().unwrap();
+        // The test runner may have inherited it as ignored (`nohup`).
+        signals.hup = Some(signal(SignalKind::hangup()).unwrap());
+        let mut delivered = signal(SignalKind::hangup()).unwrap();
+        // SAFETY: the handler is installed.
+        unsafe { libc::raise(libc::SIGHUP) };
+        delivered.recv().await;
+        signals
     }
 }
 
@@ -606,6 +634,18 @@ impl Sig {
     }
 }
 
+/// Returns a flag that is set once a signal ends the session, also while the main loop is blocked.
+fn watch_for_the_end() -> std::io::Result<Arc<AtomicBool>> {
+    let mut signals = Signals::new()?;
+    let ending = Arc::new(AtomicBool::new(false));
+    let flag = ending.clone();
+    tokio::spawn(async move {
+        while !signals.next().await.ends_session() {}
+        flag.store(true, Ordering::SeqCst);
+    });
+    Ok(ending)
+}
+
 async fn run_async(opts: Options) -> i32 {
     let Options {
         home,
@@ -622,6 +662,13 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
+    let ending = match watch_for_the_end() {
+        Ok(e) => e,
+        Err(e) => {
+            try_eprintln!("barehand: cannot install signal handlers: {e}");
+            return 1;
+        }
+    };
     let mut input = Input::new(&home);
 
     let ui = Ui {
@@ -632,7 +679,7 @@ async fn run_async(opts: Options) -> i32 {
             prompt_override,
             first_provider: std::sync::OnceLock::new(),
         },
-        printer: Arc::new(Printer::stdout()),
+        printer: Arc::new(Printer::stdout(ending)),
     };
 
     // The session to start in, found first so trust is asked about the folder it will
