@@ -28,7 +28,7 @@ use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
-    ProviderKind, SessionStatus, append_to_prompt, render_overridden_prompt,
+    ProviderKind, SessionStatus, append_to_prompt, read_optional_file, render_overridden_prompt,
     rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output};
@@ -41,13 +41,14 @@ use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
     ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
 };
+use crate::resume::PriorSession;
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
     write_meta,
 };
 use crate::switch_undo::{mark_edits_reported, recorded_format, unreported_edits};
-use crate::transcript::{EditOutcome, StartRecovery, TranscriptStore};
+use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
 
@@ -285,6 +286,7 @@ pub struct AgentBuilder {
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
     provider: Option<AnyProvider>,
+    prior: Option<PriorSession>,
 }
 
 impl AgentBuilder {
@@ -300,6 +302,7 @@ impl AgentBuilder {
             events: None,
             confirm_events: None,
             provider: None,
+            prior: None,
         }
     }
 
@@ -385,6 +388,12 @@ impl AgentBuilder {
         self
     }
 
+    /// Makes a new session continue `prior`.
+    pub(crate) fn continues(mut self, prior: PriorSession) -> Self {
+        self.prior = Some(prior);
+        self
+    }
+
     /// Creates or opens the session directory and takes `SessionLock`.
     pub fn build(self) -> Result<Agent, AgentError> {
         let home = self.home.unwrap_or_else(default_home);
@@ -442,7 +451,12 @@ impl AgentBuilder {
         };
         let (mut session, lock, mut on_failure) = match open_dir {
             Err(root) => {
-                let (session, lock) = Session::create_locked(&root, &cfg, self.interactive)?;
+                let (session, lock) = Session::create_locked_continuing(
+                    &root,
+                    &cfg,
+                    self.interactive,
+                    self.prior.as_ref(),
+                )?;
                 (session, lock, None)
             }
             Ok(dir) => {
@@ -812,7 +826,6 @@ impl MessageQueue {
 pub struct Agent {
     session: Session,
     cfg: Config,
-    #[allow(dead_code)]
     home: PathBuf,
     provider: AnyProvider,
     store: TranscriptStore,
@@ -900,6 +913,93 @@ impl Agent {
     /// switch, an API key could go to an address that was configured for the old provider.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// The estimated size of the history, in tokens.
+    pub(crate) fn context_tokens(&self) -> u64 {
+        let meta = &self.session.meta;
+        // After an edit made while the session was closed, the last call says nothing.
+        match self.store.context_est {
+            Some(tokens) => tokens,
+            None if meta.transcript_edit_pending => self.store.estimate_tokens(),
+            None => meta.last_context_tokens,
+        }
+    }
+
+    pub(crate) fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// The estimated size of the first request of a new session with this configuration, in
+    /// tokens. `section` is added to its context block.
+    pub(crate) fn startup_tokens(&self, section: &str) -> u64 {
+        let context = self.generated_context();
+        let tools: usize = self.tools.iter().map(|t| t.to_string().len()).sum();
+        (self.system_prompt.len() + tools + context.len() + section.len()) as u64 / CHARS_PER_TOKEN
+    }
+
+    pub(crate) fn journal(&mut self, kind: &str, fields: Value) {
+        self.journal.emit(self.session.meta.turn, kind, fields);
+    }
+
+    /// Takes over what a chain has cost from `last`, the end of the chain this session is part
+    /// of, and saves that. `last` already counts this session, whose own cost did not change
+    /// since it was continued, so doing it twice changes nothing.
+    pub(crate) fn take_chain_cost(&mut self, last: &Meta) -> Result<(), AgentError> {
+        let meta = &mut self.session.meta;
+        meta.prior_cost_usd = meta
+            .prior_cost_usd
+            .max(last.chain_cost_usd() - meta.cost_usd);
+        meta.prior_cost_known &= last.chain_cost_known();
+        self.store
+            .persist_meta(&self.session.meta, &self.session.meta_path())?;
+        Ok(())
+    }
+
+    /// Forgets the reported edits that were set aside, if the events that report them have been
+    /// delivered by now. For a listener that held events back.
+    pub fn confirm_edits_set_aside(&mut self) {
+        if !self.edits_told.is_empty()
+            && self.confirm_events.as_ref().is_none_or(|f| f())
+            && mark_edits_reported(&self.session.state_dir()).is_ok()
+        {
+            self.edits_told.clear();
+        }
+    }
+
+    fn generated_context(&self) -> String {
+        build_context_block_in(
+            &self.cfg.workdir,
+            &self.home,
+            trusted_root(&self.cfg).as_deref(),
+            &self.cfg,
+        )
+    }
+
+    /// The `<context>` block of the first message, with the `<prior_session>` section
+    /// of a session that continues another.
+    fn context_block(&self) -> Result<String, AgentError> {
+        let context = self.generated_context();
+        // Not at the end, where `without_tool_hints` looks for the sections it removes.
+        const ENVIRONMENT_END: &str = "\n</environment>";
+        Ok(
+            match read_optional_file(&self.session.prior_session_path())? {
+                Some(section) => context.replacen(
+                    ENVIRONMENT_END,
+                    &format!("{ENVIRONMENT_END}\n\n{section}"),
+                    1,
+                ),
+                None => context,
+            },
+        )
     }
 
     /// The transcript items as the next request would send them.
@@ -1071,12 +1171,7 @@ impl Agent {
         self.start()?;
         self.sync_transcript("between turns")?;
         if self.store.items.is_empty() {
-            let context = build_context_block_in(
-                &self.cfg.workdir,
-                &self.home,
-                trusted_root(&self.cfg).as_deref(),
-                &self.cfg,
-            );
+            let context = self.context_block()?;
             let item = self.provider.user_message(&[&context, text]);
             self.push_item(item);
             if let Err(e) = self.commit(false) {
@@ -1094,6 +1189,7 @@ impl Agent {
                 json!({"text": text, "images": 0, "queued": false, "context_only": false}),
             );
         } else {
+            self.leave_chain()?;
             self.queue_user_message(text);
         }
         Ok(())
@@ -1532,7 +1628,8 @@ impl Agent {
             if task.trim().is_empty() {
                 return Err(AgentError::Usage("the task is empty".to_string()));
             }
-            // Resuming with a new task: it follows the existing history.
+            // Resuming with a new task: it follows the existing history. First what can refuse it.
+            self.leave_chain()?;
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
@@ -1557,15 +1654,7 @@ impl Agent {
     /// `(context block, task)` for the first user message.
     fn first_message(&self) -> Result<(String, String), AgentError> {
         let (task, context) = match &self.task {
-            Some(task) => (
-                task.clone(),
-                build_context_block_in(
-                    &self.cfg.workdir,
-                    &self.home,
-                    trusted_root(&self.cfg).as_deref(),
-                    &self.cfg,
-                ),
-            ),
+            Some(task) => (task.clone(), self.context_block()?),
             None => {
                 let path = self.session.dir.join("task.md");
                 let task = std::fs::read_to_string(&path).map_err(|e| {
@@ -1674,6 +1763,8 @@ impl Agent {
 
     async fn run_turn_inner(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
         self.start()?;
+        // Also for a run without a new message, which spends too.
+        self.leave_chain()?;
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
@@ -1876,7 +1967,7 @@ impl Agent {
                 // call runs, not after.
                 if !digest.tool_calls.is_empty()
                     && self.cfg.max_cost_usd.is_some()
-                    && !self.session.meta.cost_known
+                    && !self.session.meta.chain_cost_known()
                     && let Some((status, text)) = self.cost_stop()
                 {
                     self.sync_transcript("mid-turn")?;
@@ -2054,7 +2145,7 @@ impl Agent {
             if !any_runnable {
                 if resp.status != ResponseStatus::Incomplete {
                     if self.cfg.max_cost_usd.is_some()
-                        && !self.session.meta.cost_known
+                        && !self.session.meta.chain_cost_known()
                         && let Some((status, text)) = self.cost_stop()
                     {
                         return self.stop_reporting(status, text);
@@ -2479,19 +2570,20 @@ impl Agent {
 
     /// The stop the cost cap demands, if any. A cap on an unpriced model cannot be enforced,
     /// so that is an error rather than a silent no-op.
-    fn cost_stop(&self) -> Option<(SessionStatus, String)> {
+    pub(crate) fn cost_stop(&self) -> Option<(SessionStatus, String)> {
         let cap = self.cfg.max_cost_usd?;
         let meta = &self.session.meta;
-        if !meta.cost_known {
+        if !meta.chain_cost_known() {
             return Some((
                 SessionStatus::Error,
                 "max_cost_usd is set but the model has no known price, so the cost cannot be enforced; add a pricing_per_token entry or drop the cap".to_string(),
             ));
         }
-        (meta.cost_usd >= cap).then(|| {
+        let spent = meta.chain_cost_usd();
+        (spent >= cap).then(|| {
             (
                 SessionStatus::StoppedMaxCost,
-                format!("reached max_cost_usd ({cap}): spent {}", meta.cost_usd),
+                format!("reached max_cost_usd ({cap}): spent {spent}"),
             )
         })
     }
@@ -2603,7 +2695,7 @@ impl Agent {
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
     /// file is unusable.
-    fn sync_transcript(&mut self, when: &str) -> Result<bool, AgentError> {
+    pub(crate) fn sync_transcript(&mut self, when: &str) -> Result<bool, AgentError> {
         let max = self.max_image_bytes();
         let outcome =
             self.store
@@ -2690,12 +2782,7 @@ impl Agent {
         {
             return None;
         }
-        // After an edit made while the session was closed, the last call says nothing.
-        let tokens = match self.store.context_est {
-            Some(tokens) => tokens,
-            None if meta.transcript_edit_pending => self.store.estimate_tokens(),
-            None => meta.last_context_tokens,
-        };
+        let tokens = self.context_tokens();
         let event = json!({
             "gap_s": (sent_at - last_call_ts).max(0.0),
             "ttl_s": meta.cache_ttl_s(&self.cfg),
@@ -2797,6 +2884,11 @@ impl Agent {
             "reply_chars": reply.chars().count(),
             "tool_calls": self.session.meta.tool_calls,
             "cost_usd": self.session.meta.cost_known.then_some(self.session.meta.cost_usd),
+            "prior_cost_usd": self
+                .session
+                .meta
+                .prior_cost_known
+                .then_some(self.session.meta.prior_cost_usd),
         });
         HookRunner::run_observational(
             &self.cfg.hooks.post_turn,

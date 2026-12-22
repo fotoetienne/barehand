@@ -118,6 +118,43 @@ pub fn rewrite_cost(cfg: &Config, tokens: u64) -> Option<f64> {
     estimate_call_cost(cfg, cfg.request_model(), &usage)
 }
 
+/// The price of writing a token to the cache, as a multiple of the uncached input price. Without a
+/// known price it is Anthropic's for requests that send `cache_ttl`, and 1 for others.
+pub fn cache_write_rate(cfg: &Config) -> f64 {
+    relative_to_input(cfg, |tokens| rewrite_cost(cfg, tokens)).unwrap_or_else(|| {
+        match cfg.cache_ttl {
+            _ if !cfg.sends_cache_ttl() => 1.0,
+            CacheTtl::FiveMin => 1.25,
+            CacheTtl::OneHour => 2.0,
+        }
+    })
+}
+
+/// The price of reading a token from the cache, as a multiple of the uncached input price.
+pub fn cache_read_rate(cfg: &Config) -> f64 {
+    relative_to_input(cfg, |tokens| {
+        let usage = UsageTokens {
+            input_tokens: tokens,
+            cached_tokens: tokens,
+            ..UsageTokens::default()
+        };
+        estimate_call_cost(cfg, cfg.request_model(), &usage)
+    })
+    .unwrap_or(0.1)
+}
+
+/// `cost` as a multiple of what the same tokens cost as plain input. `None` without a price.
+fn relative_to_input(cfg: &Config, cost: impl Fn(u64) -> Option<f64>) -> Option<f64> {
+    // Below every long-context tier: the ratios are about the same there.
+    const TOKENS: u64 = 1_000;
+    let plain = UsageTokens {
+        input_tokens: TOKENS,
+        ..UsageTokens::default()
+    };
+    let input = estimate_call_cost(cfg, cfg.request_model(), &plain)?;
+    Some(cost(TOKENS)? / input).filter(|r| r.is_finite())
+}
+
 /// How long the provider keeps an unused cache entry, in seconds, as the request asks for it.
 fn cache_ttl_s(cfg: &Config) -> f64 {
     // On Anthropic, a marker in `request_extra` replaces the one behind the whole prefix.
@@ -297,6 +334,27 @@ mod tests {
             json!({"type": "ephemeral", "ttl": "1h"}),
         );
         assert_eq!(cache_ttl_s(&cfg), 3600.0);
+    }
+
+    #[test]
+    fn cache_rates_follow_the_provider_and_its_prices() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} != {b}");
+        let mut cfg = Config::defaults(true);
+        cfg.provider = ProviderKind::Anthropic;
+        for model in ["claude-sonnet-4-6", "no-price"] {
+            cfg.model = Some(model.into());
+            cfg.cache_ttl = CacheTtl::OneHour;
+            near(cache_write_rate(&cfg), 2.0);
+            near(cache_read_rate(&cfg), 0.1);
+            cfg.cache_ttl = CacheTtl::FiveMin;
+            near(cache_write_rate(&cfg), 1.25);
+        }
+        cfg.provider = ProviderKind::OpenaiResponses;
+        cfg.cache_ttl = CacheTtl::OneHour;
+        for model in ["gpt-5.4", "no-price"] {
+            cfg.model = Some(model.into());
+            near(cache_write_rate(&cfg), 1.0);
+        }
     }
 
     #[test]

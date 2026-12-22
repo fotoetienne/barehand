@@ -13,11 +13,13 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::{Agent, AgentError, trust_decision};
 use crate::cli::{
-    Driven, Options, Sessions, Sig, Signals, drive_turn, exit_on_signals, record_trust, terminate,
+    Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on_signals,
+    record_trust, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use crate::input::spawn_stdin_reader;
+use crate::resume::ColdPolicy;
 
 /// The `protocol` field of `ready`. New fields and types do not change it.
 const PROTOCOL: u32 = 1;
@@ -292,6 +294,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         }
     }
 
+    let forked = matches!(target, Target::Fork(_));
     let sink = client.out.clone();
     let mut agent = match sessions.open(target, true, |b| b.on_event(move |e| sink.write(&e))) {
         Ok(a) => Box::new(a),
@@ -311,6 +314,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         workdir: &agent.config().workdir.to_string_lossy(),
         status: agent.meta().status,
     });
+    let mut resuming = Resuming::new(opts.cold, ColdPolicy::Reopen, &agent, forked);
 
     loop {
         let input = tokio::select! {
@@ -332,7 +336,23 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                 // Changes another process made to the files come first.
                 let submitted = agent
                     .sync_with_disk()
-                    .and_then(|_| agent.submit_user_message(&text));
+                    // The next check would find an empty message only after the switch.
+                    .and_then(|_| match text.trim() {
+                        "" => Ok(None),
+                        _ => {
+                            let sink = client.out.clone();
+                            resuming.route(&mut agent, |b| b.on_event(move |e| sink.write(&e)))
+                        }
+                    })
+                    .and_then(|fresh| {
+                        if let Some((fresh, decision)) = fresh {
+                            print_diagnostic(&decision.report());
+                            let _ = agent.set_idle();
+                            *agent = fresh;
+                            client.out.write(&AgentEvent::session_start(&agent));
+                        }
+                        agent.submit_user_message(&text)
+                    });
                 if let Err(e) = submitted {
                     client.respond(id, Err(e.to_string()));
                     continue;

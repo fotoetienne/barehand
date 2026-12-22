@@ -2,7 +2,7 @@ mod docs;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
@@ -11,7 +11,8 @@ use barehand::config::Config;
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
-use barehand::{Agent, PromptOverride, Session, SessionStatus};
+use barehand::resume::ColdPolicy;
+use barehand::{Agent, AgentBuilder, PromptOverride, Session, SessionStatus};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -113,6 +114,17 @@ struct Cli {
     // `-c --fork` and `--session <dir> --fork` need their own conflicts.
     #[arg(long, requires = "resume", conflicts_with_all = ["continue_session", "session"])]
     fork: bool,
+    /// With -c or --resume, continue in a fresh session that can read the old one, whatever the
+    /// size of its context.
+    #[arg(long, conflicts_with_all = ["fork", "session", "full", "on_cold"])]
+    fresh: bool,
+    /// Always resend a session in full, also when its prompt cache has expired.
+    #[arg(long, conflicts_with_all = ["session", "on_cold"])]
+    full: bool,
+    /// With -p or --rpc, what to do with a large session whose prompt cache has expired: resend
+    /// it, continue in a fresh session, or fail [default: reopen].
+    #[arg(long, value_name = "ACTION", conflicts_with_all = ["fork", "session"])]
+    on_cold: Option<OnCold>,
     /// openai-responses, anthropic, or openai-chat.
     #[arg(long)]
     provider: Option<String>,
@@ -156,6 +168,13 @@ struct Cli {
     /// First message of an interactive session.
     #[arg(last = true, value_name = "PROMPT", conflicts_with_all = ["prompt", "session"])]
     initial_prompt: Option<String>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnCold {
+    Reopen,
+    Fresh,
+    Fail,
 }
 
 fn non_blank(raw: &str) -> Result<String, String> {
@@ -252,10 +271,55 @@ impl Cli {
             (Some(prefix), _) => Start::Resume {
                 prefix: prefix.clone(),
                 fork: self.fork,
+                exact: self.cold_policy().unwrap_or_else(|| self.default_policy())
+                    == ColdPolicy::Reopen,
             },
             (None, true) => Start::Continue,
             (None, false) => Start::New,
         }
+    }
+
+    /// What `--fresh`, `--full`, and `--on-cold` ask for, if there is one of them.
+    fn cold_policy(&self) -> Option<ColdPolicy> {
+        if self.fresh {
+            return Some(ColdPolicy::Fresh);
+        }
+        if self.full {
+            return Some(ColdPolicy::Reopen);
+        }
+        self.on_cold.map(|action| match action {
+            OnCold::Reopen => ColdPolicy::Reopen,
+            OnCold::Fresh => ColdPolicy::Auto,
+            OnCold::Fail => ColdPolicy::Fail,
+        })
+    }
+
+    /// Only an interactive session is replaced unasked: a script or another program expects the
+    /// one it names.
+    fn default_policy(&self) -> ColdPolicy {
+        if self.rpc || self.prompt.is_some() || self.session.is_some() {
+            ColdPolicy::Reopen
+        } else {
+            ColdPolicy::Auto
+        }
+    }
+
+    /// Why the flags cannot be combined, where clap does not say so.
+    fn usage_error(&self) -> Option<&'static str> {
+        let headless = self.prompt.is_some() || self.session.is_some();
+        if self.json && !headless {
+            return Some("--json needs -p or --session");
+        }
+        if self.rpc && self.command.is_some() {
+            return Some("--rpc cannot be combined with a subcommand");
+        }
+        if self.fresh && !self.continue_session && self.resume.is_none() {
+            return Some("--fresh needs -c or --resume");
+        }
+        if self.on_cold.is_some() && !headless && !self.rpc {
+            return Some("--on-cold needs -p or --rpc; use --fresh or --full");
+        }
+        None
     }
 }
 
@@ -285,8 +349,89 @@ fn load_resumed_config(cli: &Cli, home: &Path, dir: &Path) -> Result<Config, Str
     Ok(cfg)
 }
 
-/// Creates, opens, or forks the session the flags select, ready to run headless.
-fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String> {
+/// Events of a session that may turn out not to be the one that runs. They wait here until
+/// `session_start` is out.
+#[derive(Clone)]
+struct Held {
+    out: Arc<JsonlWriter>,
+    /// `None` once events go straight out.
+    waiting: Arc<Mutex<Option<Vec<AgentEvent>>>>,
+}
+
+impl Held {
+    /// Holds nothing back unless `hold`.
+    fn new(out: Arc<JsonlWriter>, hold: bool) -> Self {
+        Self {
+            out,
+            waiting: Arc::new(Mutex::new(hold.then(Vec::new))),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<AgentEvent>>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self, event: AgentEvent) {
+        match &mut *self.lock() {
+            Some(waiting) => waiting.push(event),
+            None => self.out.write(&event),
+        }
+    }
+
+    fn release(&self) {
+        for event in self.lock().take().unwrap_or_default() {
+            self.out.write(&event);
+        }
+    }
+
+    /// Reports what was found when `agent` was opened, whose session is not the one that runs.
+    fn release_for(&self, agent: &mut Agent) {
+        for event in self.lock().take().unwrap_or_default() {
+            self.out.write(&match event {
+                AgentEvent::Recovery {
+                    turn,
+                    action,
+                    message,
+                } => AgentEvent::Recovery {
+                    turn,
+                    action,
+                    message: format!("session {}: {message}", agent.meta().session_id),
+                },
+                other => other,
+            });
+        }
+        agent.confirm_edits_set_aside();
+    }
+
+    fn delivered(&self) -> bool {
+        self.lock().is_none() && self.out.delivered(CONFIRM_LIMIT)
+    }
+
+    fn observe(this: Option<&Self>, builder: AgentBuilder) -> AgentBuilder {
+        let Some(this) = this else {
+            return builder.print_edits_set_aside();
+        };
+        let (events, confirm) = (this.clone(), this.clone());
+        builder
+            .on_event(move |e| events.write(e))
+            .confirm_events(move || confirm.delivered())
+    }
+}
+
+/// A session ready to run headless.
+struct Headless {
+    agent: Agent,
+    held: Option<Held>,
+    /// It continues a session whose cache has expired, for this reason.
+    switched: Option<String>,
+    /// That session, until its events are out.
+    source: Option<(Agent, Held)>,
+}
+
+/// Creates, opens, or forks the session the flags select, or continues it in a fresh one.
+fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, String> {
     let root = home.join("sessions");
     let target = match &cli.session {
         Some(dir) => Target::Dir(dir.clone()),
@@ -295,6 +440,11 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
                 .map(|l| l.config.workdir)
                 .map_err(|e| e.to_string())
         })?,
+    };
+    // A fork was asked for with its whole history. Without a flag nothing is checked.
+    let policy = match &target {
+        Target::Dir(_) => cli.cold_policy(),
+        Target::New | Target::Fork(_) => None,
     };
     let mut forked = None;
     let mut builder = match target {
@@ -318,23 +468,48 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Agent, String>
     if let Some(p) = &cli.prompt {
         builder = builder.task(p.clone());
     }
-    if let Some(w) = events.clone() {
-        let queue = w.clone();
-        builder = builder
-            .on_event(move |e| queue.write(&e))
-            .confirm_events(move || w.delivered(CONFIRM_LIMIT));
-    } else {
-        builder = builder.print_edits_set_aside();
-    }
+    let held = events.clone().map(|w| Held::new(w, policy.is_some()));
+    builder = Held::observe(held.as_ref(), builder);
     if let Some(change) = cli.prompt_override() {
         builder = builder.prompt_override(change);
     }
-    builder.build().map_err(|e| {
+    let mut agent = builder.build().map_err(|e| {
         // A bad setup: a missing API key, say.
         if let Some(dir) = forked {
             Session::discard_fork(&dir);
         }
         e.to_string()
+    })?;
+    if let Some(policy) = policy {
+        let fresh_held = events.clone().map(|w| Held::new(w, true));
+        let fresh = agent.continue_if_cold(policy, |b| {
+            let task = cli.prompt.clone().unwrap_or_default();
+            Held::observe(fresh_held.as_ref(), b).task(task)
+        });
+        match fresh {
+            Ok(Some((fresh, decision))) => {
+                return Ok(Headless {
+                    agent: fresh,
+                    held: fresh_held,
+                    switched: Some(decision.report()),
+                    source: held.map(|held| (agent, held)),
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // No later run would find what opening it has repaired.
+                if let Some(held) = held {
+                    held.release_for(&mut agent);
+                }
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok(Headless {
+        agent,
+        held,
+        switched: None,
+        source: None,
     })
 }
 
@@ -418,11 +593,19 @@ fn fail_headless(events: &Events, agent: Option<&Agent>, message: &str) -> i32 {
 /// Runs a headless session and returns the process exit code.
 fn run_headless(cli: &Cli, events: &Events) -> i32 {
     let home = barehand_home();
-    let mut agent = match build_agent(cli, &home, events) {
-        Ok(a) => a,
+    let Headless {
+        mut agent,
+        held,
+        switched,
+        source,
+    } = match build_agent(cli, &home, events) {
+        Ok(built) => built,
         Err(e) => return fail_headless(events, None, &e),
     };
     eprintln!("barehand: session {}", agent.session().dir.display());
+    if let Some(report) = switched {
+        eprintln!("{report}");
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -441,6 +624,13 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     }
     if let Some(w) = events {
         w.write(&AgentEvent::session_start(&agent));
+    }
+    if let Some(held) = held {
+        held.release();
+        agent.confirm_edits_set_aside();
+    }
+    if let Some((mut old, held)) = source {
+        held.release_for(&mut old);
     }
     let result = rt.block_on(agent.run_headless());
     // Takes over from the agent's signal watcher, which is still running.
@@ -595,6 +785,7 @@ fn run_interactive(cli: Cli) -> i32 {
         start,
         prompt_override: cli.prompt_override(),
         initial_prompt: cli.initial_prompt.clone(),
+        cold: cli.cold_policy().unwrap_or_else(|| cli.default_policy()),
         load_config: Box::new(move |dir| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
@@ -621,12 +812,8 @@ fn main() {
             std::process::exit(if e.use_stderr() { 1 } else { 0 });
         }
     };
-    if cli.json && cli.prompt.is_none() && cli.session.is_none() {
-        eprintln!("barehand: --json needs -p or --session");
-        std::process::exit(1);
-    }
-    if cli.rpc && cli.command.is_some() {
-        eprintln!("barehand: --rpc cannot be combined with a subcommand");
+    if let Some(e) = cli.usage_error() {
+        eprintln!("barehand: {e}");
         std::process::exit(1);
     }
     match &cli.command {

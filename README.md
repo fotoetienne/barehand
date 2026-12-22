@@ -56,11 +56,14 @@ In interactive mode, use these slash commands:
 - `/context` and `/cost`: show context usage and session cost.
 - `/output [n]`: show the full output of tool call `n`, or of the last one.
 - `/new`, `/resume [prefix]`, and `/fork`: start, list, reopen, or branch sessions.
+- `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
 - `/exit`: save the session as idle and quit.
 
 `Enter` sends the prompt. `Ctrl+J` or `Shift+Enter` starts a new line (not every terminal reports `Shift+Enter`), and a multiline paste stays one message. `Up` and `Ctrl+R` bring back earlier prompts, which `barehand` keeps across sessions in `$BAREHAND_HOME/history` (the last 10,000, readable only by you). To turn the file off, set `"prompt_history": false` in `$BAREHAND_HOME/config.json`; delete the file to clear it.
 
 Pass `-c` to continue the most recent session in the current directory, or `--resume <prefix>` (optionally with `--fork`) to reopen a specific session. Both also work with `-p`, which appends the prompt to that session and runs headless.
+
+When you return to a large session after its prompt cache has expired, resending it all is expensive. In interactive mode, `barehand` then continues in a fresh session that can read the old one, tells you so, and keeps counting towards the same `--max-cost`. `/reopen` undoes that until the fresh session has run a command, `--full` always resends, and `--fresh` starts fresh right away. Headless runs resend unless you pass `--on-cold fresh` or `--on-cold fail`. The limits and details are in [docs/design-spec.md](docs/design-spec.md#cold-sessions).
 
 Each command the model runs is shown as one numbered line with its exit code and duration, and a short preview of its output. On a terminal, replies are formatted as Markdown, one block at a time as they arrive. When stdout is not a terminal, or `NO_COLOR` is set, everything is plain text.
 
