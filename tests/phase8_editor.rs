@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -186,8 +187,10 @@ impl Env {
             nonzero(COLUMNS),
             10_000,
         )));
-        answer_queries(writer.clone(), out.clone(), screen.clone());
+        let closed = Arc::new(AtomicBool::new(false));
+        answer_queries(writer.clone(), out.clone(), screen.clone(), closed.clone());
         Term {
+            closed,
             child,
             writer,
             out,
@@ -234,6 +237,7 @@ fn answer_queries(
     tty: Arc<Mutex<std::fs::File>>,
     out: Arc<Mutex<String>>,
     screen: Arc<Mutex<vt100::Parser>>,
+    closed: Arc<AtomicBool>,
 ) {
     let mut reader = tty.lock().unwrap().try_clone().unwrap();
     std::thread::spawn(move || {
@@ -242,10 +246,20 @@ fn answer_queries(
         let mut drawn = 0;
         // The start of a character that a read cut off.
         let mut cut: Vec<u8> = Vec::new();
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
+        while !closed.load(Ordering::SeqCst) {
+            let mut fd = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // A blocked read would keep the terminal open after `Term::close`.
+            // SAFETY: one valid pollfd.
+            if unsafe { libc::poll(&mut fd, 1, 50) } == 0 {
+                continue;
             }
+            let Ok(n @ 1..) = reader.read(&mut buf) else {
+                break;
+            };
             let mut text = out.lock().unwrap();
             cut.extend_from_slice(&buf[..n]);
             let whole = match std::str::from_utf8(&cut) {
@@ -282,6 +296,7 @@ fn nonzero(size: u16) -> NonZeroU16 {
 }
 
 struct Term {
+    closed: Arc<AtomicBool>,
     child: Child,
     writer: Arc<Mutex<std::fs::File>>,
     out: Arc<Mutex<String>>,
@@ -289,6 +304,13 @@ struct Term {
 }
 
 impl Term {
+    /// Closes the terminal, as closing its window does.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // The other handle belongs to the thread that reads, which ends now.
+        *self.writer.lock().unwrap() = std::fs::File::open("/dev/null").unwrap();
+    }
+
     fn keys(&self, keys: &str) {
         self.writer
             .lock()
@@ -517,7 +539,16 @@ async fn killed_at_the_prompt(sig: i32, config: Value) -> i32 {
     term.keys("draft");
     term.shows("draft").await;
     env.kill(sig);
-    env.finish(&term).await
+    let code = env.finish(&term).await;
+    // Without a trust decision there is no session yet. `SIGQUIT` ends the process at once.
+    if sig != libc::SIGQUIT && !env.read("home/config.json").contains(r#""projects":{}"#) {
+        let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+        let dirs: Vec<PathBuf> = sessions.map(|e| e.unwrap().path()).collect();
+        assert_eq!(dirs.len(), 1);
+        let result = std::fs::read_to_string(dirs[0].join("log/result.md")).unwrap();
+        assert!(result.starts_with("# interrupted"), "{result}");
+    }
+    code
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -530,6 +561,55 @@ async fn signals_at_the_prompt_restore_the_terminal() {
     );
     assert_eq!((term, trust), (143, 143));
     assert_eq!((hup, quit), (128 + libc::SIGHUP, 128 + libc::SIGQUIT));
+}
+
+/// Closes the terminal at the prompt or `during_turn`. Returns how long it took until the session
+/// was saved as interrupted.
+async fn closed_terminal(run: &str, during_turn: bool) -> Duration {
+    let slow = say("ok").delay(Duration::from_secs(60));
+    let env = Env::new(vec![slow], json!({})).await;
+    let term = env.spawn_as(run);
+    term.shows("> ").await;
+    if during_turn {
+        term.keys("hello\r");
+        wait_until("the turn", &term, || env.server.request_count() == 1).await;
+    }
+    let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+    let dirs: Vec<PathBuf> = sessions.map(|e| e.unwrap().path()).collect();
+    assert_eq!(dirs.len(), 1);
+    let start = Instant::now();
+    term.close();
+    let result = dirs[0].join("log/result.md");
+    wait_until("the final record", &term, || {
+        std::fs::read_to_string(&result).is_ok_and(|r| r.starts_with("# interrupted"))
+    })
+    .await;
+    let took = start.elapsed();
+    let meta = std::fs::read_to_string(dirs[0].join(".state/meta.json")).unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["status"], "interrupted");
+    let pid: i32 = env.read("pid").trim().parse().unwrap();
+    wait_until("the end of the process", &term, || {
+        // SAFETY: signal 0 only checks whether the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    })
+    .await;
+    took
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_terminal_saves_the_session() {
+    let run = r#"run "$@"; code=$?"#;
+    let dumb = r#"export TERM=dumb; run "$@"; code=$?"#;
+    tokio::join!(closed_terminal(run, true), closed_terminal(dumb, false));
+    // The editor never gives a closed terminal back, which must not be waited for (5 s). More
+    // than one try, as a busy machine can be slow too.
+    for _ in 0..3 {
+        if closed_terminal(run, false).await < Duration::from_secs(4) {
+            return;
+        }
+    }
+    panic!("the session was saved late");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -574,6 +654,21 @@ async fn stdin_from_dev_tty_works() {
     term.shows("> ").await;
     term.keys("/exit\r");
     assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_d_on_dev_tty_is_no_hangup() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn_as(r#"run "$@" < /dev/tty; code=$?"#);
+    term.shows("> ").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    let mut sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+    let dir = sessions.next().unwrap().unwrap().path();
+    let meta = std::fs::read_to_string(dir.join(".state/meta.json")).unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["status"], "idle");
+    assert!(!dir.join("log/result.md").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

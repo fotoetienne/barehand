@@ -5,6 +5,7 @@
 mod mock_server;
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -129,12 +130,17 @@ impl Env {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        set_sighup(&mut cmd, libc::SIG_DFL);
         cmd
     }
 
     /// Starts `--rpc`; its stdout is not read before [`Rpc::read`].
     fn spawn_unread(&self, args: &[&str]) -> Rpc {
-        let mut child = self.command(&[&["--rpc"], args].concat()).spawn().unwrap();
+        Self::start(self.command(&[&["--rpc"], args].concat()))
+    }
+
+    fn start(mut cmd: Command) -> Rpc {
+        let mut child = cmd.spawn().unwrap();
         Rpc {
             stdin: child.stdin.take(),
             stdout: child.stdout.take(),
@@ -181,6 +187,17 @@ impl Env {
 
     async fn requests(&self, count: usize) {
         until("a request", || self.server.request_count() >= count).await;
+    }
+}
+
+/// Sets what the child does on `SIGHUP`, whatever the test runner inherited (`nohup`).
+fn set_sighup(cmd: &mut Command, action: libc::sighandler_t) {
+    // SAFETY: `signal` is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::signal(libc::SIGHUP, action);
+            Ok(())
+        });
     }
 }
 
@@ -635,21 +652,25 @@ async fn a_second_cancel_covers_the_message_before_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shutdown_and_sigterm_during_a_turn_exit_143() {
-    for by_signal in [false, true] {
+async fn shutdown_and_signals_during_a_turn_save_it() {
+    for (signal, code) in [
+        (None, 143),
+        (Some(libc::SIGTERM), 143),
+        (Some(libc::SIGHUP), 129),
+    ] {
         let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
         let mut p = env.ready(&[]).await;
         p.submit("first");
         env.bash_started().await;
         p.submit("was waiting");
-        if by_signal {
+        if let Some(signal) = signal {
             // Once the submit is known to have arrived.
             p.ask("x", json!({"type": "state"})).await;
-            p.signal(libc::SIGTERM);
+            p.signal(signal);
         } else {
             assert_eq!(p.ask("x", json!({"type": "shutdown"})).await["ok"], true);
         }
-        let end = p.ended(143).await;
+        let end = p.ended(code).await;
         assert_eq!(end["status"], "interrupted");
         assert_eq!(p.count("idle"), 0);
         let dir = env.session();
@@ -658,6 +679,106 @@ async fn shutdown_and_sigterm_during_a_turn_exit_143() {
         let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
         assert!(result.starts_with("# interrupted"), "{result}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sighup_kills_the_running_command() {
+    let env = Env::new(vec![call("echo $$ > pid; touch started; exec sleep 60")]).await;
+    let mut p = env.ready(&[]).await;
+    p.submit("first");
+    env.bash_started().await;
+    let pid = std::fs::read_to_string(env.work().join("pid")).unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    p.signal(libc::SIGHUP);
+    p.ended(129).await;
+    // SAFETY: signal 0 only checks whether the process exists.
+    until("the command to end", || unsafe { libc::kill(pid, 0) } != 0).await;
+}
+
+/// A closed terminal can send `SIGHUP` twice a few milliseconds apart. The second one must cut
+/// off neither the cleanup nor `session_end`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_sighup_still_saves_the_session() {
+    for gap in [0, 500, 1_000, 3_000, 6_000, 10_000] {
+        let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
+        let mut p = env.ready(&[]).await;
+        p.submit("first");
+        env.bash_started().await;
+        p.signal(libc::SIGHUP);
+        std::thread::sleep(Duration::from_micros(gap));
+        p.signal(libc::SIGHUP);
+        assert_eq!(p.ended(129).await["status"], "interrupted", "{gap}");
+        let dir = env.session();
+        assert_eq!(status(&dir), "interrupted", "{gap}");
+        assert!(dir.join("log/result.md").exists(), "{gap}");
+    }
+}
+
+/// Also when only `session_end` is left, and a slow client holds it up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_sighup_does_not_cut_off_unread_output() {
+    // More than a pipe holds.
+    let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+    let mut p = env.spawn_unread(&[]);
+    p.submit("hi");
+    env.requests(1).await;
+    let dir = env.session();
+    until("the reply", || status(&dir) == "replied").await;
+    p.signal(libc::SIGHUP);
+    until("the save", || status(&dir) == "interrupted").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.signal(libc::SIGHUP);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    p.read();
+    p.ended(129).await;
+}
+
+/// After an ordinary end, the first `SIGHUP` ends the wait for a slow client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_sighup_ends_the_wait_for_unread_output() {
+    let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+    let mut p = env.spawn_unread(&[]);
+    p.submit("hi");
+    env.requests(1).await;
+    let dir = env.session();
+    until("the reply", || status(&dir) == "replied").await;
+    p.send(json!({"type": "shutdown"}));
+    until("the save", || status(&dir) == "idle").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.signal(libc::SIGHUP);
+    assert_eq!(p.exit_code().await, Some(129));
+    assert_eq!(status(&dir), "idle");
+}
+
+/// `SIGINT` alone only cancels the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn sighup_right_after_sigint_ends_the_session() {
+    let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
+    let mut p = env.ready(&[]).await;
+    p.submit("first");
+    env.bash_started().await;
+    p.signal(libc::SIGINT);
+    p.signal(libc::SIGHUP);
+    assert_eq!(p.ended(129).await["status"], "interrupted");
+    assert_eq!(status(&env.session()), "interrupted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ignored_sighup_stays_ignored() {
+    let env = Env::new(vec![call(WAIT_FOR_GO), say("done")]).await;
+    let mut cmd = env.command(&["--rpc"]);
+    set_sighup(&mut cmd, libc::SIG_IGN);
+    let mut p = Env::start(cmd);
+    p.read();
+    p.wait("ready").await;
+    p.signal(libc::SIGHUP);
+    p.submit("first");
+    env.bash_started().await;
+    p.signal(libc::SIGHUP);
+    env.go();
+    assert_eq!(p.idle(1).await["text"], "done");
+    p.stdin = None;
+    p.ended(0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -686,14 +807,18 @@ async fn a_config_warning_does_not_need_a_stderr_reader() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sigterm_between_turns_exits_143() {
-    let env = Env::new(vec![say("one")]).await;
-    let mut p = env.ready(&[]).await;
-    p.submit("hi");
-    p.idle(1).await;
-    p.signal(libc::SIGTERM);
-    assert_eq!(p.ended(143).await["status"], "interrupted");
-    assert_eq!(status(&env.session()), "interrupted");
+async fn signals_between_turns_end_the_session() {
+    for (signal, code) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {
+        let env = Env::new(vec![say("one")]).await;
+        let mut p = env.ready(&[]).await;
+        p.submit("hi");
+        p.idle(1).await;
+        p.signal(signal);
+        assert_eq!(p.ended(code).await["status"], "interrupted");
+        let dir = env.session();
+        assert_eq!(status(&dir), "interrupted");
+        assert!(dir.join("log/result.md").exists());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -885,13 +1010,19 @@ async fn nothing_runs_in_an_undecided_folder_before_trust() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_process_can_end_at_the_trust_question() {
-    for (code, how) in [(0, "shutdown"), (0, "eof"), (143, "sigterm")] {
+    for (code, how) in [
+        (0, "shutdown"),
+        (0, "eof"),
+        (143, "sigterm"),
+        (129, "sighup"),
+    ] {
         let env = Env::untrusted(vec![]).await;
         let mut p = env.spawn(&[]);
         p.wait("trust_required").await;
         match how {
             "shutdown" => p.send(json!({"type": "shutdown"})),
             "eof" => p.stdin = None,
+            "sighup" => p.signal(libc::SIGHUP),
             _ => p.signal(libc::SIGTERM),
         }
         assert_eq!(p.ended(code).await["session_id"], Value::Null, "{how}");

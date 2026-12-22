@@ -6,6 +6,7 @@
 mod mock_server;
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -97,6 +98,14 @@ impl Env {
             .current_dir(self.work())
             .env("BAREHAND_HOME", self.home())
             .env_remove("BAREHAND_SESSION");
+        // The test runner may have inherited it as ignored (`nohup`).
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         cmd
     }
 
@@ -406,7 +415,7 @@ async fn a_prompt_typed_during_the_call_is_sent_after_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signals_and_the_end_of_input_stop_the_call() {
-    for end in ["eof", "int", "term"] {
+    for end in ["eof", "int", "term", "hup"] {
         let slow = say(SAVEPOINT).delay(Duration::from_secs(60));
         let env = Env::new(vec![say("one"), slow, say("two")], json!({})).await;
         let mut p = env.spawn(&[]);
@@ -421,14 +430,15 @@ async fn signals_and_the_end_of_input_stop_the_call() {
                 p.wait_for("two").await;
             }
             "term" => p.signal(libc::SIGTERM),
+            "hup" => p.signal(libc::SIGHUP),
             _ => {}
         }
-        let code = if end == "term" {
-            p.exit_code().await
-        } else {
-            p.finish().await
+        let (code, wanted) = match end {
+            "term" => (p.exit_code().await, 143),
+            "hup" => (p.exit_code().await, 129),
+            _ => (p.finish().await, 0),
         };
-        assert_eq!(code, Some(if end == "term" { 143 } else { 0 }), "{end}");
+        assert_eq!(code, Some(wanted), "{end}");
         assert_eq!(env.checks()[0], "cancelled", "{end}");
         // It may be billed, and nobody knows how much.
         assert_eq!(env.meta()["usage_complete"], false);

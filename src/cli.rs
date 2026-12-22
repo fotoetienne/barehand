@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use crate::agent::{Agent, AgentBuilder, AgentError, ModelSwitch, TurnOutcome, trust_decision};
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::digest::digest;
-use crate::events::print_diagnostic;
+use crate::events::{print_diagnostic, try_eprintln};
 use crate::input::{Control, Input, Read};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
@@ -89,11 +90,17 @@ Ctrl-C interrupts the running turn; the session stays resumable.";
 /// stays ignored.
 #[cfg(unix)]
 pub fn exit_on_signals() {
+    exit_on(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
+}
+
+/// [`exit_on_signals`] for `signals` only.
+#[cfg(unix)]
+pub(crate) fn exit_on(signals: &[libc::c_int]) {
     extern "C" fn exit_now(sig: libc::c_int) {
         // SAFETY: `_exit` is async-signal-safe.
         unsafe { libc::_exit(128 + sig) }
     }
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+    for &sig in signals {
         if sig == libc::SIGHUP && crate::agent::signal_ignored(sig) {
             continue;
         }
@@ -155,8 +162,8 @@ enum Trust {
     Go(Option<String>),
     /// `Ctrl-C`: go on untrusted, but send nothing the user has not typed since.
     Interrupted,
-    /// `SIGTERM` arrived: exit `143`.
-    Terminate,
+    /// `SIGTERM` or `SIGHUP` arrived: exit with its code.
+    Terminate(Sig),
 }
 
 /// Asks once whether to trust the working directory. Only `y`/`yes` and `n`/`no` are
@@ -179,14 +186,14 @@ async fn ensure_trust(
         Read::Text(a) => a,
         Read::Eof => return Trust::Go(None),
         Read::Interrupted => return Trust::Interrupted,
-        Read::Terminate => return Trust::Terminate,
+        Read::Terminate(sig) => return Trust::Terminate(sig),
     };
     let trusted = match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => true,
         "n" | "no" => false,
         "" => return Trust::Go(None),
         _ => {
-            eprintln!(
+            try_eprintln!(
                 "\nbarehand: not trusting {} this time",
                 cfg.workdir.display()
             );
@@ -194,12 +201,12 @@ async fn ensure_trust(
         }
     };
     match record_trust(home, &cfg.workdir, trusted) {
-        Ok(()) => eprintln!(
+        Ok(()) => try_eprintln!(
             "barehand: {} {}",
             if trusted { "trusted" } else { "not trusting" },
             cfg.workdir.display()
         ),
-        Err(e) => eprintln!("barehand: cannot save the trust decision: {e}"),
+        Err(e) => try_eprintln!("barehand: cannot save the trust decision: {e}"),
     }
     Trust::Go(None)
 }
@@ -506,7 +513,7 @@ struct Ui {
 }
 
 fn banner(agent: &Agent) {
-    eprintln!(
+    try_eprintln!(
         "barehand: session {} ({}, {})",
         agent.session().dir.display(),
         agent.config().effective_model(),
@@ -522,7 +529,7 @@ pub fn run(opts: Options) -> i32 {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("barehand: runtime error: {e}");
+            try_eprintln!("barehand: runtime error: {e}");
             return 1;
         }
     };
@@ -531,34 +538,112 @@ pub fn run(opts: Options) -> i32 {
 
 #[cfg(unix)]
 pub(crate) struct Signals {
-    pub(crate) int: tokio::signal::unix::Signal,
-    pub(crate) term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+    /// `None` when `SIGHUP` was ignored at the start (`nohup`), and stays so.
+    hup: Option<tokio::signal::unix::Signal>,
+    /// [`Signals::next`] returned one that ends the session.
+    ended: bool,
 }
 
 #[cfg(unix)]
 impl Signals {
     pub fn new() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
+        // Checked before Tokio's handler replaces `SIG_IGN`.
+        let hup = if crate::agent::signal_ignored(libc::SIGHUP) {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
         Ok(Self {
             int: signal(SignalKind::interrupt())?,
             term: signal(SignalKind::terminate())?,
+            hup,
+            ended: false,
         })
     }
 
-    /// Cancel-safe.
+    /// `false` when `SIGHUP` was ignored at the start (`nohup`).
+    pub fn handles_hangup(&self) -> bool {
+        self.hup.is_some()
+    }
+
+    /// Whether a signal ended the session.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Cancel-safe. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
+    /// handling of an earlier one, but the others do.
     pub async fn next(&mut self) -> Sig {
-        tokio::select! {
+        let sig = tokio::select! {
+            biased;
             _ = self.int.recv() => Sig::Int,
             _ = self.term.recv() => Sig::Term,
-        }
+            _ = async {
+                match &mut self.hup {
+                    Some(hup) => hup.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => Sig::Hup,
+        };
+        self.ended |= sig.ends_session();
+        sig
+    }
+}
+
+#[cfg(test)]
+impl Signals {
+    /// With a `SIGHUP` that [`Signals::next`] has not returned yet. The caller holds
+    /// `SIGNAL_TESTS`.
+    pub async fn with_pending_hangup() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut signals = Self::new().unwrap();
+        // The test runner may have inherited it as ignored (`nohup`).
+        signals.hup = Some(signal(SignalKind::hangup()).unwrap());
+        let mut delivered = signal(SignalKind::hangup()).unwrap();
+        // SAFETY: the handler is installed.
+        unsafe { libc::raise(libc::SIGHUP) };
+        delivered.recv().await;
+        signals
     }
 }
 
 /// Which signal arrived, or which one a command stands for.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sig {
     Int,
     Term,
+    Hup,
+}
+
+impl Sig {
+    /// Whether it ends the session, and not only the running turn.
+    pub fn ends_session(self) -> bool {
+        self != Sig::Int
+    }
+
+    /// `128 + signal`.
+    pub fn exit_code(self) -> i32 {
+        128 + match self {
+            Sig::Int => libc::SIGINT,
+            Sig::Term => libc::SIGTERM,
+            Sig::Hup => libc::SIGHUP,
+        }
+    }
+}
+
+/// Returns a flag that is set once a signal ends the session, also while the main loop is blocked.
+fn watch_for_the_end() -> std::io::Result<Arc<AtomicBool>> {
+    let mut signals = Signals::new()?;
+    let ending = Arc::new(AtomicBool::new(false));
+    let flag = ending.clone();
+    tokio::spawn(async move {
+        while !signals.next().await.ends_session() {}
+        flag.store(true, Ordering::SeqCst);
+    });
+    Ok(ending)
 }
 
 async fn run_async(opts: Options) -> i32 {
@@ -573,7 +658,14 @@ async fn run_async(opts: Options) -> i32 {
     let mut signals = match Signals::new() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("barehand: cannot install signal handlers: {e}");
+            try_eprintln!("barehand: cannot install signal handlers: {e}");
+            return 1;
+        }
+    };
+    let ending = match watch_for_the_end() {
+        Ok(e) => e,
+        Err(e) => {
+            try_eprintln!("barehand: cannot install signal handlers: {e}");
             return 1;
         }
     };
@@ -587,7 +679,7 @@ async fn run_async(opts: Options) -> i32 {
             prompt_override,
             first_provider: std::sync::OnceLock::new(),
         },
-        printer: Arc::new(Printer::stdout()),
+        printer: Arc::new(Printer::stdout(ending)),
     };
 
     // The session to start in, found first so trust is asked about the folder it will
@@ -595,7 +687,7 @@ async fn run_async(opts: Options) -> i32 {
     let target = match ui.sessions.resolve(&start) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {e}");
             return 1;
         }
     };
@@ -608,7 +700,7 @@ async fn run_async(opts: Options) -> i32 {
             (*a, line)
         }
         Switch::Failed => return 1,
-        Switch::Terminate => return 143,
+        Switch::Terminate(sig) => return sig.exit_code(),
     };
     let mut resuming = Resuming::new(cold, ColdPolicy::Auto, &agent, forked);
     let mut undo: Option<Undo> = None;
@@ -628,7 +720,7 @@ async fn run_async(opts: Options) -> i32 {
                 Read::Text(line) => line,
                 // Ctrl-C at an idle prompt only abandons what was being typed.
                 Read::Interrupted => continue,
-                Read::Terminate => return terminate(&mut agent),
+                Read::Terminate(sig) => return terminate(&mut agent, sig),
                 Read::Eof => {
                     let _ = agent.set_idle();
                     return 0;
@@ -654,7 +746,7 @@ async fn run_async(opts: Options) -> i32 {
         if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_message) {
             match command(&ui, &mut agent, cmd, resuming.exact(), &mut signals).await {
                 Command::Continue => {}
-                Command::Terminate => return terminate(&mut agent),
+                Command::Terminate(sig) => return terminate(&mut agent, sig),
                 Command::Exit => {
                     let _ = agent.set_idle();
                     return 0;
@@ -663,7 +755,7 @@ async fn run_async(opts: Options) -> i32 {
                     let old = match reopen(&ui, &mut agent, undo.as_ref()) {
                         Ok(old) => old,
                         Err(e) => {
-                            eprintln!("barehand: {e}");
+                            try_eprintln!("barehand: {e}");
                             continue;
                         }
                     };
@@ -674,17 +766,17 @@ async fn run_async(opts: Options) -> i32 {
                     for prompt in &prompts {
                         match agent.submit_user_message(prompt) {
                             Ok(()) => submitted = true,
-                            Err(e) => eprintln!("barehand: {e}"),
+                            Err(e) => try_eprintln!("barehand: {e}"),
                         }
                     }
                     // They must outlast a turn that stops before it reaches them.
                     if let Err(e) = agent.save_queued_messages() {
-                        eprintln!("barehand: {e}");
+                        try_eprintln!("barehand: {e}");
                     }
                     if submitted {
                         match run_one_turn(&ui, &mut agent, &mut signals).await {
                             TurnEnd::Finished => {}
-                            TurnEnd::Terminated => return 143,
+                            TurnEnd::Terminated(sig) => return sig.exit_code(),
                         }
                     }
                 }
@@ -699,22 +791,22 @@ async fn run_async(opts: Options) -> i32 {
                             undo = None;
                         }
                         Switch::Failed => {}
-                        Switch::Terminate => return terminate(&mut agent),
+                        Switch::Terminate(sig) => return terminate(&mut agent, sig),
                     }
                 }
             }
             continue;
         }
         match agent.sync_with_disk() {
-            Ok(true) => eprintln!("barehand: {RELOADED}"),
+            Ok(true) => try_eprintln!("barehand: {RELOADED}"),
             Ok(false) => {}
-            Err(e) => eprintln!("barehand: cannot sync with disk: {e}"),
+            Err(e) => try_eprintln!("barehand: cannot sync with disk: {e}"),
         }
         match resuming.route(&mut agent, |b| ui.observe(b)) {
             Ok(None) => {}
             Ok(Some((fresh, decision))) => {
-                eprintln!("{}", decision.report());
-                eprintln!("barehand: /reopen goes back, until a command has run here");
+                try_eprintln!("{}", decision.report());
+                try_eprintln!("barehand: /reopen goes back, until a command has run here");
                 let _ = agent.set_idle();
                 undo = Some(Undo {
                     old: agent.session().dir.clone(),
@@ -725,12 +817,12 @@ async fn run_async(opts: Options) -> i32 {
                 banner(&agent);
             }
             Err(e) => {
-                eprintln!("barehand: {e}");
+                try_eprintln!("barehand: {e}");
                 continue;
             }
         }
         if let Err(e) = agent.submit_user_message(line) {
-            eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {e}");
             continue;
         }
         if let Some(undo) = &mut undo {
@@ -738,7 +830,7 @@ async fn run_async(opts: Options) -> i32 {
         }
         match run_one_turn(&ui, &mut agent, &mut signals).await {
             TurnEnd::Finished => {}
-            TurnEnd::Terminated => return 143,
+            TurnEnd::Terminated(sig) => return sig.exit_code(),
         }
     }
 }
@@ -806,7 +898,7 @@ impl ExpiryWatch {
             if idle.asking.get() {
                 if matches!(read, Read::Text(_)) {
                     input.printed();
-                    eprintln!(
+                    try_eprintln!(
                         "barehand: a savepoint is being written, and your message goes out after \
                          it; Ctrl-C skips the savepoint"
                     );
@@ -819,8 +911,8 @@ impl ExpiryWatch {
                         () = &mut away => break,
                         sig = signals.next() => {
                             cancel.cancel();
-                            if sig == Sig::Term {
-                                read = Read::Terminate;
+                            if sig.ends_session() && !matches!(read, Read::Terminate(_)) {
+                                read = Read::Terminate(sig);
                             }
                         }
                     }
@@ -836,7 +928,7 @@ impl ExpiryWatch {
             input.printed();
         }
         for report in reports {
-            eprintln!("barehand: {report}");
+            try_eprintln!("barehand: {report}");
         }
         read
     }
@@ -1027,7 +1119,7 @@ pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
     let text = match read() {
         Ok(text) => text,
         Err(e) => {
-            eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {e}");
             return 1;
         }
     };
@@ -1037,7 +1129,7 @@ pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
         // The reader, such as `head`, has seen enough.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
         Err(e) => {
-            eprintln!("barehand: cannot write to stdout: {e}");
+            try_eprintln!("barehand: cannot write to stdout: {e}");
             1
         }
     }
@@ -1081,8 +1173,8 @@ enum Switch {
     Opened(Box<Agent>, Option<String>, bool),
     /// The reason was printed.
     Failed,
-    /// `SIGTERM` arrived at the trust prompt.
-    Terminate,
+    /// `SIGTERM` or `SIGHUP` arrived at the trust prompt.
+    Terminate(Sig),
 }
 
 /// [`Sessions::open`] after the trust question for the target's working directory has been
@@ -1097,14 +1189,14 @@ async fn switch(
     let cfg = match ui.sessions.config(&target) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {e}");
             return Switch::Failed;
         }
     };
     let (line, interrupted) = match ensure_trust(&ui.sessions.home, &cfg, input, signals).await {
         Trust::Go(line) => (line, false),
         Trust::Interrupted => (None, true),
-        Trust::Terminate => return Switch::Terminate,
+        Trust::Terminate(sig) => return Switch::Terminate(sig),
     };
     match ui.sessions.open(target, override_prompt, |b| ui.observe(b)) {
         Ok(mut agent) => {
@@ -1115,7 +1207,7 @@ async fn switch(
             Switch::Opened(Box::new(agent), line, interrupted)
         }
         Err(e) => {
-            eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {e}");
             Switch::Failed
         }
     }
@@ -1123,8 +1215,8 @@ async fn switch(
 
 enum TurnEnd {
     Finished,
-    /// `SIGTERM`: state is saved, exit `143`.
-    Terminated,
+    /// `SIGTERM` or `SIGHUP`: state is saved, exit with its code.
+    Terminated(Sig),
 }
 
 /// How a turn driven by [`drive_turn`] ended.
@@ -1136,9 +1228,10 @@ pub(crate) struct Driven {
 
 /// Runs one turn while watching signals and `commands`, whose future must be cancel-safe and
 /// resolves when a command asks for the same as a signal. `Int` cancels the turn, and the
-/// agent can run another; `Term` cancels it and saves the final record, and the caller ends
-/// the process with `143`. A second signal while the first is still being handled ends the
-/// process at once with `128 + signal`.
+/// agent can run another; `Term` and `Hup` cancel it and save the final record, and the caller
+/// ends the process with [`Sig::exit_code`]. A `SIGINT` or `SIGTERM` while an earlier signal is
+/// still being handled ends the process at once with `128 + signal`. A `SIGHUP` does not: a
+/// closed terminal often sends it twice (from the shell and from the kernel).
 pub(crate) async fn drive_turn(
     agent: &mut Agent,
     signals: &mut Signals,
@@ -1154,18 +1247,17 @@ pub(crate) async fn drive_turn(
             let sig = tokio::select! {
                 r = &mut turn => break r,
                 sig = signals.next() => {
-                    if signalled {
-                        std::process::exit(128 + match sig {
-                            Sig::Int => libc::SIGINT,
-                            Sig::Term => libc::SIGTERM,
-                        });
+                    if signalled && sig != Sig::Hup {
+                        std::process::exit(sig.exit_code());
                     }
                     signalled = true;
                     sig
                 }
                 sig = commands() => sig,
             };
-            if stopped != Some(Sig::Term) {
+            // The first one that ends the session decides the exit code. It also counts after a
+            // `SIGINT`, which only cancels the turn.
+            if !stopped.is_some_and(Sig::ends_session) {
                 stopped = Some(sig);
             }
             cancel.cancel();
@@ -1175,7 +1267,7 @@ pub(crate) async fn drive_turn(
         // A signal that lands as the turn ends on its own changes nothing: only a turn that
         // ran `interrupted()` is rewritten.
         Ok(outcome) if outcome.status == SessionStatus::Interrupted => match stopped {
-            Some(Sig::Term) => {
+            Some(Sig::Term | Sig::Hup) => {
                 let _ = agent.write_final(outcome);
             }
             Some(Sig::Int) => {
@@ -1185,7 +1277,7 @@ pub(crate) async fn drive_turn(
         },
         // The turn failed instead of reporting the cancellation; the exit is still an
         // interrupt, so record it as one.
-        Err(_) if stopped == Some(Sig::Term) => {
+        Err(_) if stopped.is_some_and(Sig::ends_session) => {
             if let Ok(outcome) = agent.interrupted() {
                 let _ = agent.write_final(&outcome);
             }
@@ -1207,15 +1299,14 @@ async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Turn
         Ok(outcome) => {
             report(&outcome);
             if outcome.status == SessionStatus::Interrupted && stopped == Some(Sig::Int) {
-                eprintln!("barehand: interrupted; the session can be resumed");
+                try_eprintln!("barehand: interrupted; the session can be resumed");
             }
         }
-        Err(e) => eprintln!("barehand: {e}"),
+        Err(e) => try_eprintln!("barehand: {e}"),
     }
-    if stopped == Some(Sig::Term) {
-        TurnEnd::Terminated
-    } else {
-        TurnEnd::Finished
+    match stopped {
+        Some(sig) if sig.ends_session() => TurnEnd::Terminated(sig),
+        _ => TurnEnd::Finished,
     }
 }
 
@@ -1223,7 +1314,7 @@ async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Turn
 fn report(outcome: &TurnOutcome) {
     match outcome.status {
         SessionStatus::Replied | SessionStatus::Done | SessionStatus::Interrupted => {}
-        other => eprintln!(
+        other => try_eprintln!(
             "barehand: {}: {}",
             status_name(other),
             sanitize(&outcome.text)
@@ -1231,15 +1322,15 @@ fn report(outcome: &TurnOutcome) {
     }
 }
 
-/// `SIGTERM` at the prompt: `interrupted()`, final record, exit `143`.
-pub(crate) fn terminate(agent: &mut Agent) -> i32 {
+/// `SIGTERM` or `SIGHUP` at the prompt: `interrupted()`, final record, and the exit code.
+pub(crate) fn terminate(agent: &mut Agent, sig: Sig) -> i32 {
     match agent.interrupted() {
         Ok(outcome) => {
             let _ = agent.write_final(&outcome);
         }
         Err(e) => print_diagnostic(&e.to_string()),
     }
-    143
+    sig.exit_code()
 }
 
 // ----- slash commands -----
@@ -1247,8 +1338,8 @@ pub(crate) fn terminate(agent: &mut Agent) -> i32 {
 enum Command {
     Continue,
     Exit,
-    /// `SIGTERM` arrived.
-    Terminate,
+    /// `SIGTERM` or `SIGHUP` arrived.
+    Terminate(Sig),
     Switch(Target),
     Reopen,
 }
@@ -1295,12 +1386,12 @@ async fn command(
         }
         "output" => {
             if args.len() > 1 {
-                eprintln!("barehand: usage: /output [number of a tool call]");
+                try_eprintln!("barehand: usage: /output [number of a tool call]");
                 return Command::Continue;
             }
             match ui.printer.show(args.first().copied(), signals).await {
                 Shown::Done => Command::Continue,
-                Shown::Terminate => Command::Terminate,
+                Shown::Terminate(sig) => Command::Terminate(sig),
             }
         }
         "new" => Command::Switch(Target::New),
@@ -1350,13 +1441,13 @@ async fn command(
                     Command::Switch(Target::Dir(dir))
                 }
                 Err(e) => {
-                    eprintln!("barehand: {e}");
+                    try_eprintln!("barehand: {e}");
                     Command::Continue
                 }
             },
         },
         other => {
-            eprintln!("barehand: unknown command /{other}; /help lists them");
+            try_eprintln!("barehand: unknown command /{other}; /help lists them");
             Command::Continue
         }
     }
@@ -1416,7 +1507,7 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
     let to = match parse_model_args(args) {
         Ok(to) => to,
         Err(e) => {
-            eprintln!("barehand: {e}");
+            try_eprintln!("barehand: {e}");
             return;
         }
     };
@@ -1430,9 +1521,9 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
             }
         }
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
-            eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
+            try_eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }
-        Err(e) => eprintln!("barehand: {e}"),
+        Err(e) => try_eprintln!("barehand: {e}"),
     }
 }
 

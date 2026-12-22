@@ -21,7 +21,8 @@ use reedline::{
 use tokio::sync::mpsc::UnboundedReceiver;
 use unicode_width::UnicodeWidthStr;
 
-use crate::cli::Signals;
+use crate::cli::{Sig, Signals};
+use crate::events::{try_eprint, try_eprintln};
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{styled_stdout, terminal_size, terminal_width};
 
@@ -45,7 +46,8 @@ const HISTORY_SAVE: Duration = Duration::from_secs(2);
 /// 2 s each.
 const EDITOR_STOP: Duration = Duration::from_secs(5);
 
-/// How often to look whether the terminal is gone. Only matters when `SIGHUP` is ignored.
+/// How often to look whether the terminal is gone. The editor does not notice it, and `SIGHUP`
+/// may be ignored or come late.
 const HANGUP_CHECK: Duration = Duration::from_secs(1);
 
 /// How waiting for input ended.
@@ -55,8 +57,8 @@ pub(crate) enum Read {
     Eof,
     /// `Ctrl-C` or `SIGINT`: what was typed is gone.
     Interrupted,
-    /// `SIGTERM`.
-    Terminate,
+    /// `SIGTERM` or `SIGHUP`.
+    Terminate(Sig),
 }
 
 /// How prompts look, so that they are easy to find in the scrollback.
@@ -143,6 +145,8 @@ fn editor_rows(text: &str, columns: usize) -> usize {
 
 pub(crate) struct Input {
     source: Source,
+    /// Stdin is a terminal, or was one at the start.
+    from_terminal: bool,
     look: Look,
     /// Something was printed since the last separator, other than empty or abandoned prompts.
     separate: bool,
@@ -160,7 +164,8 @@ impl Input {
     pub(crate) fn new(home: &Path) -> Self {
         let look = Look::detect();
         let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
-        let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let from_terminal = std::io::stdin().is_terminal();
+        let terminal = from_terminal && std::io::stdout().is_terminal();
         let source = if dumb || !terminal || stdin_cannot_be_polled() {
             Source::Lines(spawn_text_reader())
         } else {
@@ -177,6 +182,7 @@ impl Input {
         };
         Self {
             source,
+            from_terminal,
             look,
             separate: true,
         }
@@ -234,12 +240,12 @@ impl Input {
             if self.separate {
                 self.look.print_separator();
             }
-            eprintln!("{}", self.look.message(text));
+            try_eprintln!("{}", self.look.message(text));
             self.separate = true;
         } else {
-            eprint!("{MARKER}");
+            try_eprint!("{MARKER}");
             if initial {
-                eprintln!("{text}");
+                try_eprintln!("{text}");
             }
         }
     }
@@ -279,7 +285,9 @@ impl Input {
                     return read;
                 }
                 Err(err) => {
-                    eprintln!("barehand: the prompt editor failed ({err}); reading plain lines");
+                    try_eprintln!(
+                        "barehand: the prompt editor failed ({err}); reading plain lines"
+                    );
                     self.source = Source::Lines(spawn_text_reader());
                     separate = message;
                 }
@@ -291,15 +299,24 @@ impl Input {
         if separate {
             self.look.print_separator();
         }
-        eprint!("{prompt}");
+        try_eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let read = tokio::select! {
-            line = lines.recv() => line.map_or(Read::Eof, Read::Text),
-            _ = signals.int.recv() => Read::Interrupted,
-            _ = signals.term.recv() => return Read::Terminate,
+            // Whoever ends this process may close its input at the same time.
+            biased;
+            sig = signals.next() => match sig {
+                Sig::Int => Read::Interrupted,
+                Sig::Term | Sig::Hup => return Read::Terminate(sig),
+            },
+            line = lines.recv() => match line {
+                Some(line) => Read::Text(line),
+                // A pipe whose writer is done looks the same.
+                None if self.from_terminal && hung_up() => return read_hung_up(signals),
+                None => Read::Eof,
+            },
         };
         if !matches!(read, Read::Text(_)) {
-            eprintln!();
+            try_eprintln!();
         }
         read
     }
@@ -336,7 +353,26 @@ fn stdin_events() -> libc::c_short {
 
 /// Whether the terminal on stdin is gone. The editor would never notice.
 fn hung_up() -> bool {
-    stdin_events() & libc::POLLHUP != 0
+    if stdin_events() & libc::POLLHUP != 0 {
+        return true;
+    }
+    // macOS revokes the terminal when the shell that owned it exits. `poll` then reports
+    // `POLLNVAL`, but it does so for a live `/dev/tty` too.
+    // SAFETY: tcgetattr fills a zeroed termios.
+    unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut mode) != 0
+    }
+}
+
+/// What reading from a terminal that is gone comes to. The kernel sends `SIGHUP` to the shell,
+/// and this process may get it a moment later, or never, so it is not waited for.
+fn read_hung_up(signals: &Signals) -> Read {
+    if signals.handles_hangup() {
+        Read::Terminate(Sig::Hup)
+    } else {
+        Read::Eof
+    }
 }
 
 /// Whether this process may change the terminal. From the background, that would stop it.
@@ -511,23 +547,24 @@ impl Editor {
             let _ = tx.send((editor, read));
         });
 
-        // The signal that ends the wait, `true` for `SIGTERM`. The thread still has to give
-        // the terminal back.
-        let mut caught: Option<bool> = None;
+        // The signal that ends the wait. The thread still has to give the terminal back.
+        let mut caught: Option<Sig> = None;
         let deadline = tokio::time::sleep(Duration::MAX);
         tokio::pin!(deadline);
         let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
         let done = loop {
-            let term = tokio::select! {
+            let sig = tokio::select! {
                 done = &mut rx => break Some(done),
-                _ = signals.int.recv() => false,
-                _ = signals.term.recv() => true,
+                sig = signals.next() => sig,
                 () = &mut deadline => break None,
                 _ = hangup_check.tick() => {
-                    if caught.is_none() && hung_up() {
-                        return Ok(Read::Eof);
+                    if !hung_up() {
+                        continue;
                     }
-                    continue;
+                    if caught.is_none() {
+                        return Ok(read_hung_up(signals));
+                    }
+                    break None;
                 }
             };
             if caught.is_none() {
@@ -535,8 +572,14 @@ impl Editor {
                     .as_mut()
                     .reset(tokio::time::Instant::now() + EDITOR_STOP);
             }
-            caught = Some(term || caught == Some(true));
+            if !caught.is_some_and(Sig::ends_session) {
+                caught = Some(sig);
+            }
             self.control.stop();
+            if hung_up() {
+                // The editor never stops then, and there is no terminal to give back.
+                break None;
+            }
         };
         let result = match done {
             Some(Ok((editor, read))) => {
@@ -551,8 +594,8 @@ impl Editor {
             }
         };
         match caught {
-            Some(true) => Ok(Read::Terminate),
-            Some(false) => result.map(|_| Read::Interrupted),
+            Some(Sig::Int) => result.map(|_| Read::Interrupted),
+            Some(sig) => Ok(Read::Terminate(sig)),
             None => result,
         }
     }
@@ -627,7 +670,7 @@ fn read_with(
             }
             Signal::CtrlD => Read::Eof,
             Signal::HostCommand(_) => {
-                println!();
+                write_stdout(b"\n");
                 suspend(control);
                 if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
@@ -645,7 +688,7 @@ fn read_with(
                     separator.lost.store(true, Ordering::Relaxed);
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
-                println!();
+                write_stdout(b"\n");
                 Read::Interrupted
             }
             // `CtrlC`; the enum is open. During a history search the draft is still there.
@@ -899,7 +942,7 @@ fn sync_history(editor: &mut Reedline, path: Option<&Path>) {
 fn warn_history(path: &Path, e: &std::io::Error) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        try_eprintln!(
             "barehand: warning: cannot use the prompt history {}: {e}",
             path.display()
         );
@@ -976,8 +1019,8 @@ fn write_stdout(sequence: &[u8]) {
 }
 
 /// Signals that end the process at once by default, which would leave the terminal raw.
-/// `SIGINT` and `SIGTERM` have handlers of their own.
-const FATAL: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGQUIT];
+/// [`Signals`] handles the others.
+const FATAL: [libc::c_int; 1] = [libc::SIGQUIT];
 
 /// While it lives, [`FATAL`] signals restore the terminal before they end the process.
 struct TerminalGuard([libc::sighandler_t; FATAL.len()]);
@@ -1045,6 +1088,23 @@ mod tests {
         terminal: true,
         styled: false,
     };
+
+    #[tokio::test]
+    async fn a_pending_hangup_comes_before_the_end_of_input() {
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
+        // Without the priority, each round fails half of the time.
+        for _ in 0..20 {
+            let mut signals = Signals::with_pending_hangup().await;
+            let mut input = Input {
+                source: Source::Lines(tokio::sync::mpsc::unbounded_channel().1),
+                from_terminal: false,
+                look: PLAIN,
+                separate: false,
+            };
+            let read = input.message(&mut signals).await;
+            assert!(matches!(read, Read::Terminate(Sig::Hup)));
+        }
+    }
 
     #[test]
     fn separators_fit_the_terminal() {
