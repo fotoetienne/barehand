@@ -318,10 +318,9 @@ async fn slash_model_expands_a_preset_and_the_switch_outlives_its_change() {
     );
     let (code, out, err) = env.run(&[], &input).await;
     assert_eq!(code, 0, "{err}");
-    // Also when the effort was the same before, as a new run would not have it.
-    assert!(out.contains("pass --model gpt-quick --effort low"), "{out}");
+    assert!(out.contains("pass --model quick to keep it"), "{out}");
     let kept = "model is now gpt-fast with effort low for this run; \
-                pass --model gpt-fast --effort low";
+                pass --model fast to keep it";
     assert!(out.contains(kept), "{out}");
     assert!(
         err.contains("\"opus\" is for the provider anthropic, so it cannot be used with"),
@@ -399,6 +398,57 @@ async fn a_preset_does_not_silence_the_warning_about_flags_for_the_old_provider(
     assert_eq!(code, 0, "{err}");
     assert!(!err.contains("was switched"), "{err}");
     assert_eq!(env.server.requests().len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hint_after_slash_model_brings_back_the_model_and_effort_in_use() {
+    let env = Env::new((0..4).map(|_| say("ok")).collect()).await;
+    // Its model is the name of another preset.
+    env.preset(
+        "alias",
+        json!({"provider": "openai-responses", "model": "fast", "reasoning_effort": "xhigh"}),
+    );
+    let input = "1\n/model gpt-a\n/model fast\n/model plain\n/model gpt-b\n/model alias\n2\n";
+    let (code, out, err) = env.run(&[], input).await;
+    assert_eq!(code, 0, "{err}");
+    for hint in [
+        // The effort the session was saved with.
+        "pass --model gpt-a or set it in config.json to keep it",
+        "pass --model fast to keep it",
+        // The effort of `fast` is still in use.
+        "pass --model plain --effort low to keep it",
+        "pass --model gpt-b --effort low or set it in config.json to keep it",
+        "pass --model alias to keep it",
+    ] {
+        assert!(out.contains(hint), "{hint}: {out}");
+    }
+    assert_eq!(openai(&env.last_request()), ("fast", "xhigh"));
+    let body = env.request(&["-c", "--model", "alias"]).await;
+    assert_eq!(openai(&body), ("fast", "xhigh"));
+    let args = ["-c", "--model", "plain", "--effort", "low"];
+    assert_eq!(openai(&env.request(&args).await), ("gpt-plain", "low"));
+}
+
+#[test]
+fn a_session_for_another_provider_does_not_get_the_users_request_extra() {
+    let user = json!({"request_extra": {"model": "gpt-x", "truncation": "auto"}}).to_string();
+    let extra = |session: Value| {
+        let raw = session.to_string();
+        let loaded = Config::load_from_json(Some(&user), Some(&raw), false).unwrap();
+        serde_json::to_value(loaded.config.request_extra).unwrap()
+    };
+    // As written by hand for a container.
+    assert_eq!(extra(json!({"provider": "anthropic"})), json!({}));
+    let own = json!({"provider": "anthropic", "request_extra": {"top_k": 5}});
+    assert_eq!(extra(own), json!({"top_k": 5}));
+    // The same provider, named or not: merged.
+    for session in [
+        json!({"request_extra": {"top_p": 1}}),
+        json!({"provider": "openai-responses", "request_extra": {"top_p": 1}}),
+    ] {
+        let merged = json!({"model": "gpt-x", "truncation": "auto", "top_p": 1});
+        assert_eq!(extra(session), merged);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

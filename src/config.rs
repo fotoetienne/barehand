@@ -992,7 +992,6 @@ impl Config {
                 let mut base = base;
                 if let Some(provider) = overlay.get("provider")
                     && *provider != base.provider.name()
-                    && overlay.get("request_extra").is_some()
                 {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();

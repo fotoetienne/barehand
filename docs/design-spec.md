@@ -333,7 +333,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 | `retry_budget_s` | `null` | Optional total cap on retry wait time per model call, excluding active request time. |
 | `stream_idle_timeout_ms` | `300000` | Socket read timeout in milliseconds before treating a stream as stalled. |
 
-`request_extra` in a session's `config.json` is merged with the user's, key by key, unless the session names another `provider` than the user's `config.json` (or the default): then it replaces the user's, whose fields are for another API.
+`request_extra` in a session's `config.json` is merged with the user's, key by key, unless the session names another `provider` than the user's `config.json` (or the default): then the user's, whose fields are for another API, is not used at all, also when the session sets none.
 
 #### Presets
 
