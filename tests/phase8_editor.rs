@@ -2295,9 +2295,10 @@ async fn end_without_output(signals: &[libc::c_int], code: &str) {
     .await;
     for (i, signal) in signals.iter().enumerate() {
         if i > 0 {
-            // Time in which the first one could wrongly end the process.
+            env.signal_taken(&term, signals[i - 1]).await;
+            // Only now, because the same signal soon after it was taken counts as a copy. Also time
+            // in which the first one could wrongly end the process.
             tokio::time::sleep(Duration::from_millis(500)).await;
-            env.signal_taken(&term, *signal).await;
             assert_eq!(env.read("code"), "");
         }
         env.kill(*signal);
