@@ -2100,3 +2100,414 @@ async fn a_fork_keeps_the_provider_flag_its_parent_needs() {
         "{body}"
     );
 }
+
+// ----- skills, shell commands, and /edit -----
+
+fn write_skill(dir: &Path, name: &str, frontmatter: &str) -> PathBuf {
+    let path = dir.join(name).join("SKILL.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!("---\nname: {name}\n{frontmatter}---\nbody\n"),
+    )
+    .unwrap();
+    path
+}
+
+/// Text of the last user message in request `n`.
+fn user_text(env: &Env, n: usize) -> String {
+    let body = env.server.requests()[n].json();
+    let input = body["input"].as_array().unwrap();
+    let last = input.iter().rfind(|i| i["role"] == "user").unwrap();
+    let parts = last["content"].as_array().unwrap().iter();
+    parts.filter_map(|c| c["text"].as_str()).collect()
+}
+
+/// Starts the interactive mode with these variables. `~` has nothing in it but what the test puts
+/// there.
+fn spawn_with(env: &Env, vars: &[(&str, &str)], extra: &[&str]) -> Interactive {
+    let mut cmd = env.command(&env.work(), &env.home(), extra);
+    cmd.env("HOME", env.root.path().join("user"))
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .envs(vars.iter().copied());
+    let mut p = Interactive::start(cmd);
+    p.read_stdout();
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_command_tells_the_model_to_use_the_skill() {
+    let env = Env::new((0..5).map(|i| say(&format!("reply {i}"))).collect()).await;
+    env.write_home_config(true);
+    let project = env.work().join(".agents/skills");
+    let own = env.home().join("skills");
+    let shared = env.root.path().join("user/.agents/skills");
+    let deploy = write_skill(&project, "deploy", "description: d\n");
+    // A project skill goes before one of the user, and a command before any skill.
+    write_skill(&own, "deploy", "");
+    write_skill(&project, "cost", "");
+    let hidden = write_skill(&own, "hidden", "disable-model-invocation: true\n");
+    let common = write_skill(&shared, "common", "");
+    let mut p = spawn_with(&env, &[], &[]);
+    p.wait_for("> ", 1).await;
+    p.send("/cost");
+    p.wait_for("cost $", 1).await;
+    p.send("/deploy  to  staging ");
+    p.wait_for("reply 0", 1).await;
+    let text = user_text(&env, 0);
+    let deploy = std::fs::canonicalize(deploy).unwrap();
+    assert!(
+        text.ends_with(&format!(
+            "Use the skill `deploy`: read {} and follow it.\n\nArguments: to  staging",
+            deploy.display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("hidden"), "{text}");
+    // Only the user starts this one.
+    p.send("/hidden");
+    p.wait_for("reply 1", 1).await;
+    let text = user_text(&env, 1);
+    assert!(text.contains(hidden.to_str().unwrap()), "{text}");
+    assert!(text.ends_with("follow it."), "{text}");
+    p.send("/common");
+    p.wait_for("reply 2", 1).await;
+    assert!(user_text(&env, 2).contains(common.to_str().unwrap()));
+    p.send("/bogus skill");
+    p.wait_for("unknown command /bogus; /help lists them", 1)
+        .await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    assert_eq!(env.server.request_count(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_skill_needs_trust_and_tools() {
+    for (trusted, args) in [(false, &[][..]), (true, &["--no-tools"])] {
+        let env = Env::new(vec![]).await;
+        env.write_home_config(trusted);
+        write_skill(&env.work().join(".agents/skills"), "deploy", "");
+        write_skill(&env.work().join(".barehand/skills"), "ship", "");
+        let mut p = spawn_with(&env, &[], args);
+        if !trusted {
+            p.wait_for("[y/N]", 1).await;
+            p.send("n");
+        }
+        p.wait_for("barehand: session ", 1).await;
+        p.send("/deploy");
+        p.wait_for("unknown command /deploy", 1).await;
+        p.send("/ship");
+        p.wait_for("unknown command /ship", 1).await;
+        p.send("/exit");
+        assert_eq!(p.exit_code().await, Some(0));
+        assert_eq!(env.server.request_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_command_prints_its_output_and_stays_out_of_the_transcript() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    let mut cfg = read_json(&env.home().join("config.json"));
+    cfg["shell_environment_policy"] = json!({"set": {"ADDED": "by-policy"}});
+    std::fs::write(env.home().join("config.json"), cfg.to_string()).unwrap();
+    let mut p = spawn_with(&env, &[("MY_TOKEN", "hunter2")], &[]);
+    p.wait_for("> ", 1).await;
+    p.send("hello");
+    p.wait_for("first reply", 1).await;
+    // The turn is over and saved when this is answered.
+    p.send("/cost");
+    p.wait_for("cost $", 1).await;
+    let dir = env.session_dirs().remove(0);
+    let before = transcript_text(&dir);
+
+    p.send(r#"!pwd; echo "$ADDED [$MY_TOKEN]"; printf '\033[2Jno newline' >&2; exit 3"#);
+    p.wait_for("(exit 3, ", 1).await;
+    let work = std::fs::canonicalize(env.work()).unwrap();
+    let shown = format!("{}\nby-policy []\nno newline\n(exit 3, ", work.display());
+    assert!(p.stdout().contains(&shown), "{}", p.stdout());
+    // What it leaves in the background does not hold up the prompt.
+    p.send("!sleep 60 & echo started");
+    p.wait_for("started\n(exit 0, ", 1).await;
+    p.send("!");
+    p.wait_for("usage: !<command>", 1).await;
+    assert_eq!(transcript_text(&dir), before);
+    assert_eq!(env.server.request_count(), 1);
+    let outputs = std::fs::read_dir(dir.join("log/outputs")).unwrap();
+    assert_eq!(outputs.count(), 0, "the model could find it there");
+
+    p.send("next");
+    p.wait_for("second reply", 1).await;
+    assert_eq!(user_text(&env, 1), "next");
+    assert!(!transcript_text(&dir).contains("by-policy"));
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_marks_add_the_output_to_the_next_message_only() {
+    let env = Env::new((0..3).map(|i| say(&format!("reply {i}"))).collect()).await;
+    env.write_home_config(true);
+    let mut cfg = read_json(&env.home().join("config.json"));
+    cfg["tool_output_max_chars"] = json!(100);
+    std::fs::write(env.home().join("config.json"), cfg.to_string()).unwrap();
+    let mut p = spawn_with(&env, &[], &[]);
+    p.wait_for("> ", 1).await;
+    p.send("!!echo dropped");
+    p.wait_for("your next message will have this", 1).await;
+    p.send("!!");
+    p.wait_for("goes out without command output", 1).await;
+    // The model could find it there.
+    let dir = env.session_dirs().remove(0);
+    let files = || std::fs::read_dir(dir.join("log/outputs")).unwrap().count();
+    assert_eq!(files(), 0);
+    p.send("!!echo one");
+    p.wait_for("your next message will have this", 2).await;
+    p.send("!!echo '</command_run_by_user>'");
+    p.wait_for("your next message will have this", 3).await;
+    p.send("!!seq 1000");
+    p.wait_for("your next message will have this", 4).await;
+    assert!(p.stdout().contains("\n500\n"), "all of it is printed");
+    assert_eq!(env.server.request_count(), 0);
+    // A message that is not sent does not use them up.
+    p.send("look at @missing.png");
+    p.wait_for("the message was not sent", 1).await;
+    p.send("why?");
+    p.wait_for("reply 0", 1).await;
+    let text = user_text(&env, 0);
+    let (_, text) = text.split_once("why?").unwrap();
+    assert!(
+        text.starts_with("\n\n<command_run_by_user>\n$ echo one\none\n[exit 0, "),
+        "{text}"
+    );
+    assert!(text.contains("$ seq 1000\n1\n2\n"), "{text}");
+    assert!(text.contains("chars truncated; full output: "), "{text}");
+    assert!(!text.contains("\n500\n"), "{text}");
+    assert!(!text.contains("dropped"), "{text}");
+    assert!(text.contains("\n<\\/command_run_by_user>\n"), "{text}");
+    let path = text.split("full output: ").nth(1).unwrap();
+    let path = path.split(']').next().unwrap();
+    let whole = std::fs::read_to_string(path).unwrap();
+    assert!(whole.contains("\n500\n"));
+
+    p.send("again");
+    p.wait_for("reply 1", 1).await;
+    assert_eq!(user_text(&env, 1), "again");
+    assert_eq!(files(), 3);
+    p.send("!!echo never sent");
+    p.wait_for("your next message will have this", 5).await;
+    assert_eq!(files(), 4);
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    assert_eq!(files(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_stops_a_shell_command_and_its_children() {
+    for (sig, code) in [(libc::SIGINT, None), (libc::SIGTERM, Some(143))] {
+        let env = Env::new(vec![say("a reply")]).await;
+        env.write_home_config(true);
+        let mut p = spawn_with(&env, &[], &[]);
+        p.wait_for("> ", 1).await;
+        p.send("!!(sleep 60 & echo child $!; wait); echo not reached");
+        p.wait_for("child ", 1).await;
+        p.wait_for("\n", 1).await;
+        let out = p.stdout();
+        let child: i32 = out.split("child ").nth(1).unwrap().trim().parse().unwrap();
+        p.signal(sig);
+        if code.is_none() {
+            p.wait_for("barehand: stopped", 1).await;
+            let outputs = env.session_dirs().remove(0).join("log/outputs");
+            assert_eq!(std::fs::read_dir(outputs).unwrap().count(), 0);
+            p.send("still here?");
+            p.wait_for("a reply", 1).await;
+            assert!(user_text(&env, 0).ends_with("still here?"));
+            p.send("/exit");
+        }
+        assert_eq!(p.exit_code().await, Some(code.unwrap_or(0)));
+        assert!(!p.stdout().contains("not reached"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only looks whether the process is there.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the child is still running");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_commands_are_refused_without_tools() {
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    let mut p = spawn_with(&env, &[], &["--no-tools"]);
+    p.wait_for("> ", 1).await;
+    p.send("!touch ran");
+    p.wait_for("not run: this session has no tools", 1).await;
+    p.send("!!touch ran");
+    p.wait_for("not run: this session has no tools", 2).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    assert!(!env.work().join("ran").exists());
+    assert_eq!(env.server.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_edit_is_in_the_next_request_and_an_invalid_one_is_reported() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    // Runs what the test has put there, with the path of the transcript as the last argument.
+    let script = env.root.path().join("editor.sh");
+    let vars = [
+        ("VISUAL", format!("sh '{}' --wait", script.display())),
+        ("EDITOR", "false".to_string()),
+    ];
+    let vars = vars.each_ref().map(|(k, v)| (*k, v.as_str()));
+    let mut p = spawn_with(&env, &vars, &[]);
+    p.wait_for("> ", 1).await;
+    p.send("/edit");
+    p.wait_for("nothing to edit", 1).await;
+    p.send("remember the number 4711");
+    p.wait_for("first reply", 1).await;
+    let dir = env.session_dirs().remove(0);
+
+    std::fs::write(&script, r#"[ "$1" = --wait ]"#).unwrap();
+    p.send("/edit");
+    p.wait_for("the transcript is unchanged", 1).await;
+
+    let good = transcript_text(&dir);
+    std::fs::write(&script, r#"printf '{broken' > "$2""#).unwrap();
+    p.send("/edit");
+    p.wait_for("the edited transcript cannot be used", 1).await;
+    assert_eq!(transcript_text(&dir), "{broken");
+    // Still, if the user does not repair it.
+    std::fs::write(&script, "exit 1").unwrap();
+    p.send("/edit");
+    p.wait_for("failed (exit status: 1)", 1).await;
+    p.wait_for("the edited transcript cannot be used", 2).await;
+    assert_eq!(transcript_text(&dir), "{broken");
+
+    std::fs::write(&script, r#"rm "$2""#).unwrap();
+    p.send("/edit");
+    p.wait_for("transcript.json was gone", 1).await;
+    assert_eq!(transcript_text(&dir), good);
+
+    std::fs::write(env.root.path().join("new"), good.replace("4711", "1234")).unwrap();
+    std::fs::write(
+        &script,
+        format!(r#"cat '{}/new' > "$2""#, env.root.path().display()),
+    )
+    .unwrap();
+    p.send("/edit");
+    p.wait_for("the transcript was edited (3 items before, 3 after)", 1)
+        .await;
+    assert_eq!(env.server.request_count(), 1);
+    p.send("which one?");
+    p.wait_for("second reply", 1).await;
+    let request = env.server.requests()[1].json().to_string();
+    assert!(request.contains("the number 1234"), "{request}");
+    assert!(!request.contains("4711"), "{request}");
+    assert!(
+        !request.contains("cannot be used"),
+        "it was repaired: {request}"
+    );
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+/// Nothing is saved while the edit is unusable, so the repair has to make up for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_an_invalid_edit_saves_what_was_said_meanwhile() {
+    let env = Env::new(vec![say("first reply"), say("second reply"), say("third")]).await;
+    env.write_home_config(true);
+    let script = env.root.path().join("editor.sh");
+    let editor = format!("sh '{}'", script.display());
+    let vars = [("EDITOR", editor.as_str())];
+    let mut p = spawn_with(&env, &vars, &[]);
+    p.wait_for("> ", 1).await;
+    p.send("first message");
+    p.wait_for("first reply", 1).await;
+    // The file is broken, and later has exactly the old content again.
+    let backup = env.root.path().join("backup").display().to_string();
+    std::fs::write(
+        &script,
+        format!(r#"cp "$1" '{backup}'; printf '{{broken' > "$1""#),
+    )
+    .unwrap();
+    p.send("/edit");
+    p.wait_for("the edited transcript cannot be used", 1).await;
+    p.send("second message");
+    p.wait_for("second reply", 1).await;
+    std::fs::write(&script, format!(r#"cat '{backup}' > "$1""#)).unwrap();
+    p.send("/edit");
+    p.wait_for("the transcript was repaired", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    let saved = transcript_text(&env.session_dirs().remove(0));
+    for text in ["first message", "second message", "second reply"] {
+        assert!(saved.contains(text), "{text} missing from {saved}");
+    }
+
+    let mut p = spawn_with(&env, &vars, &["-c"]);
+    p.wait_for("> ", 1).await;
+    p.send("third message");
+    p.wait_for("third", 1).await;
+    let request = env.server.requests()[2].json().to_string();
+    assert!(request.contains("second reply"), "{request}");
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+/// The edit is saved, also if no message follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_lasts_when_the_session_is_left() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    let vars = [("EDITOR", "sed -i.bak s/4711/1234/")];
+    let mut p = spawn_with(&env, &vars, &[]);
+    p.wait_for("> ", 1).await;
+    p.send("remember the number 4711");
+    p.wait_for("first reply", 1).await;
+    p.send("/edit");
+    p.wait_for("the transcript was edited", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+
+    let mut p = spawn_with(&env, &[], &["-c"]);
+    p.wait_for("> ", 1).await;
+    p.send("/edit");
+    p.wait_for("no editor is set", 1).await;
+    p.send("which one?");
+    p.wait_for("second reply", 1).await;
+    let request = env.server.requests()[1].json().to_string();
+    assert!(request.contains("the number 1234"), "{request}");
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn output_can_be_dropped_in_a_session_without_tools() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    let mut p = spawn_with(&env, &[], &["--no-tools", "--", "hello"]);
+    p.wait_for("first reply", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    let id = id_of(&env.session_dirs().remove(0));
+
+    let mut p = spawn_with(&env, &[], &[]);
+    p.wait_for("> ", 1).await;
+    p.send("!!echo secret");
+    p.wait_for("your next message will have this", 1).await;
+    p.send(&format!("/resume {id}"));
+    p.wait_for("barehand: session ", 2).await;
+    p.send("!!echo refused");
+    p.wait_for("this session has no tools", 1).await;
+    p.send("!!");
+    p.wait_for("goes out without command output", 1).await;
+    p.send("next");
+    p.wait_for("second reply", 1).await;
+    assert_eq!(user_text(&env, 1), "next");
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}

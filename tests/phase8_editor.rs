@@ -2796,3 +2796,181 @@ async fn a_message_during_a_turn_comes_back_if_its_image_cannot_be_stored() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+// ----- !cmd and /edit -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_stops_a_shell_command_and_the_prompt_works_again() {
+    let env = Env::new(vec![say("a reply")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // It has no terminal, so it cannot wait there for a password.
+    term.keys("!(: < /dev/tty) || echo no terminal; sleep 60; echo not reached\r");
+    term.shows("\nno terminal").await;
+    term.keys(CTRL_C);
+    term.shows("barehand: stopped").await;
+    term.prompt(2).await;
+    term.keys("hello\r");
+    term.prompt(3).await;
+    assert!(env.user_text(0).ends_with("hello"));
+    assert!(!term.output().contains("\nnot reached"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_command_during_a_turn_is_not_sent() {
+    let env = Env::new(vec![sleep_call()], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("sleep 60").await;
+    term.keys("!touch ran\r");
+    term.shows("the ! command was not run: a turn is running")
+        .await;
+    term.keys(CTRL_C);
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("work/ran").exists());
+    assert_eq!(env.server.request_count(), 1);
+}
+
+/// What the editor leaves behind, and what is printed then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_terminal_works_after_an_editor() {
+    const LEAVE_SCREEN: &str = "\x1b[?1049l";
+    for (editor, printed) in [
+        // Reads a line from the terminal, as an editor does.
+        (
+            "read line; echo got $line; :",
+            "the transcript is unchanged",
+        ),
+        ("stty raw -echo; false", "failed (exit status: 1)"),
+        (
+            r#"stty raw -echo; printf "\\033[?1049h\\033[?25l"; kill -9 $$; :"#,
+            "failed (signal: 9",
+        ),
+        // 126 or 127, depending on the shell.
+        ("/nonexistent/editor", "failed (exit status: 12"),
+        ("", "no editor is set"),
+    ] {
+        let env = Env::new(vec![say("one"), say("two")], json!({})).await;
+        std::fs::write(env.path("editor"), editor).unwrap();
+        let term = env
+            .spawn_as(r#"unset VISUAL; export EDITOR="$(cat "$OUT/editor")"; run "$@"; code=$?"#);
+        term.prompt(1).await;
+        term.keys("first\r");
+        term.prompt(2).await;
+        term.keys("/edit\r");
+        if editor.starts_with("read") {
+            wait_until("the editor", &term, || {
+                term.output().matches("/edit").count() > 0
+                    && term.output().rfind(PASTE_OFF) > term.output().rfind(PASTE_ON)
+            })
+            .await;
+            term.keys("typed\r");
+            term.shows("got typed").await;
+        }
+        term.shows(printed).await;
+        term.prompt(3).await;
+        let out = term.output();
+        assert_eq!(
+            out.contains(LEAVE_SCREEN),
+            editor.contains("1049"),
+            "{editor}"
+        );
+        assert!(!term.screen.lock().unwrap().screen().alternate_screen());
+        term.keys("second\r");
+        term.prompt(4).await;
+        assert!(env.user_text(1).ends_with("second"), "{editor}");
+        term.keys(CTRL_D);
+        assert_eq!(env.finish(&term).await, 0, "{editor}");
+    }
+}
+
+/// `Ctrl-C` belongs to the editor.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_an_editor_does_not_end_the_session() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    let term =
+        env.spawn_as(r#"unset VISUAL; export EDITOR="echo open; sleep 60; :"; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    term.keys("first\r");
+    term.prompt(2).await;
+    term.keys("/edit\r");
+    term.shows("open").await;
+    term.keys(CTRL_C);
+    term.shows("the transcript is unchanged").await;
+    term.prompt(3).await;
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_that_ends_the_session_ends_the_editor() {
+    // Also with a shell that waits for its last command instead of being replaced by it.
+    for path in ["$PATH", "$OUT/bin:$PATH"] {
+        let env = Env::new(vec![say("one")], json!({})).await;
+        let shell = env.path("bin/sh");
+        std::fs::create_dir_all(env.path("bin")).unwrap();
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nscript=$2; shift 3\neval \"$script\"\nexit $?\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            env.path("editor.sh"),
+            "stty raw -echo; echo $$ > \"$OUT/editor.pid\"; echo open; exec sleep 60",
+        )
+        .unwrap();
+        let term =
+        env.spawn_as(&format!(
+            r#"unset VISUAL; export EDITOR="/bin/sh $OUT/editor.sh"; run env PATH="{path}" "$@"; code=$?"#
+        ));
+        term.prompt(1).await;
+        term.keys("first\r");
+        term.prompt(2).await;
+        term.keys("/edit\r");
+        term.shows("open").await;
+        env.kill(libc::SIGTERM);
+        assert_eq!(env.finish(&term).await, 143);
+        let editor: i32 = env.read("editor.pid").trim().parse().unwrap();
+        wait_until("the editor to end", &term, || {
+            // SAFETY: signal 0 only looks whether the process is there.
+            unsafe { libc::kill(editor, 0) != 0 }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_lines_after_a_mark_are_neither_run_nor_sent() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.paste("!!! note\rtouch ran");
+    term.keys("\r");
+    term.shows("a ! command has to be on one line").await;
+    term.prompt(2).await;
+    // The text is back in the prompt.
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    // Also with nothing else on the line with the mark.
+    for (mark, prompts) in [("!", 4), ("!!", 6)] {
+        term.paste(&format!("{mark}\rtouch ran"));
+        term.keys("\r");
+        term.prompt(prompts).await;
+        term.keys(CTRL_C);
+        term.prompt(prompts + 1).await;
+    }
+    assert_eq!(term.output().matches("has to be on one line").count(), 3);
+    term.keys("![a shot](a.png)\r");
+    term.prompt(8).await;
+    assert!(env.user_text(0).ends_with("![a shot](a.png)"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("work/ran").exists());
+    assert_eq!(env.server.request_count(), 1);
+}
