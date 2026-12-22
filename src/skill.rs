@@ -1,0 +1,89 @@
+//! `barehand skill install`: the skill that teaches other agents to use barehand, compiled into
+//! the binary so it matches the installed version.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Every file in `contrib/skills/barehand/` needs a line here; `tests/skill_cli.rs` fails if one
+/// is missing.
+const FILES: &[(&str, &str)] = &[(
+    "SKILL.md",
+    include_str!("../contrib/skills/barehand/SKILL.md"),
+)];
+
+/// The folder of the skill inside a skills directory.
+const NAME: &str = "barehand";
+
+/// Where agents look for skills, below the home directory or a project.
+const SKILLS_DIR: &str = ".agents/skills";
+
+/// The skills directory the flags select.
+fn skills_dir(project: bool, dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(dir) = dir {
+        return Ok(dir);
+    }
+    if project {
+        return Ok(Path::new(".").join(SKILLS_DIR));
+    }
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => Ok(Path::new(&home).join(SKILLS_DIR)),
+        _ => Err("HOME is not set; choose a skills directory with --dir".into()),
+    }
+}
+
+/// Writes the skill's files to `target` and returns the paths of those that were not up to date.
+/// Unless `force`, writes nothing if a file exists with other contents.
+fn install_to(target: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
+    let mut outdated = Vec::new();
+    for (name, text) in FILES {
+        let path = target.join(name);
+        match std::fs::read(&path) {
+            Ok(found) if found == text.as_bytes() => {}
+            Ok(_) if !force => {
+                return Err(format!(
+                    "{} differs from the skill in this version of barehand: it was edited, or \
+                     installed by another version; pass --force to replace it",
+                    path.display()
+                ));
+            }
+            Ok(_) => outdated.push((path, text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => outdated.push((path, text)),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    let mut written = Vec::new();
+    for (path, text) in outdated {
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// Installs the skill and prints what was written. Returns the exit code.
+pub fn install(project: bool, dir: Option<PathBuf>, force: bool) -> i32 {
+    let result = skills_dir(project, dir).and_then(|dir| {
+        let target = dir.join(NAME);
+        let written = install_to(&target, force)?;
+        Ok((target, written))
+    });
+    let (target, written) = match result {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            return 1;
+        }
+    };
+    let mut report: String = written
+        .iter()
+        .map(|path| format!("wrote {}\n", path.display()))
+        .collect();
+    if written.is_empty() {
+        report = format!("{} is already up to date\n", target.display());
+    }
+    // The skill is installed, whether or not anyone reads this.
+    let _ = io::stdout().write_all(report.as_bytes());
+    0
+}
