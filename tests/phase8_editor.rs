@@ -23,6 +23,7 @@ const CTRL_D: &str = "\x04";
 const UP: &str = "\x1b[A";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
+const COLUMNS: u16 = 80;
 
 fn completed(output: Value) -> Reply {
     let data = json!({"type": "response.completed", "response": {
@@ -102,7 +103,7 @@ impl Env {
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
             ws_row: 24,
-            ws_col: 80,
+            ws_col: COLUMNS,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -255,6 +256,32 @@ impl Term {
             self.output().matches(PASTE_ON).count() >= count
         })
         .await;
+    }
+
+    fn resize(&self, columns: u16) {
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = self.writer.lock().unwrap().as_raw_fd();
+        // SAFETY: a valid fd and winsize.
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
+    }
+
+    /// The output without what a new editor asks the terminal, which nobody sees.
+    fn shown(&self) -> String {
+        self.output().replace("\x1b[?u\x1b[c", "")
+    }
+
+    /// The width of each separator printed so far, made of `dash`.
+    fn separators(&self, dash: char) -> Vec<usize> {
+        let out = self.shown().replace("\x1b[2m", "").replace("\x1b[0m", "");
+        out.split("\r\n")
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c == dash))
+            .map(|l| l.chars().count())
+            .collect()
     }
 
     async fn shows(&self, text: &str) {
@@ -719,6 +746,93 @@ async fn ctrl_c_stops_a_long_output() {
     env.kill(libc::SIGINT);
     term.prompt(3).await;
     assert!(term.output().len() < 12_000_000, "it was cut short");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+// ----- prompts in the scrollback -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separator_and_styles_mark_each_prompt() {
+    let env = Env::new(vec![say("first"), say("second")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    assert_eq!(term.separators('─'), [79]);
+    // Neither an empty message nor an abandoned draft is followed by output.
+    term.keys("\r");
+    term.prompt(2).await;
+    term.keys("draft");
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    assert_eq!(term.separators('─'), [79]);
+    term.paste("one\r\x1b[31mtwo");
+    term.keys("\r");
+    term.prompt(4).await;
+    assert_eq!(term.separators('─'), [79, 79]);
+    let out = term.output();
+    assert!(out.contains("\x1b[1;32m> \x1b[0m"), "{out:?}");
+    assert!(out.contains("\x1b[1mone\x1b[0m"), "{out:?}");
+    assert!(
+        out.contains("\r\n  \x1b[0m\x1b[1m [31mtwo\x1b[0m"),
+        "{out:?}"
+    );
+    // The next separator has the new width.
+    term.resize(20);
+    term.keys("/cost\r");
+    term.prompt(5).await;
+    assert_eq!(term.separators('─'), [79, 79, 19]);
+    term.resize(COLUMNS);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_prompts_have_a_separator_without_styles() {
+    for (setting, escapes) in [("NO_COLOR=1", true), ("TERM=dumb", false)] {
+        let env = Env::new(vec![say("ok"), say("ok")], json!({})).await;
+        let term = env.spawn_as(&format!(
+            r#"export {setting}; run "$@" -- "one
+two"; code=$?"#
+        ));
+        let line = "-".repeat(79);
+        let start = format!("{line}\r\n> one\r\n  two\r\nok\r\n{line}\r\n");
+        wait_until("the second separator", &term, || {
+            term.shown().contains(&start)
+        })
+        .await;
+        term.keys("hello\r");
+        wait_until("the third separator", &term, || {
+            term.separators('-') == [79, 79, 79]
+        })
+        .await;
+        let out = term.output();
+        // The editor still moves the cursor, but sets no style.
+        assert_eq!(out.contains('\x1b'), escapes, "{out:?}");
+        for style in ["\x1b[1", "\x1b[2m", "\x1b[3"] {
+            let styled = out.split(style).skip(1).any(|rest| {
+                let end = rest.find(|c: char| !c.is_ascii_digit() && c != ';');
+                end.is_some_and(|at| rest[at..].starts_with('m'))
+            });
+            assert!(!styled, "{style:?} in {out:?}");
+        }
+        term.keys("/exit\r");
+        assert_eq!(env.finish(&term).await, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_the_trust_prompt_is_shown_as_a_prompt() {
+    let env = Env::new(vec![say("ok")], json!({"projects": {}})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    assert!(term.separators('─').is_empty());
+    term.paste("fix\rthis");
+    term.keys("\r");
+    term.prompt(2).await;
+    term.shows(
+        "─\x1b[0m\r\n\x1b[1;32m> \x1b[0m\x1b[1mfix\x1b[0m\r\n  \x1b[1mthis\x1b[0m\r\nok\r\n",
+    )
+    .await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }

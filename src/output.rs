@@ -120,10 +120,7 @@ pub(crate) enum Shown {
 impl Printer {
     /// Prints to stdout: formatted on a terminal unless `NO_COLOR` is set, else plain text.
     pub(crate) fn stdout() -> Self {
-        let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-        let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
-        let styled = std::io::stdout().is_terminal() && !dumb && !set("NO_COLOR");
-        Self::new(styled, Box::new(std::io::stdout()))
+        Self::new(styled_stdout(), Box::new(std::io::stdout()))
     }
 
     fn new(styled: bool, out: Box<dyn Write + Send>) -> Self {
@@ -468,8 +465,15 @@ fn clip(text: &str, width: usize) -> String {
     text
 }
 
+/// Whether to format what goes to the terminal on stdout.
+pub(crate) fn styled_stdout() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
+    std::io::stdout().is_terminal() && !dumb && !set("NO_COLOR")
+}
+
 /// The width of the terminal on stdout, 80 when it cannot be read.
-fn terminal_width() -> usize {
+pub(crate) fn terminal_width() -> usize {
     // SAFETY: TIOCGWINSZ fills a zeroed winsize on a valid fd.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0;

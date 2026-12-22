@@ -602,8 +602,8 @@ async fn run_async(opts: Options) -> i32 {
         let is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
             Some(line) => {
-                eprint!("> ");
                 input.remember(&line).await;
+                input.echo(&line, is_initial);
                 line
             }
             None => match input.message(&mut signals).await {
@@ -619,7 +619,6 @@ async fn run_async(opts: Options) -> i32 {
         };
         // The first message goes out verbatim: its indentation may matter.
         let line = if is_initial {
-            eprintln!("{line}");
             line.as_str()
         } else if line.trim().contains('\n') {
             // So may that of a pasted first line.

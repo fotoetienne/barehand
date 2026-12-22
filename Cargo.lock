@@ -149,6 +149,7 @@ dependencies = [
  "httpdate",
  "indexmap",
  "libc",
+ "nu-ansi-term",
  "proptest",
  "pulldown-cmark",
  "rand 0.9.5",
