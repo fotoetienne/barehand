@@ -322,9 +322,9 @@ fn warn_network_wait(event: StreamEvent) {
     {
         warn(
             "cannot reach the API host: the network is down, or the host name in the API base URL \
-             is wrong. Retrying until it can be reached. To limit the wait, set \
-             \"retry_budget_s\" or \"unbounded_connection_retries\": false in $BAREHAND_HOME/config.json \
-             before the session is created",
+             (or of a proxy) is wrong. Retrying without a limit, unless \"retry_budget_s\" is set. \
+             To limit the wait, set that or \"unbounded_connection_retries\": false, in \
+             $BAREHAND_HOME/config.json for new sessions or in config.json of an existing session",
         );
     }
 }
