@@ -754,27 +754,27 @@ async fn a_first_sighup_ends_the_wait_for_unread_output() {
 /// alone would only cancel the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_and_sighup_together_save_and_end_the_session() {
-    for (first, second) in [(libc::SIGINT, libc::SIGHUP), (libc::SIGHUP, libc::SIGINT)] {
-        for round in 0..10 {
-            let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
-            let mut p = env.ready(&[]).await;
-            p.submit("first");
-            env.bash_started().await;
-            // In half of the rounds, both are pending before either is delivered.
-            let stopped = round % 2 == 0;
-            if stopped {
-                p.signal(libc::SIGSTOP);
-            }
-            p.signal(first);
-            p.signal(second);
-            if stopped {
-                p.signal(libc::SIGCONT);
-            }
-            assert_eq!(p.ended(129).await["status"], "interrupted");
-            let dir = env.session();
-            assert_eq!(status(&dir), "interrupted");
-            assert!(dir.join("log/result.md").exists());
+    async fn round(signals: &[i32]) {
+        let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
+        let mut p = env.ready(&[]).await;
+        p.submit("first");
+        env.bash_started().await;
+        for &sig in signals {
+            p.signal(sig);
         }
+        assert_eq!(p.ended(129).await["status"], "interrupted", "{signals:?}");
+        let dir = env.session();
+        assert_eq!(status(&dir), "interrupted", "{signals:?}");
+        assert!(dir.join("log/result.md").exists(), "{signals:?}");
+    }
+    for _ in 0..5 {
+        tokio::join!(
+            round(&[libc::SIGINT, libc::SIGHUP]),
+            round(&[libc::SIGHUP, libc::SIGINT]),
+            // Both are pending before either is delivered.
+            round(&[libc::SIGSTOP, libc::SIGINT, libc::SIGHUP, libc::SIGCONT]),
+            round(&[libc::SIGSTOP, libc::SIGHUP, libc::SIGINT, libc::SIGCONT]),
+        );
     }
 }
 

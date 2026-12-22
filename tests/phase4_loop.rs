@@ -2100,46 +2100,41 @@ mod binary {
     /// `Ctrl-C` while the terminal closes: the kernel may deliver the two in any order.
     #[tokio::test(flavor = "multi_thread")]
     async fn sigint_and_sighup_together_save_the_session_and_exit_129() {
-        for (first, second, together) in [
-            (libc::SIGINT, libc::SIGHUP, true),
-            (libc::SIGHUP, libc::SIGINT, true),
-            (libc::SIGHUP, libc::SIGINT, false),
-            (libc::SIGHUP, libc::SIGTERM, false),
-        ] {
-            for _ in 0..5 {
-                let env =
-                    Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
-                let dir = container(&env, "wait for the signal");
-                let child = spawn(&env, &dir);
-                let pid = child.id() as i32;
-                for _ in 0..1200 {
-                    if env.server.request_count() > 0 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+        async fn round(signals: &[i32]) {
+            let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+            let dir = container(&env, "wait for the signal");
+            let child = spawn(&env, &dir);
+            let pid = child.id() as i32;
+            for _ in 0..1200 {
+                if env.server.request_count() > 0 {
+                    break;
                 }
-                assert!(env.server.request_count() > 0, "no request arrived");
-                let signals = if together {
-                    // Both are pending before either is delivered.
-                    &[libc::SIGSTOP, first, second, libc::SIGCONT][..]
-                } else {
-                    &[first, second]
-                };
-                for &sig in signals {
-                    // SAFETY: `pid` is our own child, not reaped yet.
-                    assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
-                }
-                let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
-                    .await
-                    .expect("the process exits after the signals");
-                let code = out.status.code();
-                // `SIGTERM` keeps its own exit code, and may be the first to arrive.
-                let term_first = second == libc::SIGTERM && code == Some(143);
-                assert!(code == Some(129) || term_first, "{signals:?}: {out:?}");
-                assert_eq!(disk_meta(&dir)["status"], "interrupted", "{signals:?}");
-                let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
-                assert!(result.starts_with("# interrupted"), "{signals:?}: {result}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            assert!(env.server.request_count() > 0, "no request arrived");
+            for &sig in signals {
+                // SAFETY: `pid` is our own child, not reaped yet.
+                assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+            }
+            let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+                .await
+                .expect("the process exits after the signals");
+            let code = out.status.code();
+            // `SIGTERM` keeps its own exit code, and may be the first to arrive.
+            let term_first = signals.contains(&libc::SIGTERM) && code == Some(143);
+            assert!(code == Some(129) || term_first, "{signals:?}: {out:?}");
+            assert_eq!(disk_meta(&dir)["status"], "interrupted", "{signals:?}");
+            let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+            assert!(result.starts_with("# interrupted"), "{signals:?}: {result}");
+        }
+        for _ in 0..5 {
+            tokio::join!(
+                round(&[libc::SIGHUP, libc::SIGINT]),
+                round(&[libc::SIGHUP, libc::SIGTERM]),
+                // Both are pending before either is delivered.
+                round(&[libc::SIGSTOP, libc::SIGINT, libc::SIGHUP, libc::SIGCONT]),
+                round(&[libc::SIGSTOP, libc::SIGHUP, libc::SIGINT, libc::SIGCONT]),
+            );
         }
     }
 
