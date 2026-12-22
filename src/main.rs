@@ -961,7 +961,9 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
             // Not `outcome.exit_code`: a signal may have come since then, just before the handlers
-            // above took over. The watcher runs on another thread.
+            // above took over. The watcher runs on another thread. If that signal is a `SIGHUP`,
+            // a second one from the closed terminal can still end the process before the output is
+            // complete, because `exit_on_signals` is active already. The exit code is then `129`.
             if agent.caught_signal().is_none() {
                 std::thread::sleep(SIGNAL_SETTLE);
             }

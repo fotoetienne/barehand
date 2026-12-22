@@ -3886,7 +3886,8 @@ fn strip_known_tool_uses(
 pub(crate) const HANGUP_WINDOW: Duration = Duration::from_millis(100);
 
 /// How long a finished headless run waits for the watcher of [`Agent::handle_signals`] to record
-/// a signal that has already arrived.
+/// a signal that has already arrived. This is best effort: on a very busy machine the watcher may
+/// take longer, and the run then exits as if there had been no signal, such as with `0`.
 pub const SIGNAL_SETTLE: Duration = Duration::from_millis(10);
 
 /// The time after a `SIGHUP` in which a `SIGINT` or `SIGTERM` is no request to hurry. Signals
