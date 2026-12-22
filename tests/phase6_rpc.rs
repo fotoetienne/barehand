@@ -784,23 +784,32 @@ const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or di
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_right_after_sighup_does_not_cut_off_a_slow_cleanup() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
-        let env = Env::new(vec![call(HARD_TO_KILL)]).await;
-        let mut p = env.ready(&[]).await;
-        p.submit("first");
-        env.bash_started().await;
-        p.signal(libc::SIGHUP);
-        // Time for the turn to take the `SIGHUP` first.
-        std::thread::sleep(Duration::from_millis(3));
-        p.signal(signal);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(p.child.try_wait().unwrap(), None);
-        env.go();
-        let code = p.exit_code().await.unwrap();
-        // `SIGTERM` ends the session too, and may be the first to arrive.
-        let term_first = signal == libc::SIGTERM && code == 143;
-        assert!(code == 129 || term_first, "{signal}: {code}");
-        assert_eq!(p.ended(code).await["status"], "interrupted");
-        assert_eq!(status(&env.session()), "interrupted");
+        loop {
+            let env = Env::new(vec![call(HARD_TO_KILL)]).await;
+            let mut p = env.ready(&[]).await;
+            p.submit("first");
+            env.bash_started().await;
+            let start = Instant::now();
+            p.signal(libc::SIGHUP);
+            // Time for the turn to take the `SIGHUP` first.
+            std::thread::sleep(Duration::from_millis(3));
+            p.signal(signal);
+            if start.elapsed() > Duration::from_millis(50) {
+                // A busy machine held this thread up, so the two were not sent together.
+                env.go();
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(p.child.try_wait().unwrap(), None);
+            env.go();
+            let code = p.exit_code().await.unwrap();
+            // `SIGTERM` ends the session too, and may be the first to arrive.
+            let term_first = signal == libc::SIGTERM && code == 143;
+            assert!(code == 129 || term_first, "{signal}: {code}");
+            assert_eq!(p.ended(code).await["status"], "interrupted");
+            assert_eq!(status(&env.session()), "interrupted");
+            break;
+        }
     }
 }
 
