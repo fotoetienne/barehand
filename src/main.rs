@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
-use barehand::cli::{Start, Target, exit_on_signals, exit_on_signals_after_hangup, resolve_start};
+use barehand::cli::{
+    Start, Target, TrustChange, change_trust, exit_on_signals, exit_on_signals_after_hangup,
+    resolve_start,
+};
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
@@ -251,6 +254,18 @@ enum Cmd {
     Docs {
         /// Document name, or the start of one.
         name: Option<String>,
+    },
+    /// Trust a folder and those below it: new sessions there load its AGENTS.md, CLAUDE.md, and
+    /// skills. Folders below that have their own decision keep it. Refuses to run inside a barehand session.
+    Trust {
+        /// The folder [default: the current directory].
+        dir: Option<PathBuf>,
+        /// Record that the folder is not trusted.
+        #[arg(long, conflicts_with = "remove")]
+        decline: bool,
+        /// Remove the decision recorded for the folder.
+        #[arg(long)]
+        remove: bool,
     },
     /// Print version, platform, configuration, and session status for an issue report.
     /// Never prints API keys, auth.json, headers, prompts, or transcripts.
@@ -1167,6 +1182,19 @@ fn main() {
     match &cli.command {
         Some(Cmd::Login { service }) => std::process::exit(login(service)),
         Some(Cmd::Docs { name }) => std::process::exit(docs::run(name.as_deref())),
+        Some(Cmd::Trust {
+            dir,
+            decline,
+            remove,
+        }) => {
+            let change = match (decline, remove) {
+                (true, _) => TrustChange::Decline,
+                (_, true) => TrustChange::Remove,
+                _ => TrustChange::Trust,
+            };
+            let dir = dir.as_deref().unwrap_or(Path::new("."));
+            std::process::exit(change_trust(&barehand_home(), dir, change));
+        }
         Some(Cmd::BugReport { session }) => {
             std::process::exit(bug_report::run(&barehand_home(), session.as_deref()))
         }

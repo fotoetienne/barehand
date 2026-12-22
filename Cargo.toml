@@ -118,6 +118,10 @@ name = "titles"
 required-features = ["cli"]
 
 [[test]]
+name = "trust_cli"
+required-features = ["cli"]
+
+[[test]]
 name = "version"
 required-features = ["cli"]
 

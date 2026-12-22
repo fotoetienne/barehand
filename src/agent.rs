@@ -4016,15 +4016,30 @@ pub fn trust_decision(projects: &BTreeMap<String, Value>, workdir: &Path) -> Opt
     trust_root(projects, workdir).map(|(_, decision)| decision)
 }
 
-fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(PathBuf, bool)> {
-    let work = std::fs::canonicalize(workdir).ok()?;
+/// The deepest registered folder containing `workdir`, and whether it is trusted.
+pub(crate) fn trust_root(
+    projects: &BTreeMap<String, Value>,
+    workdir: &Path,
+) -> Option<(PathBuf, bool)> {
+    trust_root_by(projects, workdir, |path| std::fs::canonicalize(path))
+}
+
+/// [`trust_root`] with `resolve` in place of `canonicalize`, which fails for a missing folder.
+/// Relative keys do not count: they would name another folder in every working directory.
+pub(crate) fn trust_root_by(
+    projects: &BTreeMap<String, Value>,
+    workdir: &Path,
+    resolve: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Option<(PathBuf, bool)> {
+    let work = resolve(workdir).ok()?;
     projects
         .iter()
+        .filter(|(path, _)| Path::new(path).is_absolute())
         .filter_map(|(path, v)| {
             let decision = v
                 .as_bool()
                 .or_else(|| v.get("trusted").and_then(Value::as_bool))?;
-            let root = std::fs::canonicalize(path).ok()?;
+            let root = resolve(Path::new(path)).ok()?;
             work.starts_with(&root).then_some((root, decision))
         })
         .max_by_key(|(root, _)| root.components().count())

@@ -5,8 +5,9 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
-    trust_decision,
+    trust_decision, trust_root, trust_root_by,
 };
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
@@ -273,6 +274,71 @@ pub(crate) fn exit_on_after_hangup(signals: &'static [libc::c_int]) {
 /// Records a trust decision for `workdir` in `$BAREHAND_HOME/config.json`, keeping every
 /// other key.
 pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), AgentError> {
+    set_trust(home, workdir, trusted).map(drop)
+}
+
+/// [`record_trust`], which also returns the folders below `workdir` whose own entry decides
+/// otherwise.
+fn set_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<BTreeSet<PathBuf>, AgentError> {
+    let mut exceptions = BTreeSet::new();
+    edit_projects(home, |projects| {
+        let folder = std::fs::canonicalize(workdir)?;
+        let key = folder.to_string_lossy().into_owned();
+        // An entry that reaches the folder through a link could win over the new one.
+        projects.retain(|path, _| *path == key || !names_folder(path, &folder));
+        projects.insert(key, Value::Bool(trusted));
+        let all = projects.clone().into_iter().collect();
+        exceptions = projects
+            .keys()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .filter(|path| {
+                path.starts_with(&folder)
+                    && trust_root(&all, path) == Some((path.clone(), !trusted))
+            })
+            .collect();
+        Ok(true)
+    })?;
+    Ok(exceptions)
+}
+
+/// Whether the `projects` key `path` stands for `folder`, a path from [`resolve_folder`].
+/// A relative one stands for no folder, see [`trust_root_by`].
+fn names_folder(path: &str, folder: &Path) -> bool {
+    let path = Path::new(path);
+    path.is_absolute() && resolve_folder(path).is_ok_and(|p| p == folder)
+}
+
+/// The absolute path of `dir`, which may no longer exist, without `..`, and without links in the
+/// part that exists.
+fn resolve_folder(dir: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        return Ok(real);
+    }
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(dir)?.components() {
+        match component {
+            // `resolved` has no links that this could be relative to.
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(real) = std::fs::canonicalize(&resolved) {
+                    resolved = real;
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Runs `edit` on `projects` in `$BAREHAND_HOME/config.json`, and saves the file if it returns
+/// `true`.
+fn edit_projects(
+    home: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, AgentError>,
+) -> Result<(), AgentError> {
     std::fs::create_dir_all(home)?;
     // Two processes answering at once must not drop each other's entry: the whole
     // read-modify-write runs under an exclusive lock on a sidecar file (the config itself
@@ -296,9 +362,6 @@ pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), Ag
             path.display()
         )));
     };
-    let key = std::fs::canonicalize(workdir)?
-        .to_string_lossy()
-        .into_owned();
     let projects = obj.entry("projects").or_insert_with(|| json!({}));
     let Some(projects) = projects.as_object_mut() else {
         return Err(AgentError::Other(format!(
@@ -306,10 +369,95 @@ pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), Ag
             path.display()
         )));
     };
-    projects.insert(key, Value::Bool(trusted));
-    std::fs::create_dir_all(home)?;
-    write_json_atomic(&path, &root)?;
+    if edit(projects)? {
+        write_json_atomic(&path, &root)?;
+    }
     Ok(())
+}
+
+/// What `barehand trust` does with the decision for a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustChange {
+    Trust,
+    Decline,
+    Remove,
+}
+
+/// `barehand trust`: changes the trust decision for `dir` and prints the result. Returns the
+/// exit code.
+pub fn change_trust(home: &Path, dir: &Path, change: TrustChange) -> i32 {
+    // Keeps a model from trusting a folder in passing. Its shell can unset the variable or edit
+    // `config.json`, so this is no security boundary.
+    if std::env::var_os("BAREHAND_SESSION").is_some() {
+        try_eprintln!(
+            "barehand: `barehand trust` does not run inside a barehand session (BAREHAND_SESSION \
+             is set): whether to trust a folder is for the user to decide, in a shell of their own"
+        );
+        return 1;
+    }
+    let report = match change {
+        TrustChange::Trust => decide_trust(home, dir, true),
+        TrustChange::Decline => decide_trust(home, dir, false),
+        TrustChange::Remove => remove_trust(home, dir),
+    };
+    print_result(report.map(String::into_bytes))
+}
+
+fn decide_trust(home: &Path, dir: &Path, trusted: bool) -> Result<String, String> {
+    let folder =
+        std::fs::canonicalize(dir).map_err(|e| format!("cannot find the folder {dir:?}: {e}"))?;
+    if !folder.is_dir() {
+        return Err(format!("{folder:?} is not a folder"));
+    }
+    if folder.to_str().is_none() {
+        return Err(format!(
+            "cannot record {folder:?}: its path is not valid UTF-8"
+        ));
+    }
+    let exceptions = set_trust(home, &folder, trusted)
+        .map_err(|e| format!("cannot save the trust decision: {e}"))?;
+    let done = if trusted { "trusted" } else { "not trusting" };
+    let mut report = format!("{done} {folder:?} and the folders below it");
+    if !exceptions.is_empty() {
+        let exceptions: Vec<_> = exceptions.iter().map(|p| format!("{p:?}")).collect();
+        report.push_str(", except those with their own decision: ");
+        report.push_str(&exceptions.join(", "));
+    }
+    report.push('\n');
+    Ok(report)
+}
+
+/// Removes the decision recorded for `dir` itself, which may no longer exist.
+fn remove_trust(home: &Path, dir: &Path) -> Result<String, String> {
+    let folder = resolve_folder(dir).map_err(|e| format!("cannot resolve {dir:?}: {e}"))?;
+    // Taking the lock would create `home`.
+    if !home.join("config.json").exists() {
+        return Ok(format!("no trust decision is recorded for {folder:?}\n"));
+    }
+    let mut removed = false;
+    let mut left = None;
+    edit_projects(home, |projects| {
+        let before = projects.len();
+        projects.retain(|path, _| !names_folder(path, &folder));
+        removed = projects.len() < before;
+        // Also counts missing folders, whose decisions apply once they exist again.
+        let rest = projects.clone().into_iter().collect();
+        left = trust_root_by(&rest, &folder, resolve_folder);
+        Ok(removed)
+    })
+    .map_err(|e| format!("cannot remove the trust decision: {e}"))?;
+    let mut report = if removed {
+        format!("removed the trust decision for {folder:?}\n")
+    } else {
+        format!("no trust decision is recorded for {folder:?}\n")
+    };
+    if let Some((above, trusted)) = left {
+        let decision = if trusted { "trusted" } else { "declined" };
+        report.push_str(&format!(
+            "it is still {decision}, because of the decision for {above:?}\n"
+        ));
+    }
+    Ok(report)
 }
 
 /// How the trust prompt ended.
@@ -2710,6 +2858,16 @@ mod tests {
         assert_eq!(trust_decision(&projects, &inner), Some(true));
         projects.insert(inner.to_string_lossy().into_owned(), json!(false));
         assert_eq!(trust_decision(&projects, &inner), Some(false));
+    }
+
+    #[test]
+    fn a_relative_folder_is_not_a_trust_decision() {
+        // Both name the working directory of the test.
+        let cwd = std::env::current_dir().unwrap();
+        let mut projects = std::collections::BTreeMap::from([(".".to_string(), json!(true))]);
+        assert_eq!(trust_decision(&projects, &cwd), None);
+        projects.insert(cwd.to_string_lossy().into_owned(), json!(false));
+        assert_eq!(trust_decision(&projects, &cwd), Some(false));
     }
 
     #[test]
