@@ -283,9 +283,21 @@ pub fn record_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<(), Ag
     })
 }
 
-/// Whether the `projects` key `path` stands for `folder`, a path without links.
+/// Whether the `projects` key `path` stands for `folder`, a path from [`resolve_folder`].
 fn names_folder(path: &str, folder: &Path) -> bool {
-    Path::new(path) == folder || std::fs::canonicalize(path).is_ok_and(|p| p == folder)
+    resolve_folder(Path::new(path)).is_ok_and(|p| p == folder)
+}
+
+/// The absolute path of `dir`, which may no longer exist, without links in the part that does.
+fn resolve_folder(dir: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(dir)?;
+    let resolved = path.ancestors().find_map(|existing| {
+        let rest = path.strip_prefix(existing).ok()?;
+        let real = std::fs::canonicalize(existing).ok()?.join(rest);
+        // Joining an empty rest adds a slash.
+        Some(real.components().collect())
+    });
+    Ok(resolved.unwrap_or(path))
 }
 
 /// Runs `edit` on `projects` in `$BAREHAND_HOME/config.json`, and saves the file if it returns
@@ -377,24 +389,15 @@ fn decide_trust(home: &Path, dir: &Path, trusted: bool) -> Result<String, String
 
 /// Removes the decision recorded for `dir` itself, which may no longer exist.
 fn remove_trust(home: &Path, dir: &Path) -> Result<String, String> {
-    let path = std::path::absolute(dir).map_err(|e| format!("cannot resolve {dir:?}: {e}"))?;
-    // The part that still exists is recorded without links.
-    let folder = path
-        .ancestors()
-        .find_map(|existing| {
-            let rest = path.strip_prefix(existing).ok()?;
-            let real = std::fs::canonicalize(existing).ok()?.join(rest);
-            // Joining an empty rest adds a slash.
-            Some(real.components().collect())
-        })
-        .unwrap_or(path);
+    let folder = resolve_folder(dir).map_err(|e| format!("cannot resolve {dir:?}: {e}"))?;
+    let existing = folder.ancestors().find(|p| p.exists()).unwrap_or(&folder);
     let mut removed = false;
     let mut left = None;
     edit_projects(home, |projects| {
         let before = projects.len();
         projects.retain(|path, _| !names_folder(path, &folder));
         removed = projects.len() < before;
-        left = trust_root(&projects.clone().into_iter().collect(), &folder);
+        left = trust_root(&projects.clone().into_iter().collect(), existing);
         Ok(removed)
     })
     .map_err(|e| format!("cannot remove the trust decision: {e}"))?;

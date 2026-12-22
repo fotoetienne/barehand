@@ -210,6 +210,16 @@ fn the_decision_for_a_deleted_folder_can_be_removed() {
     std::fs::remove_dir(&sub).unwrap();
     env.trust(&["--remove", key(&sub)]);
     assert_eq!(env.projects(), json!({}));
+
+    // Written by hand, with the link in it.
+    env.write_config(&json!({"projects": {key(&env.work()): true, key(&sub): false}}));
+    let out = env.trust(&["--remove", key(&sub)]);
+    let still = format!("because of the decision for {:?}\n", env.work());
+    assert!(
+        out.starts_with("removed ") && out.ends_with(&still),
+        "{out}"
+    );
+    assert_eq!(env.projects(), json!({key(&env.work()): true}));
 }
 
 #[test]
