@@ -30,6 +30,8 @@ Store an API key with `barehand login`, or export `ANTHROPIC_API_KEY` or `OPENAI
 ./target/release/barehand login anthropic
 ```
 
+With a custom `api_key_env`, the key comes from that variable, or from `barehand login <VAR>`. If `api_base` is custom too, the key stored with `barehand login anthropic` (or `openai`) is not used, so that it never goes to another host.
+
 Start an interactive session with Anthropic or OpenAI Responses:
 
 ```sh
@@ -54,6 +56,7 @@ To drive a session from another program, such as an editor or a UI, run `barehan
 In interactive mode, use these slash commands:
 
 - `/model <name>`: switch models for the current run.
+- `/model <provider> <name>`: also switch to another provider (`openai-responses`, `anthropic`, or `openai-chat`). See [Switching the provider](#switching-the-provider).
 - `/session`: show the current session's ID, directory, and cache key.
 - `/context` and `/cost`: show context usage and session cost.
 - `/output [n]`: show the full output of tool call `n`, or of the last one.
@@ -74,6 +77,24 @@ To give a session a role, pass `--append-system-prompt <text>` (adds to the buil
 ```sh
 ./target/release/barehand --append-system-prompt "You are a release manager." -- "What changed since the last tag?"
 ```
+
+### Switching the provider
+
+`/model anthropic claude-sonnet-4-6` converts the history of the session, tool calls and results included, and goes on with the new provider. Its reasoning is dropped. If something is wrong, such as a missing key, nothing changes.
+
+The new provider does not get the settings of the old one: `api_base`, `api_key_env`, `auth`, `request_extra`, `service_tier`, `max_output_tokens`, and `context_window` start with their defaults, or with what they were when the session last used that provider. For another address or key, say so in the command:
+
+```text
+/model anthropic claude-sonnet-4-6 --api-base https://gateway.example.com --api-key-env GATEWAY_KEY
+```
+
+The address is saved in the session, so it must not hold a user or password: put the key in a variable and name it with `--api-key-env`. An `--api-base` other than the provider's usual address needs `--api-key-env` or `--no-key` as well, so that the usual key does not go there unasked. To send it anyway, name its variable, such as `--api-key-env ANTHROPIC_API_KEY`.
+
+Custom headers can hold a key too. If any are set, the switch is refused until you add `--send-headers`, which sends them to the new provider as well. Switching back to a provider that already got the same headers with the same values needs no confirmation. Only those values count as confirmed: another value under the same name is warned about when the session is reopened.
+
+A `prompt.md` you wrote or changed is kept. Web searches the old provider ran are kept as text. If the history has an image or file that only the old provider can look up (by a file id, for example), the switch is refused until you remove it.
+
+The session remembers the provider, model, address, and key variable it was switched to, and uses them when you resume or fork it. Headers are not saved, so pass `-H` again. barehand warns if a flag may have been meant for the old provider; add `--provider` to say that it is not. If its `config.json` names the provider in use, as after switching back, the settings there apply.
 
 ## Configuration and gateways
 

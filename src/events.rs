@@ -23,6 +23,9 @@ const OUTPUT_SUMMARY_CHARS: usize = 2_000;
 /// The `action` of the [`AgentEvent::Recovery`] that says where an edit was saved.
 pub(crate) const UNDO_SWITCH: &str = "undo_switch";
 
+/// The same for an edit in the format of the provider used before a switch.
+pub(crate) const STALE_EDIT: &str = "stale_edit";
+
 /// Token and cost counters accumulated over the whole session, earlier runs included.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageTotals {
@@ -349,7 +352,7 @@ fn warn(message: &str) {
     let _ = write_warning(message);
 }
 
-/// Prints the report of an edit that was set aside when a provider switch was undone, and ignores
+/// Prints the report of an edit that was set aside because of a provider switch, and ignores
 /// every other event. For [`crate::agent::AgentBuilder::print_edits_set_aside`].
 pub(crate) struct SetAsidePrinter<W> {
     write: W,
@@ -375,7 +378,7 @@ impl<W: Fn(&str) -> std::io::Result<()>> SetAsidePrinter<W> {
 
     pub(crate) fn event(&self, event: &AgentEvent) {
         if let AgentEvent::Recovery {
-            action: UNDO_SWITCH,
+            action: UNDO_SWITCH | STALE_EDIT,
             message,
             ..
         } = event

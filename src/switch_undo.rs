@@ -7,13 +7,15 @@
 //! whatever it holds, since anyone may edit it: content that is neither the original nor the
 //! converted transcript is first saved in a file of its own, and reported.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    ConfigError, Meta, PendingPrompt, PromptOverride, ProviderKind, read_optional_file,
+    ConfigError, Meta, PendingPrompt, PromptOverride, ProviderKind, ProviderSettings,
+    read_optional_file,
 };
 use crate::session::{
     SessionError, sha256_hex, sync_dir, write_bytes_atomic, write_bytes_atomic_if,
@@ -40,6 +42,8 @@ struct SwitchedMeta {
     /// Missing in a record of a version that did not save it, as in the `meta.json` of one.
     #[serde(default)]
     transcript_format: Option<ProviderKind>,
+    #[serde(default)]
+    provider_settings: BTreeMap<ProviderKind, ProviderSettings>,
 }
 
 impl SwitchedMeta {
@@ -58,6 +62,7 @@ impl SwitchedMeta {
             prompt_no_tools: meta.prompt_no_tools,
             prompt_pending: meta.prompt_pending,
             transcript_format: meta.transcript_format,
+            provider_settings: meta.provider_settings,
         }
     }
 }
@@ -194,6 +199,7 @@ impl SwitchUndo {
         meta.prompt_no_tools = old.prompt_no_tools;
         meta.prompt_pending = old.prompt_pending;
         meta.transcript_format = old.transcript_format;
+        meta.provider_settings = old.provider_settings;
     }
 
     /// The original `transcript.json`.
@@ -266,7 +272,7 @@ impl SwitchUndo {
         let mut saved_as = None;
         restore(&transcript_path, |now| {
             if let Some(edit) = now.filter(|raw| self.is_transcript_edit(raw)) {
-                saved_as = Some(set_edit_aside(&state_dir, &edit)?);
+                saved_as = Some(set_edit_aside(&state_dir, EditKind::Undone, &edit)?);
             }
             Ok(self.original_transcript())
         })?;
@@ -298,12 +304,44 @@ pub(crate) fn unreported_path(state_dir: &Path) -> PathBuf {
     state_dir.join("switch_edits.unreported")
 }
 
-/// Saves an edit of `transcript.json` that undoing a switch replaces, as
-/// `.state/switch_edit.<hash>.json`. It is listed as unreported first, so that a process which
+/// Why an edit of `transcript.json` was set aside. The name of its file says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditKind {
+    /// Undoing a switch replaced it: `switch_edit.<hash>.json`.
+    Undone,
+    /// It is in the format of the provider used before a switch: `stale_edit.<hash>.json`.
+    Stale,
+}
+
+impl EditKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Undone => "switch_edit",
+            Self::Stale => "stale_edit",
+        }
+    }
+
+    /// Of the edit saved as `path`.
+    pub(crate) fn of(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with(Self::Stale.prefix()) {
+            Self::Stale
+        } else {
+            Self::Undone
+        }
+    }
+}
+
+/// Saves an edit of `transcript.json` that is about to be replaced as
+/// `.state/<prefix>.<hash>.json`. It is listed as unreported first, so that a process which
 /// stops at any point after the save leaves it to the next one to report. Returns its path.
-pub(crate) fn set_edit_aside(state_dir: &Path, edit: &[u8]) -> Result<PathBuf, SessionError> {
+pub(crate) fn set_edit_aside(
+    state_dir: &Path,
+    kind: EditKind,
+    edit: &[u8],
+) -> Result<PathBuf, SessionError> {
     // Named by its content, so that trying again does not save it twice.
-    let name = format!("switch_edit.{}.json", &sha256_hex(edit)[..12]);
+    let name = format!("{}.{}.json", kind.prefix(), &sha256_hex(edit)[..12]);
     let list_path = unreported_path(state_dir);
     let list = read_if_exists(&list_path)?.unwrap_or_default();
     let mut list = String::from_utf8_lossy(&list).into_owned();
@@ -366,25 +404,34 @@ pub(crate) fn recover(dir: &Path) -> Result<Option<SwitchUndo>, SessionError> {
     Ok(Some(undo))
 }
 
-/// [`Meta::transcript_format`] of the session in `dir`, as it is once an unfinished switch is
-/// undone. Takes no lock and changes nothing, so a caller without the lock has to check again.
-pub(crate) fn recorded_format(dir: &Path) -> Result<Option<ProviderKind>, ConfigError> {
-    recorded_format_with(dir, read_optional_file)
+/// What a switch recorded in [`Meta`] about the provider: the only fields needed here, of
+/// `meta.json` and of the metadata in the undo record.
+#[derive(Default, Deserialize)]
+pub(crate) struct Recorded {
+    #[serde(default)]
+    pub(crate) transcript_format: Option<ProviderKind>,
+    #[serde(default)]
+    pub(crate) provider_settings: BTreeMap<ProviderKind, ProviderSettings>,
 }
 
-fn recorded_format_with(
+/// [`Meta::transcript_format`] of the session in `dir`. See [`recorded`].
+pub(crate) fn recorded_format(dir: &Path) -> Result<Option<ProviderKind>, ConfigError> {
+    Ok(recorded(dir)?.transcript_format)
+}
+
+/// What the session in `dir` recorded, as it is once an unfinished switch is undone. Takes no
+/// lock and changes nothing, so a caller without the lock has to check again.
+pub(crate) fn recorded(dir: &Path) -> Result<Recorded, ConfigError> {
+    recorded_with(dir, read_optional_file)
+}
+
+fn recorded_with(
     dir: &Path,
     mut read: impl FnMut(&Path) -> Result<Option<String>, ConfigError>,
-) -> Result<Option<ProviderKind>, ConfigError> {
-    /// The only field needed here, of `meta.json` and of the metadata in the record.
-    #[derive(Default, Deserialize)]
-    struct Format {
-        #[serde(default)]
-        transcript_format: Option<ProviderKind>,
-    }
+) -> Result<Recorded, ConfigError> {
     #[derive(Deserialize)]
     struct Record {
-        meta: Format,
+        meta: Recorded,
     }
     fn parse<T: serde::de::DeserializeOwned>(path: &Path, raw: &str) -> Result<T, ConfigError> {
         serde_json::from_str(raw).map_err(|e| {
@@ -400,15 +447,14 @@ fn recorded_format_with(
         // A switch saves the record before `meta.json`, and an undo removes it after that. So
         // without a record, `meta.json` counts if it did not change meanwhile.
         if let Some(raw) = read(&record_path)? {
-            return Ok(parse::<Record>(&record_path, &raw)?.meta.transcript_format);
+            return Ok(parse::<Record>(&record_path, &raw)?.meta);
         }
         let now = read(&meta_path)?;
         if now == meta {
-            let format = match now {
-                Some(raw) => parse(&meta_path, &raw)?,
-                None => Format::default(),
+            return match now {
+                Some(raw) => parse(&meta_path, &raw),
+                None => Ok(Recorded::default()),
             };
-            return Ok(format.transcript_format);
         }
         meta = now;
     }
@@ -513,11 +559,15 @@ mod tests {
         let (dir, meta_path) = (session.root.path(), session.state().join("meta.json"));
         let mut meta: Meta = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         meta.transcript_format = Some(Anthropic);
+        let settings = ProviderSettings::of(&crate::Config::default());
+        meta.provider_settings.insert(Anthropic, settings);
         write_meta(&meta_path, &meta).unwrap();
         // The last save of the switch is done, but its record is still there.
         assert_eq!(recorded_format(dir).unwrap(), None);
+        assert!(recorded(dir).unwrap().provider_settings.is_empty());
         session.undo().unwrap();
         assert_eq!(recorded_format(dir).unwrap(), None);
+        assert!(recorded(dir).unwrap().provider_settings.is_empty());
 
         write_meta(&meta_path, &meta).unwrap();
         assert_eq!(recorded_format(dir).unwrap(), Some(Anthropic));
@@ -536,7 +586,7 @@ mod tests {
         meta.transcript_format = Some(Anthropic);
         write_meta(&meta_path, &meta).unwrap();
         let mut undone = false;
-        let format = recorded_format_with(dir, |path| {
+        let recorded = recorded_with(dir, |path| {
             // Between the first read of `meta.json` and the one of the record.
             if path.ends_with("switch_undo.json") && !std::mem::replace(&mut undone, true) {
                 session.undo().unwrap();
@@ -544,7 +594,7 @@ mod tests {
             read_optional_file(path)
         });
         assert!(undone);
-        assert_eq!(format.unwrap(), None);
+        assert_eq!(recorded.unwrap().transcript_format, None);
     }
 
     #[test]

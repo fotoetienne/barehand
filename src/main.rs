@@ -1,5 +1,6 @@
 mod docs;
 
+use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
-use barehand::config::Config;
+use barehand::config::{Config, ConfirmedHeaders, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
@@ -80,7 +81,7 @@ fn tls_check(url: &str) -> i32 {
     })
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "barehand",
     version = env!("BAREHAND_VERSION"),
@@ -198,7 +199,7 @@ impl Cli {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Cmd {
     /// Store an API key in $BAREHAND_HOME/auth.json.
     Login { service: String },
@@ -264,7 +265,71 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())
 }
 
+/// Names the flags that may have been meant for the provider a session had before it was
+/// switched: a model the new one does not have, or a key or address that is not for it. `None` if there are
+/// none, or if `--provider` says which provider they are for.
+fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
+    let old = loaded.switched_from.filter(|_| cli.provider.is_none())?;
+    let cfg = &loaded.config;
+    let mut flags: Vec<String> = Vec::new();
+    if cli
+        .model
+        .as_ref()
+        .is_some_and(|m| m != cfg.effective_model())
+    {
+        flags.push("--model".into());
+    }
+    // Also together: they may be the old provider's gateway and its key.
+    if cli
+        .api_base
+        .as_ref()
+        .is_some_and(|base| base != cfg.effective_api_base())
+    {
+        flags.push("--api-base".into());
+    }
+    if cli
+        .api_key_env
+        .as_ref()
+        .is_some_and(|var| var != cfg.effective_api_key_env())
+    {
+        flags.push("--api-key-env".into());
+    }
+    for raw in &cli.headers {
+        // An invalid one is reported when it is applied.
+        if let Ok((name, value)) = parse_header(raw)
+            && !loaded.confirmed_headers.contains(&name, &value)
+        {
+            flags.push(format!("--header {name}"));
+        }
+    }
+    (!flags.is_empty()).then(|| {
+        format!(
+            "the session was switched from the provider {} to {}, which is used with {} (if \
+             that was meant for {0}, requests may fail, or an API key go to the wrong address; \
+             if not, add --provider {1})",
+            old.name(),
+            cfg.provider.name(),
+            flags.join(", ")
+        )
+    })
+}
+
 impl Cli {
+    /// The flags without those that belong to one provider. Of the headers, those in
+    /// `confirmed` stay.
+    fn for_another_provider(&self, confirmed: &ConfirmedHeaders) -> Self {
+        let mut flags = self.clone();
+        flags.provider = None;
+        flags.model = None;
+        flags.api_base = None;
+        flags.api_key_env = None;
+        flags.headers.retain(|raw| {
+            // An invalid one is kept, to be reported.
+            parse_header(raw).map_or(true, |(name, value)| confirmed.contains(&name, &value))
+        });
+        flags
+    }
+
     /// The session `--resume`, `--fork`, and `--continue` select.
     fn start(&self) -> Start {
         match (&self.resume, self.continue_session) {
@@ -328,6 +393,9 @@ impl Cli {
 fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Config, String> {
     let loaded = Config::load(home, dir, false).map_err(|e| e.to_string())?;
     for w in &loaded.warnings {
+        eprintln!("barehand: warning: {w}");
+    }
+    if let Some(w) = switched_flags_warning(&loaded, cli) {
         eprintln!("barehand: warning: {w}");
     }
     let mut cfg = loaded.config;
@@ -444,7 +512,7 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
     // A fork was asked for with its whole history. Without a flag nothing is checked.
     let policy = match &target {
         Target::Dir(_) => cli.cold_policy(),
-        Target::New | Target::Fork(_) => None,
+        Target::New | Target::Fork { .. } => None,
     };
     let mut forked = None;
     let mut builder = match target {
@@ -457,7 +525,7 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
             };
             Agent::open(dir).config(cfg)
         }
-        Target::Fork(parent) => {
+        Target::Fork { dir: parent, .. } => {
             let (child, cfg) =
                 Session::fork_and_load(&parent, &root, |dir| load_resumed_config(cli, home, dir))?;
             forked = Some(child.dir.clone());
@@ -786,13 +854,27 @@ fn run_interactive(cli: Cli) -> i32 {
         prompt_override: cli.prompt_override(),
         initial_prompt: cli.initial_prompt.clone(),
         cold: cli.cold_policy().unwrap_or_else(|| cli.default_policy()),
-        load_config: Box::new(move |dir| {
+        load_config: Box::new(move |dir, first_provider, running| {
             let loaded = Config::load(&load_home, dir, true).map_err(|e| e.to_string())?;
             for w in &loaded.warnings {
                 warn(w);
             }
+            let mut flags = Cow::Borrowed(&cli);
+            // Later sessions, and forks of one whose provider was switched, can use another
+            // provider than the flags were written for. It must not get their key or address.
+            let named = cli.provider.as_deref().filter(|_| dir.is_none());
+            let provider = match named {
+                Some(name) => parse_enum("provider", name)?,
+                None => running.unwrap_or(loaded.config.provider),
+            };
+            if first_provider.is_some_and(|first| first != provider) {
+                flags = Cow::Owned(cli.for_another_provider(&loaded.confirmed_headers));
+            }
+            if let Some(w) = switched_flags_warning(&loaded, &flags) {
+                warn(&w);
+            }
             let mut cfg = loaded.config;
-            apply_overrides(&mut cfg, &cli)?;
+            apply_overrides(&mut cfg, &flags)?;
             Ok(cfg)
         }),
     })

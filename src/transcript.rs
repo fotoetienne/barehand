@@ -34,6 +34,8 @@
 //!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
 //!   While that record exists the switch did not happen, and recovery restores the original
 //!   files from it, after saving an edit of `transcript.json` as `switch_edit.<hash>.json`.
+//!   After a switch, an edit in the old provider's format is saved as `stale_edit.<hash>.json`
+//!   and replaced by the history of the session.
 //!   `transcript.json` is compared right before it is replaced: an edit made since the original
 //!   was read for the record fails the switch, and is set aside like that.
 //!   The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
@@ -60,13 +62,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use crate::config::{Meta, PendingPrompt, ProviderKind};
+use crate::config::{Meta, PendingPrompt, ProviderKind, ProviderSettings};
 use crate::images::{snapshot_file, snapshot_path_images};
-use crate::providers::convert::convert;
+use crate::providers::convert::{convert, foreign_item, unconvertible};
 use crate::session::{
     SessionError, sha256_hex, write_bytes_atomic, write_bytes_atomic_if, write_meta,
 };
-use crate::switch_undo::{self, FileUndo, SwitchUndo};
+use crate::switch_undo::{self, EditKind, FileUndo, SwitchUndo, set_edit_aside};
 
 /// Fixed token estimate for one image block.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
@@ -107,6 +109,12 @@ pub enum EditOutcome {
     Invalid {
         error: String,
     },
+    /// The file was in the format of the provider used before a switch. It was saved as
+    /// `saved_as`, and `transcript.json` holds the history of the session again.
+    SetAside {
+        error: String,
+        saved_as: PathBuf,
+    },
     Adopted {
         old_items: Vec<Value>,
         new_items: Vec<Value>,
@@ -135,7 +143,8 @@ pub enum StartRecovery {
     /// unaccepted edit. The session is pending with `rollback_tried_with_tail` cleared and
     /// anchors pruned; `last_good` is untouched.
     PendingEdit,
-    /// `transcript.json` was missing or unparsable; `last_good` was restored and the session
+    /// `transcript.json` was missing, unparsable, or in the format of the provider used before
+    /// a switch, and then saved in a file of its own; `last_good` was restored and the session
     /// is clean.
     RestoredLastGood,
 }
@@ -484,21 +493,39 @@ impl TranscriptStore {
         true
     }
 
-    /// Why `transcript.json` cannot be parsed as it is on disk now; `None` if it can, or if it
+    /// Why `transcript.json` cannot be used as it is on disk now; `None` if it can, or if it
     /// is missing, since then there is no edit to lose. [`Self::load_if_edited`] says so only
     /// the first time it reads such a file.
-    pub(crate) fn parse_error_on_disk(&self) -> Result<Option<String>, SessionError> {
+    pub(crate) fn parse_error_on_disk(&self, meta: &Meta) -> Result<Option<String>, SessionError> {
         match std::fs::read(&self.path) {
-            Ok(raw) => Ok(parse_items(&raw).err()),
+            Ok(raw) => self.check_edit(&raw, meta),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
+    /// Why `raw`, the content of `transcript.json`, cannot be used. What this store wrote is not
+    /// questioned.
+    fn check_edit(&self, raw: &[u8], meta: &Meta) -> Result<Option<String>, SessionError> {
+        if raw == Self::serialize_items(&self.items)? {
+            return Ok(None);
+        }
+        Ok(parse_edit(raw, meta).err().map(|e| e.message))
+    }
+
+    /// Saves `raw`, a `transcript.json` in the format of the provider used before a switch, in a
+    /// file of its own.
+    fn set_stale_edit_aside(&self, raw: &[u8]) -> Result<PathBuf, SessionError> {
+        let state_dir = self.session_dir().join(".state");
+        set_edit_aside(&state_dir, EditKind::Stale, raw)
+    }
+
     /// Detects an external edit of `transcript.json` and adopts it when it matters.
     ///
     /// `when` labels the edit site (`"between turns"` skips the image-view classifier).
-    /// On `Invalid`, `transcript_sha` is advanced so the same broken file warns once.
+    /// On `Invalid`, `transcript_sha` is advanced so the same broken file warns once. A file in
+    /// the format of the provider used before a switch is replaced, so that the history can still
+    /// be saved: see [`EditOutcome::SetAside`].
     pub fn load_if_edited(
         &mut self,
         meta: &mut Meta,
@@ -525,11 +552,21 @@ impl TranscriptStore {
         if sha == self.transcript_sha {
             return Ok(EditOutcome::Unchanged);
         }
-        let mut parsed = match parse_items(&raw) {
+        let mut parsed = match parse_edit(&raw, meta) {
             Ok(items) => items,
-            Err(error) => {
+            Err(e) if e.stale => {
+                let saved_as = self.set_stale_edit_aside(&raw)?;
+                // `inflight.json` stays: the results of a running batch are not among the items.
+                let meta_path = self.session_dir().join(".state").join("meta.json");
+                self.save_files(false, meta, &meta_path)?;
+                return Ok(EditOutcome::SetAside {
+                    error: e.message,
+                    saved_as,
+                });
+            }
+            Err(e) => {
                 self.transcript_sha = sha;
-                return Ok(EditOutcome::Invalid { error });
+                return Ok(EditOutcome::Invalid { error: e.message });
             }
         };
         let saved_len = self.saved_len.min(self.items.len());
@@ -690,8 +727,11 @@ impl TranscriptStore {
     /// stays as it is, even if [`Self::load_if_edited`] has already reported it.
     ///
     /// An edit made after that write does not stop the switch. It counts as an edit of the
-    /// converted transcript, although its items are in `src`'s schema if the other program read
-    /// the file before the switch. Nothing checks that when the edit is loaded.
+    /// converted transcript. If the other program read the file before the switch, its items are
+    /// in `src`'s schema, and loading the edit sets it aside.
+    ///
+    /// Fails without any change if the history has content that only `src` can use, such as an
+    /// image it knows by an id.
     pub fn switch_api(
         &mut self,
         src: ProviderKind,
@@ -699,19 +739,35 @@ impl TranscriptStore {
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
-        self.switch_api_and_prompt(src, dst, None, meta, meta_path)
+        let mut settings = meta.provider_settings.clone();
+        // Of an earlier switch to `dst`. Whoever calls this may use others now.
+        settings.remove(&dst);
+        self.switch_api_and_prompt(src, dst, None, settings, meta, meta_path)
     }
 
-    /// [`Self::switch_api`] that also replaces `prompt.md`, after the undo record was saved.
+    /// [`Self::switch_api`] that also replaces `prompt.md`, after the undo record was saved, and
+    /// records `settings`.
     pub(crate) fn switch_api_and_prompt(
         &mut self,
         src: ProviderKind,
         dst: ProviderKind,
         prompt: Option<(&str, PendingPrompt)>,
+        settings: BTreeMap<ProviderKind, ProviderSettings>,
         meta: &mut Meta,
         meta_path: &Path,
     ) -> Result<(), SessionError> {
         self.undo_unfinished_switch()?;
+        let refuse = |why: String| {
+            SessionError::Io(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("cannot switch the provider: {why}"),
+            ))
+        };
+        if src != dst
+            && let Some(why) = unconvertible(&self.items)
+        {
+            return Err(refuse(why));
+        }
         let state_dir = self.session_dir().join(".state");
         let prompt_path = self.session_dir().join("prompt.md");
         // Removed first: it is idempotent, and a failure here leaves everything untouched.
@@ -733,11 +789,10 @@ impl TranscriptStore {
         }
         // `transcript_sha` matches this one as well once it was reported. It is not in
         // `self.items` either.
-        if let Some(Err(error)) = transcript.original().map(parse_items) {
-            return Err(SessionError::Io(std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!("cannot switch the provider: transcript.json cannot be used ({error})"),
-            )));
+        if let Some(raw) = transcript.original()
+            && let Some(error) = self.check_edit(raw, meta)?
+        {
+            return Err(refuse(format!("transcript.json cannot be used ({error})")));
         }
         let undo = SwitchUndo::new(
             transcript,
@@ -759,6 +814,7 @@ impl TranscriptStore {
         meta.cache_anchors.clear();
         meta.prev_cache_anchors.clear();
         meta.transcript_format = Some(dst);
+        meta.provider_settings = settings;
         self.tail_recorded = 0;
         self.baseline_tokens = None;
         self.context_est = None;
@@ -897,7 +953,9 @@ impl TranscriptStore {
     ///
     /// A provider switch that did not finish is undone first.
     ///
-    /// - `transcript.json` missing or unparsable: restore `last_good`, clean.
+    /// - `transcript.json` missing, unparsable, or in the format of the provider used before a
+    ///   switch: restore `last_good`, clean. In the last case the file is saved first, as
+    ///   `.state/stale_edit.<hash>.json`.
     /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`.
     /// - otherwise, if it equals `last_good`: clean, with cache anchors cleared.
     /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
@@ -927,10 +985,23 @@ impl TranscriptStore {
         }
         let last_good = self.read_last_good()?;
         let interrupted = self.read_inflight()?.unwrap_or_default();
+        let mut stale = None;
         let disk = match std::fs::read(&self.path) {
-            Ok(raw) => parse_items(&raw)
-                .ok()
-                .map(|items| (sha256_hex(&raw), items)),
+            Ok(raw) => {
+                let sha = sha256_hex(&raw);
+                // What this store saved is not questioned.
+                if sha == meta.transcript_sha {
+                    parse_items(&raw).ok().map(|items| (sha, items))
+                } else {
+                    match parse_edit(&raw, meta) {
+                        Ok(items) => Some((sha, items)),
+                        Err(e) => {
+                            stale = e.stale.then_some(raw);
+                            None
+                        }
+                    }
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -943,6 +1014,9 @@ impl TranscriptStore {
                         "transcript.json is unusable and transcript.last_good.json is missing or unreadable",
                     ))
                 })?;
+                if let Some(raw) = stale {
+                    self.set_stale_edit_aside(&raw)?;
+                }
                 // Anchors that fit inside `last_good` stay; a crashed save that shortened
                 // the history can leave longer ones behind.
                 meta.set_edit_state(EditState::Clean);
@@ -1027,6 +1101,33 @@ pub(crate) fn parse_items(raw: &[u8]) -> Result<Vec<Value>, String> {
         return Err(format!("item {i} is not a JSON object"));
     }
     Ok(items)
+}
+
+/// [`parse_items`] for a `transcript.json` that another program may have written. After a
+/// provider switch it also fails for items in another provider's format, which come from a
+/// program that read the file before the switch.
+fn parse_edit(raw: &[u8], meta: &Meta) -> Result<Vec<Value>, UnusableEdit> {
+    let items = parse_items(raw).map_err(|message| UnusableEdit {
+        message,
+        stale: false,
+    })?;
+    let foreign = meta
+        .transcript_format
+        .and_then(|format| foreign_item(&items, format));
+    match foreign {
+        None => Ok(items),
+        Some(message) => Err(UnusableEdit {
+            message,
+            stale: true,
+        }),
+    }
+}
+
+/// Why [`parse_edit`] failed.
+struct UnusableEdit {
+    message: String,
+    /// It is a transcript, but for another provider.
+    stale: bool,
 }
 
 fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {

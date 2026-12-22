@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::Signals;
-use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, WriteWarning};
+use crate::events::{AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, WriteWarning};
 use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize, sanitize_part};
 
 /// Output of up to this many lines is shown whole.
@@ -59,7 +59,7 @@ impl SessionPrinter {
 impl<W: Fn(&str) -> std::io::Result<()>> SessionPrinter<W> {
     pub(crate) fn event(&self, event: AgentEvent) {
         if let AgentEvent::Recovery {
-            action: UNDO_SWITCH,
+            action: UNDO_SWITCH | STALE_EDIT,
             ..
         } = &event
         {

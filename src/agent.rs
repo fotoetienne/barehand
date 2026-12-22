@@ -28,10 +28,13 @@ use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::calltrace::{CallTrace, default_trace_dir};
 use crate::config::{
     CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
-    ProviderKind, SessionStatus, append_to_prompt, read_optional_file, render_overridden_prompt,
-    rerender_for_tool_mode, strip_appended,
+    ProviderKind, ProviderSettings, SessionStatus, append_to_prompt, is_generated_prompt,
+    read_optional_file, redact_url, render_overridden_prompt, rerender_for_tool_mode,
+    strip_appended,
 };
-use crate::events::{AgentEvent, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output};
+use crate::events::{
+    AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output,
+};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::journal::{Journal, now_ts, status_name, write_result};
@@ -47,7 +50,7 @@ use crate::session::{
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
     write_meta,
 };
-use crate::switch_undo::{mark_edits_reported, recorded_format, unreported_edits};
+use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore};
 use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
@@ -77,8 +80,37 @@ pub enum AgentError {
     /// A problem with what the caller supplied (an empty or unreadable task), not a crash.
     #[error("{0}")]
     Usage(String),
+    /// [`Agent::switch`] would have sent custom headers to another provider without
+    /// [`ModelSwitch::send_headers`]. Nothing was changed.
+    #[error(
+        "the provider was not changed: {to} would also get the custom headers now in use, \
+         and they may hold a key: {names}"
+    )]
+    HeadersNotConfirmed {
+        /// Without the values.
+        names: String,
+        to: &'static str,
+    },
     #[error("{0}")]
     Other(String),
+}
+
+/// What [`Agent::switch`] changes. `None` keeps a setting.
+#[derive(Clone, Default)]
+pub struct ModelSwitch {
+    pub provider: Option<ProviderKind>,
+    pub model: Option<String>,
+    /// The reasoning effort.
+    pub effort: Option<String>,
+    /// Where the new provider is, if not at its usual address. Only with another provider.
+    pub api_base: Option<String>,
+    /// The environment variable with the key for the new provider. Only with another provider.
+    pub api_key_env: Option<String>,
+    /// The custom headers (`extra_headers`) may go to the new provider.
+    pub send_headers: bool,
+    /// The new provider needs no key. Only with another provider. An `api_base` at another
+    /// address than the provider's usual one needs this or `api_key_env`.
+    pub no_key: bool,
 }
 
 /// How one `run_turn` ended.
@@ -218,7 +250,8 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Says where the edits went that undoing a provider switch replaced, except those in `told`.
+/// Says where the edits went that were set aside because of a provider switch, except those in
+/// `told`.
 /// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
 fn report_edits(
     state: &Path,
@@ -233,14 +266,22 @@ fn report_edits(
         return;
     }
     for path in &edits {
+        let (action, what) = match EditKind::of(path) {
+            EditKind::Undone => (
+                UNDO_SWITCH,
+                "an unfinished provider switch was undone; transcript.json had been edited \
+                 meanwhile, and that edit was saved as",
+            ),
+            EditKind::Stale => (
+                STALE_EDIT,
+                "transcript.json was saved in the format of another provider than the session \
+                 was switched to, so its own history was put back; that edit was saved as",
+            ),
+        };
         events(AgentEvent::Recovery {
             turn,
-            action: UNDO_SWITCH,
-            message: format!(
-                "an unfinished provider switch was undone; transcript.json had been edited \
-                 meanwhile, and that edit was saved as {}",
-                path.display()
-            ),
+            action,
+            message: format!("{what} {}", path.display()),
         });
     }
     told.append(&mut edits);
@@ -494,16 +535,7 @@ impl AgentBuilder {
         let prompt_path = session.dir.join("prompt.md");
         let current = std::fs::read_to_string(&prompt_path)?;
         // A session resumed with the other `no_tools` setting needs the other prompt.
-        // Sessions older than `prompt_transcript_path` do not say which spelling of the path
-        // the prompt holds, so a directory opened through a symlink tries the real one too.
-        let transcript_paths = match &session.meta.prompt_transcript_path {
-            Some(path) => vec![path.clone()],
-            None => std::iter::once(session.dir.clone())
-                .chain(std::fs::canonicalize(&session.dir).ok())
-                .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
-                .collect(),
-        };
-        if let Some(rendered) = transcript_paths.iter().find_map(|path| {
+        if let Some(rendered) = prompt_transcript_paths(&session).iter().find_map(|path| {
             rerender_for_tool_mode(&current, &cfg, &session.meta, path, self.interactive)
         }) {
             let meta_path = session.meta_path();
@@ -592,8 +624,8 @@ fn check_format(format: Option<ProviderKind>, other: ProviderKind) -> Result<(),
     let (format, other) = (format.name(), other.name());
     Err(AgentError::Usage(format!(
         "the session's history is in the format of the provider {format}, so it cannot be \
-         opened with {other}; open it with {format}, or without naming a provider (only `Agent::switch_api` converts \
-         the history to another one)"
+         opened with {other}; open it with {format}, or without naming a provider (only a switch in the \
+         session, such as `/model`, converts the history to another one)"
     )))
 }
 
@@ -706,6 +738,19 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
         cache_key: CacheKey(meta.cache_key.clone()),
         meta,
     })
+}
+
+/// The paths of `transcript.json` that a generated `prompt.md` may hold. Sessions older than
+/// `prompt_transcript_path` do not say which spelling it is, so a directory opened through a
+/// symlink has the real one too.
+fn prompt_transcript_paths(session: &Session) -> Vec<String> {
+    match &session.meta.prompt_transcript_path {
+        Some(path) => vec![path.clone()],
+        None => std::iter::once(session.dir.clone())
+            .chain(std::fs::canonicalize(&session.dir).ok())
+            .map(|d| d.join("transcript.json").to_string_lossy().into_owned())
+            .collect(),
+    }
 }
 
 /// Replaces `prompt.md` after announcing it in `meta.json`, so a crash in between is resolved
@@ -1023,9 +1068,10 @@ impl Agent {
     /// rejects it.
     ///
     /// The new provider is recorded in the session, and later opens use it. The configuration
-    /// is not: a model, an API base or a key variable that only fits the new provider has to be
-    /// passed again. Otherwise the new provider's key goes to the configured `api_base`, and
-    /// configured `request_extra` and `extra_headers` go to the new provider. See
+    /// is not ([`Agent::switch`] does that): a model, an API base or a key variable that only
+    /// fits the new provider has to be passed again. Otherwise the new provider's key goes to
+    /// the configured `api_base`, and configured `request_extra` and `extra_headers` go to the
+    /// new provider. See
     /// [`Agent::warnings`].
     ///
     /// Fails if the file was edited after `start` and cannot be parsed: the edit stays on disk,
@@ -1047,74 +1093,111 @@ impl Agent {
                 provider.kind().name()
             )));
         }
-        let src = self.cfg.provider;
-        if src != dst {
-            // Recovery reads the history, and repairs it in the format of the old provider.
-            self.start()?;
-            // `start` does nothing on an agent that already started. A missing file has no edit
-            // to adopt, and the note that it cannot be used would be wrong: the switch writes it.
-            if self.session.transcript_path().try_exists()? {
-                self.sync_transcript("between turns")?;
+        if self.cfg.provider == dst {
+            self.provider = provider;
+            return Ok(());
+        }
+        let mut cfg = self.cfg.clone();
+        cfg.provider = dst;
+        let mut settings = self.session.meta.provider_settings.clone();
+        // Of an earlier switch to `dst`: they are not in use now.
+        settings.remove(&dst);
+        self.change_api(cfg, provider, settings)
+    }
+
+    /// The part of [`Agent::switch_api`] that changes the session: converts the history for
+    /// `cfg.provider`, another provider than the current one, records `settings`, and installs
+    /// `cfg` and `provider`.
+    fn change_api(
+        &mut self,
+        cfg: Config,
+        provider: AnyProvider,
+        settings: BTreeMap<ProviderKind, ProviderSettings>,
+    ) -> Result<(), AgentError> {
+        let (src, dst) = (self.cfg.provider, cfg.provider);
+        // Recovery reads the history, and repairs it in the format of the old provider.
+        self.start()?;
+        // `start` does nothing on an agent that already started. A missing file has no edit
+        // to adopt, and the note that it cannot be used would be wrong: the switch writes it.
+        if self.session.transcript_path().try_exists()? {
+            self.sync_transcript("between turns")?;
+        }
+        // Asks the file, since only the first sync that finds a malformed edit reports it.
+        if let Some(error) = self.store.parse_error_on_disk(&self.session.meta)? {
+            return Err(AgentError::Usage(format!(
+                "cannot switch the API: {} was edited but cannot be used ({error}); fix it \
+                 and try again",
+                self.session.transcript_path().display()
+            )));
+        }
+        // Everything fallible runs before any in-memory state moves. The store changes the
+        // files as one step: it undoes all of them, `prompt.md` included, if it fails.
+        let path_str = self
+            .session
+            .meta
+            .prompt_transcript_path
+            .clone()
+            .unwrap_or_else(|| {
+                self.session
+                    .transcript_path()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        // A prompt the user wrote or changed stays. The generated ones differ by provider.
+        let kept = match std::fs::read_to_string(self.session.dir.join("prompt.md")) {
+            Ok(prompt) => {
+                let paths = prompt_transcript_paths(&self.session);
+                (!is_generated_prompt(&prompt, &self.cfg, &self.session.meta, &paths))
+                    .then_some(prompt)
             }
-            // Asks the file, since only the first sync that finds a malformed edit reports it.
-            if let Some(error) = self.store.parse_error_on_disk()? {
-                return Err(AgentError::Usage(format!(
-                    "cannot switch the API: {} was edited but cannot be used ({error}); fix it \
-                     and try again",
-                    self.session.transcript_path().display()
-                )));
-            }
-            // Everything fallible runs before any in-memory state moves. The store changes the
-            // files as one step: it undoes all of them, `prompt.md` included, if it fails.
-            let path_str = self
-                .session
-                .meta
-                .prompt_transcript_path
-                .clone()
-                .unwrap_or_else(|| {
-                    self.session
-                        .transcript_path()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-            let rendered = render_overridden_prompt(
-                &self.cfg,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let is_kept = kept.is_some();
+        let prompt = kept.unwrap_or_else(|| {
+            render_overridden_prompt(
+                &cfg,
                 dst,
                 self.session.meta.prompt_override.as_ref(),
                 &path_str,
                 self.interactive,
-            );
-            let meta_path = self.session.meta_path();
-            let meta = &mut self.session.meta;
-            let pending = PendingPrompt {
-                change: meta.prompt_override.clone(),
-                sha: sha256_hex(rendered.as_bytes()),
-                no_tools: self.cfg.no_tools,
-                transcript_path: Some(path_str),
-                cache_key: meta.cache_key.clone(),
-            };
-            let switched = self.store.switch_api_and_prompt(
-                src,
-                dst,
-                Some((&rendered, pending)),
-                meta,
-                &meta_path,
-            );
-            // Undoing this switch, or an earlier one first, may have moved an edit out of
-            // `transcript.json`.
-            self.report_edits_set_aside();
-            switched?;
-            self.cfg.provider = dst;
-            self.system_prompt = rendered;
-            self.notes.push(
-                "[harness] the API changed, so the transcript was converted to the new format \
-                 (reasoning was dropped and tool call ids may have been renamed)."
-                    .to_string(),
-            );
-            // `last_good` is now the converted live transcript, with the strips in it.
-            self.stripped_images = false;
-            self.stripped_reasoning = false;
+            )
+        });
+        let meta_path = self.session.meta_path();
+        let meta = &mut self.session.meta;
+        let pending = PendingPrompt {
+            change: meta.prompt_override.clone(),
+            sha: sha256_hex(prompt.as_bytes()),
+            no_tools: cfg.no_tools,
+            transcript_path: Some(path_str),
+            cache_key: meta.cache_key.clone(),
+        };
+        let switched = self.store.switch_api_and_prompt(
+            src,
+            dst,
+            (!is_kept).then_some((prompt.as_str(), pending)),
+            settings,
+            meta,
+            &meta_path,
+        );
+        // Undoing this switch, or an earlier one first, may have moved an edit out of
+        // `transcript.json`.
+        self.report_edits_set_aside();
+        switched?;
+        self.cfg = cfg;
+        self.system_prompt = prompt;
+        let mut note = "[harness] the API changed, so the transcript was converted to the new \
+                        format (reasoning was dropped and tool call ids may have been renamed)."
+            .to_string();
+        if is_kept && !self.cfg.no_tools {
+            // The prompt may still describe the format of the old one.
+            note.push_str(" To view an image now, add this item to it: ");
+            note.push_str(dst.image_part_hint());
         }
+        self.notes.push(note);
+        // `last_good` is now the converted live transcript, with the strips in it.
+        self.stripped_images = false;
+        self.stripped_reasoning = false;
         self.provider = provider;
         Ok(())
     }
@@ -1243,49 +1326,152 @@ impl Agent {
         Ok(())
     }
 
-    /// Switches model, and provider when the conversion layer supports it, for the next
-    /// turn. The history stays as it is; nothing changes when the new provider cannot be
-    /// built.
+    /// [`Agent::switch`] with nothing but a provider and a model. `None` keeps a setting.
     pub fn switch_model(
         &mut self,
         provider: Option<ProviderKind>,
         model: Option<String>,
     ) -> Result<(), AgentError> {
-        self.switch_model_and_effort(provider, model, None)
+        self.switch(ModelSwitch {
+            provider,
+            model,
+            ..ModelSwitch::default()
+        })
     }
 
-    /// [`Agent::switch_model`] that also sets the reasoning effort. `None` keeps a setting.
-    pub fn switch_model_and_effort(
-        &mut self,
-        provider: Option<ProviderKind>,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> Result<(), AgentError> {
+    /// Switches the model, and the provider if `to` names another one, for the next turn.
+    ///
+    /// With the provider unchanged the history stays as it is, and the session does not record
+    /// the change. Another provider converts the history as [`Agent::switch_api`] does, and the
+    /// session records it with its settings, so that it can be reopened.
+    ///
+    /// Another provider gets none of the settings in [`ProviderSettings`]: it starts with those
+    /// it had when the session last used it, else with its defaults, its own address and key
+    /// variable included, and then with what `to` says. Custom headers can hold a key as well,
+    /// so with any of them set this fails with [`AgentError::HeadersNotConfirmed`] unless
+    /// [`ModelSwitch::send_headers`] is set.
+    ///
+    /// The configuration, the headers, and the API key are checked before anything changes. On an
+    /// error the provider, the model, and the history stay in effect.
+    pub fn switch(&mut self, to: ModelSwitch) -> Result<(), AgentError> {
+        let src = self.cfg.provider;
+        let dst = to.provider.unwrap_or(src);
+        if to.model.as_ref().is_some_and(|m| m.trim().is_empty()) {
+            return Err(AgentError::Usage("the model is empty".to_string()));
+        }
+        if dst == src && (to.api_base.is_some() || to.api_key_env.is_some() || to.no_key) {
+            return Err(AgentError::Usage(format!(
+                "the API base and the key can only be set when changing the provider, which is \
+                 {} already",
+                src.name()
+            )));
+        }
+        if to.no_key && to.api_key_env.is_some() {
+            return Err(AgentError::Usage(
+                "a key variable and no key cannot both be given".to_string(),
+            ));
+        }
         let mut cfg = self.cfg.clone();
-        if let Some(e) = effort {
-            cfg.reasoning_effort = e;
+        if dst != src {
+            // Those the session already sent to `dst`, with these values, need no confirmation.
+            let known = self.session.meta.provider_settings.get(&dst);
+            let all_known = cfg.extra_headers.iter().all(|(name, value)| {
+                known.is_some_and(|known| known.headers.contains(name, value))
+            });
+            if !all_known && !to.send_headers {
+                let names: Vec<&str> = cfg.extra_headers.keys().map(String::as_str).collect();
+                return Err(AgentError::HeadersNotConfirmed {
+                    names: names.join(", "),
+                    to: dst.name(),
+                });
+            }
+            self.settings_for(dst, &to)?.apply_to(&mut cfg);
+            cfg.provider = dst;
+            cfg.enforce_no_tools();
         }
-        let switching_provider = provider.is_some_and(|p| p != cfg.provider);
-        if let Some(p) = provider {
-            cfg.provider = p;
+        if let Some(model) = to.model {
+            cfg.model = Some(model);
         }
-        if let Some(m) = model {
-            cfg.model = Some(m);
+        if let Some(effort) = to.effort {
+            cfg.reasoning_effort = effort;
         }
         cfg.validate()?;
         // Also covers `ANTHROPIC_CUSTOM_HEADERS`, which `validate` does not read.
-        custom_headers(&cfg, cfg.provider)?;
-        if switching_provider {
-            return Err(AgentError::Other(format!(
-                "cannot switch to provider {:?} yet: cross-provider conversion is not available",
-                cfg.provider
-            )));
+        custom_headers(&cfg, dst)?;
+        let provider = build_provider(&cfg, &self.home)?;
+        if dst != src {
+            let mut settings = self.session.meta.provider_settings.clone();
+            let mut left = ProviderSettings::of(&self.cfg);
+            if let Some(known) = settings.get(&src) {
+                // A header added since may only have been warned about.
+                left.headers.clone_from(&known.headers);
+            }
+            settings.insert(src, left);
+            settings.insert(dst, ProviderSettings::of(&cfg));
+            return self.change_api(cfg, provider, settings);
         }
-        self.provider = build_provider(&cfg, &self.home)?;
+        self.provider = provider;
         self.cfg = cfg;
         // Another model does not share the cache of this one.
         self.session.meta.prefix_changed = true;
         Ok(())
+    }
+
+    /// The settings `dst` starts with, with the address and key `to` names.
+    fn settings_for(
+        &self,
+        dst: ProviderKind,
+        to: &ModelSwitch,
+    ) -> Result<ProviderSettings, AgentError> {
+        let known = self.session.meta.provider_settings.get(&dst).cloned();
+        let mut settings = known.unwrap_or_else(|| ProviderSettings::fresh(&self.cfg, dst));
+        if let Some(base) = &to.api_base {
+            // Not echoed: it can hold a password.
+            let url = reqwest::Url::parse(base)
+                .ok()
+                .filter(|u| u.has_host() && matches!(u.scheme(), "http" | "https"))
+                .ok_or_else(|| {
+                    AgentError::Usage("the API base is not an http or https URL".to_string())
+                })?;
+            // The path of the endpoint is appended to the text.
+            if url.query().is_some() || url.fragment().is_some() {
+                return Err(AgentError::Usage(
+                    "the API base must not have a query or a fragment".to_string(),
+                ));
+            }
+            // It is saved in `meta.json`, which the model can read.
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(AgentError::Usage(
+                    "the API base must not hold a user or password; name the variable with \
+                     the key in --api-key-env instead"
+                        .to_string(),
+                ));
+            }
+            settings.api_base = Some(base.clone());
+            // A key named for another address is not for this one.
+            settings.api_key_env = None;
+            // Nor is the provider's usual key, unless the user says so.
+            let usual = base.trim_end_matches('/') == dst.default_api_base();
+            if !usual && !to.no_key && to.api_key_env.is_none() {
+                return Err(AgentError::Usage(format!(
+                    "{} is not the usual address of {}, so its usual key is not sent there \
+                     unasked: name the variable with the key for it in --api-key-env (also \
+                     {} for the usual one), or add --no-key",
+                    redact_url(base),
+                    dst.name(),
+                    dst.default_api_key_env()
+                )));
+            }
+        }
+        if to.no_key {
+            settings.api_key_env = None;
+            settings.auth = "none".to_string();
+        }
+        if let Some(var) = &to.api_key_env {
+            settings.api_key_env = Some(var.clone());
+            settings.auth = "api_key".to_string();
+        }
+        Ok(settings)
     }
 
     // ----- start -----
@@ -2671,7 +2857,8 @@ impl Agent {
         error.to_string()
     }
 
-    /// Says where the edits went that undoing a provider switch replaced, if anyone listens.
+    /// Says where the edits went that were set aside because of a provider switch, if anyone
+    /// listens.
     /// Otherwise that is left to a later process. So is a list that cannot be read: a report
     /// must not stop the caller from handling what it loaded.
     ///
@@ -2711,6 +2898,12 @@ impl Agent {
                     .map(|raw| sha256_hex(&raw));
                 self.notes.push(format!(
                     "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
+                ));
+            }
+            EditOutcome::SetAside { error, saved_as } => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but cannot be used ({error}); the edit was saved as {} and the previous transcript was put back.",
+                    saved_as.display()
                 ));
             }
             EditOutcome::Adopted {
@@ -4943,7 +5136,7 @@ mod tests {
     async fn an_edit_is_reported_again_until_the_event_is_delivered() {
         let session = session_with_two_turns();
         let state = session.dir.join(".state");
-        crate::switch_undo::set_edit_aside(&state, b"{edit").unwrap();
+        crate::switch_undo::set_edit_aside(&state, EditKind::Undone, b"{edit").unwrap();
         for (delivered, expected) in [(false, 1), (true, 1), (true, 0)] {
             let mut agent = session.open(false, None).unwrap();
             let count = Arc::new(AtomicI32::new(0));
