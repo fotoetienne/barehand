@@ -1022,10 +1022,66 @@ pub fn run(opts: Options) -> i32 {
     rt.block_on(run_async(opts))
 }
 
+/// Every `SIGINT` and `SIGTERM` in the order they arrived. Tokio only tells that at least one came
+/// since it was last asked, so a second `Ctrl-C` would be lost while the main loop is blocked, for
+/// example by a slow disk at the end of a turn.
+#[cfg(unix)]
+struct Requests {
+    /// The signal handlers write one byte for each signal.
+    arrived: tokio::net::UnixStream,
+    handlers: Vec<signal_hook_registry::SigId>,
+}
+
+#[cfg(unix)]
+impl Requests {
+    fn new() -> std::io::Result<Self> {
+        use std::io::Write as _;
+        let (arrived, handler_end) = std::os::unix::net::UnixStream::pair()?;
+        arrived.set_nonblocking(true)?;
+        handler_end.set_nonblocking(true)?;
+        let mut requests = Self {
+            arrived: tokio::net::UnixStream::from_std(arrived)?,
+            handlers: Vec::new(),
+        };
+        for (sig, byte) in [(libc::SIGINT, b'I'), (libc::SIGTERM, b'T')] {
+            let out = handler_end.try_clone()?;
+            // SAFETY: the action only calls `write`, which is async-signal-safe and does not
+            // wait. The registry puts `errno` back.
+            let id = unsafe {
+                signal_hook_registry::register(sig, move || {
+                    let _ = (&out).write(&[byte]);
+                })
+            }?;
+            requests.handlers.push(id);
+        }
+        Ok(requests)
+    }
+
+    /// Cancel-safe.
+    async fn next(&mut self) -> Sig {
+        use tokio::io::AsyncReadExt as _;
+        let mut byte = [0];
+        match self.arrived.read(&mut byte).await {
+            Ok(1) if byte == *b"I" => Sig::Int,
+            Ok(1) => Sig::Term,
+            // Not possible: the handlers keep the other end open.
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Requests {
+    fn drop(&mut self) {
+        for id in self.handlers.drain(..) {
+            signal_hook_registry::unregister(id);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) struct Signals {
-    int: tokio::signal::unix::Signal,
-    term: tokio::signal::unix::Signal,
+    requests: Requests,
     /// `None` when `SIGHUP` was ignored at the start (`nohup`), and stays so.
     hup: Option<tokio::signal::unix::Signal>,
     /// The first one [`Signals::next`] returned that ends the session.
@@ -1044,8 +1100,7 @@ impl Signals {
             Some(signal(SignalKind::hangup())?)
         };
         Ok(Self {
-            int: signal(SignalKind::interrupt())?,
-            term: signal(SignalKind::terminate())?,
+            requests: Requests::new()?,
             hup,
             ended: None,
             window: HangupWindow::default(),
@@ -1062,7 +1117,8 @@ impl Signals {
         self.ended
     }
 
-    /// Cancel-safe. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
+    /// Cancel-safe. Returns each `SIGINT` and `SIGTERM`, also if several came since the last call;
+    /// a `SIGHUP` that came more than once counts as one. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
     /// handling of an earlier one, but the others do. That order is not enough when only the
     /// `SIGHUP` has arrived, so the others are dropped for a short time after it
     /// ([`HANGUP_WINDOW`]).
@@ -1070,8 +1126,7 @@ impl Signals {
         let sig = loop {
             let sig = tokio::select! {
                 biased;
-                _ = self.int.recv() => Sig::Int,
-                _ = self.term.recv() => Sig::Term,
+                sig = self.requests.next() => sig,
                 _ = async {
                     match &mut self.hup {
                         Some(hup) => hup.recv().await,
@@ -1177,6 +1232,23 @@ mod signal_tests {
         late.arrived(libc::SIGTERM);
         late.arrived(libc::SIGINT);
         assert_eq!(late.late.load(Ordering::SeqCst), libc::SIGTERM, "the first");
+    }
+
+    /// As when the main loop is blocked while the user presses `Ctrl-C` twice.
+    #[tokio::test]
+    async fn signals_that_arrive_before_the_first_is_handled_all_count() {
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
+        let mut signals = Signals::new().unwrap();
+        for raw in [libc::SIGINT, libc::SIGINT, libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: the handler is installed.
+            unsafe { libc::raise(raw) };
+        }
+        for sig in [Sig::Int, Sig::Int, Sig::Term, Sig::Int] {
+            let next = tokio::time::timeout(Duration::from_secs(10), signals.next()).await;
+            assert_eq!(next, Ok(sig));
+        }
+        let next = tokio::time::timeout(Duration::from_millis(50), signals.next()).await;
+        assert!(next.is_err(), "{next:?}");
     }
 
     /// The order that cut the cleanup short: the `SIGHUP` is taken before the other arrives.
