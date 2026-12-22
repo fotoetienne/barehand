@@ -360,9 +360,11 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
         "command": "echo ok",
         "payload": "x".repeat(1_050_000),
     });
+    let start = Instant::now();
     barehand::hooks::HookRunner::run_blocking(&big_hook, &huge_event, &workdir, &cancel)
         .await
         .expect("1mb unread stdin hook must succeed without deadlock or BrokenPipe");
+    assert!(start.elapsed() < Duration::from_secs(60));
 
     #[cfg(unix)]
     {
