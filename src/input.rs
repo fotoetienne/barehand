@@ -558,7 +558,8 @@ impl Input {
         Ok(caught.map_or(Ended::Exited(status), Ended::Terminate))
     }
 
-    /// Reads the answer to `question`, which stays out of the history.
+    /// Reads the answer to `question`, which stays out of the history. In the editor, what was typed
+    /// before the question was on the screen does not answer it, and is dropped.
     pub(crate) async fn answer(&mut self, question: &str, signals: &mut Signals) -> Read {
         self.separate = true;
         self.read(question, false, signals).await
@@ -587,6 +588,11 @@ impl Input {
                     try_eprintln!(
                         "barehand: the prompt editor failed ({err}); reading plain lines"
                     );
+                    if !message {
+                        // Typed before the question that is printed below.
+                        // SAFETY: tcflush has no preconditions.
+                        unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+                    }
                     self.source = Source::Lines(spawn_text_reader());
                     separate = message;
                 }
@@ -919,6 +925,7 @@ impl Editor {
             label: message.then(|| control.clone()),
             above: None,
             drawn: Mutex::default(),
+            drop_keys: AtomicBool::new(!message),
         };
         let _guard = TerminalGuard::new()?;
         let (tx, mut rx) = oneshot::channel();
@@ -997,6 +1004,7 @@ impl Editor {
             label: Some(control.clone()),
             above: Some(above.clone()),
             drawn: Mutex::default(),
+            drop_keys: AtomicBool::new(false),
         };
         let editor = self.message.take();
         let history = self.history_on.then(|| self.history.clone());
@@ -1697,6 +1705,9 @@ struct IndentedPrompt {
     above: Option<Arc<Above>>,
     /// What was last drawn in front of the marker.
     drawn: Mutex<String>,
+    /// Drop the keys typed so far when this is next drawn: they were not meant for a question that
+    /// was not on the screen yet.
+    drop_keys: AtomicBool,
 }
 
 impl IndentedPrompt {
@@ -1767,6 +1778,10 @@ impl Prompt for IndentedPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
         if let Some(control) = &self.label {
             control.waiting.store(true, Ordering::SeqCst);
+        }
+        if self.drop_keys.swap(false, Ordering::SeqCst) {
+            // Also those that `crossterm` has read already.
+            while event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok() {}
         }
         let left = self.render_above();
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2003,7 +2018,9 @@ fn start_holding() {
     unsafe { libc::tcsetattr(0, libc::TCSANOW, &mode) };
 }
 
-/// Puts the terminal in its normal mode if it holds the keys.
+/// Puts the terminal in its normal mode if it holds the keys. In the background, that would stop this
+/// process, so [`HOLDING`] stays set: a shell may give the terminal back in that mode, which must not
+/// be recorded as the normal one. Changes the shell makes to the settings meanwhile can be missed.
 fn leave_holding() {
     if !HOLDING.load(Ordering::SeqCst) || !in_foreground() {
         return;
@@ -2054,6 +2071,8 @@ impl RawMode {
             return Err(std::io::Error::other("the terminal settings are not known"));
         };
         let mut raw = *normal;
+        // `exit_now` keeps it, so that this cannot change the mode after it.
+        let hold = lock_hold();
         // SAFETY: `raw` is a valid termios.
         let set = unsafe {
             libc::cfmakeraw(&mut raw);
@@ -2064,6 +2083,7 @@ impl RawMode {
         }
         RAW.store(true, Ordering::SeqCst);
         HOLDING.store(false, Ordering::SeqCst);
+        drop(hold);
         write_stdout(b"\x1b[?2004h");
         Ok(Self)
     }
@@ -2283,6 +2303,7 @@ mod tests {
             label: None,
             above: None,
             drawn: Mutex::default(),
+            drop_keys: AtomicBool::new(false),
         };
         let bold = BoldText { separator };
         assert_eq!(prompt.render_prompt_left(), "");

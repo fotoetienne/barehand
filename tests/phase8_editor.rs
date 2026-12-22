@@ -2600,6 +2600,30 @@ async fn a_message_typed_before_the_prompt_opens_is_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn text_typed_before_the_trust_question_does_not_answer_it() {
+    let env = Env::new(vec![], json!({"projects": {}})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // No answer, so the next session asks again.
+    term.keys("\r");
+    term.prompt(2).await;
+    let held_up = HeldUp::new(&env);
+    term.keys("/new\r");
+    held_up.during(&term, || term.keys("yes\r")).await;
+    // The second question.
+    term.prompt(3).await;
+    // Nothing is left in front of this.
+    term.keys("n\r");
+    term.prompt(4).await;
+    let cfg: Value = serde_json::from_str(&env.read("home/config.json")).unwrap();
+    let work = std::fs::canonicalize(env.path("work")).unwrap();
+    assert_eq!(cfg["projects"][work.to_str().unwrap()], json!(false));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lines_pasted_before_the_prompt_opens_stay_one_draft() {
     let env = Env::new(vec![], json!({})).await;
     let term = env.spawn();
