@@ -3835,9 +3835,14 @@ async fn an_anthropic_edit_before_signed_thinking_is_kept_and_the_thinking_remov
         user("a second message of the same role"),
         json!({"role": "assistant", "content": [
             {"type": "thinking", "thinking": "more", "signature": "SIG_TWO"},
+            {"type": "redacted_thinking", "data": "HIDDEN_TWO"},
             {"type": "text", "text": "SECOND-REPLY"},
+            {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "echo hi"}},
         ]}),
-        user("go on"),
+        // The tool turn is still active: its thinking goes too, but the pair stays.
+        json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "TOOL-OUTPUT"},
+        ]}),
     ];
     let dir = saved_session(&env, &items);
     let mut cfg = env.cfg();
@@ -3857,12 +3862,15 @@ async fn an_anthropic_edit_before_signed_thinking_is_kept_and_the_thinking_remov
         sent(0)["messages"].to_string(),
         sent(1)["messages"].to_string(),
     );
-    for thinking in ["SIG_ONE", "REDACTED", "SIG_TWO"] {
+    for thinking in ["SIG_ONE", "REDACTED", "SIG_TWO", "HIDDEN_TWO"] {
         assert!(first.contains(thinking), "{thinking}: {first}");
         assert!(!retry.contains(thinking), "{thinking}: {retry}");
     }
-    for kept in ["EDITED", "VISIBLE-REPLY", "SECOND-REPLY"] {
+    for kept in ["EDITED", "VISIBLE-REPLY", "SECOND-REPLY", "TOOL-OUTPUT"] {
         assert!(retry.contains(kept), "{kept}: {retry}");
+    }
+    for half in [r#""id":"tu_1""#, r#""tool_use_id":"tu_1""#] {
+        assert_eq!(retry.matches(half).count(), 1, "{half}: {retry}");
     }
     assert!(!retry.contains("ORIGINAL"), "{retry}");
     assert!(!agent.meta().transcript_edit_pending);

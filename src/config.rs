@@ -1130,6 +1130,18 @@ impl Config {
             .any(|key| self.request_extra.contains_key(*key))
     }
 
+    /// Says so when `reasoning_effort` asks for no thinking and the model cannot turn it off.
+    pub fn effort_warning(&self) -> Option<String> {
+        use crate::providers::anthropic::{always_thinks, is_effort_off};
+        let (effort, model) = (&self.reasoning_effort, self.effective_model());
+        (self.provider == ProviderKind::Anthropic && is_effort_off(effort) && always_thinks(model))
+            .then(|| {
+                format!(
+                    "{model} cannot turn thinking off (reasoning_effort \"{effort}\"); using effort \"low\""
+                )
+            })
+    }
+
     /// Drops [`Self::ignored_tool_keys`] from the configuration requests are built with.
     pub(crate) fn enforce_no_tools(&mut self) {
         for key in self.ignored_tool_keys() {
