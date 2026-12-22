@@ -789,6 +789,8 @@ async fn a_signal_right_after_sighup_does_not_cut_off_a_slow_cleanup() {
         p.submit("first");
         env.bash_started().await;
         p.signal(libc::SIGHUP);
+        // Time for the turn to take the `SIGHUP` first.
+        std::thread::sleep(Duration::from_millis(3));
         p.signal(signal);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(p.child.try_wait().unwrap(), None);
