@@ -110,7 +110,7 @@ impl ResponsesProvider {
         // (the user can still cancel).
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
 
-        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
+        let mut retried = run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let mut req = self
                 .client
                 .post(&url)
@@ -181,7 +181,9 @@ impl ResponsesProvider {
             billable.settle();
             Ok(parsed)
         })
-        .await
+        .await;
+        retried.result = retried.result.map_err(|e| e.with_sent_images(&body));
+        retried
     }
 
     /// Items the loop appends to the transcript, the runnable tool calls, and

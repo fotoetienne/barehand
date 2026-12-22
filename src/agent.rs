@@ -2745,6 +2745,8 @@ impl Agent {
         let edited_in_flight = self.sync_transcript("mid-turn")?;
 
         let text = err.to_string();
+        // The notes are for the model.
+        let note_text = err.note_text();
         let mut facts = self.cascade_facts();
         let mut step = cascade_step(err, &facts);
         // Whatever step the error calls for, it was about the history without this edit.
@@ -2764,7 +2766,7 @@ impl Agent {
                 CascadeStep::RollbackEdit,
                 "send_new_edit",
                 &format!(
-                    "[harness] the API rejected the previous request ({text}). transcript.json was edited while that request was running, so the edited transcript is sent now."
+                    "[harness] the API rejected the previous request ({note_text}). transcript.json was edited while that request was running, so the edited transcript is sent now."
                 ),
             );
         }
@@ -2801,11 +2803,11 @@ impl Agent {
             CascadeStep::RollbackEdit => {
                 let note = if kept_tail {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
+                        "[harness] the API rejected your transcript edit ({note_text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
                     )
                 } else {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state; anything added since then, including user messages, was removed."
+                        "[harness] the API rejected your transcript edit ({note_text}). The transcript was restored to its last accepted state; anything added since then, including user messages, was removed."
                     )
                 };
                 // Saved without the note first: after a crash, a file equal to `last_good` is

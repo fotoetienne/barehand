@@ -119,7 +119,7 @@ impl AnthropicProvider {
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
         let user_agent = format!("barehand/{}", env!("CARGO_PKG_VERSION"));
 
-        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
+        let mut retried = run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let mut req = self
                 .client
                 .post(&url)
@@ -185,7 +185,9 @@ impl AnthropicProvider {
             billable.settle();
             Ok(parsed)
         })
-        .await
+        .await;
+        retried.result = retried.result.map_err(|e| e.with_sent_images(&body));
+        retried
     }
 
     /// Items the loop appends to the transcript (one `assistant` message), the runnable

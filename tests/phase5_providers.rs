@@ -729,6 +729,27 @@ mod anthropic {
         );
     }
 
+    #[tokio::test]
+    async fn a_request_too_large_counts_the_images_that_were_sent() {
+        let error =
+            json!({"type": "error", "error": {"type": "request_too_large", "message": "Too big"}});
+        let event = format!("event: error\ndata: {error}\n\n");
+        for reply in [
+            Reply::status(413, &error.to_string()),
+            Reply::sse_bytes(event.as_bytes()),
+        ] {
+            let server = MockServer::start(vec![reply]).await;
+            let mut cfg = cfg_for(&server, "claude-sonnet-4-5");
+            cfg.stream_max_retries = 0;
+            let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}});
+            let items = [json!({"role": "user", "content": [image, image]})];
+            let sent = Harness::new().send(&cfg, &items, None).await;
+            let err = sent.result.unwrap_err();
+            let images = err.sent_images.expect("the images are counted");
+            assert_eq!((images.count, images.encoded_bytes), (2, 8), "{err}");
+        }
+    }
+
     #[test]
     fn path_images_materialize_in_messages_bare_items_and_tool_results() {
         let dir = TempDir::new().unwrap();
@@ -2161,6 +2182,25 @@ mod chat {
         ] {
             assert_eq!(effort(&cfg(LOCAL, model), &[tool()]), want, "{model}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_413_counts_the_images_that_were_sent() {
+        let server = MockServer::start(vec![Reply::status(413, "Payload Too Large")]).await;
+        let harness = Harness::new();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        std::fs::write(harness.dir.path().join("a.png"), png).unwrap();
+        let items = [
+            json!({"type": "image", "path": "a.png"}),
+            // Sent as text.
+            json!({"type": "image", "path": "missing.png"}),
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]}),
+        ];
+        let sent = harness.send_items(&cfg_for(&server), &items, None).await;
+        let images = sent.result.unwrap_err().sent_images.unwrap();
+        assert_eq!(images.count, 2);
+        assert_eq!(images.encoded_bytes, png.len().div_ceil(3) * 4 + 4);
     }
 
     #[tokio::test]

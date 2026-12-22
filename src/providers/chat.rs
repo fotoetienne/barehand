@@ -169,6 +169,7 @@ impl ChatProvider {
             let used = ctx.items.iter().flat_map(calls);
             rename_repeated_ids(new, used.map(|tc| str_field(tc, "id")).collect());
         }
+        retried.result = retried.result.map_err(|e| e.with_sent_images(&body));
         retried
     }
 
