@@ -475,6 +475,9 @@ impl Session {
                 }
                 config.extend(prior.saved_settings.clone());
             }
+            // So that switching back restores the old provider's address, key, and confirmed
+            // headers. `config.json` names the provider in use, so nothing else is recorded.
+            meta.provider_settings = prior.meta.provider_settings.clone();
             meta.prior_cost_usd = prior.meta.chain_cost_usd();
             meta.prior_cost_known = prior.meta.chain_cost_known();
             write_bytes_atomic(
