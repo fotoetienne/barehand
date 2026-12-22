@@ -3,8 +3,8 @@
 //!
 //! The terminal is in raw mode only while the editor is on the screen: while [`Input::read`]
 //! waits, and during a turn ([`TypeAhead`]). `Ctrl-C` then sends the `SIGINT` that the terminal
-//! would send. In between, it keeps the keys for the next prompt ([`Input::hold_keys`]), except
-//! while something runs that can take long or use the terminal: then it is in its normal mode.
+//! would send. Afterwards, it keeps the keys for the next prompt ([`Input::hold_keys`]), or is in its
+//! normal mode while a command, its output, or a turn without the editor has the terminal.
 
 use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
@@ -237,19 +237,19 @@ impl Input {
         }
     }
 
-    /// Has the terminal keep what is typed for the next prompt, also after the editor or the list
-    /// has closed, until [`Input::release_keys`]. In its normal mode it would act on some keys
+    /// Has the terminal keep what is typed for the next prompt once the editor or the list closes,
+    /// until [`Input::release_keys`]. In its normal mode it would act on some keys
     /// itself: Linux drops `Ctrl-D`, and `Enter` would only start a new line in the next prompt.
     fn hold_keys(&mut self) -> std::io::Result<()> {
-        if self.held.is_none() && in_foreground() {
+        if self.held.is_none() {
             self.held = Some(TerminalGuard::new()?);
-            hold_keys();
         }
+        *lock_hold() = true;
         Ok(())
     }
 
-    /// Puts the terminal in its normal mode until the next prompt. Comes before anything that uses
-    /// the terminal, or that takes long, so that the user sees what they type and can suspend it.
+    /// Puts the terminal in its normal mode until the next prompt, for what uses the terminal or
+    /// prints a lot. The user then sees what they type, and can suspend it.
     pub(crate) fn release_keys(&mut self) {
         if self.held.is_some() {
             release_keys();
@@ -288,13 +288,14 @@ impl Input {
     /// this process is in the background, where using the terminal would stop it.
     /// [`Input::end_type_ahead`] comes after it.
     pub(crate) fn type_ahead(&mut self, printer: &Printer, label: &str) -> Option<TypeAhead> {
-        let Source::Editor(e) = &mut self.source else {
-            return None;
-        };
-        let ahead = if !self.look.terminal || !same_terminal() || !in_foreground() || hung_up() {
-            None
-        } else {
-            e.type_ahead(printer, label).ok()
+        let usable = self.look.terminal && same_terminal() && in_foreground() && !hung_up();
+        if usable && matches!(self.source, Source::Editor(_)) {
+            // If it fails, so does the editor.
+            let _ = self.hold_keys();
+        }
+        let ahead = match &mut self.source {
+            Source::Editor(e) if usable => e.type_ahead(printer, label).ok(),
+            _ => None,
         };
         if ahead.is_none() {
             self.release_keys();
@@ -497,7 +498,8 @@ impl Input {
             }
         };
         if done.is_none() {
-            self.release_keys();
+            // The thread may still end later.
+            release_keys();
             restore_terminal();
         }
         match (caught, done) {
@@ -1207,6 +1209,8 @@ impl TypeAhead {
             self.draft = Some(failed.report(printer));
         }
         printer.print_directly();
+        // The rest of the turn runs without the editor.
+        release_keys();
     }
 
     pub(crate) fn set_label(&self, text: &str) {
@@ -1347,7 +1351,7 @@ fn build_editor(
         .use_kitty_keyboard_enhancement(true)
 }
 
-/// Reads one prompt on the current thread. The terminal is back in its normal mode afterwards.
+/// Reads one prompt on the current thread. The terminal is not in raw mode afterwards.
 fn read_with(
     editor: &mut Reedline,
     history: Option<&Path>,
@@ -1948,10 +1952,11 @@ static RAW: AtomicBool = AtomicBool::new(false);
 /// Ends the process at once. Unlike [`std::process::exit`], gives the terminal back first if the
 /// editor has it.
 pub(crate) fn exit_now(code: i32) -> ! {
-    if RAW.load(Ordering::SeqCst) {
+    // Kept until the end, so that the thread with the editor does not change the mode after this.
+    let mut hold = lock_hold();
+    *hold = false;
+    if RAW.load(Ordering::SeqCst) || HOLDING.load(Ordering::SeqCst) {
         restore_terminal();
-    } else {
-        leave_holding();
     }
     std::process::exit(code);
 }
@@ -1963,24 +1968,20 @@ static HOLD: Mutex<bool> = Mutex::new(false);
 /// The terminal holds the keys: it is neither in raw mode nor in its normal one.
 static HOLDING: AtomicBool = AtomicBool::new(false);
 
-/// See [`Input::hold_keys`]. [`save_normal_mode`] comes first.
-fn hold_keys() {
-    let mut hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
-    *hold = true;
-    if !RAW.load(Ordering::SeqCst) {
-        start_holding();
-    }
+fn lock_hold() -> std::sync::MutexGuard<'static, bool> {
+    HOLD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// See [`Input::release_keys`].
 fn release_keys() {
-    let mut hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hold = lock_hold();
     *hold = false;
     leave_holding();
 }
 
 /// Like raw mode, except that `Ctrl-C` and `Ctrl-\` still send their signals, and that output looks
-/// as usual. Nothing is echoed: the prompt shows what was typed.
+/// as usual. Nothing is echoed: the prompt shows what was typed. Bracketed paste stays on, or each
+/// line of a pasted text would be entered on its own.
 fn start_holding() {
     // SAFETY: as in `save_normal_mode`.
     let Some(normal) = (unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }) else {
@@ -2007,6 +2008,7 @@ fn leave_holding() {
     if !HOLDING.load(Ordering::SeqCst) || !in_foreground() {
         return;
     }
+    write_stdout(b"\x1b[?2004l");
     // SAFETY: as in `save_normal_mode`.
     if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
         // SAFETY: `normal` is a valid termios.
@@ -2069,17 +2071,22 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        write_stdout(b"\x1b[?2004l");
-        let hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        let hold = lock_hold();
+        let holds = *hold;
         // SAFETY: as in `save_normal_mode`.
         let normal = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() };
-        if *hold {
+        if holds {
             start_holding();
         } else if let Some(normal) = normal {
             // SAFETY: `normal` is a valid termios.
             unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
         }
         RAW.store(false, Ordering::SeqCst);
+        // Writing can block, and `exit_now` must not wait for that.
+        drop(hold);
+        if !holds {
+            write_stdout(b"\x1b[?2004l");
+        }
     }
 }
 

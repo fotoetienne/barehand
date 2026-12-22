@@ -459,8 +459,8 @@ impl Term {
         .await;
     }
 
-    /// Waits until the editor has been opened again after it printed `text`. A key sent before
-    /// that may reach the terminal while it is not in raw mode, where `Ctrl-D` gets lost.
+    /// Waits until the editor has been opened again after it printed `text`. `text` must not occur
+    /// in earlier output, or a key can be sent too early, to whatever is on the screen then.
     async fn prompt_after(&self, text: &str) {
         wait_until("the next prompt", self, || {
             let out = self.output();
@@ -1341,8 +1341,8 @@ async fn a_new_label_does_not_give_the_terminal_back() {
         out.rfind("cache warm") > out.rfind("writing a savepoint")
     })
     .await;
-    // Only after the first message and after its turn.
-    assert_eq!(term.output().matches(PASTE_OFF).count(), 2);
+    // Only before the first message, during its turn, and after it.
+    assert_eq!(term.output().matches(PASTE_ON).count(), 3);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -2461,6 +2461,10 @@ async fn the_list_of_sessions_is_filtered_and_left() {
     .await;
     on_screen(&term, "4/4").await;
     term.keys(CTRL_C);
+    wait_until("the end of the list", &term, || {
+        term.output().matches(FIRST_SCREEN).count() == 2
+    })
+    .await;
     term.prompt_after(FIRST_SCREEN).await;
     term.keys("/session\r");
     term.shows("cache    ").await;
@@ -2555,8 +2559,6 @@ impl HeldUp {
             writer.borrow().is_some()
         })
         .await;
-        let out = term.output();
-        assert!(out.rfind(PASTE_OFF) > out.rfind(PASTE_ON), "{out:?}");
         meanwhile();
         // For whatever reads it again.
         std::fs::remove_file(&self.path).unwrap();
@@ -2595,6 +2597,32 @@ async fn a_message_typed_before_the_prompt_opens_is_sent() {
     assert!(env.user_text(0).ends_with("typed early"));
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_pasted_before_the_prompt_opens_stay_one_draft() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    let held_up = HeldUp::new(&env);
+    term.keys("/new\r");
+    let paste = || {
+        let (text, out) = ("!touch ran\rnotes\r", term.output());
+        // As a terminal does it.
+        if out.rfind(PASTE_ON) > out.rfind(PASTE_OFF) {
+            term.paste(text);
+        } else {
+            term.keys(text);
+        }
+    };
+    held_up.during(&term, paste).await;
+    term.shows_prompt(&["> !touch ran", "  notes"]).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("work/ran").exists());
+    assert_eq!(env.server.request_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
