@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use reedline::{
-    ColumnarMenu, Completer, Editor, Menu, MenuEvent, Painter, Span, Suggestion, menu_functions,
+    ColumnarMenu, Completer, Editor, Menu, MenuEvent, Painter, Suggestion, UndoBehavior,
+    menu_functions,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -55,8 +56,10 @@ pub(crate) struct Completion {
 /// What `Tab` does.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Completed {
-    /// Replaces the text from here to the cursor.
+    /// `text` replaces what is from here to `end`, which can be behind the cursor. The cursor is
+    /// after it then.
     start: usize,
+    end: usize,
     text: String,
     /// What there is to choose from, if that is not clear yet.
     choices: Vec<String>,
@@ -88,14 +91,14 @@ impl Completion {
 
     /// Completes `text` at the byte offset `cursor`.
     fn complete(&self, text: &str, cursor: usize, deadline: Instant) -> Option<Completed> {
-        let (before, after) = text.split_at(cursor);
+        let before = &text[..cursor];
         if let Some(name) = command_name(text, before) {
-            return self.command(name, cursor, after);
+            return self.command(name, text, cursor);
         }
-        self.path(&mention(before)?, after, deadline)
+        self.path(&mention(before)?, text, cursor, deadline)
     }
 
-    fn command(&self, typed: &str, cursor: usize, after: &str) -> Option<Completed> {
+    fn command(&self, typed: &str, text: &str, cursor: usize) -> Option<Completed> {
         // A set, because several skills can have the same name.
         let mut names: BTreeSet<String> = builtin_names().map(str::to_string).collect();
         let skills = self.skills.iter().flat_map(SkillPlaces::names);
@@ -104,22 +107,33 @@ impl Completion {
         // Others cannot be entered, see `command` in `cli.rs`.
         names.retain(|n| n.starts_with(typed) && !n.contains(char::is_whitespace) && is_plain(n));
         let names: Vec<String> = names.into_iter().collect();
-        let mut text = common_prefix(&names)?.to_string();
+        let mut name = common_prefix(&names)?.to_string();
+        let after = &text[cursor..];
+        let word = after.find(char::is_whitespace).unwrap_or(after.len());
+        let mut end = trim_closing(text, cursor, cursor + word);
         let choices = if names.len() > 1 {
+            end = cursor + overlap(&text[cursor..end], &name[typed.len()..]);
             names.iter().map(|n| format!("/{n}")).collect()
         } else {
-            text.push_str(space_before(after));
+            name.push_str(space_before(&text[end..]));
             Vec::new()
         };
         Some(Completed {
             start: cursor - typed.len(),
-            text,
+            end,
+            text: name,
             choices,
             incomplete: false,
         })
     }
 
-    fn path(&self, mention: &Mention, after: &str, deadline: Instant) -> Option<Completed> {
+    fn path(
+        &self,
+        mention: &Mention,
+        text: &str,
+        cursor: usize,
+        deadline: Instant,
+    ) -> Option<Completed> {
         // The folder stays as it was typed.
         let name_at = mention.raw.rfind('/').map_or(0, |at| at + 1);
         let (folder, raw_name) = mention.raw.split_at(name_at);
@@ -139,6 +153,7 @@ impl Completion {
         if incomplete {
             return Some(Completed {
                 start,
+                end: cursor,
                 text: raw_name.to_string(),
                 choices: found.iter().map(shown).collect(),
                 incomplete,
@@ -146,32 +161,42 @@ impl Completion {
         }
         let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
         let common = common_prefix(&names)?;
-        let mut text = quoted(common, mention.quote);
+        let added = quoted(&common[typed.len()..], mention.quote);
+        let mut end = name_end(mention, text, cursor, &added);
+        let rest = &text[cursor..end];
+        let after = &text[end..];
+        let mut name = quoted(common, mention.quote);
+        if folder.is_empty() && common == "~" {
+            // A folder with this name. `~/` would be the home directory.
+            name.insert_str(0, "./");
+        }
         let mut choices = Vec::new();
         match &found[..] {
             [only] if only.is_dir => {
                 if !after.starts_with('/') {
-                    text.push('/');
+                    name.push('/');
                 }
             }
             [_] => {
                 let closing = mention.quote.filter(|q| !after.starts_with(*q));
-                text.extend(closing);
+                name.extend(closing);
                 if closing.is_some() || mention.quote.is_none() {
-                    text.push_str(space_before(after));
+                    name.push_str(space_before(after));
                 }
             }
             _ => {
                 if common == typed {
                     // It may have been escaped in another way.
-                    text = raw_name.to_string();
+                    name = raw_name.to_string();
                 }
+                end = cursor + overlap(rest, &added);
                 choices = found.iter().map(shown).collect();
             }
         }
         Some(Completed {
             start,
-            text,
+            end,
+            text: name,
             choices,
             incomplete,
         })
@@ -224,6 +249,48 @@ fn mention(before: &str) -> Option<Mention<'_>> {
         at_start = false;
     }
     None
+}
+
+/// Where the name ends that the cursor is in: the last part of the path so far, not of the path that
+/// follows. `added` is what the matches have after what is in front of the cursor.
+fn name_end(mention: &Mention, text: &str, cursor: usize, added: &str) -> usize {
+    let after = &text[cursor..];
+    let Some(quote) = mention.quote else {
+        let end = mention.start + read_word(&text[mention.start..]).1;
+        let end = trim_closing(text, cursor, end.max(cursor));
+        return cursor + text[cursor..end].find('/').unwrap_or(end - cursor);
+    };
+    let len = after.find([quote, '/', '\n']).unwrap_or(after.len());
+    if added.starts_with(&after[..len]) {
+        return cursor + len;
+    }
+    // The quote may belong to something else, so this only takes the rest of the word.
+    cursor + after[..len].find(char::is_whitespace).unwrap_or(len)
+}
+
+/// `end` without the punctuation in front of it that is not a part of the word, but not before
+/// `cursor`.
+fn trim_closing(text: &str, cursor: usize, mut end: usize) -> usize {
+    while let Some(c) = text[cursor..end].chars().next_back() {
+        let start = end - c.len_utf8();
+        if !CLOSING.contains(&c) || text[..start].ends_with('\\') {
+            break;
+        }
+        end = start;
+    }
+    end
+}
+
+/// How much of `rest`, which follows the cursor, `added` has already. With several matches, only
+/// that is replaced, so that nothing the user typed is lost.
+fn overlap(rest: &str, added: &str) -> usize {
+    if rest.starts_with(added) {
+        added.len()
+    } else if added.starts_with(rest) {
+        rest.len()
+    } else {
+        0
+    }
 }
 
 /// What `raw` stands for: a part of a path that was typed after `quote`, or without one.
@@ -484,14 +551,18 @@ impl Menu for CompletionList {
         let Ok(Some(done)) = rx.recv_timeout(LIMIT) else {
             return false;
         };
-        let changed = editor.get_buffer()[done.start..cursor] != done.text;
+        let after = done.start + done.text.len();
+        let changed = after != cursor || editor.get_buffer()[done.start..done.end] != done.text;
         if changed {
-            let suggestion = Suggestion {
-                value: done.text,
-                span: Span::new(done.start, cursor),
-                ..Suggestion::default()
-            };
-            menu_functions::replace_in_buffer(Some(suggestion), editor, None);
+            // `menu_functions::replace_in_buffer` takes the cursor to be at the end of what it
+            // replaces.
+            editor.edit_buffer(
+                |buffer| {
+                    buffer.replace_range(done.start..done.end, &done.text);
+                    buffer.set_insertion_point(after);
+                },
+                UndoBehavior::CreateUndoPoint,
+            );
         }
         self.choices = done.choices;
         self.incomplete = done.incomplete;
@@ -606,7 +677,7 @@ mod tests {
         };
         assert!(!done.incomplete);
         let before = format!("{}{}|", &text[..done.start], done.text);
-        (before + &text[cursor..], done.choices)
+        (before + &text[done.end..], done.choices)
     }
 
     fn folder(files: &[&str]) -> TempDir {
@@ -729,6 +800,56 @@ mod tests {
         assert!(all.contains(&"src/".to_string()) && !all.contains(&".hidden".to_string()));
     }
 
+    #[test]
+    fn a_name_is_completed_from_its_middle() {
+        let dir = folder(&[
+            "src/main.rs",
+            "my notes/a b.txt",
+            "my notes/a c.txt",
+            "it's (1).txt",
+        ]);
+        let done = |text: &str| tab(dir.path(), text);
+        for (text, expected) in [
+            ("/res|ume", "/resume |"),
+            ("/res|ume abc", "/resume| abc"),
+            ("/res|et", "/resume |"),
+            ("@s|rc/main.rs", "@src|/main.rs"),
+            ("@src/m|ain.rs now", "@src/main.rs| now"),
+            ("(@src/m|ain.rs).", "(@src/main.rs|)."),
+            ("@m|y\\ notes/a", "@my\\ notes|/a"),
+            ("@it|\\'s\\ \\(1\\).txt", "@it\\'s\\ \\(1\\).txt |"),
+            ("@\"m|y notes/a\"", "@\"my notes|/a\""),
+            ("@\"src/m|ain.rs\" now", "@\"src/main.rs|\" now"),
+            ("@'my| notes'", "@'my notes/|'"),
+            // The quote after the cursor opens another word.
+            ("@\"src/m| and \"x\"", "@\"src/main.rs\"| and \"x\""),
+        ] {
+            assert_eq!(done(text), (expected.to_string(), vec![]), "{text}");
+        }
+        // With several matches, nothing is lost.
+        for (text, expected) in [
+            ("/c|ost", "/co|st"),
+            ("/c|xyz", "/co|xyz"),
+            ("/re|set", "/re|set"),
+            ("@my\\ notes/|a", "@my\\ notes/a\\ |"),
+            ("@\"my notes/| b\"", "@\"my notes/a | b\""),
+        ] {
+            let (text, choices) = (text, done(text));
+            assert_eq!(choices.0, expected, "{text}");
+            assert_eq!(choices.1.len(), 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_folder_named_like_the_home_directory_is_not_mistaken_for_it() {
+        let dir = folder(&["~/zz.png"]);
+        let done = |text: &str| tab(dir.path(), text).0;
+        assert_eq!(done("@|"), "@./\\~/|");
+        assert_eq!(done("@~|"), "@./\\~/|");
+        assert_eq!(done("@\"~|"), "@\"./~/|");
+        assert_eq!(done("@./\\~/|"), "@./\\~/zz.png |");
+    }
+
     /// What is inserted has to name the file when the message is sent.
     #[test]
     fn a_completed_path_is_read_back() {
@@ -799,6 +920,7 @@ mod tests {
         let done = completion.complete("@o", 2, Instant::now()).unwrap();
         let expected = Completed {
             start: 1,
+            end: 2,
             text: "o".to_string(),
             choices: vec!["one".to_string()],
             incomplete: true,

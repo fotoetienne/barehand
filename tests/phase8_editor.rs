@@ -3009,7 +3009,8 @@ async fn tab_completes_commands_skills_and_paths() {
     term.keys("/ses\t\r");
     term.shows("cache    ").await;
     term.prompt(2).await;
-    term.keys("/dep\tnow\r");
+    // From the middle of the name, and typing goes on after it.
+    term.keys("/depxy\x1b[D\x1b[D\tnow\r");
     term.prompt(3).await;
     assert!(env.user_text(0).contains("Use the skill `deploy`"));
     assert!(env.user_text(0).ends_with("Arguments: now"));
