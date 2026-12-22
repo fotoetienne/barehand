@@ -80,6 +80,10 @@ name = "docs_cli"
 required-features = ["cli"]
 
 [[test]]
+name = "bug_report"
+required-features = ["cli"]
+
+[[test]]
 name = "phase6_interactive"
 required-features = ["cli"]
 

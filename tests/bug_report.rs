@@ -340,3 +340,63 @@ fn a_session_with_a_truncated_meta_can_still_be_reported() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("unreadable_sessions: 1 "), "{text}");
 }
+
+#[test]
+fn malformed_meta_values_are_hidden() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    let dir = home.path().join("sessions/20261201-000000-abcdef");
+    write(
+        &dir.join(".state/meta.json"),
+        &serde_json::json!({
+            "session_id": "SUMMARYSECRET",
+            "version": "CACHEKEYSECRET",
+            "status": "sk-ant-AUTHMODESECRET",
+            "turn": {"api_key": "ENVKEYSECRET"},
+            "cost_known": "PROMPTSECRET",
+            "transcript_format": "TRANSCRIPTSECRET",
+            "crashes": 2,
+        })
+        .to_string(),
+    );
+    write(
+        &dir.join("session.json"),
+        r#"{"continued_in": "QUERYSECRET"}"#,
+    );
+    let out = bug_report(home.path(), work.path(), &["--session", "2026"], None);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_clean(&text);
+    assert!(
+        text.contains(
+            "latest_session: 20261201-000000-abcdef (hidden, turn 0), continued in hidden\n"
+        ),
+        "{text}"
+    );
+    for field in [
+        "session_id",
+        "version",
+        "status",
+        "turn",
+        "cost_known",
+        "transcript_format",
+    ] {
+        assert!(
+            text.contains(&format!(r#""{field}":"hidden""#)),
+            "{field}: {text}"
+        );
+    }
+    assert!(text.contains(r#""crashes":2"#), "{text}");
+}
+
+#[test]
+fn a_broken_config_leaves_the_workdir_unknown() {
+    let work = tempfile::tempdir().unwrap();
+    let home = home(work.path());
+    write(&home.path().join("config.json"), "{");
+    let out = bug_report(home.path(), work.path(), &[], None);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("workdir: unknown\n"), "{text}");
+    assert!(!text.contains("latest_session"), "{text}");
+}

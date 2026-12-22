@@ -10,40 +10,83 @@ use std::path::{Path, PathBuf};
 
 use barehand::auth::AuthError;
 use barehand::cli::{SessionEntry, latest_in, list_sessions};
-use barehand::config::{Config, ConfigError};
+use barehand::config::{Config, ConfigError, ProviderKind, SessionStatus};
 use serde_json::Value;
+
+/// What a meta field may hold. A value of another shape is printed as `"hidden"`: the field
+/// names are allowed, but the file can hold anything under them.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A number, or null.
+    Number,
+    Flag,
+    /// A [`SessionStatus`] name.
+    Status,
+    /// A provider name, or null.
+    Format,
+    /// The name of the session's directory.
+    SessionId,
+    /// `major.minor.patch`, digits only.
+    Version,
+}
 
 /// Fields of a session's `.state/meta.json` that hold counters, flags, and names only.
 /// Anything else (the finish summary, the prompt override, the cache key, paths) is left out.
-const META_FIELDS: &[&str] = &[
-    "session_id",
-    "version",
-    "status",
-    "turn",
-    "elapsed_s",
-    "model_calls",
-    "input_tokens",
-    "cached_tokens",
-    "cache_write_tokens",
-    "output_tokens",
-    "reasoning_tokens",
-    "cost_usd",
-    "cost_known",
-    "prior_cost_usd",
-    "usage_complete",
-    "usage_pending",
-    "last_context_tokens",
-    "last_cache_ttl_s",
-    "last_call_ts",
-    "prefix_changed",
-    "throttle_waits",
-    "tool_calls",
-    "bash_calls",
-    "transcript_edits",
-    "transcript_edit_pending",
-    "crashes",
-    "transcript_format",
+const META_FIELDS: &[(&str, Kind)] = &[
+    ("session_id", Kind::SessionId),
+    ("version", Kind::Version),
+    ("status", Kind::Status),
+    ("turn", Kind::Number),
+    ("elapsed_s", Kind::Number),
+    ("model_calls", Kind::Number),
+    ("input_tokens", Kind::Number),
+    ("cached_tokens", Kind::Number),
+    ("cache_write_tokens", Kind::Number),
+    ("output_tokens", Kind::Number),
+    ("reasoning_tokens", Kind::Number),
+    ("cost_usd", Kind::Number),
+    ("cost_known", Kind::Flag),
+    ("prior_cost_usd", Kind::Number),
+    ("usage_complete", Kind::Flag),
+    ("usage_pending", Kind::Flag),
+    ("last_context_tokens", Kind::Number),
+    ("last_cache_ttl_s", Kind::Number),
+    ("last_call_ts", Kind::Number),
+    ("prefix_changed", Kind::Flag),
+    ("throttle_waits", Kind::Number),
+    ("tool_calls", Kind::Number),
+    ("bash_calls", Kind::Number),
+    ("transcript_edits", Kind::Number),
+    ("transcript_edit_pending", Kind::Flag),
+    ("crashes", Kind::Number),
+    ("transcript_format", Kind::Format),
 ];
+
+/// Whether `value` has the shape `kind` allows. `id` is the session's directory name.
+fn fits(kind: Kind, value: &Value, id: &str) -> bool {
+    match (kind, value) {
+        (Kind::Number | Kind::Format, Value::Null) => true,
+        (Kind::Number, v) => v.is_number(),
+        (Kind::Flag, v) => v.is_boolean(),
+        (Kind::Status, Value::String(s)) => is_status(s),
+        (Kind::Format, Value::String(s)) => {
+            serde_json::from_value::<ProviderKind>(Value::String(s.clone())).is_ok()
+        }
+        (Kind::SessionId, Value::String(s)) => s == id,
+        (Kind::Version, Value::String(s)) => {
+            let parts: Vec<&str> = s.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
+fn is_status(name: &str) -> bool {
+    serde_json::from_value::<SessionStatus>(Value::String(name.to_string())).is_ok()
+}
 
 /// The values of `auth` that are printed. It is free text, so another one could be a key.
 const AUTH_MODES: &[&str] = &["api_key", "none"];
@@ -132,11 +175,8 @@ fn report(home: &Path, session: Option<&str>, terminal: &Terminal) -> Result<Str
         }
     };
     // Where `barehand -c` looks: the configured workdir, which is the current directory unless
-    // config.json sets another one.
-    match cfg
-        .map(|c| c.workdir)
-        .or_else(|| std::env::current_dir().ok())
-    {
+    // config.json sets another one. Without a config it is not known.
+    match cfg.map(|c| c.workdir) {
         Some(dir) => {
             line(&mut out, "workdir", &dir.display());
             match latest_in(&root, &dir) {
@@ -239,9 +279,19 @@ fn json_position(e: &serde_json::Error) -> String {
     format!("{kind} at line {} column {}", e.line(), e.column())
 }
 
+/// The session's id, status, and turn, and the session that continues it. The status and the
+/// link are read from files, so an unknown status is hidden, and so is a link to a session
+/// that does not exist.
 fn summary(s: &SessionEntry) -> String {
-    let mut text = format!("{} ({}, turn {})", s.id, s.status, s.turn);
+    let status = if is_status(&s.status) {
+        &s.status
+    } else {
+        "hidden"
+    };
+    let mut text = format!("{} ({status}, turn {})", s.id, s.turn);
     if let Some(next) = &s.continued_in {
+        let exists = s.dir.parent().is_some_and(|root| root.join(next).is_dir());
+        let next = if exists { next.as_str() } else { "hidden" };
         let _ = write!(text, ", continued in {next}");
     }
     text
@@ -316,7 +366,15 @@ fn session_lines(out: &mut String, home: &Path, dir: &Path, sessions: &[SessionE
         Ok(Value::Object(meta)) => {
             let mut kept: serde_json::Map<String, Value> = META_FIELDS
                 .iter()
-                .filter_map(|&k| Some((k.to_string(), meta.get(k)?.clone())))
+                .filter_map(|&(k, kind)| {
+                    let v = meta.get(k)?;
+                    let v = if fits(kind, v, &id) {
+                        v.clone()
+                    } else {
+                        "hidden".into()
+                    };
+                    Some((k.to_string(), v))
+                })
                 .collect();
             if let Some(auth) = meta.get("auth").and_then(Value::as_str) {
                 let auth = if AUTH_MODES.contains(&auth) {
