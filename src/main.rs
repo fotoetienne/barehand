@@ -637,16 +637,22 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     exit_on_signals();
     match result {
         Ok(outcome) => {
+            use std::io::Write;
             // Not `eprintln!` or `println!`: after `SIGHUP` the terminal may be gone, and a
-            // failed write must not panic and change the exit code.
-            print_diagnostic(&barehand::journal::status_name(outcome.status));
+            // failed write must not panic and change the exit code. A slow reader is waited
+            // for, so the reason for a failure is not cut off; a signal still ends the wait.
+            let mut stderr = std::io::stderr();
+            let name = barehand::journal::status_name(outcome.status);
+            let _ = writeln!(stderr, "barehand: {name}");
             if let Some(e) = &outcome.result_error {
-                print_diagnostic(&format!("warning: could not write log/result.md: {e}"));
+                let _ = writeln!(
+                    stderr,
+                    "barehand: warning: could not write log/result.md: {e}"
+                );
             }
             if outcome.status != SessionStatus::Done {
-                print_diagnostic(&outcome.summary);
+                let _ = writeln!(stderr, "barehand: {}", outcome.summary);
             } else if !cli.json {
-                use std::io::Write;
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
             emit_end(

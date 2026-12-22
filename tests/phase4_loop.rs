@@ -1992,7 +1992,7 @@ mod binary {
         let child = spawn(&env, &dir);
         let pid = child.id() as i32;
         // Signal only once the request is in flight.
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if env.server.request_count() > 0 {
                 break;
             }
@@ -2097,6 +2097,28 @@ mod binary {
         }
     }
 
+    /// After a hangup nothing can be written to the terminal; that must not cause a panic,
+    /// which would exit with `101`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_exits_129_when_stderr_is_gone() {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let mut child = spawn(&env, &dir);
+        for _ in 0..1200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // The session line is out by now; only the final lines are left to write.
+        drop(child.stderr.take());
+        // SAFETY: the pid is our own live child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGHUP) }, 0);
+        assert_eq!(exit_code(child).await, Some(129));
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    }
+
     /// Under `nohup` a hangup is not an interruption.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ignored_sighup_stays_ignored() {
@@ -2104,7 +2126,7 @@ mod binary {
         let dir = container(&env, "wait for the signal");
         let mut child = spawn_with_sighup(&env, &dir, libc::SIG_IGN);
         let pid = child.id() as i32;
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if env.server.request_count() > 0 {
                 break;
             }

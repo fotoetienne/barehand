@@ -201,8 +201,8 @@ impl SessionStatus {
     ///
     /// `signal` is the signal that interrupted the session, if any. `Interrupted` maps to
     /// `130` for `SIGINT` (and when no signal is given), `143` for `SIGTERM`, and `129` for
-    /// `SIGHUP`. A session
-    /// still marked `Running` at exit did not finish cleanly, so it maps to `1`.
+    /// `SIGHUP`. A session still marked `Running` at exit did not finish cleanly, so it maps
+    /// to `1`.
     pub fn headless_exit_code(self, signal: Option<InterruptSignal>) -> i32 {
         match self {
             Self::Done | Self::Replied | Self::Idle => 0,
