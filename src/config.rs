@@ -90,6 +90,8 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "projects",
     "prompt_history",
     "auto_title",
+    "notify",
+    "notify_min_s",
     "presets",
 ];
 
@@ -298,6 +300,10 @@ pub(crate) fn cache_ttl_secs(ttl: CacheTtl) -> u64 {
 
 fn default_savepoint_lead() -> u64 {
     180
+}
+
+fn default_notify_min() -> u64 {
+    30
 }
 
 fn default_true() -> bool {
@@ -816,6 +822,18 @@ pub struct HooksConfig {
     pub post_turn: Vec<HookSpec>,
 }
 
+/// What the terminal gets when a long turn is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    #[default]
+    Off,
+    /// The bell character.
+    Bell,
+    /// An OSC 9 sequence, which some terminals show as a desktop notification.
+    Osc9,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub provider: ProviderKind,
@@ -888,6 +906,12 @@ pub struct Config {
     /// paid model call that the user did not type.
     #[serde(default)]
     pub auto_title: bool,
+    /// In interactive mode on a terminal, how to tell the user that a long turn is over.
+    #[serde(default)]
+    pub notify: Notify,
+    /// How many seconds a turn has to take for that.
+    #[serde(default = "default_notify_min")]
+    pub notify_min_s: u64,
     /// Presets by name, as written: one is only checked when it is used, so that a broken one
     /// does not get in the way of other sessions. See [`Config::preset`].
     #[serde(default)]
@@ -956,6 +980,8 @@ impl Config {
             projects: BTreeMap::new(),
             prompt_history: true,
             auto_title: false,
+            notify: Notify::Off,
+            notify_min_s: default_notify_min(),
             presets: BTreeMap::new(),
         }
     }

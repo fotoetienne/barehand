@@ -396,6 +396,16 @@ impl Term {
         .await;
     }
 
+    /// Waits until the last line that is not empty ends with `text`.
+    async fn shows_end(&self, text: &str) {
+        wait_until(&format!("{text} at the end"), self, || {
+            let lines = self.lines();
+            let last = lines.iter().rfind(|l| !l.is_empty());
+            last.is_some_and(|l| l.ends_with(text))
+        })
+        .await;
+    }
+
     fn resize(&self, columns: u16) {
         let size = libc::winsize {
             ws_row: ROWS,
@@ -2973,4 +2983,295 @@ async fn pasted_lines_after_a_mark_are_neither_run_nor_sent() {
     assert_eq!(env.finish(&term).await, 0);
     assert!(!env.path("work/ran").exists());
     assert_eq!(env.server.request_count(), 1);
+}
+
+// ----- completion -----
+
+fn write_skill(dir: PathBuf, name: &str) {
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    let text = format!("---\nname: {name}\ndescription: d\n---\nbody\n");
+    std::fs::write(dir.join(name).join("SKILL.md"), text).unwrap();
+}
+
+/// `~` has no skills of the person who runs the tests.
+const OWN_HOME: &str = r#"mkdir -p "$OUT/user"; export HOME="$OUT/user"; run "$@"; code=$?"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tab_completes_commands_skills_and_paths() {
+    let env = Env::new(vec![say("one"), say("two"), say("three")], json!({})).await;
+    write_skill(env.path("work/.agents/skills"), "deploy");
+    write_skill(env.path("home/skills"), "review");
+    std::fs::create_dir_all(env.path("work/my notes")).unwrap();
+    std::fs::write(env.path("work/my notes/to do.txt"), "").unwrap();
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    // The keys arrive together, and none of them gets lost.
+    term.keys("/ses\t\r");
+    term.shows("cache    ").await;
+    term.prompt(2).await;
+    term.keys("/dep\tnow\r");
+    term.prompt(3).await;
+    assert!(env.user_text(0).contains("Use the skill `deploy`"));
+    assert!(env.user_text(0).ends_with("Arguments: now"));
+    term.keys("/rev\t\r");
+    term.prompt(4).await;
+    assert!(env.user_text(1).contains("Use the skill `review`"));
+    term.keys("read @my\t\tand @\"my\t\tplease\r");
+    term.prompt(5).await;
+    assert_eq!(
+        env.user_text(2),
+        "read @my\\ notes/to\\ do.txt and @\"my notes/to do.txt\" please"
+    );
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_of_an_untrusted_folder_are_not_completed() {
+    let env = Env::new(vec![], json!({"projects": {}})).await;
+    write_skill(env.path("work/.agents/skills"), "zdeploy");
+    write_skill(env.path("work/.barehand/skills"), "zship");
+    write_skill(env.path("home/skills"), "zown");
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    // `Tab` does nothing at the question.
+    term.keys("\tn\r");
+    term.prompt(2).await;
+    term.keys("/z\t");
+    term.ends_with(&["> /zown"]).await;
+    term.keys("\x15/\t");
+    term.shows("/session").await;
+    let out = term.output();
+    assert!(!out.contains("zdeploy") && !out.contains("zship"));
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_of_completions_closes_with_the_next_key() {
+    let env = Env::new(vec![say("one"), say("two")], json!({})).await;
+    for name in ["aa1", "aa2"] {
+        std::fs::write(env.path("work").join(name), "").unwrap();
+    }
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    let list = "aa1  aa2";
+    term.keys("@a\t");
+    term.ends_with(&["> @aa", list]).await;
+    // Again, and typing goes on.
+    term.keys("\t");
+    term.ends_with(&["> @aa", list]).await;
+    term.keys("1 b");
+    term.ends_with(&["> @aa1 b"]).await;
+    term.keys(" @a\t");
+    term.ends_with(&["> @aa1 b @aa", list]).await;
+    // `Enter` sends the message, with the list on the screen.
+    term.keys("\r");
+    term.prompt(2).await;
+    assert!(env.user_text(0).ends_with("@aa1 b @aa"));
+    // Nothing of the list is left by these keys.
+    term.keys("@a\t");
+    term.ends_with(&["> @aa", list]).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys("@a\t");
+    term.ends_with(&["> @aa", list]).await;
+    // Up leaves the list, and brings back the last message.
+    term.keys(&format!("\x15{UP}"));
+    term.ends_with(&["> @aa1 b @aa"]).await;
+    // In a history search, `Tab` does nothing, and `Enter` still takes the match.
+    term.keys(&format!("\x15{CTRL_R}b\t\r"));
+    term.ends_with(&["> @aa1 b @aa"]).await;
+    term.keys("\r");
+    term.prompt(4).await;
+    assert_eq!(env.user_text(1), "@aa1 b @aa");
+    assert!(
+        !term.lines().iter().any(|l| l == list),
+        "{:#?}",
+        term.lines()
+    );
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_works_during_a_turn_and_its_list_survives_output() {
+    let command = format!("{}; echo ready", wait_for("go"));
+    let env = Env::new(
+        vec![
+            bash_call(&command),
+            bash_call(&wait_for("on")),
+            say("done"),
+            say("answer"),
+        ],
+        json!({}),
+    )
+    .await;
+    for name in ["aa1", "aa2"] {
+        std::fs::write(env.path("work").join(name), "").unwrap();
+    }
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("echo re").await;
+    term.keys("@a\t");
+    let prompt = working("> @aa", "working");
+    let line = "─".repeat(79);
+    term.ends_with(&[&line, &prompt, "aa1  aa2"]).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    let second = "[2] $ while [ ! -e on ]; do sleep 0.05; done";
+    term.ends_with(&[second, &line, &prompt, "aa1  aa2"]).await;
+    let lines = term.lines();
+    assert!(lines.iter().any(|l| l.contains("ready")), "{lines:#?}");
+    assert_eq!(lines.iter().filter(|l| *l == "aa1  aa2").count(), 1);
+    term.keys("2\r");
+    term.shows("working | 1 queued").await;
+    std::fs::write(env.path("work/on"), "").unwrap();
+    term.prompt(2).await;
+    assert_eq!(env.user_text(2), "@aa2");
+    let lines = term.lines();
+    assert!(!lines.iter().any(|l| l == "aa1  aa2"), "{lines:#?}");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_list_leaves_the_output_above_alone() {
+    let env = Env::new(vec![say("the reply")], json!({})).await;
+    for n in 0..400 {
+        std::fs::write(env.path("work").join(format!("file{n:03}")), "").unwrap();
+    }
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    term.keys("one\r");
+    term.prompt(2).await;
+    let before = term.lines();
+    let before: Vec<_> = before.iter().filter(|l| !l.is_empty()).collect();
+    let above_is_there = || {
+        let lines = term.lines();
+        // All but the prompt that was replaced.
+        for line in &before[..before.len() - 1] {
+            assert!(lines.contains(line), "{line:?} is gone: {lines:#?}");
+        }
+    };
+    // The second draft leaves little room for the list. The third leaves none, and takes the whole
+    // screen, as it does without a list.
+    for rows in [1, 15, 30] {
+        term.paste(&format!("{}@f", "x\r".repeat(rows - 1)));
+        term.shows_end("@f").await;
+        term.keys("\t");
+        if rows < 20 {
+            term.shows_end(" more").await;
+            above_is_there();
+        }
+        term.keys("0");
+        term.shows_end("@file0").await;
+        if rows < 20 {
+            above_is_there();
+        }
+        term.keys(CTRL_C);
+        term.shows_end(">").await;
+    }
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_tabs_stay() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    std::fs::write(env.path("work/aa1"), "").unwrap();
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    term.paste("x\t/hel\t@a\t\r\tb\t");
+    term.keys("c\r");
+    term.prompt(2).await;
+    assert!(env.user_text(0).ends_with("x\t/hel\t@a\t\n\tb\tc"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+// ----- notifications -----
+
+const BELL: &str = "\x07";
+const OSC_9: &str = "\x1b]9;barehand: the turn is over\x07";
+
+/// The output of a session with one turn that takes more than a second. `run` is
+/// [`Env::spawn_as`]'s.
+async fn turn_with(config: Value, run: &str) -> String {
+    let env = Env::new(
+        vec![say("reply").delay(Duration::from_millis(1200))],
+        config,
+    )
+    .await;
+    let term = env.spawn_as(run);
+    if run.contains("-p") {
+        assert_eq!(env.finish(&term).await, 0);
+        return term.output();
+    }
+    term.shows("> ").await;
+    term.keys("one\r");
+    term.shows("reply").await;
+    if run.contains("cat") {
+        term.ends_with(&["reply", ">"]).await;
+    } else {
+        term.prompt_after("reply").await;
+    }
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+    term.output()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_turn_notifies_once_if_configured() {
+    const RUN: &str = r#"run "$@"; code=$?"#;
+    let on = |how: &str, min: u64| json!({"notify": how, "notify_min_s": min});
+    let (bell, osc, default, short) = tokio::join!(
+        turn_with(on("bell", 1), RUN),
+        turn_with(on("osc9", 1), RUN),
+        turn_with(json!({"notify_min_s": 0}), RUN),
+        turn_with(on("bell", 20), RUN),
+    );
+    assert_eq!(bell.matches(BELL).count(), 1);
+    assert!(!bell.contains("\x1b]9"));
+    // After the reply, and before the prompt is back.
+    let at = bell.find(BELL).unwrap();
+    assert!(bell[..at].contains("reply") && !bell[..at].contains("/exit"));
+    assert_eq!(osc.matches(OSC_9).count(), 1);
+    assert_eq!(osc.matches(BELL).count(), 1);
+    for quiet in [default, short] {
+        assert!(!quiet.contains(BELL) && !quiet.contains("\x1b]9"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_runs_and_pipes_get_no_notification() {
+    let config = json!({"notify": "bell", "notify_min_s": 0});
+    let (headless, piped) = tokio::join!(
+        turn_with(config.clone(), r#"run "$@" -p hi; code=$?"#),
+        turn_with(config, r#"run "$@" | cat -v; code=0"#),
+    );
+    assert!(headless.contains("reply") && !headless.contains(BELL));
+    // `cat` shows a bell as `^G`.
+    assert!(piped.contains("reply") && !piped.contains("^G") && !piped.contains(BELL));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_turn_does_not_notify() {
+    let config = json!({"notify": "bell", "notify_min_s": 0});
+    let env = Env::new(vec![sleep_call(), say("after")], config).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("$ sleep 60").await;
+    term.keys(CTRL_C);
+    term.prompt(2).await;
+    assert!(!term.output().contains(BELL));
+    // The next one does.
+    term.keys("again\r");
+    term.prompt(3).await;
+    assert_eq!(term.output().matches(BELL).count(), 1);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
 }

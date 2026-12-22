@@ -19,7 +19,7 @@ use nu_ansi_term::Style;
 use reedline::{
     Color, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
     KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
-    ReedlineRawEvent, Signal, StyledText, default_emacs_keybindings,
+    ReedlineMenu, ReedlineRawEvent, Signal, StyledText, default_emacs_keybindings,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -29,6 +29,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::attach;
 use crate::cli::{Sig, Signals};
+use crate::complete::{self, Completion, CompletionList};
 use crate::events::{try_eprint, try_eprintln};
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{Above, Printer, styled_stdout, terminal_size, terminal_width};
@@ -162,7 +163,7 @@ fn fills_screen(text: &str) -> bool {
 }
 
 /// The rows `reedline` counts for a message on a terminal with this many columns.
-fn editor_rows(text: &str, columns: usize) -> usize {
+pub(crate) fn editor_rows(text: &str, columns: usize) -> usize {
     text.split('\n')
         .map(|line| {
             let width = INDENT.width() + mask_controls(line).width();
@@ -239,6 +240,14 @@ impl Input {
         {
             e.history_on = on;
             e.message = None;
+        }
+    }
+
+    /// Sets what `Tab` completes in the messages read from now on.
+    pub(crate) fn set_completion(&mut self, completion: Completion) {
+        if let Source::Editor(e) = &mut self.source {
+            let current = e.control.completion.completion.lock();
+            *current.unwrap_or_else(PoisonError::into_inner) = Some(completion);
         }
     }
 
@@ -729,6 +738,7 @@ pub(crate) struct Control {
     cancel: Mutex<CancellationToken>,
     /// Text of a message that was not sent, for when the prompt is empty.
     returned: Mutex<Option<String>>,
+    completion: Arc<complete::Shared>,
 }
 
 impl Control {
@@ -756,6 +766,12 @@ impl Control {
         self.in_turn.store(false, Ordering::SeqCst);
         self.wake_later.store(false, Ordering::SeqCst);
         self.wake.store(false, Ordering::SeqCst);
+        self.close_list();
+    }
+
+    /// The list of completions is not drawn any more. Returns whether it was on the screen.
+    fn close_list(&self) -> bool {
+        self.completion.open.swap(false, Ordering::SeqCst)
     }
 
     fn start_turn(&self, cancel: CancellationToken) {
@@ -862,9 +878,16 @@ impl Editor {
         std::thread::spawn(move || {
             let history = history.as_deref();
             let limit = if message { HISTORY_LIMIT } else { 0 };
-            let styled = message && look.styled;
+            let look = Look {
+                styled: message && look.styled,
+                ..look
+            };
             let mut editor = editor.unwrap_or_else(|| {
-                build_editor(history, limit, styled, separator, control.clone())
+                let mut editor = build_editor(history, limit, look, separator, control.clone());
+                if message {
+                    editor = with_completion(editor, look, &control);
+                }
+                editor
             });
             add_unsaved(&mut editor, unsaved);
             add_draft(&mut editor, draft);
@@ -938,7 +961,8 @@ impl Editor {
             let history = history.as_deref();
             let mut editor = editor.unwrap_or_else(|| {
                 let control = shared.clone();
-                build_editor(history, HISTORY_LIMIT, look.styled, separator, control)
+                let editor = build_editor(history, HISTORY_LIMIT, look, separator, control);
+                with_completion(editor, look, &shared)
             });
             add_unsaved(&mut editor, unsaved);
             add_draft(&mut editor, draft);
@@ -1212,10 +1236,19 @@ fn add_unsaved(editor: &mut Reedline, unsaved: Vec<String>) {
     }
 }
 
+/// Without this, `Tab` does nothing.
+fn with_completion(editor: Reedline, look: Look, control: &Control) -> Reedline {
+    let list = CompletionList::new(control.completion.clone(), look.marker());
+    editor
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(list)))
+        // Has the menu asked for a completion when it is activated.
+        .with_partial_completions(true)
+}
+
 fn build_editor(
     history: Option<&Path>,
     limit: usize,
-    styled: bool,
+    look: Look,
     separator: Option<Arc<Separator>>,
     control: Arc<Control>,
 ) -> Reedline {
@@ -1238,6 +1271,11 @@ fn build_editor(
         KeyCode::Char('v'),
         ReedlineEvent::ExecuteHostCommand(PASTE.to_string()),
     );
+    keys.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Tab,
+        ReedlineEvent::Menu(CompletionList::NAME.to_string()),
+    );
     let on_disk = history.and_then(|path| {
         open_history(path)
             .inspect_err(|e| warn_history(path, e))
@@ -1251,11 +1289,12 @@ fn build_editor(
             emacs: Emacs::new(keys),
             separator: separator.clone(),
             control,
+            after_tab: false,
         }))
         .with_break_signal(wake)
         .with_highlighter(Box::new(BoldText { separator }))
         // Without colors, `reedline` removes what the highlighter adds.
-        .with_ansi_colors(styled)
+        .with_ansi_colors(look.styled)
         // The default background can be as light as the text.
         .with_visual_selection_style(Style::new().bold().reverse())
         // Lets terminals that support it report `Shift+Enter`.
@@ -1313,6 +1352,9 @@ fn read_with(
                     separator.lost.store(true, Ordering::Relaxed);
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
+                if control.close_list() {
+                    write_stdout(CLEAR_BELOW);
+                }
                 write_stdout(b"\n");
                 Read::Interrupted
             }
@@ -1416,6 +1458,7 @@ fn take_down(
         let signal = editor.read_line(prompt);
         signal.map_err(|e| Failed::new(e, editor.current_buffer_contents()))?;
     }
+    let list_open = control.close_list();
     let draft = editor.current_buffer_contents().to_string();
     let cursor = editor.current_insertion_point();
     erase(prompt.rows_above_the_end(&draft[..cursor]));
@@ -1439,8 +1482,13 @@ fn take_down(
             select: false,
         },
     ]);
+    // It is drawn again with the prompt.
+    control.completion.open.store(list_open, Ordering::SeqCst);
     Ok(editor)
 }
+
+/// Clears the screen from the cursor on.
+const CLEAR_BELOW: &[u8] = b"\x1b[J";
 
 /// Clears the screen from so many rows above the cursor on, and moves the cursor there.
 fn erase(rows_above: usize) {
@@ -1494,6 +1542,43 @@ struct Keys {
     emacs: Emacs,
     separator: Option<Arc<Separator>>,
     control: Arc<Control>,
+    /// The last key was `Tab`, so there may be a list of completions.
+    after_tab: bool,
+}
+
+impl Keys {
+    /// Has `event` close the list of completions first. `reedline` would have some keys, such as
+    /// `Enter`, only act on the list. Whether there is a list is not known yet: `reedline` reads all
+    /// keys that are there before it handles the first one.
+    fn close_list(&mut self, event: ReedlineEvent) -> ReedlineEvent {
+        match event {
+            ReedlineEvent::Menu(_) => {
+                self.after_tab = true;
+                ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, event])
+            }
+            // No keys, or keys that do nothing.
+            ReedlineEvent::None
+            | ReedlineEvent::Resize(..)
+            | ReedlineEvent::Mouse { .. }
+            | ReedlineEvent::Repaint => event,
+            _ if !std::mem::take(&mut self.after_tab) => event,
+            // Closes it on its own.
+            ReedlineEvent::Edit(_) => event,
+            _ => {
+                if matches!(
+                    event,
+                    ReedlineEvent::CtrlC | ReedlineEvent::ExecuteHostCommand(_)
+                ) && self.control.completion.open.load(Ordering::SeqCst)
+                {
+                    // `reedline` returns without drawing the prompt again.
+                    write_stdout(CLEAR_BELOW);
+                }
+                let closing = ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, event.clone()]);
+                // A history search knows no `Multiple`, and has no list.
+                ReedlineEvent::UntilFound(vec![closing, event])
+            }
+        }
+    }
 }
 
 impl EditMode for Keys {
@@ -1508,18 +1593,19 @@ impl EditMode for Keys {
             return ReedlineEvent::None;
         }
         if matches!(&event, ReedlineEvent::ExecuteHostCommand(command) if command == PASTE) {
-            return match attach::paste() {
+            let event = match attach::paste() {
                 // An image only counts at the start of a word.
                 Ok(image) => {
                     ReedlineEvent::Edit(vec![EditCommand::InsertString(format!(" {image} "))])
                 }
                 Err(e) => ReedlineEvent::ExecuteHostCommand(format!("barehand: {}", sanitize(&e))),
             };
+            return self.close_list(event);
         }
         if let (ReedlineEvent::ClearScreen, Some(separator)) = (&event, &self.separator) {
             separator.shown.store(true, Ordering::Relaxed);
         }
-        event
+        self.close_list(event)
     }
 
     fn edit_mode(&self) -> PromptEditMode {

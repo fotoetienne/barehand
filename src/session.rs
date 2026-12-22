@@ -1159,29 +1159,46 @@ fn skill_dirs(barehand_home: &Path, project_root: Option<&Path>) -> Vec<PathBuf>
         .collect()
 }
 
-/// The `SKILL.md` of the skill the user calls `name`. User skills are those in
-/// `~/.agents/skills` (`user_home` is `~`) and in `barehand_home`; project skills go before them,
-/// and count only below `trust_root`, as in [`build_context_block_in`].
+/// Where to look for the skills the user can call. User skills are those in `~/.agents/skills` and in
+/// `barehand_home`; project skills go before them, and count only below `trust_root`, as in
+/// [`build_context_block_in`].
 #[cfg(feature = "cli")]
-pub(crate) fn find_skill(
-    name: &str,
-    workdir: &Path,
-    user_home: Option<&Path>,
-    barehand_home: &Path,
-    trust_root: Option<&Path>,
-) -> Option<PathBuf> {
-    let git_root = trust_root.and_then(|_| detect_git_root(workdir));
-    let project_root = project_root(workdir, trust_root, git_root.as_deref());
-    let mut dirs: Vec<PathBuf> = user_home
-        .map(|home| home.join(".agents/skills"))
-        .into_iter()
-        .collect();
-    dirs.extend(skill_dirs(barehand_home, project_root.as_deref()));
-    dirs.iter()
-        .rev()
-        .flat_map(|dir| scan_skills_dir(dir))
-        .find(|s| collapse_newlines(&s.name) == name)
-        .map(|s| s.path)
+#[derive(Clone)]
+pub(crate) struct SkillPlaces {
+    pub workdir: PathBuf,
+    /// `~`
+    pub user_home: Option<PathBuf>,
+    pub barehand_home: PathBuf,
+    pub trust_root: Option<PathBuf>,
+}
+
+#[cfg(feature = "cli")]
+impl SkillPlaces {
+    /// Of several skills with the same name, the first one counts.
+    fn skills(&self) -> impl Iterator<Item = SkillSummary> {
+        let trust_root = self.trust_root.as_deref();
+        let git_root = trust_root.and_then(|_| detect_git_root(&self.workdir));
+        let project_root = project_root(&self.workdir, trust_root, git_root.as_deref());
+        let user_home = self
+            .user_home
+            .iter()
+            .map(|home| home.join(".agents/skills"));
+        let mut dirs: Vec<PathBuf> = user_home.collect();
+        dirs.extend(skill_dirs(&self.barehand_home, project_root.as_deref()));
+        dirs.into_iter().rev().flat_map(|dir| scan_skills_dir(&dir))
+    }
+
+    /// The `SKILL.md` of the skill the user calls `name`.
+    pub(crate) fn find(&self, name: &str) -> Option<PathBuf> {
+        self.skills()
+            .find(|s| collapse_newlines(&s.name) == name)
+            .map(|s| s.path)
+    }
+
+    /// The names that [`SkillPlaces::find`] finds.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.skills().map(|s| collapse_newlines(&s.name)).collect()
+    }
 }
 
 /// The instruction files from `walk_root` down to `workdir` with their text, outermost first.

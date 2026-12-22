@@ -23,7 +23,7 @@ const CLIPBOARD_BYTES: u64 = 256 * 1024 * 1024;
 const LONGEST_WORD: usize = 4096;
 
 /// What a path can follow without a space.
-const OPENING: &[char] = &[
+pub(crate) const OPENING: &[char] = &[
     '(', '[', '{', '“', '‘', '„', '«', '‹', '（', '［', '「', '『', '【', '《',
 ];
 
@@ -182,7 +182,7 @@ fn within_limit(text: &str) -> &str {
 /// The shell word at the start of `text`, without its quotes and backslashes, and its length in
 /// `text`. A quote without its counterpart on the line, or within a word, is an ordinary
 /// character.
-fn read_word(text: &str) -> (String, usize) {
+pub(crate) fn read_word(text: &str) -> (String, usize) {
     let text = within_limit(text);
     let mut word = String::new();
     let mut at = 0;
@@ -215,7 +215,7 @@ fn read_word(text: &str) -> (String, usize) {
 }
 
 /// What is in front of the closing `quote`, and the length up to and including that.
-fn read_quoted(text: &str, quote: char) -> Option<(String, usize)> {
+pub(crate) fn read_quoted(text: &str, quote: char) -> Option<(String, usize)> {
     let mut quoted = String::new();
     let mut chars = text.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
@@ -258,7 +258,7 @@ fn image_path(word: &str, named: bool, workdir: &Path) -> Option<String> {
 }
 
 /// Resolves `~/` and `file://`.
-fn expand(word: &str) -> Option<String> {
+pub(crate) fn expand(word: &str) -> Option<String> {
     if let Some(url) = word.strip_prefix("file://") {
         return percent_decode(url.strip_prefix("localhost").unwrap_or(url));
     }
@@ -307,7 +307,12 @@ fn is_image(file: &Path) -> bool {
 
 /// `path` as [`image_paths`] finds it in a message.
 fn mention(path: &str) -> String {
-    let mut out = "@".to_string();
+    format!("@{}", escape(path))
+}
+
+/// `path` with backslashes, so that [`read_word`] reads it back.
+pub(crate) fn escape(path: &str) -> String {
+    let mut out = String::new();
     for c in path.chars() {
         if c.is_ascii() && !c.is_ascii_alphanumeric() && !"/._-+".contains(c) {
             out.push('\\');

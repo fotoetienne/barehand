@@ -9,6 +9,8 @@ pub mod cache_entries;
 pub mod calltrace;
 #[cfg(feature = "cli")]
 pub mod cli;
+#[cfg(feature = "cli")]
+mod complete;
 pub mod config;
 pub mod digest;
 pub mod events;
