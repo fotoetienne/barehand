@@ -14,6 +14,7 @@ use barehand::cli::{Start, Target, exit_on_signals, exit_on_signals_after_hangup
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
+use barehand::providers::StreamEvent;
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::resume::ColdPolicy;
 use barehand::{Agent, AgentBuilder, PromptOverride, Session, SessionStatus};
@@ -310,6 +311,22 @@ fn say(message: &str) {
 /// Prints a configuration warning.
 fn warn(message: &str) {
     print_diagnostic(&format!("warning: {message}"));
+}
+
+/// Says once per model call that it waits for the network, which may take forever.
+fn warn_network_wait(event: StreamEvent) {
+    if let StreamEvent::Retrying {
+        network_wait: Some(1),
+        ..
+    } = event
+    {
+        warn(
+            "cannot reach the API host: the network is down, or the host name in the API base URL \
+             is wrong. Retrying until it can be reached. To limit the wait, set \
+             \"retry_budget_s\" or \"unbounded_connection_retries\": false in $BAREHAND_HOME/config.json \
+             before the session is created",
+        );
+    }
 }
 
 /// Applies the runtime-override flags on top of the loaded configuration.
@@ -655,7 +672,7 @@ impl Held {
     fn observe(this: Option<&Self>, builder: AgentBuilder) -> AgentBuilder {
         let builder = builder.on_context_skipped(|skipped| say(&format!("warning: {skipped}")));
         let Some(this) = this else {
-            return builder.print_edits_set_aside();
+            return builder.print_edits_set_aside().on_stream(warn_network_wait);
         };
         let (events, confirm) = (this.clone(), this.clone());
         builder

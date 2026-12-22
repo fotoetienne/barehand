@@ -218,7 +218,9 @@ impl AgentEvent {
             StreamEvent::ReasoningPartDone => Self::ReasoningPartDone { turn },
             StreamEvent::Reset => Self::StreamReset { turn },
             StreamEvent::Completed => Self::ResponseCompleted { turn },
-            StreamEvent::Retrying { error, delay_ms } => Self::Retry {
+            StreamEvent::Retrying {
+                error, delay_ms, ..
+            } => Self::Retry {
                 turn,
                 error: error.clone(),
                 delay_ms: *delay_ms,
@@ -889,7 +891,8 @@ mod tests {
         assert_eq!(
             tag(StreamEvent::Retrying {
                 error: "e".into(),
-                delay_ms: 5
+                delay_ms: 5,
+                network_wait: Some(1),
             }),
             json!({"type": "retry", "turn": 4, "error": "e", "delay_ms": 5})
         );

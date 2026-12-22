@@ -26,7 +26,7 @@ echo "exit $?"
 - **barehand runs the model's shell commands without a sandbox and without asking**, in any folder. Delegate only what you are allowed to do yourself, say in the task what it must not touch, and use a container or VM for untrusted code.
 
 - **Always set `--max-cost`** (USD; a headless run has no cost limit by default) and usually `--max-turns` (default 1000). Choose `--model` and `--effort` for the subtask.
-- **There is no time limit.** While the network is down a run retries forever, silently without `--json`. Set your own deadline and end the run with `SIGTERM` (for example `timeout -s TERM 30m barehand ...` where `timeout` exists), or set `retry_budget_s` in `$BAREHAND_HOME/config.json` before the session is created.
+- **There is no time limit.** While the network is down a run retries forever; a warning on stderr (with `--json`, `retry` events) says when that starts. Set your own deadline and end the run with `SIGTERM` (for example `timeout -s TERM 30m barehand ...` where `timeout` exists), or set `retry_budget_s` in `$BAREHAND_HOME/config.json` before the session is created.
 - Use `-p -` with a pipe for generated tasks. `-p "<text>"` rejects text that starts with `-`.
 - `--no-tools` offers the model no tools, for review and summarization. Put everything it needs in the prompt, because it cannot read files.
 - `--json` streams events as JSON lines on stdout instead of the final reply. The schema is in `barehand docs design-spec` under "Headless JSONL events" (extract it as above); don't guess it. A stream without a final `session_end` is incomplete.

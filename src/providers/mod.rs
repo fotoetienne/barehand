@@ -400,6 +400,9 @@ pub enum StreamEvent {
     Retrying {
         error: String,
         delay_ms: u64,
+        /// Counts the waits for the network during this request, from 1. `None` for a retry
+        /// that `request_max_retries` or another such limit covers.
+        network_wait: Option<u32>,
     },
     Completed,
 }
