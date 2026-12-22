@@ -1933,8 +1933,8 @@ impl Agent {
         }
     }
 
-    /// The signal that [`Agent::handle_signals`] caught and that decides the exit code, also
-    /// when the run then failed instead of ending as `interrupted`.
+    /// The signal that [`Agent::handle_signals`] caught. It decides the exit code, unless the run
+    /// failed ([`SessionStatus::headless_exit_code`]).
     pub fn caught_signal(&self) -> Option<InterruptSignal> {
         match self.signal.load(Ordering::SeqCst) {
             libc::SIGTERM => Some(InterruptSignal::Term),
@@ -1979,6 +1979,8 @@ impl Agent {
             .is_some();
         if watching && self.caught_signal().is_none() {
             tokio::time::sleep(SIGNAL_SETTLE).await;
+            // One wake-up may have ended the sleep and woken the watcher: let it go first.
+            tokio::task::yield_now().await;
         }
     }
 
@@ -3883,9 +3885,9 @@ fn strip_known_tool_uses(
 #[cfg(unix)]
 pub(crate) const HANGUP_WINDOW: Duration = Duration::from_millis(100);
 
-/// How long a finished headless run waits for [`watch_signals`] to record a signal that has
-/// already arrived.
-const SIGNAL_SETTLE: Duration = Duration::from_millis(10);
+/// How long a finished headless run waits for the watcher of [`Agent::handle_signals`] to record
+/// a signal that has already arrived.
+pub const SIGNAL_SETTLE: Duration = Duration::from_millis(10);
 
 /// The time after a `SIGHUP` in which a `SIGINT` or `SIGTERM` is no request to hurry. Signals
 /// sent together can arrive in any order, so one sent before the `SIGHUP` can come after it.
@@ -4247,7 +4249,7 @@ mod tests {
             let (now, last) = (saved_status.clone(), want.clone());
             let raised = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let once = raised.clone();
-            // The write after the one of the final status: `log/result.md`.
+            // The first write after the final status was saved.
             failpoint::watch(Some(Box::new(move || {
                 if now() == last && !once.swap(true, Ordering::SeqCst) {
                     // SAFETY: the handler is installed, so this only wakes the watcher.

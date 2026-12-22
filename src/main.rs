@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use barehand::agent::default_home as barehand_home;
+use barehand::agent::{SIGNAL_SETTLE, default_home as barehand_home};
 use barehand::cli::{Start, Target, exit_on_signals, exit_on_signals_after_hangup, resolve_start};
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -960,8 +960,11 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
                 // Not `println!`, for the same reason as in `say`.
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
-            // Not `outcome.exit_code`: the watcher may have taken a signal since then, just before
-            // the handlers above replaced it.
+            // Not `outcome.exit_code`: a signal may have come since then, just before the handlers
+            // above took over. The watcher runs on another thread.
+            if agent.caught_signal().is_none() {
+                std::thread::sleep(SIGNAL_SETTLE);
+            }
             let exit_code = outcome.status.headless_exit_code(agent.caught_signal());
             emit_end(
                 events,
