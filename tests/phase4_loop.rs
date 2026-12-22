@@ -5912,3 +5912,618 @@ async fn a_fork_logs_the_lost_cache_its_parent_already_logged() {
     }
     assert_eq!(cache_expired(&parent).len(), 1);
 }
+
+// ----- switching the provider with `Agent::switch` -----
+
+mod provider_switch {
+    use super::*;
+    use barehand::AgentEvent;
+    use barehand::ModelSwitch;
+    use barehand::agent::AgentError;
+    use barehand::config::ProviderKind::{self, Anthropic, OpenaiChat, OpenaiResponses};
+    use std::sync::{Arc, Mutex};
+
+    /// A reply with `text` in the format of `kind`, without streaming.
+    fn say_as(kind: ProviderKind, text: &str) -> Reply {
+        Reply::json(&match kind {
+            OpenaiResponses => return say(text),
+            Anthropic => json!({
+                "id": "m", "type": "message", "role": "assistant", "model": "claude",
+                "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            }),
+            OpenaiChat => json!({
+                "id": "c", "model": "gpt",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": text}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            }),
+        })
+    }
+
+    fn base(env: &Env, kind: ProviderKind) -> String {
+        match kind {
+            Anthropic => env.server.root(),
+            _ => env.server.api_base(),
+        }
+    }
+
+    fn to(env: &Env, kind: ProviderKind, model: &str) -> ModelSwitch {
+        ModelSwitch {
+            provider: Some(kind),
+            model: Some(model.into()),
+            api_base: Some(base(env, kind)),
+            // The mock server takes none.
+            no_key: true,
+            ..ModelSwitch::default()
+        }
+    }
+
+    async fn ask(agent: &mut Agent, text: &str) {
+        agent.submit_user_message(text).unwrap();
+        let outcome = agent.run_turn(true).await.unwrap();
+        assert_eq!(outcome.status, SessionStatus::Replied, "{}", outcome.text);
+    }
+
+    /// The call ids of the tool calls and of the results in a request body for `kind`.
+    fn calls_and_results(kind: ProviderKind, body: &Value) -> (Vec<Value>, Vec<Value>) {
+        let ids = |items: &[Value], ty: &str, id: &str| -> Vec<Value> {
+            let found = items.iter().filter(|i| i["type"] == ty);
+            found.map(|i| i[id].clone()).collect()
+        };
+        if kind == OpenaiResponses {
+            let items = body["input"].as_array().unwrap();
+            return (
+                ids(items, "function_call", "call_id"),
+                ids(items, "function_call_output", "call_id"),
+            );
+        }
+        let messages = body["messages"].as_array().unwrap();
+        if kind == OpenaiChat {
+            let calls = messages.iter().filter_map(|m| m["tool_calls"].as_array());
+            let results = messages.iter().filter(|m| m["role"] == "tool");
+            return (
+                calls.flatten().map(|c| c["id"].clone()).collect(),
+                results.map(|m| m["tool_call_id"].clone()).collect(),
+            );
+        }
+        let blocks: Vec<Value> = messages
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .cloned()
+            .collect();
+        (
+            ids(&blocks, "tool_use", "id"),
+            ids(&blocks, "tool_result", "tool_use_id"),
+        )
+    }
+
+    /// An agent on the Responses API with one finished tool call.
+    async fn with_history(env: &Env, cfg: Config) -> Agent {
+        let mut agent = env.agent(cfg);
+        ask(&mut agent, "the question").await;
+        agent
+    }
+
+    /// The files a switch changes, and the configuration.
+    fn snapshot(agent: &Agent) -> (Vec<u8>, Vec<u8>, Vec<u8>, Value) {
+        let dir = &agent.session().dir;
+        (
+            std::fs::read(dir.join("transcript.json")).unwrap(),
+            std::fs::read(dir.join("prompt.md")).unwrap(),
+            std::fs::read(dir.join(".state/meta.json")).unwrap(),
+            serde_json::to_value(agent.config()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn every_provider_can_be_switched_to_from_every_other() {
+        // Each ordered pair once.
+        let path = [
+            Anthropic,
+            OpenaiChat,
+            OpenaiResponses,
+            OpenaiChat,
+            Anthropic,
+            OpenaiResponses,
+        ];
+        let mut replies = vec![call("c1", "echo ran-it"), say("reply 0")];
+        for (i, kind) in path.iter().enumerate() {
+            replies.push(say_as(*kind, &format!("reply {}", i + 1)));
+        }
+        let env = Env::new(replies).await;
+        let mut agent = with_history(&env, env.cfg()).await;
+        for (i, kind) in path.into_iter().enumerate() {
+            let model = format!("model-{i}");
+            agent.switch(to(&env, kind, &model)).unwrap();
+            assert_eq!(agent.config().provider, kind);
+            assert_eq!(agent.meta().transcript_format, Some(kind));
+            ask(&mut agent, &format!("next {i}")).await;
+
+            let body = env.server.requests()[i + 2].json();
+            assert_eq!(body["model"], json!(model));
+            let (calls, results) = calls_and_results(kind, &body);
+            assert_eq!(calls, [json!("c1")], "{kind:?}: {body}");
+            assert_eq!(results, calls, "{kind:?}: {body}");
+            let text = body.to_string();
+            for part in ["the question", "echo ran-it", &format!("reply {i}")] {
+                assert!(text.contains(part), "{kind:?}: {part} in {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_keeps_the_history() {
+        let env = Env::new(vec![call("c1", "true"), say("a"), say("b")]).await;
+        let mut cfg = env.cfg();
+        cfg.extra_headers.insert("x-a".into(), "b".into());
+        let mut agent = with_history(&env, cfg).await;
+        let before = snapshot(&agent);
+        // Naming the current provider is no provider change, so headers need no confirmation.
+        agent
+            .switch_model(Some(OpenaiResponses), Some("gpt-other".into()))
+            .unwrap();
+        let after = snapshot(&agent);
+        assert_eq!(
+            (&after.0, &after.1, &after.2),
+            (&before.0, &before.1, &before.2)
+        );
+        assert_eq!(agent.meta().transcript_format, None);
+        assert!(agent.meta().provider_settings.is_empty());
+        ask(&mut agent, "go on").await;
+        let requests = env.server.requests();
+        let (old, new) = (requests[1].json(), requests[2].json());
+        assert_eq!(new["model"], "gpt-other");
+        let sent = old["input"].as_array().unwrap();
+        assert_eq!(new["input"].as_array().unwrap()[..sent.len()], sent[..]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_changes_nothing() {
+        let env = Env::new(vec![call("c1", "true"), say("a"), say("b")]).await;
+        let mut cfg = env.cfg();
+        cfg.model = Some("gpt-first".into());
+        let mut agent = with_history(&env, cfg).await;
+        let before = snapshot(&agent);
+        let anthropic = || to(&env, Anthropic, "claude");
+        let bad = [
+            (
+                ModelSwitch {
+                    api_key_env: Some("BH_TEST_UNSET_KEY".into()),
+                    no_key: false,
+                    ..anthropic()
+                },
+                "BH_TEST_UNSET_KEY",
+            ),
+            (to(&env, Anthropic, " "), "the model is empty"),
+            (
+                ModelSwitch {
+                    api_base: Some("localhost:1".into()),
+                    ..anthropic()
+                },
+                "not an http or https URL",
+            ),
+            (
+                ModelSwitch {
+                    api_base: Some("https://gateway/v1#fragment".into()),
+                    ..anthropic()
+                },
+                "a query or a fragment",
+            ),
+            (
+                ModelSwitch {
+                    api_base: Some("https://gateway/v1?a=b".into()),
+                    ..anthropic()
+                },
+                "a query or a fragment",
+            ),
+            (
+                ModelSwitch {
+                    api_base: Some("https://me:PASSWORD@gateway/v1".into()),
+                    ..anthropic()
+                },
+                "must not hold a user or password",
+            ),
+            // Not the usual address, and nothing said about the key: the usual one stays home.
+            (
+                ModelSwitch {
+                    no_key: false,
+                    ..anthropic()
+                },
+                "add --no-key",
+            ),
+            (
+                ModelSwitch {
+                    api_key_env: Some("BH_TEST_API_KEY".into()),
+                    ..anthropic()
+                },
+                "cannot both be given",
+            ),
+            (to(&env, OpenaiResponses, "gpt"), "openai-responses already"),
+        ];
+        for (switch, message) in bad {
+            let error = agent.switch(switch).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+            assert_eq!(snapshot(&agent), before, "{message}");
+        }
+        ask(&mut agent, "go on").await;
+        let body = env.server.requests()[2].json();
+        assert_eq!(body["model"], "gpt-first");
+        assert_eq!(calls_and_results(OpenaiResponses, &body).1, [json!("c1")]);
+    }
+
+    #[tokio::test]
+    async fn custom_headers_go_to_another_provider_only_when_confirmed() {
+        let env = Env::new(vec![call("c1", "true"), say("a"), say_as(Anthropic, "b")]).await;
+        let mut cfg = env.cfg();
+        cfg.extra_headers
+            .insert("X-Gateway-Key".into(), "HEADER-SECRET".into());
+        let mut agent = with_history(&env, cfg).await;
+        let before = snapshot(&agent);
+
+        let error = agent.switch(to(&env, Anthropic, "claude")).unwrap_err();
+        assert!(matches!(error, AgentError::HeadersNotConfirmed { .. }));
+        let shown = format!("{error} {error:?}");
+        assert!(shown.contains("X-Gateway-Key"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert_eq!(snapshot(&agent), before);
+
+        agent
+            .switch(ModelSwitch {
+                send_headers: true,
+                ..to(&env, Anthropic, "claude")
+            })
+            .unwrap();
+        ask(&mut agent, "go on").await;
+        let sent = &env.server.requests()[2];
+        assert_eq!(sent.header("x-gateway-key"), Some("HEADER-SECRET"));
+        let meta = std::fs::read_to_string(agent.session().dir.join(".state/meta.json")).unwrap();
+        assert!(!meta.contains("SECRET"), "{meta}");
+
+        // What was confirmed is not warned about when the session is opened again.
+        let dir = agent.session().dir.clone();
+        drop(agent);
+        let user_value = |name: &str, value: &str| {
+            std::fs::create_dir_all(env.home()).unwrap();
+            let headers = json!({"extra_headers": {name: value}}).to_string();
+            std::fs::write(env.home().join("config.json"), headers).unwrap();
+            Config::load(&env.home(), Some(&dir), false).unwrap()
+        };
+        let user = |name: &str| user_value(name, "HEADER-SECRET");
+        assert!(user("x-gateway-key").warnings.is_empty());
+        // Another value was not confirmed, and may be a key of the old provider.
+        let warnings = user_value("x-gateway-key", "OTHER-SECRET").warnings;
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].contains("SECRET"), "{warnings:?}");
+        let warnings = user("x-other").warnings;
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("x-other"), "{warnings:?}");
+        assert!(!warnings[0].contains("SECRET"), "{warnings:?}");
+
+        // Leaving the provider does not confirm the header that was only warned about.
+        let mut cfg = user("x-other").config;
+        cfg.auth = "none".into();
+        let mut agent = Agent::open(&dir)
+            .config(cfg)
+            .barehand_home(env.home())
+            .build()
+            .unwrap();
+        agent
+            .switch(ModelSwitch {
+                send_headers: true,
+                ..to(&env, OpenaiChat, "gpt")
+            })
+            .unwrap();
+        let known = &agent.meta().provider_settings;
+        let names = |kind| known[&kind].headers.names().collect::<Vec<_>>();
+        assert_eq!(names(Anthropic), ["x-gateway-key"]);
+        assert_eq!(names(OpenaiChat), ["x-other"]);
+    }
+
+    #[tokio::test]
+    async fn switching_back_needs_no_confirmation_for_the_same_headers() {
+        let env = Env::new(vec![call("c1", "true"), say("a")]).await;
+        let mut cfg = env.cfg();
+        cfg.extra_headers
+            .insert("X-Gateway-Key".into(), "HEADER-SECRET".into());
+        let mut agent = with_history(&env, cfg).await;
+        let confirmed = ModelSwitch {
+            send_headers: true,
+            ..to(&env, Anthropic, "claude")
+        };
+        agent.switch(confirmed.clone()).unwrap();
+        // They were sent to the Responses API before, with these values.
+        agent.switch(to(&env, OpenaiResponses, "gpt")).unwrap();
+        agent.switch(to(&env, Anthropic, "claude")).unwrap();
+        // Another value is a new header.
+        let mut cfg = agent.config().clone();
+        cfg.extra_headers
+            .insert("X-Gateway-Key".into(), "OTHER-SECRET".into());
+        let dir = agent.session().dir.clone();
+        drop(agent);
+        let mut agent = Agent::open(&dir)
+            .config(cfg)
+            .barehand_home(env.home())
+            .build()
+            .unwrap();
+        let error = agent.switch(to(&env, OpenaiResponses, "gpt")).unwrap_err();
+        assert!(
+            matches!(error, AgentError::HeadersNotConfirmed { .. }),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn settings_stay_with_the_provider_they_were_made_for() {
+        let env = Env::new(vec![say("a")]).await;
+        std::fs::create_dir_all(env.home()).unwrap();
+        let keys = [
+            ("anthropic", "KEY-A"),
+            ("openai", "KEY-O"),
+            ("MINE", "KEY-M"),
+        ];
+        for (service, key) in keys {
+            barehand::auth::save_api_key(&env.home(), service, key).unwrap();
+        }
+        let mut cfg = env.cfg();
+        cfg.auth = "api_key".into();
+        cfg.api_key_env = Some("MINE".into());
+        cfg.model = Some("gpt-first".into());
+        cfg.service_tier = Some("flex".into());
+        cfg.max_output_tokens = Some(100_000);
+        cfg.context_window = Some(400_000);
+        cfg.request_extra.insert("model".into(), json!("gpt-extra"));
+        let mut agent = with_history(&env, cfg).await;
+        assert_eq!(
+            env.server.requests()[0].header("authorization"),
+            Some("Bearer KEY-M")
+        );
+        let first = serde_json::to_value(agent.config()).unwrap();
+
+        // To the usual address: nothing is sent there in this test.
+        agent
+            .switch_model(Some(Anthropic), Some("claude".into()))
+            .unwrap();
+        let cfg = agent.config();
+        assert_eq!(cfg.effective_api_base(), "https://api.anthropic.com");
+        assert_eq!(cfg.effective_api_key_env(), "ANTHROPIC_API_KEY");
+        assert_eq!(cfg.request_model(), "claude");
+        assert_eq!((&cfg.service_tier, cfg.request_extra.len()), (&None, 0));
+        assert_eq!((cfg.max_output_tokens, cfg.context_window), (None, None));
+
+        // An address does not get a key that was named for another one, nor the provider's
+        // stored key in place of one that was named and is missing.
+        let error = agent
+            .switch(ModelSwitch {
+                api_key_env: Some("BH_TEST_UNSET_KEY".into()),
+                no_key: false,
+                ..to(&env, OpenaiChat, "other")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("BH_TEST_UNSET_KEY"), "{error}");
+
+        // A server that needs no key gets none.
+        let keyless = |port: u16| ModelSwitch {
+            api_base: Some(format!("http://localhost:{port}/v1")),
+            ..to(&env, OpenaiChat, "local")
+        };
+        let mut local = agent.config().clone();
+        local.auth = "none".into();
+        let mut other = env.agent(local);
+        other.switch(keyless(1)).unwrap();
+        assert_eq!(other.config().auth, "none");
+        other.switch_model(Some(OpenaiResponses), None).unwrap();
+        assert_eq!(other.config().auth, "api_key");
+        other.switch(keyless(2)).unwrap();
+        assert_eq!(other.config().auth, "none");
+
+        // Back, with everything as it was.
+        agent.switch_model(Some(OpenaiResponses), None).unwrap();
+        assert_eq!(serde_json::to_value(agent.config()).unwrap(), first);
+        // Both OpenAI APIs are at one address, but the session is not at that one.
+        agent
+            .switch_model(Some(OpenaiChat), Some("gpt".into()))
+            .unwrap();
+        assert_eq!(agent.config().effective_api_key_env(), "OPENAI_API_KEY");
+        assert_eq!(
+            agent.config().effective_api_base(),
+            "https://api.openai.com/v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_switched_session_and_its_fork_reopen_with_the_new_settings() {
+        let env = Env::new(vec![
+            call("c1", "true"),
+            say("a"),
+            say_as(Anthropic, "b"),
+            say_as(Anthropic, "c"),
+        ])
+        .await;
+        let mut agent = with_history(&env, env.cfg()).await;
+        agent.switch(to(&env, Anthropic, "claude-new")).unwrap();
+        let dir = agent.session().dir.clone();
+        drop(agent);
+        let sessions = env.root.path().join("sessions");
+        let fork = barehand::Session::fork(&dir, &sessions).unwrap().dir;
+        for (i, dir) in [dir, fork].iter().enumerate() {
+            let mut agent = Agent::open(dir).barehand_home(env.home()).build().unwrap();
+            assert!(agent.warnings().is_empty(), "{:?}", agent.warnings());
+            ask(&mut agent, "go on").await;
+            let body = env.server.requests()[2 + i].json();
+            assert_eq!(body["model"], "claude-new");
+            assert_eq!(calls_and_results(Anthropic, &body).1, [json!("c1")]);
+            // The way back is still known.
+            agent.switch_model(Some(OpenaiResponses), None).unwrap();
+            assert_eq!(agent.config().api_base, Some(env.server.api_base()));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_in_the_old_format_is_not_adopted_after_a_switch() {
+        let env = Env::new(vec![call("c1", "true"), say("a"), say_as(Anthropic, "b")]).await;
+        let mut agent = with_history(&env, env.cfg()).await;
+        let path = agent.session().transcript_path();
+        let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        agent.switch(to(&env, Anthropic, "claude")).unwrap();
+        let converted = agent.items().to_vec();
+        // Another program read the file before the switch and saves it now.
+        old["items"].as_array_mut().unwrap().pop();
+        std::fs::write(&path, old.to_string()).unwrap();
+
+        ask(&mut agent, "go on").await;
+        let body = env.server.requests()[2].json();
+        assert_eq!(calls_and_results(Anthropic, &body).1, [json!("c1")]);
+        assert!(body.to_string().contains("cannot be used"), "{body}");
+        assert_eq!(
+            agent.items()[..converted.len() - 1],
+            converted[..converted.len() - 1]
+        );
+        // It is kept for whoever wrote it, and the history goes on being saved.
+        let state = agent.session().dir.join(".state");
+        let stale = |state: &Path| -> Vec<String> {
+            let files = std::fs::read_dir(state).unwrap().map(|e| e.unwrap().path());
+            files
+                .filter(|p| p.to_string_lossy().contains("stale_edit."))
+                .map(|p| std::fs::read_to_string(p).unwrap())
+                .collect()
+        };
+        assert_eq!(stale(&state), [old.to_string()]);
+        let items = agent.items().to_vec();
+        let dir = agent.session().dir.clone();
+        drop(agent);
+
+        // Saved again while no agent runs.
+        old["items"].as_array_mut().unwrap().pop();
+        std::fs::write(&path, old.to_string()).unwrap();
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let seen = messages.clone();
+        let mut agent = Agent::open(&dir)
+            .barehand_home(env.home())
+            .on_event(move |e| {
+                if let AgentEvent::Recovery {
+                    action: "stale_edit",
+                    message,
+                    ..
+                } = e
+                {
+                    seen.lock().unwrap().push(message);
+                }
+            })
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        // `last_good`, which the last reply was saved in.
+        let restored = agent.items();
+        assert_eq!(restored, items);
+        assert_eq!(
+            calls_and_results(Anthropic, &json!({"messages": restored})).1,
+            [json!("c1")]
+        );
+        assert!(stale(&state).contains(&old.to_string()));
+        let messages = messages.lock().unwrap();
+        assert!(
+            messages.last().unwrap().contains(".state/stale_edit."),
+            "{messages:?}"
+        );
+        // The history can be converted again.
+        drop(messages);
+        agent.switch(to(&env, OpenaiChat, "gpt")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_the_user_wrote_survives_a_switch() {
+        let env = Env::new(vec![call("c1", "true"), say("a"), say_as(Anthropic, "b")]).await;
+        let mut agent = with_history(&env, env.cfg()).await;
+        let path = agent.session().dir.join("prompt.md");
+        let generated = std::fs::read_to_string(&path).unwrap();
+        agent.switch(to(&env, Anthropic, "claude")).unwrap();
+        let rendered = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(rendered, generated);
+
+        let own = format!("{rendered}Always answer in French.\n");
+        std::fs::write(&path, &own).unwrap();
+        agent.switch(to(&env, OpenaiChat, "gpt")).unwrap();
+        agent.switch(to(&env, Anthropic, "claude")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        ask(&mut agent, "go on").await;
+        let body = env.server.requests()[2].json();
+        assert!(
+            body["system"]
+                .to_string()
+                .contains("Always answer in French."),
+            "{body}"
+        );
+        assert!(
+            body["messages"]
+                .to_string()
+                .contains("To view an image now"),
+            "{body}"
+        );
+
+        // Text that was added on top of it does not make it a generated one.
+        let dir = agent.session().dir.clone();
+        drop(agent);
+        let mut agent = Agent::open(&dir)
+            .barehand_home(env.home())
+            .prompt_override(PromptOverride::Append("ADDED".into()))
+            .build()
+            .unwrap();
+        let own = std::fs::read_to_string(&path).unwrap();
+        agent.switch(to(&env, OpenaiChat, "gpt")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        assert!(own.contains("French") && own.contains("ADDED"), "{own}");
+    }
+
+    #[tokio::test]
+    async fn an_image_only_the_old_provider_knows_stops_the_switch() {
+        let env = Env::new(vec![call("c1", "true"), say("a"), say("b")]).await;
+        let mut agent = with_history(&env, env.cfg()).await;
+        let path = agent.session().transcript_path();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        doc["items"].as_array_mut().unwrap().push(json!({
+            "type": "message", "role": "user",
+            "content": [{"type": "input_image", "file_id": "file-1"}],
+        }));
+        std::fs::write(&path, doc.to_string()).unwrap();
+        for kind in [Anthropic, OpenaiChat] {
+            let error = agent.switch(to(&env, kind, "m")).unwrap_err().to_string();
+            assert!(error.contains("input_image"), "{error}");
+            assert_eq!(agent.config().provider, OpenaiResponses);
+            let now = std::fs::read_to_string(&path).unwrap();
+            assert!(now.contains("file-1"), "{now}");
+        }
+        ask(&mut agent, "go on").await;
+        assert!(
+            env.server.requests()[2]
+                .json()
+                .to_string()
+                .contains("file-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_usual_address_can_be_named_explicitly() {
+        let env = Env::new(vec![]).await;
+        std::fs::create_dir_all(env.home()).unwrap();
+        barehand::auth::save_api_key(&env.home(), "MINE", "KEY-M").unwrap();
+        // Found whether or not `ANTHROPIC_API_KEY` is set.
+        barehand::auth::save_api_key(&env.home(), "anthropic", "KEY-A").unwrap();
+        let mut cfg = env.cfg();
+        cfg.auth = "api_key".into();
+        cfg.api_key_env = Some("MINE".into());
+        cfg.api_base = Some("https://api.openai.com/v1/".into());
+        let mut agent = env.agent(cfg);
+        agent
+            .switch_model(Some(OpenaiChat), Some("gpt".into()))
+            .unwrap();
+        assert_eq!(agent.config().effective_api_key_env(), "MINE");
+        // Anthropic is somewhere else.
+        agent
+            .switch_model(Some(Anthropic), Some("claude".into()))
+            .unwrap();
+        assert_eq!(agent.config().effective_api_key_env(), "ANTHROPIC_API_KEY");
+    }
+}

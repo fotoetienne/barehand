@@ -80,7 +80,7 @@ Events are queued as for `--json`, so a slow reader never blocks a turn. If the 
 |---|---|---|
 | `submit` | `text` | Starts a turn, or queues the message if one is running. |
 | `cancel` | | Same as `SIGINT` in the CLI: cancel the turn, `set_idle`, `rearm`. |
-| `model` | `model`, optional `provider`, `effort` | Switches between turns. Changing the provider works once `Agent::switch_model` supports it (#88). |
+| `model` | `model`, optional `provider`, `effort`, `api_base`, `api_key_env`, `no_key`, `send_headers` | Switches between turns, to another provider too. |
 | `trust` | `trusted` (bool) | Answers `trust_required`; records it via `record_trust`. |
 | `state` | | Responds with `items()`, `meta()`, and `config()` for a full redraw. Between turns only. |
 | `shutdown` | | During a turn, same as `SIGTERM`: cancel it, `write_final` with status `interrupted`, exit 143. Between turns, same as `/exit`: `set_idle`, exit 0. |

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, AgentBuilder, AgentError, TurnOutcome, trust_decision};
-use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus};
+use crate::agent::{Agent, AgentBuilder, AgentError, ModelSwitch, TurnOutcome, trust_decision};
+use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::events::print_diagnostic;
 use crate::input::{Input, Read};
 use crate::journal::status_name;
@@ -19,8 +19,13 @@ use crate::resume::{ColdPolicy, ResumeDecision, continued_in, end_of_chain};
 use crate::session::{Session, write_json_atomic};
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
-/// directory, with command-line overrides applied. Warnings are the loader's business.
-pub type ConfigLoader = Box<dyn Fn(Option<&Path>) -> Result<Config, String>>;
+/// directory, with command-line overrides applied. Warnings are the loader's business. After
+/// the first session was opened it is given its provider: another one does not get the
+/// overrides that belong to that provider. For a fork of the running session it is also given
+/// the provider that one uses, which the files may not name.
+pub type ConfigLoader = Box<
+    dyn Fn(Option<&Path>, Option<ProviderKind>, Option<ProviderKind>) -> Result<Config, String>,
+>;
 
 /// Which session to start in.
 pub enum Start {
@@ -50,7 +55,11 @@ pub struct Options {
 }
 
 const HELP: &str = "\
-/model [provider] <name>  switch model (and provider)
+/model [provider] <name>  switch model (and provider, which converts the history)
+      --api-base <url>    with a provider: where it is, if not at its usual address
+      --api-key-env <var> with a provider: the variable with its key
+      --send-headers      with a provider: also send it your custom headers
+      --no-key            with a provider: send it no key
 /new                      start a new session
 /resume [prefix]          list sessions, or switch to the one starting with prefix
 /fork                     continue in a copy of this session
@@ -270,8 +279,12 @@ pub fn latest_in(root: &Path, cwd: &Path) -> Option<SessionEntry> {
 pub enum Target {
     New,
     Dir(PathBuf),
-    /// A copy of the session in this directory.
-    Fork(PathBuf),
+    /// A copy of the session in this directory. `running` is the provider it uses, if it is
+    /// the open one.
+    Fork {
+        dir: PathBuf,
+        running: Option<ProviderKind>,
+    },
 }
 
 /// The session to open for the one in `dir`, which the user named: the last one that continues
@@ -312,7 +325,7 @@ pub fn resolve_start(
         } => {
             let dir = find_by_prefix(root, prefix)?.dir;
             Ok(match (fork, exact) {
-                (true, _) => Target::Fork(dir),
+                (true, _) => Target::Fork { dir, running: None },
                 (false, true) => Target::Dir(dir),
                 (false, false) => Target::Dir(follow_chain(dir)),
             })
@@ -328,21 +341,29 @@ pub(crate) struct Sessions {
     pub root: PathBuf,
     pub load_config: ConfigLoader,
     pub prompt_override: Option<PromptOverride>,
+    /// The provider of the first session, which the command line was written for. Unset until
+    /// it is open.
+    pub first_provider: std::sync::OnceLock<ProviderKind>,
 }
 
 impl Sessions {
     /// The configuration `target` will run with.
     pub fn config(&self, target: &Target) -> Result<Config, String> {
-        (self.load_config)(match target {
-            Target::New => None,
-            Target::Dir(d) | Target::Fork(d) => Some(d),
-        })
+        match target {
+            Target::New => self.load(None, None),
+            Target::Dir(dir) => self.load(Some(dir), None),
+            Target::Fork { dir, running } => self.load(Some(dir), *running),
+        }
+    }
+
+    fn load(&self, dir: Option<&Path>, running: Option<ProviderKind>) -> Result<Config, String> {
+        (self.load_config)(dir, self.first_provider.get().copied(), running)
     }
 
     /// The session `start` names.
     pub fn resolve(&self, start: &Start) -> Result<Target, String> {
         resolve_start(start, &self.root, || {
-            (self.load_config)(None).map(|c| c.workdir)
+            self.load(None, None).map(|c| c.workdir)
         })
     }
 
@@ -357,14 +378,17 @@ impl Sessions {
     ) -> Result<Agent, String> {
         let mut forked = None;
         let (mut builder, override_prompt) = match target {
-            Target::New => (Agent::create(&self.root, (self.load_config)(None)?), true),
+            Target::New => (Agent::create(&self.root, self.load(None, None)?), true),
             Target::Dir(dir) => {
-                let cfg = (self.load_config)(Some(&dir))?;
+                let cfg = self.load(Some(&dir), None)?;
                 (Agent::open(dir).config(cfg), override_prompt)
             }
-            Target::Fork(parent) => {
+            Target::Fork {
+                dir: parent,
+                running,
+            } => {
                 let (child, cfg) = Session::fork_and_load(&parent, &self.root, |dir| {
-                    (self.load_config)(Some(dir))
+                    self.load(Some(dir), running)
                 })?;
                 forked = Some(child.dir.clone());
                 (Agent::open(child.dir).config(cfg), override_prompt)
@@ -373,14 +397,16 @@ impl Sessions {
         if let Some(change) = self.prompt_override.as_ref().filter(|_| override_prompt) {
             builder = builder.prompt_override(change.clone());
         }
-        observe(builder.barehand_home(&self.home).interactive(true))
+        let agent = observe(builder.barehand_home(&self.home).interactive(true))
             .build()
             .map_err(|e| {
                 if let Some(dir) = forked {
                     Session::discard_fork(&dir);
                 }
                 e.to_string()
-            })
+            })?;
+        self.first_provider.get_or_init(|| agent.config().provider);
+        Ok(agent)
     }
 }
 
@@ -545,6 +571,7 @@ async fn run_async(opts: Options) -> i32 {
             home,
             load_config,
             prompt_override,
+            first_provider: std::sync::OnceLock::new(),
         },
         printer: Arc::new(Printer::stdout()),
     };
@@ -558,7 +585,7 @@ async fn run_async(opts: Options) -> i32 {
             return 1;
         }
     };
-    let forked = matches!(target, Target::Fork(_));
+    let forked = matches!(target, Target::Fork { .. });
     let (mut agent, mut pending) = match switch(&ui, target, true, &mut input, &mut signals).await {
         Switch::Opened(a, line, interrupted) => {
             if interrupted {
@@ -645,7 +672,7 @@ async fn run_async(opts: Options) -> i32 {
                     }
                 }
                 Command::Switch(target) => {
-                    let forked = matches!(target, Target::Fork(_));
+                    let forked = matches!(target, Target::Fork { .. });
                     match switch(&ui, target, false, &mut input, &mut signals).await {
                         Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
@@ -971,7 +998,10 @@ async fn command(
             }
         }
         "new" => Command::Switch(Target::New),
-        "fork" => Command::Switch(Target::Fork(agent.session().dir.clone())),
+        "fork" => Command::Switch(Target::Fork {
+            dir: agent.session().dir.clone(),
+            running: Some(agent.config().provider),
+        }),
         "reopen" => Command::Reopen,
         "resume" => match args.first() {
             None => {
@@ -1026,42 +1056,127 @@ async fn command(
     }
 }
 
+const MODEL_USAGE: &str = "usage: /model [provider] <name> [--api-base <url>] \
+                           [--api-key-env <var> | --no-key] [--send-headers]";
+
+/// The arguments of `/model`.
+fn parse_model_args(args: &[&str]) -> Result<ModelSwitch, String> {
+    let mut to = ModelSwitch::default();
+    let mut names = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            let value = args.next().filter(|v| !v.starts_with("--"));
+            value.map(|v| Some((*v).to_string())).ok_or(MODEL_USAGE)
+        };
+        match *arg {
+            "--api-base" => to.api_base = value()?,
+            "--api-key-env" => to.api_key_env = value()?,
+            "--send-headers" => to.send_headers = true,
+            "--no-key" => to.no_key = true,
+            flag if flag.starts_with("--") => return Err(MODEL_USAGE.to_string()),
+            name => names.push(name),
+        }
+    }
+    let provider =
+        |name: &str| serde_json::from_value::<ProviderKind>(Value::String(name.to_string())).ok();
+    let model = match names[..] {
+        // A provider without a model.
+        [name] if provider(name).is_some() => return Err(MODEL_USAGE.to_string()),
+        [model] => model,
+        [name, model] => {
+            let kind = provider(name).ok_or_else(|| {
+                format!("unknown provider {name}; use openai-responses, anthropic, or openai-chat")
+            })?;
+            to.provider = Some(kind);
+            model
+        }
+        _ => return Err(MODEL_USAGE.to_string()),
+    };
+    to.model = Some(model.to_string());
+    Ok(to)
+}
+
 fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
-    let (provider, model) = match args {
-        [] => {
-            printer.line(&format!(
-                "{} ({})",
-                agent.config().effective_model(),
-                serde_json::to_value(agent.config().provider)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default()
-            ));
-            return;
-        }
-        [model] => (None, (*model).to_string()),
-        [provider, model] => {
-            match serde_json::from_value::<ProviderKind>(Value::String((*provider).to_string())) {
-                Ok(p) => (Some(p), (*model).to_string()),
-                Err(_) => {
-                    eprintln!(
-                        "barehand: unknown provider {provider}; use openai-responses, anthropic, or openai-chat"
-                    );
-                    return;
-                }
-            }
-        }
-        _ => {
-            eprintln!("barehand: usage: /model [provider] <name>");
+    if args.is_empty() {
+        let cfg = agent.config();
+        printer.line(&format!(
+            "{} ({})",
+            cfg.effective_model(),
+            cfg.provider.name()
+        ));
+        return;
+    }
+    let to = match parse_model_args(args) {
+        Ok(to) => to,
+        Err(e) => {
+            eprintln!("barehand: {e}");
             return;
         }
     };
-    match agent.switch_model(provider, Some(model.clone())) {
-        Ok(()) => printer.line(&format!(
-            "model is now {model} for this run; pass --model or set it in config.json to keep it"
-        )),
+    let old = agent.config().clone();
+    let known: Vec<_> = agent.meta().provider_settings.keys().copied().collect();
+    match agent.switch(to) {
+        Ok(()) => printer.line(&switched_report(&old, agent.config(), &known)),
+        Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
+            eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
+        }
         Err(e) => eprintln!("barehand: {e}"),
     }
+}
+
+/// What `/model` changed. Nothing was sent to a new provider yet, so the user can still go back.
+/// `known` are the providers the session had settings of before.
+fn switched_report(old: &Config, new: &Config, known: &[ProviderKind]) -> String {
+    let model = new.effective_model();
+    if old.provider == new.provider {
+        // The settings recorded for a switched session go before those in `config.json`.
+        let keep = if known.is_empty() {
+            "pass --model or set it in config.json to keep it".to_string()
+        } else {
+            let provider = new.provider.name();
+            format!("pass --provider {provider} --model {model} to keep it")
+        };
+        return format!("model is now {model} for this run; {keep}");
+    }
+    let key = if new.auth == "none" {
+        "without a key".to_string()
+    } else {
+        format!("with the key {}", new.effective_api_key_env())
+    };
+    let mut report = format!(
+        "model is now {model} ({}); requests go to {} {key}",
+        new.provider.name(),
+        redact_url(new.effective_api_base()),
+    );
+    // Those the new provider has too, from the time the session last used it, are kept.
+    let mut unused = Vec::new();
+    if !old.request_extra.is_empty() && old.request_extra != new.request_extra {
+        unused.push("request_extra");
+    }
+    if old.service_tier.is_some() && old.service_tier != new.service_tier {
+        unused.push("service_tier");
+    }
+    if old.max_output_tokens.is_some() && old.max_output_tokens != new.max_output_tokens {
+        unused.push("max_output_tokens");
+    }
+    if old.context_window.is_some() && old.context_window != new.context_window {
+        unused.push("context_window");
+    }
+    if !unused.is_empty() {
+        report.push_str(&format!(
+            "\nnot used here, as set for {}: {}",
+            old.provider.name(),
+            unused.join(", ")
+        ));
+    }
+    if known.contains(&new.provider) {
+        report.push_str(
+            "\nif config.json names this provider, a resumed session or a fork uses the model, \
+             address, and key set there",
+        );
+    }
+    report
 }
 
 fn session_report(agent: &Agent) -> String {
@@ -1106,6 +1221,29 @@ fn cost_report(agent: &Agent) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_switch_report_names_only_settings_the_new_provider_lacks() {
+        let mut old = Config::defaults(true);
+        old.service_tier = Some("flex".into());
+        old.max_output_tokens = Some(1_000);
+        let mut new = old.clone();
+        new.provider = ProviderKind::Anthropic;
+        new.service_tier = None;
+        // Restored from the time the session last used it.
+        let report = switched_report(&old, &new, &[ProviderKind::Anthropic]);
+        assert!(
+            report.contains("not used here, as set for openai-responses: service_tier\n"),
+            "{report}"
+        );
+        assert!(!report.contains("max_output_tokens"), "{report}");
+        new.max_output_tokens = Some(2_000);
+        let report = switched_report(&old, &new, &[]);
+        assert!(
+            report.contains("service_tier, max_output_tokens"),
+            "{report}"
+        );
+    }
     use super::*;
 
     #[test]
