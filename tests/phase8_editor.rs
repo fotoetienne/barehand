@@ -2535,3 +2535,38 @@ async fn closing_the_terminal_in_the_list_ends_the_session() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_can_be_suspended() {
+    let env = Env::new(vec![], json!({})).await;
+    add_session(&env, "s-one", Some("Fix the parser"), "x", 2);
+    add_session(&env, "s-two", Some("Update the docs"), "x", 3);
+    let term = env.spawn_as(r#"run "$@"; stty -a > "$OUT/stopped"; echo STOPPED; fg %1; code=$?"#);
+    term.prompt(1).await;
+    term.keys("/resume\r");
+    on_screen(&term, "3/3").await;
+    term.keys("docs");
+    on_screen(&term, "1/3").await;
+    term.keys("\x1a");
+    term.shows("STOPPED").await;
+    assert_eq!(env.read("stopped"), env.read("before"));
+    let out = term.output();
+    assert!(out.find(FIRST_SCREEN).unwrap() < out.find("STOPPED").unwrap());
+    // It is back with the same filter.
+    wait_until("the list again", &term, || {
+        term.output().matches(OTHER_SCREEN).count() == 2
+    })
+    .await;
+    on_screen(&term, "Resume a session: docs  1/3").await;
+    term.keys(CTRL_C);
+    wait_until("the end of the list", &term, || {
+        let out = term.output();
+        out.matches(FIRST_SCREEN).count() == 2
+            && out
+                .rfind(FIRST_SCREEN)
+                .is_some_and(|at| out[at..].contains(PASTE_ON))
+    })
+    .await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}

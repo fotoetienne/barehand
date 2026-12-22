@@ -677,6 +677,8 @@ impl Session {
         meta.last_call_request = None;
         // The parent logged it in its own journal; the fork's is empty.
         meta.cache_expiry_logged = None;
+        // If the parent has a title, the fork has it too. If not, the fork may ask for one.
+        meta.title_attempted = false;
         write_meta(&new_dir.join(".state").join("meta.json"), &meta)?;
 
         Ok(Self {

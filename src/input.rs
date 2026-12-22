@@ -937,10 +937,29 @@ pub(crate) enum Picked {
 /// Shows `picker` on the current thread until the user is done or `stop` is set. The terminal is as
 /// it was before afterwards.
 fn pick_with(picker: &mut Picker, stop: &AtomicBool) -> std::io::Result<Option<usize>> {
+    let stopping = || stop.load(Ordering::SeqCst);
+    while !stopping() {
+        match pick_until_suspended(picker, stopping)? {
+            Step::Open(row) => return Ok(Some(row)),
+            Step::Suspend => {
+                suspend(stopping, || {});
+                if !stopping() {
+                    // The shell may have changed them meanwhile.
+                    save_normal_mode()?;
+                }
+            }
+            Step::Stay | Step::Cancel => break,
+        }
+    }
+    Ok(None)
+}
+
+/// [`pick_with`] until a key ends the list or suspends it.
+fn pick_until_suspended(picker: &mut Picker, stopping: impl Fn() -> bool) -> std::io::Result<Step> {
     let _raw = RawMode::enter()?;
     let _screen = OtherScreen::enter();
     let mut drawn = None;
-    while !stop.load(Ordering::SeqCst) {
+    while !stopping() {
         let size = terminal_size();
         if drawn != Some(size) {
             write_stdout(picker.draw(size.0, size.1).as_bytes());
@@ -952,15 +971,14 @@ fn pick_with(picker: &mut Picker, stop: &AtomicBool) -> std::io::Result<Option<u
         match event::read()? {
             Event::Key(key) => match picker.key(key) {
                 Step::Stay => {}
-                Step::Open(row) => return Ok(Some(row)),
-                Step::Cancel => return Ok(None),
+                step => return Ok(step),
             },
             Event::Paste(text) => picker.insert(&text),
             _ => {}
         }
         drawn = None;
     }
-    Ok(None)
+    Ok(Step::Cancel)
 }
 
 /// The editor while a turn runs.
@@ -1127,7 +1145,7 @@ fn read_with(
             Signal::CtrlD => Read::Eof,
             Signal::HostCommand(_) => {
                 write_stdout(b"\n");
-                suspend(control, || {});
+                suspend(|| control.is_stopping(), || {});
                 if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
@@ -1199,7 +1217,10 @@ fn read_ahead(
                 editor = take_down(editor, prompt, control)?;
                 drop(raw);
                 // In the background, the turn goes on and shows its output.
-                suspend(control, || write_stdout(above.take_lines().as_bytes()));
+                suspend(
+                    || control.is_stopping(),
+                    || write_stdout(above.take_lines().as_bytes()),
+                );
                 if control.is_stopping() {
                     return Ok(editor);
                 }
@@ -1268,12 +1289,12 @@ fn erase(rows_above: usize) {
 /// Stops the process group as `Ctrl-Z` does. Returns once it is back in the foreground, or
 /// the thread is to end: a signal sent to a stopped job arrives when it is continued. Calls
 /// `meanwhile` again and again while the process runs in the background.
-fn suspend(control: &Control, meanwhile: impl Fn()) {
+fn suspend(stopping: impl Fn() -> bool, meanwhile: impl Fn()) {
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
     // Another thread may take the signal, so the stop can come a moment after `kill` returns.
     std::thread::sleep(Duration::from_millis(50));
-    while !in_foreground() && !control.is_stopping() {
+    while !in_foreground() && !stopping() {
         meanwhile();
         std::thread::sleep(Duration::from_millis(50));
     }

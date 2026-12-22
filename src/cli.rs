@@ -18,7 +18,7 @@ use crate::agent::{
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
-use crate::digest::{digest, first_prompt};
+use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
 use crate::input::{Control, Input, Picked, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
@@ -288,10 +288,11 @@ pub fn list_sessions(root: &Path) -> Vec<SessionEntry> {
                 turn: meta.get("turn").and_then(Value::as_u64).unwrap_or(0),
                 continued_in: continued_in(&dir),
                 title: title_of(&dir),
-                cost_usd: meta
-                    .get("cost_usd")
-                    .and_then(Value::as_f64)
-                    .filter(|_| meta["cost_known"] != false),
+                cost_usd: meta.get("cost_usd").and_then(Value::as_f64).filter(|_| {
+                    meta["cost_known"] != false
+                        && meta["usage_complete"] != false
+                        && meta["usage_pending"] != true
+                }),
                 dir,
                 modified,
                 workdir,
@@ -302,37 +303,13 @@ pub fn list_sessions(root: &Path) -> Vec<SessionEntry> {
     out
 }
 
-/// The start of the first prompt in the session in `dir`, as far as its files can be read.
+/// The first prompt in the session in `dir`, as far as its transcript can be read. Not from the
+/// journal, which keeps a prompt that was edited since.
 fn first_message(dir: &Path) -> Option<String> {
-    // The journal starts with it, while the transcript is one large document.
-    journaled_message(&dir.join("log").join("journal.jsonl")).or_else(|| {
-        let path = dir.join("transcript.json");
-        let items = path.is_file().then(|| read_transcript(dir).ok())??;
-        first_prompt(&items).map(str::to_string)
-    })
-}
-
-/// The prompt that the journal at `path` starts with. `None` for a fork, whose journal starts later
-/// than its history.
-fn journaled_message(path: &Path) -> Option<String> {
-    use std::io::{BufRead, BufReader, Read};
-    /// Bytes to look at.
-    const START: u64 = 256 * 1024;
-    if !path.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    for line in BufReader::new(file.take(START)).lines() {
-        let event: Value = serde_json::from_str(&line.ok()?).ok()?;
-        if event["turn"] != 0 {
-            return None;
-        }
-        if event["kind"] == "user" && event["context_only"] != true {
-            let text = event["text"].as_str()?;
-            return (!text.trim().is_empty()).then(|| text.to_string());
-        }
-    }
-    None
+    let path = dir.join("transcript.json");
+    // Opening something else, such as a pipe, could block.
+    let file = path.is_file().then(|| std::fs::File::open(&path).ok())??;
+    read_first_prompt(file)
 }
 
 /// Characters of a title in the list. More does not fit on most terminals, but can be searched for.
@@ -2142,49 +2119,70 @@ mod tests {
         assert_eq!(trust_decision(&projects, &inner), Some(false));
     }
 
-    /// A session directory whose journal has `events`, and whose transcript has `message`.
-    fn session_files(events: &[Value], message: &str) -> tempfile::TempDir {
+    /// A session directory with this `transcript.json`.
+    fn session_with(transcript: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("log")).unwrap();
-        let journal: String = events.iter().map(|e| format!("{e}\n")).collect();
-        std::fs::write(dir.path().join("log/journal.jsonl"), journal).unwrap();
-        let items = json!({"items": [{"role": "user", "content": message}]});
-        std::fs::write(dir.path().join("transcript.json"), items.to_string()).unwrap();
+        std::fs::write(dir.path().join("transcript.json"), transcript).unwrap();
         dir
     }
 
     #[test]
-    fn the_first_message_comes_from_the_journal_unless_it_starts_later() {
-        let user = |turn: u64, text: &str, context_only: bool| json!({"turn": turn, "kind": "user", "text": text, "context_only": context_only});
-        let other = json!({"turn": 0, "kind": "resume_decision"});
-        let long = "x".repeat(300 * 1024);
-        for (events, journaled) in [
+    fn the_first_message_is_the_one_in_the_transcript() {
+        let user = r#"{"role": "user", "content": "first"}"#;
+        let harness = r#"{"role": "user", "content": "[harness] note"}"#;
+        let context = r#"{"role": "user", "content": [
+            {"type": "text", "text": "<context>\nx\n</context>"}, {"type": "text", "text": "first"}]}"#;
+        for (transcript, first) in [
             (
-                vec![other, user(0, "first", false), user(0, "next", false)],
+                format!(r#"{{"v": [1], "items": [{user}, {harness}]}}"#),
                 Some("first"),
             ),
             (
-                vec![user(0, "context", true), user(0, "first", false)],
+                format!(r#"{{"items": [{harness}, {user}]}}"#),
                 Some("first"),
             ),
-            // A fork.
-            (vec![user(3, "after the fork", false)], None),
-            // Cut off where the search ends.
-            (vec![user(0, &long, false)], None),
-            (vec![json!("not an event")], None),
-            (vec![], None),
+            (format!(r#"{{"items": [{context}]}}"#), Some("first")),
+            (format!("[{user}]"), Some("first")),
+            // Nothing after it is read.
+            (format!(r#"{{"items": [{user}, oops"#), Some("first")),
+            (r#"{"items": []}"#.to_string(), None),
+            (r#"{"items": {"items": []}}"#.to_string(), None),
+            ("7".to_string(), None),
+            (String::new(), None),
         ] {
-            let dir = session_files(&events, "from the transcript");
-            let found = journaled_message(&dir.path().join("log/journal.jsonl"));
-            assert_eq!(found.as_deref(), journaled);
-            let shown = first_message(dir.path());
-            assert_eq!(shown.as_deref(), journaled.or(Some("from the transcript")));
+            let dir = session_with(&transcript);
+            // The journal still has what the user sent before an edit.
+            std::fs::create_dir(dir.path().join("log")).unwrap();
+            let old = json!({"turn": 0, "kind": "user", "text": "old"}).to_string();
+            std::fs::write(dir.path().join("log/journal.jsonl"), old).unwrap();
+            assert_eq!(first_message(dir.path()).as_deref(), first, "{transcript}");
+        }
+    }
+
+    #[test]
+    fn a_cost_that_misses_something_is_not_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("s").join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        for (extra, cost) in [
+            ("", Some(1.5)),
+            (
+                r#", "cost_known": true, "usage_complete": true, "usage_pending": false"#,
+                Some(1.5),
+            ),
+            (r#", "cost_known": false"#, None),
+            (r#", "usage_complete": false"#, None),
+            (r#", "usage_pending": true"#, None),
+        ] {
+            let meta = format!(r#"{{"cost_usd": 1.5{extra}}}"#);
+            std::fs::write(state.join("meta.json"), meta).unwrap();
+            assert_eq!(list_sessions(root.path())[0].cost_usd, cost, "{extra}");
         }
     }
 
     #[test]
     fn a_title_with_nothing_to_show_gives_way_to_the_first_message() {
-        let dir = session_files(&[], "fix the parser");
+        let dir = session_with(r#"[{"role": "user", "content": "fix the parser"}]"#);
         for (title, shown) in [
             (Some("A title"), "A title"),
             (Some("\x1b[0m"), "fix the parser"),
@@ -2192,7 +2190,7 @@ mod tests {
         ] {
             assert_eq!(shown_title(title, dir.path()).as_deref(), Some(shown));
         }
-        let empty = session_files(&[], "\x1b[0m");
+        let empty = session_with(r#"[{"role": "user", "content": "\u001b[0m"}]"#);
         assert_eq!(shown_title(None, empty.path()), None);
     }
 }

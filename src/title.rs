@@ -100,11 +100,19 @@ impl Agent {
 
 /// The title in a reply: its first line with text, without quotes and markup around it.
 fn clean(reply: &str) -> String {
-    let marks =
-        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '*' | '#' | '“' | '”');
+    let marks = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '*' | '“' | '”');
+    // `#` only marks a heading in front of a space. It can also be a part of the title.
+    let heading = |line: &'_ str| match line.trim_start_matches('#') {
+        rest if rest.is_empty() || rest.starts_with(' ') => line.len() - rest.len(),
+        _ => 0,
+    };
     crate::markdown::sanitize(reply)
         .lines()
-        .map(|line| one_line(line.trim_matches(marks), MAX_TITLE))
+        .map(|line| {
+            let line = line.trim_matches(marks);
+            let start = heading(line);
+            one_line(line[start..].trim_matches(marks), MAX_TITLE)
+        })
         .find(|line| !line.is_empty())
         .unwrap_or_default()
 }
@@ -121,6 +129,10 @@ mod tests {
             ("**\n# `Fix` it", "Fix` it"),
             ("\x1b]0;x\x07\x1b[31mRed\x1b[0m\r\nmore", "Red"),
             (" \n", ""),
+            ("Migrate the service to C#", "Migrate the service to C#"),
+            ("## **Port it to F#**\n", "Port it to F#"),
+            ("#123: fix the crash", "#123: fix the crash"),
+            ("##\nx", "x"),
         ] {
             assert_eq!(clean(reply), title, "{reply:?}");
         }

@@ -7,10 +7,17 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 
-/// Columns for the time since the last activity, the cost, and the directory.
-const AGE: usize = 7;
-const COST: usize = 9;
-const DIR: usize = 24;
+/// Columns for the marks, the time since the last activity, the cost, and the directory, each with
+/// the space behind it.
+const MARKS: usize = 2;
+const AGE: usize = 10;
+const COST: usize = 11;
+const DIR: usize = 26;
+/// A shorter directory says too little.
+const MIN_DIR: usize = 12;
+/// What the title gets before the directory, and before the other two.
+const TITLE: usize = 24;
+const MIN_TITLE: usize = 12;
 
 const QUESTION: &str = "Resume a session: ";
 
@@ -51,6 +58,8 @@ pub(crate) enum Step {
     /// Open the row with this index.
     Open(usize),
     Cancel,
+    /// Give the terminal to the shell, as `Ctrl-Z` does.
+    Suspend,
 }
 
 pub(crate) struct Picker {
@@ -101,6 +110,7 @@ impl Picker {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c' | 'd') => return Step::Cancel,
+                KeyCode::Char('z') => return Step::Suspend,
                 KeyCode::Char('p') => self.selected = up(1),
                 // Not `Ctrl-J`, which arrives as `Enter`.
                 KeyCode::Char('n') => self.selected = down(1),
@@ -182,7 +192,7 @@ impl Picker {
         let question = cut_end(&format!("{QUESTION}{filter}"), width);
         let cursor = question.width() + 1;
         let mut lines = vec![cut_end(&format!("{question}{count}"), width)];
-        let heading = columns_of("last use", "cost", "directory", "session");
+        let heading = columns_of("last use", "cost", "directory", "session", width);
         lines.push(self.style(DIM, &cut_end(&heading, width)));
         for at in self.top..self.top + self.height {
             let Some(row) = self.matches.get(at).map(|index| &self.rows[*index]) else {
@@ -194,7 +204,7 @@ impl Picker {
                 "{}{}",
                 if selected { '>' } else { ' ' },
                 if row.current { '*' } else { ' ' },
-            ) + &columns_of(&row.age, &row.cost, &row.dir, &row.title)[2..];
+            ) + &columns_of(&row.age, &row.cost, &row.dir, &row.title, width)[MARKS..];
             let line = cut_end(&line, width);
             lines.push(if selected {
                 self.style(BOLD, &line)
@@ -225,17 +235,30 @@ impl Picker {
     }
 }
 
-/// A line of the list, with two columns in front for the marks.
-fn columns_of(age: &str, cost: &str, dir: &str, title: &str) -> String {
-    let left = |text: String, width: usize| {
-        let pad = width.saturating_sub(text.width());
-        text + &" ".repeat(pad)
+/// A line of the list, with [`MARKS`] columns in front for the marks. On a narrow terminal, the title
+/// takes the room of the directory first, then of the cost, then of the age.
+fn columns_of(age: &str, cost: &str, dir: &str, title: &str, width: usize) -> String {
+    let mut line = " ".repeat(MARKS);
+    let mut room = width.saturating_sub(MARKS);
+    let mut add = |text: String, size: usize| {
+        let pad = size.saturating_sub(text.width());
+        line.push_str(&text);
+        line.push_str(&" ".repeat(pad));
     };
-    let age = left(cut_end(age, AGE + 1), AGE + 1);
-    let cost = left(cut_end(cost, COST), COST);
-    // The end of a path says more than its start.
-    let dir = left(cut_start(dir, DIR), DIR);
-    format!("  {age}  {cost}  {dir}  {title}")
+    if room >= AGE + MIN_TITLE {
+        add(cut_end(age, AGE - 2), AGE);
+        room -= AGE;
+        if room >= COST + MIN_TITLE {
+            add(cut_end(cost, COST - 2), COST);
+            room -= COST;
+            let size = room.saturating_sub(TITLE).min(DIR);
+            if size >= MIN_DIR {
+                // The end of a path says more than its start.
+                add(cut_start(dir, size - 2), size);
+            }
+        }
+    }
+    line + title
 }
 
 /// The start of `text` that fits into `width` columns.
@@ -446,6 +469,24 @@ mod tests {
                     assert!(line.width() < columns.max(2), "{columns}: {line:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_narrow_terminal_still_shows_the_titles() {
+        for (columns, dir, cost, age) in [
+            (80, true, true, true),
+            (60, true, true, true),
+            (55, false, true, true),
+            (40, false, true, true),
+            (30, false, false, true),
+            (18, false, false, false),
+        ] {
+            let screen = picker().draw(columns, 10);
+            let line = screen.lines().find(|l| l.contains("Fix the par")).unwrap();
+            assert_eq!(line.contains("~/src/calc"), dir, "{columns}: {line}");
+            assert_eq!(line.contains("$0.12"), cost, "{columns}: {line}");
+            assert_eq!(line.contains("5 min"), age, "{columns}: {line}");
         }
     }
 

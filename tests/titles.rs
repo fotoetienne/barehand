@@ -439,3 +439,29 @@ async fn no_title_is_asked_for_when_the_session_cannot_be_read() {
     p.send("go on");
     p.wait_for("cannot sync with disk").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_asks_for_the_title_its_parent_did_not_get() {
+    let replies = vec![
+        say(1, "one"),
+        Reply::status(500, "no"),
+        say(1, "two"),
+        say(1, "A title"),
+    ];
+    let env = Env::new(replies, json!({"auto_title": true})).await;
+    let mut p = env.spawn(&[]);
+    p.send("hello");
+    env.wait_for_outcome("failed").await;
+    p.send("/fork");
+    wait_until(|| env.sessions().len() == 2, || p.text()).await;
+    p.send("go on");
+    let titled = || {
+        let files = env.sessions().into_iter().map(|d| d.join("session.json"));
+        files
+            .filter(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains("A title")))
+            .count()
+    };
+    wait_until(|| titled() == 1, || p.text()).await;
+    assert_eq!(p.finish().await, Some(0));
+    assert_eq!(env.server.request_count(), 4);
+}
