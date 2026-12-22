@@ -228,6 +228,44 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// A locked file that is unlocked when this is dropped.
+#[derive(Debug)]
+pub(crate) struct LockedFile {
+    file: File,
+    /// The process that took the lock.
+    pid: u32,
+}
+
+impl LockedFile {
+    /// Locks `file` if nobody else has it locked. Does not wait.
+    pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        let pid = std::process::id();
+        Ok(Self { file, pid })
+    }
+
+    /// A copy of the descriptor, like the one in a child that was forked and has not called exec.
+    #[cfg(test)]
+    pub(crate) fn copy(&self) -> File {
+        self.file.try_clone().unwrap()
+    }
+}
+
+impl Drop for LockedFile {
+    /// Unlocks before the file is closed. Closing alone is not enough: a child that another thread
+    /// forks has a copy of the descriptor until it calls exec, and the lock is held until every
+    /// copy is closed.
+    ///
+    /// Unlocking works for all copies at once, so a forked child that drops its copy of this must
+    /// not do it: the lock is still its parent's.
+    fn drop(&mut self) {
+        if self.pid == std::process::id() {
+            // If this fails, closing the file still releases the lock.
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 /// Non-blocking exclusive advisory file lock on `.state/session.lock` backed by
 /// `std::fs::File::try_lock()` (stable in Rust 1.89).
 ///
@@ -235,7 +273,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// across concurrent processes.
 #[derive(Debug)]
 pub struct SessionLock {
-    file: File,
+    _file: LockedFile,
     pub path: PathBuf,
 }
 
@@ -250,24 +288,14 @@ impl SessionLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                file,
+        match LockedFile::try_lock(file) {
+            Ok(file) => Ok(Self {
+                _file: file,
                 path: lock_path,
             }),
             Err(TryLockError::WouldBlock) => Err(SessionError::SessionBusy),
             Err(TryLockError::Error(err)) => Err(SessionError::Io(err)),
         }
-    }
-}
-
-impl Drop for SessionLock {
-    /// Unlocks before the file is closed. Closing alone is not enough: a child that another thread
-    /// forks has a copy of the descriptor until it calls exec, and the lock is held until every
-    /// copy is closed.
-    fn drop(&mut self) {
-        // If this fails, closing the file still releases the lock.
-        let _ = self.file.unlock();
     }
 }
 
@@ -1519,8 +1547,7 @@ mod tests {
     fn a_dropped_session_lock_is_free_although_a_copy_of_its_descriptor_is_open() {
         let dir = tempfile::TempDir::new().unwrap();
         let lock = SessionLock::acquire(dir.path()).unwrap();
-        // Like the copy in a child that was forked and has not called exec yet.
-        let copy = lock.file.try_clone().unwrap();
+        let copy = lock._file.copy();
         assert!(matches!(
             SessionLock::acquire(dir.path()),
             Err(SessionError::SessionBusy)
@@ -1530,6 +1557,28 @@ mod tests {
         drop(copy);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_that_drops_its_copy_does_not_unlock_the_file_of_its_parent() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let lock = LockedFile::try_lock(file.reopen().unwrap()).unwrap();
+        let other = file.reopen().unwrap();
+        // SAFETY: the child only makes system calls (getpid, close, _exit), which are allowed
+        // after a fork in a process with several threads.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            drop(lock);
+            unsafe { libc::_exit(0) };
+        }
+        assert!(child > 0);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(lock);
+        other.try_lock().unwrap();
+    }
+
     /// The lock of a process that was killed must not stay with the commands it started.
     #[cfg(unix)]
     #[test]
@@ -1537,7 +1586,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let dir = tempfile::TempDir::new().unwrap();
         let lock = SessionLock::acquire(dir.path()).unwrap();
-        let flags = unsafe { libc::fcntl(lock.file.as_raw_fd(), libc::F_GETFD) };
+        let flags = unsafe { libc::fcntl(lock._file.file.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(flags, -1);
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
     }
