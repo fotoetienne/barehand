@@ -1,5 +1,6 @@
 mod bug_report;
 mod docs;
+mod skill;
 
 use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
@@ -242,6 +243,25 @@ enum Cmd {
         /// Also include this session's configuration and counters: an id or the start of one.
         #[arg(long, value_name = "ID")]
         session: Option<String>,
+    },
+    /// Manage the skill that teaches other agents to use barehand.
+    #[command(subcommand)]
+    Skill(SkillCmd),
+}
+
+#[derive(Clone, Subcommand)]
+enum SkillCmd {
+    /// Copy the skill built into this binary to ~/.agents/skills/barehand/.
+    Install {
+        /// Install into ./.agents/skills/barehand/ instead.
+        #[arg(long, conflicts_with = "dir")]
+        project: bool,
+        /// Install into <PATH>/barehand/ instead, such as ~/.claude/skills.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Replace an installed skill that was edited or came from another version.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -947,6 +967,11 @@ fn main() {
         Some(Cmd::BugReport { session }) => {
             std::process::exit(bug_report::run(&barehand_home(), session.as_deref()))
         }
+        Some(Cmd::Skill(SkillCmd::Install {
+            project,
+            dir,
+            force,
+        })) => std::process::exit(skill::install(*project, dir.clone(), *force)),
         None => {}
     }
     if cli.rpc && std::io::stdin().is_terminal() {
