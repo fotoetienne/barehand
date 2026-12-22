@@ -415,3 +415,27 @@ async fn ctrl_c_skips_the_title_and_the_next_turn_runs() {
     assert_eq!(env.server.request_count(), 3);
     assert!(!env.read("session.json").contains("title"));
 }
+
+/// Saving the cost would replace the file that cannot be read, and nobody would be told.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_title_is_asked_for_when_the_session_cannot_be_read() {
+    let env = Env::new(vec![say(1, "one")], json!({"auto_title": true})).await;
+    let mut p = env.spawn(&[]);
+    p.send("hello");
+    wait_until(
+        || {
+            env.read(".state/meta.json")
+                .contains(r#""status": "replied""#)
+        },
+        || p.text(),
+    )
+    .await;
+    // The title is asked for a second later.
+    let path = env.sessions()[0].join(".state/meta.json");
+    std::fs::write(&path, "{").unwrap();
+    tokio::time::sleep(IDLE).await;
+    assert_eq!(env.server.request_count(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    p.send("go on");
+    p.wait_for("cannot sync with disk").await;
+}

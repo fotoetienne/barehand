@@ -70,6 +70,10 @@ const THINKING_KEYS: &[&str] = &[
     "output_config",
 ];
 
+/// `request_extra` keys that replace the generated output limit.
+#[cfg(feature = "cli")]
+const OUTPUT_LIMIT_KEYS: &[&str] = &["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
 /// Room for a title and a little thinking.
 #[cfg(feature = "cli")]
 const TITLE_MAX_OUTPUT_TOKENS: u64 = 2_048;
@@ -1302,6 +1306,13 @@ impl Config {
         if !THINKING_KEYS.iter().any(thinks) {
             let max = cfg.max_output_tokens.unwrap_or(TITLE_MAX_OUTPUT_TOKENS);
             cfg.max_output_tokens = Some(max.min(TITLE_MAX_OUTPUT_TOKENS));
+            // They win over it. The key stays, because a host may need that spelling.
+            for key in OUTPUT_LIMIT_KEYS {
+                if let Some(value) = cfg.request_extra.get_mut(*key) {
+                    let max = value.as_u64().unwrap_or(TITLE_MAX_OUTPUT_TOKENS);
+                    *value = max.min(TITLE_MAX_OUTPUT_TOKENS).into();
+                }
+            }
         }
         cfg
     }
@@ -2550,6 +2561,7 @@ mod tests {
     #[cfg(feature = "cli")]
     #[test]
     fn a_title_request_keeps_only_the_endpoint_settings() {
+        use serde_json::json;
         let raw = r#"{"request_extra": {
             "tools": [], "input": "x", "instructions": "x", "user": "u",
             "reasoning": {"effort": "high"}, "output_config": {"format": {}}
@@ -2570,5 +2582,23 @@ mod tests {
         assert_eq!(title.max_output_tokens, Some(9_000));
         cfg.reasoning_effort = "none".into();
         assert_eq!(cfg.for_title().reasoning_effort, "none");
+
+        // An output limit in `request_extra` replaces the generated one, so it is capped too.
+        for key in OUTPUT_LIMIT_KEYS {
+            for (limit, sent) in [
+                (json!(64_000), 2_048),
+                (json!(500), 500),
+                (json!(null), 2_048),
+            ] {
+                cfg.request_extra = BTreeMap::from([(key.to_string(), limit)]);
+                assert_eq!(cfg.for_title().request_extra[*key], sent, "{key}");
+            }
+            // Unless the thinking the user asked for needs it.
+            cfg.request_extra = BTreeMap::from([
+                (key.to_string(), json!(64_000)),
+                ("reasoning".to_string(), json!({"effort": "high"})),
+            ]);
+            assert_eq!(cfg.for_title().request_extra[*key], 64_000, "{key}");
+        }
     }
 }

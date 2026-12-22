@@ -335,22 +335,24 @@ fn journaled_message(path: &Path) -> Option<String> {
     None
 }
 
+/// Characters of a title in the list. More does not fit on most terminals, but can be searched for.
+const MAX_TITLE: usize = 200;
+
+/// What the list shows for the session in `dir`: its `title`, or else its first message. One that
+/// has nothing to show does not count.
+fn shown_title(title: Option<&str>, dir: &Path) -> Option<String> {
+    let line = |text: &str| Some(one_line(text, MAX_TITLE)).filter(|line| !line.is_empty());
+    title
+        .and_then(line)
+        .or_else(|| first_message(dir).as_deref().and_then(line))
+}
+
 /// The sessions as `/resume` shows them on a terminal.
 fn picker_rows(sessions: &[SessionEntry], agent: &Agent) -> Vec<Row> {
-    /// More does not fit on most terminals, but can be searched for.
-    const MAX_TITLE: usize = 200;
     const MAX_PATH: usize = 1_000;
     let user_home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     let now = std::time::SystemTime::now();
     let row = |s: &SessionEntry| {
-        let title = [
-            &s.title,
-            &s.title.is_none().then(|| first_message(&s.dir)).flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|text| one_line(text, MAX_TITLE))
-        .find(|line| !line.is_empty());
         let dir = s.workdir.as_ref().map_or("?".to_string(), |dir| {
             match user_home.as_ref().and_then(|h| dir.strip_prefix(h).ok()) {
                 Some(rest) => Path::new("~").join(rest).display().to_string(),
@@ -364,7 +366,8 @@ fn picker_rows(sessions: &[SessionEntry], agent: &Agent) -> Vec<Row> {
         };
         Row {
             current: is_open(agent, &s.dir),
-            title: title.unwrap_or_else(|| "(no message)".to_string()),
+            title: shown_title(s.title.as_deref(), &s.dir)
+                .unwrap_or_else(|| "(no message)".to_string()),
             dir: one_line(&dir, MAX_PATH),
             age: format_age(age.as_secs_f64()),
             cost: s
@@ -1170,8 +1173,11 @@ impl ExpiryWatch {
             let settled = std::mem::replace(&mut was_waiting, waiting) && waiting;
             if settled && let Some(dir) = self.replied.take() {
                 if dir == agent.session().dir && agent.wants_title() {
-                    if matches!(agent.sync_with_disk(), Ok(true)) {
-                        reports.push(RELOADED.to_string());
+                    match agent.sync_with_disk() {
+                        Ok(true) => reports.push(RELOADED.to_string()),
+                        Ok(false) => {}
+                        // The next prompt reports it. Saving now would hide it.
+                        Err(_) => continue,
                     }
                     let ask = agent.write_title();
                     idle.ask("title", ask, || set_label(control, "writing a title"))
@@ -2134,5 +2140,59 @@ mod tests {
         assert_eq!(trust_decision(&projects, &inner), Some(true));
         projects.insert(inner.to_string_lossy().into_owned(), json!(false));
         assert_eq!(trust_decision(&projects, &inner), Some(false));
+    }
+
+    /// A session directory whose journal has `events`, and whose transcript has `message`.
+    fn session_files(events: &[Value], message: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("log")).unwrap();
+        let journal: String = events.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(dir.path().join("log/journal.jsonl"), journal).unwrap();
+        let items = json!({"items": [{"role": "user", "content": message}]});
+        std::fs::write(dir.path().join("transcript.json"), items.to_string()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_first_message_comes_from_the_journal_unless_it_starts_later() {
+        let user = |turn: u64, text: &str, context_only: bool| json!({"turn": turn, "kind": "user", "text": text, "context_only": context_only});
+        let other = json!({"turn": 0, "kind": "resume_decision"});
+        let long = "x".repeat(300 * 1024);
+        for (events, journaled) in [
+            (
+                vec![other, user(0, "first", false), user(0, "next", false)],
+                Some("first"),
+            ),
+            (
+                vec![user(0, "context", true), user(0, "first", false)],
+                Some("first"),
+            ),
+            // A fork.
+            (vec![user(3, "after the fork", false)], None),
+            // Cut off where the search ends.
+            (vec![user(0, &long, false)], None),
+            (vec![json!("not an event")], None),
+            (vec![], None),
+        ] {
+            let dir = session_files(&events, "from the transcript");
+            let found = journaled_message(&dir.path().join("log/journal.jsonl"));
+            assert_eq!(found.as_deref(), journaled);
+            let shown = first_message(dir.path());
+            assert_eq!(shown.as_deref(), journaled.or(Some("from the transcript")));
+        }
+    }
+
+    #[test]
+    fn a_title_with_nothing_to_show_gives_way_to_the_first_message() {
+        let dir = session_files(&[], "fix the parser");
+        for (title, shown) in [
+            (Some("A title"), "A title"),
+            (Some("\x1b[0m"), "fix the parser"),
+            (None, "fix the parser"),
+        ] {
+            assert_eq!(shown_title(title, dir.path()).as_deref(), Some(shown));
+        }
+        let empty = session_files(&[], "\x1b[0m");
+        assert_eq!(shown_title(None, empty.path()), None);
     }
 }
