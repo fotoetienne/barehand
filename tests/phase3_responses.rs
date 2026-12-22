@@ -590,6 +590,41 @@ mod retry_loop {
     }
 
     #[test]
+    fn classify_never_retries_quota_exhaustion_but_retries_rate_limits() {
+        use barehand::providers::retry::classify;
+        use barehand_core::retry::RetryErrorClass;
+        let http = |status, body: &str| ModelErrorKind::HttpStatus {
+            status,
+            body: body.to_string(),
+            retry_after: Some(Duration::from_secs(1)),
+        };
+        for body in [
+            r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+            r#"{"error":{"type":"billing_hard_limit_reached"}}"#,
+            r#"{"error":{"message":"Your credit balance is too low"}}"#,
+        ] {
+            assert_eq!(classify(&http(429, body)), RetryErrorClass::Fatal, "{body}");
+        }
+        assert_eq!(classify(&http(402, "")), RetryErrorClass::Fatal);
+        assert_eq!(
+            classify(&http(
+                429,
+                r#"{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}"#
+            )),
+            RetryErrorClass::StreamRetryable {
+                retry_after_ms: Some(1000)
+            }
+        );
+        // A quota marker in a stream failure body, under a code that would otherwise retry.
+        let stream = ModelErrorKind::StreamFailure {
+            code: Some("server_error".into()),
+            body: r#"{"error":{"message":"You exceeded your current quota"}}"#.into(),
+            retry_after: None,
+        };
+        assert_eq!(classify(&stream), RetryErrorClass::Fatal);
+    }
+
+    #[test]
     fn connection_error_message_redacts_url() {
         // A closed port with a credential in the query string.
         let rt = tokio::runtime::Builder::new_current_thread()

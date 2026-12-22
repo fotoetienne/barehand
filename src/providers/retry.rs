@@ -70,6 +70,10 @@ pub fn classify(kind: &ModelErrorKind) -> RetryErrorClass {
         // the server's minimum delay is never shortened.
         d.map(|d| u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
     }
+    // Quota exhaustion is never retried (design spec section 7, retry rule 5), even as a 429.
+    if kind.is_quota_exhausted() {
+        return RetryErrorClass::Fatal;
+    }
     match kind {
         ModelErrorKind::HttpStatus {
             status,

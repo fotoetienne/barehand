@@ -3341,9 +3341,14 @@ async fn quota_errors_stop_with_usage_limit() {
         r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#,
     )])
     .await;
-    let (out, _agent) = run(&env, env.cfg()).await;
+    // Retries enabled: quota exhaustion must still be sent only once.
+    let mut cfg = env.cfg();
+    cfg.request_max_retries = 5;
+    cfg.stream_max_retries = 5;
+    let (out, _agent) = run(&env, cfg).await;
     assert_eq!(out.status, SessionStatus::StoppedUsageLimit);
     assert_eq!(out.exit_code, 1);
+    assert_eq!(env.server.request_count(), 1);
 }
 
 #[tokio::test]

@@ -430,13 +430,7 @@ impl ModelError {
 
     /// Lowercased error text: the body, plus the code for a stream failure.
     fn text(&self) -> Option<String> {
-        match &self.kind {
-            ModelErrorKind::HttpStatus { body, .. } => Some(body.to_ascii_lowercase()),
-            ModelErrorKind::StreamFailure { code, body, .. } => {
-                Some(format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase())
-            }
-            _ => None,
-        }
+        self.kind.text()
     }
 
     /// The structured `error.param` of an HTTP or stream error body, when it has one.
@@ -640,6 +634,25 @@ impl ModelError {
 
     /// Step 7: the account is out of quota or credit (not a rate limit, which clears).
     pub fn is_quota_exhausted(&self) -> bool {
+        self.kind.is_quota_exhausted()
+    }
+}
+
+impl ModelErrorKind {
+    /// Lowercased error text: the body, plus the code for a stream failure.
+    fn text(&self) -> Option<String> {
+        match self {
+            ModelErrorKind::HttpStatus { body, .. } => Some(body.to_ascii_lowercase()),
+            ModelErrorKind::StreamFailure { code, body, .. } => {
+                Some(format!("{} {}", code.as_deref().unwrap_or(""), body).to_ascii_lowercase())
+            }
+            _ => None,
+        }
+    }
+
+    /// The account is out of quota or credit (not a rate limit, which clears). Retrying
+    /// cannot help, so the transport never retries it, even when it arrives as an HTTP 429.
+    pub fn is_quota_exhausted(&self) -> bool {
         const MARKERS: &[&str] = &[
             "insufficient_quota",
             "exceeded your current quota",
@@ -650,15 +663,13 @@ impl ModelError {
             "insufficient credits",
             "requires more credits",
         ];
-        if self.http_status() == Some(402) {
-            return true;
+        match self {
+            ModelErrorKind::HttpStatus { status: 402, .. } => true,
+            ModelErrorKind::HttpStatus { .. } | ModelErrorKind::StreamFailure { .. } => self
+                .text()
+                .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m))),
+            _ => false,
         }
-        matches!(
-            self.kind,
-            ModelErrorKind::HttpStatus { .. } | ModelErrorKind::StreamFailure { .. }
-        ) && self
-            .text()
-            .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
     }
 }
 
