@@ -1547,8 +1547,9 @@ impl Agent {
     /// the life of the process; the watcher of this agent ends only when the agent is dropped
     /// or [`Agent::stop_handling_signals`] is called, so a signal is never ignored while a run
     /// is being wrapped up. Call it again after [`Agent::rearm`] or on a reopened agent. A
-    /// second signal after the first ends the process with `128 + signal`. Call inside the
-    /// Tokio runtime.
+    /// second `SIGINT` or `SIGTERM` after the first signal ends the process with
+    /// `128 + signal`; a further `SIGHUP` is ignored, because a closed terminal often sends it
+    /// twice (from the shell and from the kernel). Call inside the Tokio runtime.
     pub fn handle_signals(&self) -> Result<(), AgentError> {
         let task = watch_signals(self.cancel.clone(), self.signal.clone())?;
         if let Some(old) = self
@@ -1569,8 +1570,8 @@ impl Agent {
     /// further signal and cannot end the process, whichever thread it runs on; a signal it had
     /// already taken may still cancel this agent, and only this one. The default action of
     /// `SIGINT`, `SIGTERM`, and `SIGHUP` does not come back: while no agent handles them, they
-    /// are lost, not deferred, unless the host handles them itself. To keep that gap short, build the next agent first, then call
-    /// this right before its [`Agent::handle_signals`].
+    /// are lost, not deferred, unless the host handles them itself. To keep that gap short,
+    /// build the next agent first, then call this right before its [`Agent::handle_signals`].
     pub fn stop_handling_signals(&self) {
         if let Some(task) = self
             .signal_task
@@ -3079,7 +3080,8 @@ impl SignalWatcher {
 /// the process. `SIGHUP` is not handled when it is ignored (`nohup`): a closed terminal must
 /// not interrupt a run its caller detached from it.
 /// Tokio's handlers are never reset (it installs each only once per process); a second
-/// signal while the run is being cancelled ends the process.
+/// `SIGINT` or `SIGTERM` while the run is being cancelled ends the process. A `SIGHUP` after
+/// any earlier signal is ignored: a hangup often arrives twice, so it is no request to hurry.
 #[cfg(unix)]
 fn watch_signals(
     cancel: CancellationToken,
@@ -3115,6 +3117,11 @@ fn watch_signals(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *stopped {
                     return;
+                }
+                // A hangup often arrives twice: from the shell and from the kernel. Checked
+                // before the swap, so the recorded signal and the exit code stay.
+                if got == libc::SIGHUP && signal.load(Ordering::SeqCst) != 0 {
+                    continue;
                 }
                 // Only an earlier signal counts: the host may have cancelled the token itself.
                 if signal.swap(got, Ordering::SeqCst) != 0 {

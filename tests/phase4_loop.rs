@@ -2066,6 +2066,37 @@ mod binary {
         );
     }
 
+    /// A closed terminal can send `SIGHUP` twice, from the shell and from the kernel, a few
+    /// milliseconds apart. The second one must not cut the cleanup short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_doubled_sighup_still_saves_the_session() {
+        for gap in [Duration::from_micros(500), Duration::from_millis(3)] {
+            let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+            let dir = container(&env, "wait for the signal");
+            let child = spawn(&env, &dir);
+            let pid = child.id() as i32;
+            for _ in 0..1200 {
+                if env.server.request_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(env.server.request_count() > 0, "no request arrived");
+            // SAFETY: `pid` is our own live child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            std::thread::sleep(gap);
+            // SAFETY: as above; the process cannot have been reaped yet.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+                .await
+                .expect("the process exits after the signal");
+            assert_eq!(out.status.code(), Some(129), "{gap:?}: {out:?}");
+            assert_eq!(disk_meta(&dir)["status"], "interrupted", "{gap:?}");
+            let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+            assert!(result.starts_with("# interrupted"), "{gap:?}: {result}");
+        }
+    }
+
     /// Under `nohup` a hangup is not an interruption.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ignored_sighup_stays_ignored() {
