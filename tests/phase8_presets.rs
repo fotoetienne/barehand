@@ -269,7 +269,7 @@ async fn a_session_keeps_the_values_of_a_preset_that_changed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preset_for_another_provider_does_not_open_a_session() {
-    let env = Env::new(vec![say("one"), say("two")]).await;
+    let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
     env.request(&[]).await;
     let before = std::fs::read(env.session().join("transcript.json")).unwrap();
     let id = env.session().file_name().unwrap().to_owned();
@@ -290,9 +290,11 @@ async fn a_preset_for_another_provider_does_not_open_a_session() {
         let after = std::fs::read(env.session().join("transcript.json")).unwrap();
         assert_eq!(after, before);
     }
-    // One for the same provider does.
+    // One for the same provider does, for that run only.
     let body = env.request(&["-c", "-m", "fast"]).await;
     assert_eq!(openai(&body), ("gpt-fast", "low"));
+    let body = env.request(&["-c"]).await;
+    assert_eq!(openai(&body), ("gpt-5.4", "high"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -358,6 +360,45 @@ async fn slash_model_expands_a_preset_and_the_switch_outlives_its_change() {
     std::fs::write(&path, meta.to_string()).unwrap();
     let body = env.request(&["-c"]).await;
     assert_eq!(anthropic(&body), ("claude-opus-4-6", "high"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preset_does_not_silence_the_warning_about_flags_for_the_old_provider() {
+    let env = Env::new(vec![
+        say("one"),
+        say_anthropic("two"),
+        say_anthropic("three"),
+        say_anthropic("four"),
+        say_anthropic("five"),
+    ])
+    .await;
+    let input = format!("1\n/model opus {}\n2\n", env.anthropic_flags().join(" "));
+    let (code, _, err) = env.run(&[], &input).await;
+    assert_eq!(code, 0, "{err}");
+    env.preset(
+        "other",
+        json!({"provider": "anthropic", "model": "claude-opus-4-7"}),
+    );
+
+    let base = format!("{}/", env.server.root());
+    let flags = ["-H", "x-old: HEADER-SECRET", "--api-base", &base];
+    let args = [&["-c", "-m", "other"][..], &flags].concat();
+    // Also in interactive mode. The model of the preset is not in question.
+    for (mode, input) in [(&["-p", "3"][..], ""), (&["--full"], "4\n")] {
+        let (code, _, err) = env.run(&[&args[..], mode].concat(), input).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            err.contains("which is used with --api-base, --header x-old ("),
+            "{err}"
+        );
+        assert!(!err.contains("SECRET"), "{err}");
+        assert_eq!(env.last_request()["model"], "claude-opus-4-7");
+    }
+    let named = [&args[..], &["--provider", "anthropic", "-p", "5"]].concat();
+    let (code, _, err) = env.run(&named, "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("was switched"), "{err}");
+    assert_eq!(env.server.requests().len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]

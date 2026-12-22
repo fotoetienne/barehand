@@ -378,15 +378,21 @@ fn preset_headers_warning(cfg: &Config, cli: &Cli) -> Option<String> {
 
 /// Names the flags that may have been meant for the provider a session had before it was
 /// switched: a model the new one does not have, or a key or address that is not for it. `None` if there are
-/// none, or if `--provider` says which provider they are for.
+/// none, or if `--provider` says which provider they are for. A preset does not say that about
+/// the other flags, but its own model is for the provider it names.
 fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
-    let old = loaded.switched_from.filter(|_| cli.provider.is_none())?;
+    let provider_given = match &cli.preset {
+        Some(preset) => preset.provider_given,
+        None => cli.provider.is_some(),
+    };
+    let old = loaded.switched_from.filter(|_| !provider_given)?;
     let cfg = &loaded.config;
     let mut flags: Vec<String> = Vec::new();
-    if cli
-        .model
-        .as_ref()
-        .is_some_and(|m| m != cfg.effective_model())
+    if cli.preset.is_none()
+        && cli
+            .model
+            .as_ref()
+            .is_some_and(|m| m != cfg.effective_model())
     {
         flags.push("--model".into());
     }

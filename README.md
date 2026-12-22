@@ -142,7 +142,7 @@ Then start with `barehand -m sonnet` (`-m` is short for `--model`), or type `/mo
 - `--effort` replaces the preset's effort. A `--provider` other than the preset's is an error, and so is one in `/model <provider> <preset>`.
 - A preset goes before a model with the same name. `model` in `config.json` is always a model, never a preset.
 - With a preset for another provider than the one in `config.json`, `api_base`, `api_key_env`, `auth`, `request_extra`, `service_tier`, `max_output_tokens`, and `context_window` start with their defaults, so your key does not go to the wrong address. Pass `--api-base` and `--api-key-env` for a gateway. `extra_headers` go to every provider; `barehand` warns when a preset sends them to another one.
-- The session saves the provider, model, and effort, not the name, so changing a preset later does not change old sessions. (Not with `--session <dir>`, whose `config.json` is yours: pass the preset for every run.) A `/model` that stays with the same provider lasts for the current run only, also with a preset.
+- A new session saves the provider, model, and effort, not the name, so changing a preset later does not change old sessions. (Not with `--session <dir>`, whose `config.json` is yours: pass the preset for every run.) A `/model` that stays with the same provider lasts for the current run only, also with a preset, and so does a preset given with `-c` or `--resume`.
 - To use a preset for another provider in an existing session, open the session without it and type `/model <preset>`.
 
 ### Headers and local servers
