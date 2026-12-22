@@ -1326,9 +1326,9 @@ async fn startup_failures_end_the_stream() {
 async fn images_can_be_submitted_between_and_during_turns() {
     let env = Env::new(vec![call(WAIT_FOR_GO), say("done"), say("bye")]).await;
     let png = |name: &str| {
-        let bytes = format!("PNG\r\n\x1a\n{name}");
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
         let path = env.work().join(name);
-        std::fs::write(path, [&b"\x89"[..], bytes.as_bytes()].concat()).unwrap();
+        std::fs::write(path, [header, name.as_bytes()].concat()).unwrap();
     };
     let images = |request: usize| {
         let body = env.server.requests()[request].json().to_string();

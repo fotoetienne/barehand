@@ -33,11 +33,12 @@ use crate::config::{
     strip_appended,
 };
 use crate::events::{
-    AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output,
+    AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals,
+    summarize_output,
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
-use crate::images::{attachment_block, default_max_bytes, store_attachment};
+use crate::images::{attachment_block, default_max_bytes, max_side, store_attachment};
 use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::message::{ImageReader, UserMessage};
 use crate::meter;
@@ -1266,6 +1267,7 @@ impl Agent {
         ImageReader {
             workdir: self.cfg.workdir.clone(),
             max_bytes: self.max_image_bytes(),
+            max_side: max_side(self.cfg.provider),
         }
     }
 
@@ -1292,8 +1294,10 @@ impl Agent {
             ));
         }
         self.unsaved_messages = true;
-        self.drain_queue();
-        self.commit(false)?;
+        let lost = self.drain_queue();
+        let saved = self.commit(false);
+        self.report_lost_images(lost);
+        saved?;
         self.unsaved_messages = false;
         Ok(())
     }
@@ -1326,7 +1330,7 @@ impl Agent {
         }
         if self.store.items.is_empty() {
             let context = self.context_block()?;
-            let item = self.message_item(Some(&context), &message);
+            let (item, _) = self.message_item(Some(&context), &message);
             self.push_item(item);
             if let Err(e) = self.commit(false) {
                 // Take the message back, so the caller can submit it again. Also from the
@@ -1354,18 +1358,23 @@ impl Agent {
         Ok(())
     }
 
-    /// The transcript item for `message`, with its images stored in the session.
-    fn message_item(&self, context: Option<&str>, message: &UserMessage) -> Value {
+    /// The transcript item for `message`, with its images stored in the session, and what to tell
+    /// the user about each that could not be stored. The model is told in place of the image.
+    fn message_item(&self, context: Option<&str>, message: &UserMessage) -> (Value, Vec<String>) {
         // Providers reject empty text, which a message with an image can have.
         let text = Some(message.text.as_str())
             .filter(|t| message.images.is_empty() || !t.trim().is_empty());
         let parts: Vec<&str> = context.into_iter().chain(text).collect();
-        let images = message
-            .images
-            .iter()
-            .map(|image| attachment_block(image, &self.store.images_dir))
-            .collect();
-        self.provider.user_message_with_images(&parts, images)
+        let mut images = Vec::new();
+        let mut lost = Vec::new();
+        for image in &message.images {
+            let (block, error) = attachment_block(image, &self.store.images_dir);
+            images.push(block);
+            lost.extend(
+                error.map(|e| format!("{} is not sent with the message: {e}", image.path())),
+            );
+        }
+        (self.provider.user_message_with_images(&parts, images), lost)
     }
 
     /// Adopts a turn another process committed to this session directory. Holds
@@ -2074,8 +2083,11 @@ impl Agent {
             // Step 2: pre-call transcript sync, queued input, notes.
             self.sync_transcript("before the call")?;
             self.flush_notes();
-            self.drain_queue();
-            self.repair_and_save()?;
+            let lost = self.drain_queue();
+            let saved = self.repair_and_save();
+            // After the save, which would overwrite an edit that an event handler makes.
+            self.report_lost_images(lost);
+            saved?;
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
@@ -3215,22 +3227,38 @@ impl Agent {
         }
     }
 
-    fn drain_queue(&mut self) {
+    fn report_lost_images(&self, messages: Vec<String>) {
+        for message in messages {
+            self.event(AgentEvent::Recovery {
+                turn: self.session.meta.turn,
+                action: IMAGE_NOT_STORED,
+                message,
+            });
+        }
+    }
+
+    /// Moves the queued messages into the transcript. Returns what to report about images that
+    /// could not be stored, once the transcript is saved.
+    #[must_use]
+    fn drain_queue(&mut self) -> Vec<String> {
+        let mut all_lost = Vec::new();
         while let Some(message) = self.queued.pop() {
+            let (item, lost) = self.message_item(None, &message);
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
                 "user",
                 json!({
                     "text": message.text,
-                    "images": message.images.len(),
+                    "images": message.images.len() - lost.len(),
                     "queued": true,
                     "context_only": false,
                 }),
             );
-            let item = self.message_item(None, &message);
             self.push_item(item);
+            all_lost.extend(lost);
         }
+        all_lost
     }
 
     fn tool_error(&mut self, turn: u64, tool: &str, error: &str) -> String {

@@ -12,7 +12,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cli::{Sig, Signals};
 use crate::events::{
-    AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, WriteWarning, try_eprintln,
+    AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, WriteWarning,
+    try_eprintln,
 };
 use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize, sanitize_part};
 
@@ -67,6 +68,15 @@ impl<W: Fn(&str) -> std::io::Result<()>> SessionPrinter<W> {
         {
             self.printer.lock().end_line();
             self.set_aside.event(&event);
+        } else if let AgentEvent::Recovery {
+            action: IMAGE_NOT_STORED,
+            message,
+            ..
+        } = &event
+        {
+            self.printer.lock().end_line();
+            self.printer
+                .note(&format!("barehand: {}", sanitize(message)));
         } else {
             self.printer.event(event);
         }
@@ -862,6 +872,26 @@ mod tests {
         assert!(working.delivered());
         // The report does not go on the open line of a tool call.
         assert_eq!(out(), "[1] $ ls\n");
+    }
+
+    #[test]
+    fn an_image_left_out_of_a_message_is_reported() {
+        let (p, _) = printer(false);
+        let above = Arc::new(Above::new(|| {}));
+        p.print_above(above.clone());
+        let session = SessionPrinter::new(Arc::new(p));
+        session.event(call("ls"));
+        session.event(AgentEvent::Recovery {
+            turn: 1,
+            action: IMAGE_NOT_STORED,
+            message: "a\x1b[2J.png is not sent".into(),
+        });
+        let lines = above.take_lines();
+        assert!(lines.starts_with("[1] $ ls\nbarehand: a"), "{lines:?}");
+        assert!(
+            lines.ends_with(".png is not sent\n") && !lines.contains('\x1b'),
+            "{lines:?}"
+        );
     }
 
     #[test]

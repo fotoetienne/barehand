@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use barehand::{
-    Agent, AgentBuilder, AnyProvider, Config, ModelError, Session, SessionLock, SessionStatus,
-    StreamEvent, UserMessage,
+    Agent, AgentBuilder, AgentEvent, AnyProvider, Config, ModelError, Session, SessionLock,
+    SessionStatus, StreamEvent, UserMessage,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -290,6 +290,55 @@ async fn images_reach_every_provider_from_every_kind_of_message() {
     }
 }
 
+/// A caller of the queue cannot be told, so an event says it.
+#[tokio::test]
+async fn a_queued_image_that_cannot_be_stored_is_reported() {
+    let root = TempDir::new().unwrap();
+    let server = MockServer::start(vec![
+        Reply::sse("responses_text.sse"),
+        Reply::sse("responses_text.sse"),
+    ])
+    .await;
+    std::fs::write(root.path().join("shot.png"), png(1)).unwrap();
+    let cfg = config("openai-responses", &server.api_base(), root.path());
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = reports.clone();
+    let mut agent = Agent::create(root.path().join("sessions"), cfg)
+        .barehand_home(root.path().join("home"))
+        .interactive(true)
+        .on_event(move |ev| {
+            if let AgentEvent::Recovery {
+                action, message, ..
+            } = ev
+            {
+                seen.lock().unwrap().push((action, message));
+            }
+        })
+        .build()
+        .unwrap();
+    say(&mut agent, "hello").await;
+    let message = agent.image_reader().message("look", ["shot.png"]).unwrap();
+    // Nothing can be stored in what is no directory.
+    let images_dir = agent.session().images_dir();
+    std::fs::remove_dir(&images_dir).unwrap();
+    std::fs::write(&images_dir, "").unwrap();
+    // A message that is submitted is refused instead.
+    let e = agent.submit_user_message(message.clone()).unwrap_err();
+    assert!(e.to_string().contains("cannot attach shot.png"), "{e}");
+    agent.message_queue().push(message);
+    agent.run_turn(true).await.unwrap();
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].0, "image_not_stored");
+    assert!(
+        reports[0].1.starts_with("shot.png is not sent"),
+        "{reports:?}"
+    );
+    let request = server.requests()[1].json().to_string();
+    assert!(request.contains("image not sent") && request.contains("look"));
+    assert_eq!(journaled_images(agent.session()), [0, 0]);
+}
+
 #[tokio::test]
 async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
     let root = TempDir::new().unwrap();
@@ -302,6 +351,20 @@ async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
         std::fs::write(root.path().join("large.png"), &large).unwrap();
         std::fs::write(root.path().join("text.png"), "text").unwrap();
         std::fs::write(root.path().join("ok.png"), png(0)).unwrap();
+        std::fs::write(root.path().join("cut.png"), &png(0)[..20]).unwrap();
+        let mut wide = png(0);
+        wide[16..20].copy_from_slice(&8001u32.to_be_bytes());
+        std::fs::write(root.path().join("wide.png"), &wide).unwrap();
+        let wide = agent.image_reader().read("wide.png");
+        if provider == "anthropic" {
+            let e = wide.unwrap_err().to_string();
+            assert!(
+                e.contains("8001x1 pixels, over the limit of 8000x8000"),
+                "{e}"
+            );
+        } else {
+            assert!(wide.is_ok());
+        }
         for (path, why) in [
             ("missing.png", "cannot read missing.png"),
             (
@@ -310,6 +373,7 @@ async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
             ),
             ("large.png", "byte limit"),
             (".", "not a regular file"),
+            ("cut.png", "cut.png is damaged"),
         ] {
             let e = agent.image_reader().message("look", ["ok.png", path]);
             let e = e.unwrap_err().to_string();

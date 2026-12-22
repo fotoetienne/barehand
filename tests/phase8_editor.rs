@@ -2574,7 +2574,8 @@ async fn the_list_can_be_suspended() {
 // ----- images -----
 
 fn png(name: &str) -> Vec<u8> {
-    [b"\x89PNG\r\n\x1a\n", name.as_bytes()].concat()
+    let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+    [header, name.as_bytes()].concat()
 }
 
 /// How many images request `n` has.

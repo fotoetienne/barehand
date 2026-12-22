@@ -39,6 +39,14 @@ pub fn default_max_bytes(provider: ProviderKind) -> usize {
     }
 }
 
+/// The longest side of an image that `provider` documents, in pixels.
+pub(crate) fn max_side(provider: ProviderKind) -> Option<u32> {
+    match provider {
+        ProviderKind::Anthropic => Some(8000),
+        ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat => None,
+    }
+}
+
 struct Snapshot {
     sha256: String,
     ext: &'static str,
@@ -165,14 +173,19 @@ pub(crate) fn store_attachment(image: &ImageAttachment, images_dir: &Path) -> Re
 }
 
 /// The `path` block of an attached image, pinned to its snapshot, or to the reason why there is
-/// none.
-pub(crate) fn attachment_block(image: &ImageAttachment, images_dir: &Path) -> Value {
+/// none, which is also returned.
+pub(crate) fn attachment_block(
+    image: &ImageAttachment,
+    images_dir: &Path,
+) -> (Value, Option<String>) {
     let stored = store_snapshot(image.bytes(), image.mime(), images_dir);
-    json!({
+    let error = stored.as_ref().err().cloned();
+    let block = json!({
         "type": "image",
         "path": image.path(),
         "snapshot": snapshot_field(image.path(), stored),
-    })
+    });
+    (block, error)
 }
 
 fn take_snapshot(

@@ -22,6 +22,17 @@ const CLIPBOARD_BYTES: u64 = 256 * 1024 * 1024;
 /// take very long.
 const LONGEST_WORD: usize = 4096;
 
+/// What a path can follow without a space.
+const OPENING: &[char] = &[
+    '(', '[', '{', '“', '‘', '„', '«', '‹', '（', '［', '「', '『', '【', '《',
+];
+
+/// What can follow a path without being a part of it.
+const CLOSING: &[char] = &[
+    '.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '”', '’', '“', '»', '›', '…', '，',
+    '。', '、', '；', '：', '！', '？', '）', '」', '』', '】',
+];
+
 /// Extensions that mark a path as that of an image. Those after the first five are not supported,
 /// which the user should hear about.
 const EXTENSIONS: [&str; 11] = [
@@ -66,7 +77,7 @@ fn image_paths(text: &str, workdir: &Path) -> Vec<String> {
             }
         }
         // Not any Unicode space: the names of macOS screenshots have a narrow one.
-        at_start = c.is_ascii_whitespace() || matches!(c, '(' | '[' | '{');
+        at_start = c.is_ascii_whitespace() || OPENING.contains(&c);
         rest = &rest[c.len_utf8()..];
     }
     found
@@ -162,8 +173,11 @@ fn image_path(word: &str, named: bool, workdir: &Path) -> Option<String> {
     if !is_absolute(word) && (!named || word.is_empty() || word.contains("://")) {
         return None;
     }
-    let trimmed = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"']);
-    let trimmed = trimmed.strip_suffix("'s").unwrap_or(trimmed);
+    let trimmed = word.trim_end_matches(CLOSING);
+    let trimmed = ["'s", "’s"]
+        .iter()
+        .find_map(|s| trimmed.strip_suffix(s))
+        .unwrap_or(trimmed);
     for candidate in [word, trimmed] {
         let path = expand(candidate)?;
         let file = workdir.join(&path);
@@ -414,6 +428,9 @@ mod tests {
             ("@a.png", &["a.png"][..]),
             ("look at @a.png, and (@photo).", &["a.png", "photo"]),
             ("@a.png's colors @a.png", &["a.png"]),
+            ("“@a.png” （@photo）。", &["a.png", "photo"]),
+            ("@photo， @a.png’s…", &["photo", "a.png"]),
+            ("„@a.png“", &["a.png"]),
             (r"@b\ c.png x", &["b c.png"]),
             (r#"@"b c.png" x"#, &["b c.png"]),
             ("@'b c.png'.", &["b c.png"]),

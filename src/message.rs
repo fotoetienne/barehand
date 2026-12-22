@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use barehand_core::images::ImageMime;
+use barehand_core::images::{ImageMime, parse_image_dimensions};
 use thiserror::Error;
 
 use crate::images::read_validated;
@@ -85,20 +85,34 @@ impl From<&str> for UserMessage {
 }
 
 /// Reads images for messages to one session, also while a turn runs. From
-/// [`Agent::image_reader`](crate::Agent::image_reader). It has the size limit of the provider at
-/// that time.
+/// [`Agent::image_reader`](crate::Agent::image_reader). It has the limits of the provider at that
+/// time.
 #[derive(Debug, Clone)]
 pub struct ImageReader {
     pub(crate) workdir: PathBuf,
     pub(crate) max_bytes: usize,
+    /// The longest side the provider takes, in pixels.
+    pub(crate) max_side: Option<u32>,
 }
 
 impl ImageReader {
     /// Reads the PNG, JPEG, GIF, or WEBP image at `path`. A relative path starts at the working
     /// directory of the session.
+    ///
+    /// The header has to be readable: a provider that rejects one image costs the session all of
+    /// them. Damage behind the header is not noticed.
     pub fn read(&self, path: &str) -> Result<ImageAttachment, ImageError> {
         let (bytes, mime) =
             read_validated(path, &self.workdir, self.max_bytes).map_err(ImageError)?;
+        let (width, height) = parse_image_dimensions(&bytes)
+            .ok_or_else(|| ImageError(format!("{path} is damaged: its size cannot be read")))?;
+        if let Some(max) = self.max_side
+            && width.max(height) > max
+        {
+            return Err(ImageError(format!(
+                "{path} has {width}x{height} pixels, over the limit of {max}x{max}"
+            )));
+        }
         Ok(ImageAttachment {
             path: path.to_string(),
             bytes: bytes.into(),
