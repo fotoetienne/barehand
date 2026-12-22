@@ -2460,11 +2460,11 @@ impl Agent {
             CascadeStep::RollbackEdit => {
                 let note = if kept_tail {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the tool calls and results since the last accepted request were kept."
+                        "[harness] the API rejected your transcript edit ({text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
                     )
                 } else {
                     format!(
-                        "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state."
+                        "[harness] the API rejected your transcript edit ({text}). The transcript was restored to its last accepted state; anything added since then, including user messages, was removed."
                     )
                 };
                 // Saved without the note first: after a crash, a file equal to `last_good` is
@@ -2823,7 +2823,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Appends `item`, also to the pending tail while an edit is pending.
+    /// Appends `item`, also to the pending tail while an edit is pending. Without one, the
+    /// next save adds it to the tail, where it stays until a request is accepted.
     fn push_item(&mut self, item: Value) {
         if self.session.meta.transcript_edit_pending {
             self.store.append_pending_tail(&item);

@@ -770,6 +770,59 @@ fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
     }
 }
 
+/// Items that no accepted request included are not in `last_good`, so the rollback of a
+/// later edit restores them from the tail. They are saved without a pending edit (a message
+/// whose request failed), or written by an acceptance that failed before `last_good`: right
+/// after `transcript.json` without an edit pending, or after it and the clean `meta.json`
+/// with one, once the save has moved the saved boundary past them.
+#[test]
+fn items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit() {
+    for (pending, fail_at) in [
+        (false, None),
+        (false, Some(CrashPoint::Transcript)),
+        (true, Some(CrashPoint::Transcript)),
+        (true, Some(CrashPoint::Meta)),
+    ] {
+        let case = format!("pending={pending}, fail_at={fail_at:?}");
+        let mut env = Env::standard();
+        let accepted = env.last_good();
+        if pending {
+            env.external_write(&[user("a"), user("edited")]);
+            adopted(env.load("between turns"));
+            env.commit(false).unwrap();
+        }
+        env.store.items.push(user("PRECIOUS"));
+        if let Some(point) = fail_at {
+            env.store.set_crash_hook(move |p| p == point);
+            env.accept().unwrap_err();
+            env.store.clear_crash_hook();
+            assert_eq!(env.last_good(), accepted, "{case}");
+            // The failed save wrote `transcript.json`. The `Transcript` checkpoint fires
+            // before the saved boundary moves, the clean `meta.json` one after it.
+            let disk = read_items(&env.dir().join("transcript.json"));
+            assert_eq!(disk.last(), Some(&user("PRECIOUS")), "{case}");
+            let moved = env.store.saved_len == env.store.items.len();
+            assert_eq!(moved, point == CrashPoint::Meta, "{case}");
+            env.commit(false).unwrap();
+        } else {
+            env.commit(false).unwrap();
+        }
+        assert_eq!(env.tail(), [user("PRECIOUS")], "{case}");
+        env.external_write(&[user("bad")]);
+        adopted(env.load("between turns"));
+        assert!(env.store.rollback_pending(&mut env.meta).unwrap(), "{case}");
+        assert_eq!(
+            env.store.items,
+            [accepted.clone(), vec![user("PRECIOUS")]].concat(),
+            "{case}"
+        );
+        // Once a request with it is accepted, it is in `last_good` and leaves the tail.
+        env.commit(false).unwrap();
+        env.accept().unwrap();
+        assert!(env.tail().is_empty(), "{case}");
+    }
+}
+
 #[test]
 fn a_repair_without_a_pending_edit_also_repairs_the_tail_and_survives_a_rollback() {
     let mut env = Env::standard();
@@ -1247,6 +1300,9 @@ enum Op {
     Queued(u8),
     /// Crash recovery adds an item while no edit is pending.
     Recovered(u8),
+    /// A plain item (a user message whose request failed, a harness note, an interrupted
+    /// turn's output) saved with `commit(false)`, pending edit or not.
+    Saved(u8),
     Rollback,
     Accept,
     /// A harness repair of the history, with turn output that is not saved yet.
@@ -1324,6 +1380,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => (0..3u8).prop_map(Op::Corrupt),
         2 => (0..3u8).prop_map(Op::Queued),
         3 => (0..3u8).prop_map(Op::Recovered),
+        3 => (0..3u8).prop_map(Op::Saved),
         3 => Just(Op::Rollback),
         2 => Just(Op::Accept),
         3 => (0..3u8, any::<bool>(), prop::option::of(0..3u8))
@@ -1342,9 +1399,10 @@ struct Model {
     pending: bool,
     tried: bool,
     tail: Vec<Value>,
-    /// No edit is pending, but `items` holds what crash recovery added and `last_good` does
-    /// not. A restart keeps this and empties the tail.
-    recovered: bool,
+    /// No edit is pending, but `items` holds what was saved since the last acceptance (by
+    /// crash recovery or a plain save) and `last_good` does not. A restart keeps this and
+    /// empties the tail.
+    unaccepted: bool,
     anchors: Vec<usize>,
     prev: Vec<usize>,
     corrupt_disk: bool,
@@ -1362,7 +1420,7 @@ impl Model {
             pending: false,
             tried: false,
             tail: Vec::new(),
-            recovered: false,
+            unaccepted: false,
             anchors,
             prev: Vec::new(),
             corrupt_disk: false,
@@ -1373,7 +1431,7 @@ impl Model {
     fn accept_current(&mut self) {
         self.last_good = self.items.clone();
         self.tail.clear();
-        self.recovered = false;
+        self.unaccepted = false;
         if !self.accepted.contains(&self.items) {
             self.accepted.push(self.items.clone());
         }
@@ -1396,7 +1454,7 @@ impl Model {
         self.pending = false;
         self.tried = false;
         self.tail.clear();
-        self.recovered = false;
+        self.unaccepted = false;
         self.prev.clear();
     }
 }
@@ -1456,7 +1514,7 @@ fn check(env: &Env, model: &Model, label: &str) {
     // CleanTerminalState: no pending state without an edit.
     if !model.pending {
         assert!(
-            env.tail().is_empty() || model.recovered,
+            env.tail().is_empty() || model.unaccepted,
             "{label}: stray tail"
         );
         assert!(
@@ -1470,7 +1528,7 @@ fn check(env: &Env, model: &Model, label: &str) {
         let disk_items = read_items(&env.dir().join("transcript.json"));
         assert_eq!(disk_items, env.store.items, "{label}: disk items");
         assert!(
-            disk_items == last_good || model.pending || model.recovered,
+            disk_items == last_good || model.pending || model.unaccepted,
             "{label}: unaccepted transcript with transcript_edit_pending = false"
         );
     }
@@ -1523,7 +1581,7 @@ fn apply_edit(env: &mut Env, model: &mut Model, m: &Mutation, tail: &[u8], bare:
             model.prev = model.anchors.clone();
         }
         model.anchors.retain(|a| *a <= first);
-        // Without a pending edit, the tail holds what crash recovery added.
+        // Without a pending edit, the tail holds what was saved since the last acceptance.
         model.tail.extend(tail.clone());
         model.pending = true;
         model.tried = false;
@@ -1563,10 +1621,10 @@ fn resync(env: &Env, model: &mut Model, label: &str) {
     let tr = read_items(&env.dir().join("transcript.json"));
     assert_eq!(env.store.items, tr, "{label}");
     assert!(
-        tr == last_good || env.meta.transcript_edit_pending || model.recovered,
+        tr == last_good || env.meta.transcript_edit_pending || model.unaccepted,
         "{label}: unaccepted transcript not pending after recovery"
     );
-    model.recovered = tr != last_good && !env.meta.transcript_edit_pending;
+    model.unaccepted = tr != last_good && !env.meta.transcript_edit_pending;
     model.items = env.store.items.clone();
     model.last_good = last_good;
     model.pending = env.meta.transcript_edit_pending;
@@ -1666,7 +1724,19 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             env.store.append_pending_tail(&item);
             model.tail.push(item.clone());
             model.items.push(item);
-            model.recovered = true;
+            model.unaccepted = true;
+            env.commit(false).unwrap();
+            model.saved();
+        }
+        Op::Saved(t) => {
+            // Pushed straight onto the items: the save itself adds it to the tail.
+            let item = user(&format!("s{}", letter(*t)));
+            env.store.items.push(item.clone());
+            model.tail.push(item.clone());
+            model.items.push(item);
+            if !model.pending {
+                model.unaccepted = true;
+            }
             env.commit(false).unwrap();
             model.saved();
         }
@@ -1689,7 +1759,7 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             model.saved();
         }
         Op::Accept => {
-            if !model.pending && !model.recovered {
+            if !model.pending && !model.unaccepted {
                 return;
             }
             env.accept().unwrap();
@@ -1705,7 +1775,7 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             drop,
             unsaved,
         } => {
-            if !model.pending && !model.recovered {
+            if !model.pending && !model.unaccepted {
                 return;
             }
             // Joins the tail with the repair while an edit is pending, else with the note.
