@@ -2168,12 +2168,30 @@ mod binary {
         let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         cfg["projects"] = json!({});
         std::fs::write(&path, cfg.to_string()).unwrap();
+        let out = wait(closed.stderr(closed_pipe()).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "one\n");
+        // The config had something to warn about, before and after the first run.
         let out = wait(open.spawn().unwrap()).await;
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.starts_with("barehand: warning: "), "{stderr}");
-        let out = wait(closed.stderr(closed_pipe()).spawn().unwrap()).await;
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "two\n");
+    }
+
+    /// With `--json`, stdout still gets every event up to `session_end`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_stderr_does_not_cut_off_the_json_events() {
+        let env = Env::new(vec![say("the final reply")]).await;
+        for (prompt, code, status) in [("go", 0, "done"), (" ", 1, "error")] {
+            let mut cmd = prompt_command(&env, &["--json", "-p", prompt]);
+            let out = wait(cmd.stderr(closed_pipe()).spawn().unwrap()).await;
+            assert_eq!(out.status.code(), Some(code), "{prompt:?}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let last = stdout.lines().last().expect("events on stdout");
+            let last: Value = serde_json::from_str(last).unwrap();
+            assert_eq!(last["type"], "session_end", "{prompt:?}: {stdout}");
+            assert_eq!(last["status"], status, "{prompt:?}: {stdout}");
+            assert_eq!(last["exit_code"], code, "{prompt:?}: {stdout}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
