@@ -1474,10 +1474,27 @@ fn cache_points(home: &Path, dir: &Path) -> Result<String, String> {
         std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let accepted = accepted_calls(&journal, |model| min_cache_tokens(&cfg, model));
     let Some(last) = accepted.last() else {
-        eprintln!("barehand: no live cache entries: the API has not accepted a request yet");
+        eprintln!(
+            "barehand: no live cache entries known: the API has not accepted a request of this \
+             session yet (those of the session it was forked from are not listed)"
+        );
         return Ok(String::new());
     };
+    if meta
+        .last_request
+        .as_ref()
+        .is_some_and(|sent| sent.provider != cfg.provider)
+    {
+        eprintln!(
+            "barehand: no live cache entries: the provider was switched since the last request"
+        );
+        return Ok(String::new());
+    }
     let (path, trace) = open_trace(home, &meta)?;
+    // Damaged content would only show in the sizes.
+    trace
+        .check(last.request)
+        .map_err(|e| trace_error(&path, &e))?;
     let sent = trace
         .record(last.request)
         .map_err(|e| trace_error(&path, &e))?;

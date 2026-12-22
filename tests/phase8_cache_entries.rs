@@ -178,12 +178,56 @@ fn each_breakpoint_has_its_own_ttl() {
     let live = live_entries(&trace, &calls[..1], 1200.0).unwrap();
     let left: Vec<_> = live.iter().map(|e| (e.message, e.secs_left)).collect();
     assert_eq!(left, [(Some(0), 3400.0), (Some(2), 100.0)]);
-    // The last breakpoint decides.
+    // Reading the 1h entry with a 5m breakpoint does not shorten its life.
     let live = live_entries(&trace, &calls, 1350.0).unwrap();
     let left: Vec<_> = live.iter().map(|e| (e.message, e.secs_left)).collect();
-    assert_eq!(left, [(Some(0), 50.0), (Some(3), 3350.0)]);
-    let live = live_entries(&trace, &calls, 1400.0).unwrap();
-    assert_eq!(live.len(), 1);
+    assert_eq!(left, [(Some(0), 3250.0), (Some(3), 3350.0)]);
+}
+
+#[test]
+fn reading_an_entry_keeps_the_ttl_it_was_made_with() {
+    let all = texts(0..3);
+    let (_dir, trace) = record(&[
+        request(&all[..1], &[], Some(FIVE_MIN)),
+        request(&all[..2], &[(0, ONE_HOUR)], Some(ONE_HOUR)),
+        request(&all[..3], &[(0, ONE_HOUR)], Some(ONE_HOUR)),
+    ]);
+    let first = |calls: &[AcceptedCall], now: f64| {
+        let live = live_entries(&trace, calls, now).unwrap();
+        live.iter()
+            .find(|e| e.message == Some(0))
+            .map(|e| e.secs_left)
+    };
+    let mut calls = vec![call(0, 1000.0, 100), call(1, 1200.0, 200)];
+    assert_eq!(first(&calls, 1210.0), Some(290.0));
+    assert_eq!(first(&calls, 1500.0), None);
+    // Expired by then, so it is made anew.
+    calls.push(call(2, 1600.0, 300));
+    assert_eq!(first(&calls, 1610.0), Some(3590.0));
+}
+
+#[test]
+fn the_first_or_last_image_changes_all_message_entries() {
+    let image = json!({"type": "image", "source": {"type": "base64", "data": "aGk="}});
+    let direct = json!({"role": "user", "content": [image]});
+    let result = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "a", "content": [image]}]});
+    for with_image in [direct, result] {
+        let mut with = texts(0..2);
+        with[1] = with_image;
+        let without = texts(0..3);
+        for (before, after) in [(&with, &without), (&without, &with)] {
+            let (_dir, trace) = record(&[
+                request(before, &[(0, FIVE_MIN)], Some(FIVE_MIN)),
+                request(after, &[(0, FIVE_MIN)], Some(FIVE_MIN)),
+            ]);
+            let calls = [call(0, 1000.0, 300), call(1, 1001.0, 300)];
+            let live = live_entries(&trace, &calls[..1], 1001.0).unwrap();
+            assert_eq!(live.len(), 2);
+            let miss = explain_edit_miss(&trace, &calls, 1, 1001.0, 0).unwrap();
+            assert_eq!(miss.unwrap().cause, MissCause::NoEntry);
+        }
+    }
 }
 
 #[test]
@@ -502,7 +546,7 @@ fn both_commands_read_a_session_that_is_open_and_change_nothing() {
     items[1] = json!({"role": "assistant", "content": [{"type": "text", "text": " "}]});
     let (env, _open) = Env::new(ProviderKind::Anthropic, &items);
     let sent = [items[0].clone(), items[2].clone(), items[3].clone()];
-    let first = env.send(&request(&sent[..1], &[], Some(FIVE_MIN)), 2000);
+    let first = env.send(&request(&sent[..1], &[], Some(ONE_HOUR)), 2000);
     let second = env.send(&request(&sent, &[(0, ONE_HOUR)], Some(FIVE_MIN)), 4000);
     let before = env.files();
 
@@ -570,6 +614,24 @@ fn without_entries_cache_points_says_why() {
 }
 
 #[test]
+fn after_a_provider_switch_cache_points_lists_nothing() {
+    let (env, open) = Env::new(ProviderKind::Anthropic, &texts(0..1));
+    drop(open);
+    env.send(&request(&texts(0..1), &[], Some(FIVE_MIN)), 2000);
+    let path = env.dir.join(".state/meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut points = |provider: &str| {
+        meta["last_request"] = json!({"provider": provider, "model": "m", "prompt_sha": ""});
+        std::fs::write(&path, meta.to_string()).unwrap();
+        env.run(&["cache", "points", env.id()])
+    };
+    assert_eq!(rows(&points("anthropic")).len(), 1);
+    let out = points("openai-chat");
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("provider was switched"));
+}
+
+#[test]
 fn a_missing_or_damaged_trace_is_an_error() {
     let (env, open) = Env::new(ProviderKind::Anthropic, &texts(0..2));
     let body = request(&texts(0..2), &[(0, FIVE_MIN)], Some(FIVE_MIN));
@@ -607,6 +669,7 @@ fn a_missing_or_damaged_trace_is_an_error() {
     // The content is not what was sent.
     std::fs::write(&blobs, good_blobs.replace("message 0001", "message 9999")).unwrap();
     assert_fails(&show("0"), "SHA-256 mismatch");
+    assert_fails(&points(), "SHA-256 mismatch");
     std::fs::write(&blobs, "").unwrap();
     assert_fails(&points(), "missing blob");
     assert_fails(&show("0"), "missing blob");

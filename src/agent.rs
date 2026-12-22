@@ -142,6 +142,8 @@ struct CallTimes {
     /// Wall time of the whole call, and the backoff sleep in it.
     latency_s: f64,
     retry_sleep: Duration,
+    /// How long after the start of the call the answered attempt was sent.
+    last_attempt_after: Duration,
 }
 
 /// How one `run_turn` ended.
@@ -2144,6 +2146,7 @@ impl Agent {
                     trace_before,
                     latency_s: started.elapsed().as_secs_f64(),
                     retry_sleep: retried.retry_sleep,
+                    last_attempt_after: retried.last_attempt_after,
                 };
                 let resp = match retried.result {
                     Ok(resp) => resp,
@@ -2564,6 +2567,7 @@ impl Agent {
             trace_before,
             latency_s: started.elapsed().as_secs_f64(),
             retry_sleep: retried.retry_sleep,
+            last_attempt_after: retried.last_attempt_after,
         };
         let resp = match retried.result {
             Ok(resp) => resp,
@@ -3104,7 +3108,9 @@ impl Agent {
             && let Some(prev_request) = prev.request.filter(|&n| n < call.trace_before)
         {
             if edited {
-                self.journal_edit_miss(&prev, &resp.usage, request, account.latency_s);
+                // Earlier attempts may have failed long before.
+                let since_sent = call.latency_s - call.last_attempt_after.as_secs_f64();
+                self.journal_edit_miss(&prev, &resp.usage, request, since_sent);
             } else if !prefix_changed {
                 self.journal_cache_miss(&prev, prev_request, &resp.usage, request);
             }
@@ -3532,7 +3538,7 @@ impl Agent {
         prev: &meter::PrevCall,
         usage: &Usage,
         request: usize,
-        latency_s: f64,
+        since_sent_s: f64,
     ) {
         // Reading the whole trace takes time, so only for a call that lost most of the cache.
         if !prev.is_mostly_unread_by(&self.cfg, usage) {
@@ -3546,7 +3552,7 @@ impl Agent {
         };
         let accepted =
             cache_entries::accepted_calls(&journal, |model| min_cache_tokens(&self.cfg, model));
-        let sent_at = self.session.meta.last_call_ts - latency_s;
+        let sent_at = self.session.meta.last_call_ts - since_sent_s.max(0.0);
         let miss = TraceReader::open(trace_dir).and_then(|trace| {
             explain_edit_miss(&trace, &accepted, request, sent_at, usage.cached_tokens)
         });

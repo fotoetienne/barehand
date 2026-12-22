@@ -98,8 +98,9 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
 }
 
 /// The cache entries alive at `now`, shortest prefix first. `accepted` lists the requests in
-/// `trace` that the provider accepted, in order; others are ignored. The last accepted request
-/// with a breakpoint at a prefix starts its timer again, with the TTL of that breakpoint.
+/// `trace` that the provider accepted, in order; others are ignored. An accepted request with a
+/// breakpoint at a prefix makes an entry with the TTL of the breakpoint, or starts the timer of a
+/// live one again, which keeps the TTL it was made with.
 pub fn live_entries(
     trace: &TraceReader,
     accepted: &[AcceptedCall],
@@ -114,13 +115,13 @@ pub fn live_entries(
     let mut live: Vec<(usize, LiveEntry)> = prefixes
         .entries(accepted)
         .into_iter()
-        .filter(|entry| now < entry.expires_at())
+        .filter(|entry| now < entry.expires_at)
         .map(|entry| {
             let live = LiveEntry {
                 request: entry.call.request,
                 message: entry.mark.message,
                 prefix_tokens: entry.tokens,
-                secs_left: (entry.expires_at() - now).min(entry.mark.ttl_s),
+                secs_left: (entry.expires_at - now).min(entry.expires_at - entry.call.sent_at),
                 in_history: on_path
                     .as_ref()
                     .is_some_and(|(frame, path)| entry.is_prefix_of(*frame, path)),
@@ -140,7 +141,7 @@ pub enum MissCause {
     Expired,
     /// It was alive, but too far before every breakpoint of the request.
     OutOfLookback,
-    /// No request had set a breakpoint before the edit.
+    /// No request had left an entry that this one could read, whatever the time.
     NoEntry,
     /// None of these: an entry in reach was not read.
     Unexpected,
@@ -179,7 +180,7 @@ pub fn explain_edit_miss(
     let mut before = prefixes.entries(&accepted[..end]);
     before.retain(|entry| entry.is_prefix_of(sent.frame, &path));
     before.sort_by_key(|entry| prefixes.nodes[entry.mark.node].depth);
-    let alive = |entry: &Entry| sent_at < entry.expires_at();
+    let alive = |entry: &Entry| sent_at < entry.expires_at;
     let in_reach = |entry: &Entry| {
         sent.marks
             .iter()
@@ -213,6 +214,8 @@ struct Node {
     /// The number of positions that count for [`LOOKBACK`].
     positions: usize,
     last_kind: BlockKind,
+    /// Whether one of the messages has an image.
+    has_image: bool,
 }
 
 /// The empty list.
@@ -234,7 +237,9 @@ struct Mark {
 }
 
 struct Sent {
-    /// Which of the different [`FRAME_FIELDS`] it has.
+    /// Which of the different [`FRAME_FIELDS`] it has, and whether it has images: the first one
+    /// that is added, or the last one that is removed, anywhere in a request makes the provider
+    /// cache all messages anew.
     frame: usize,
     /// Its whole list of messages.
     end: usize,
@@ -246,14 +251,11 @@ struct Entry {
     mark: Mark,
     /// The last one that made or read it.
     call: AcceptedCall,
+    expires_at: f64,
     tokens: u64,
 }
 
 impl Entry {
-    fn expires_at(&self) -> f64 {
-        self.call.sent_at + self.mark.ttl_s
-    }
-
     fn is_prefix_of(&self, frame: usize, path: &BTreeSet<usize>) -> bool {
         self.frame == frame && path.contains(&self.mark.node)
     }
@@ -277,11 +279,12 @@ impl Prefixes {
             weight: 0,
             positions: 0,
             last_kind: BlockKind::Other,
+            has_image: false,
         }];
         let mut children: BTreeMap<(usize, String), usize> = BTreeMap::new();
         // Keys by blob hash, and frame numbers by key.
         let mut item_keys: BTreeMap<&str, String> = BTreeMap::new();
-        let mut frame_of: BTreeMap<(&str, Option<&str>), usize> = BTreeMap::new();
+        let mut frame_of: BTreeMap<(&str, Option<&str>, bool), usize> = BTreeMap::new();
         let mut frame_keys: BTreeMap<String, usize> = BTreeMap::new();
         let mut frames = Vec::new();
         let mut path: Vec<usize> = Vec::new();
@@ -320,19 +323,20 @@ impl Prefixes {
                 path.push(node);
             }
             let items_key = record.items_key.as_deref();
-            let frame = match frame_of.get(&(record.frame.as_str(), items_key)) {
+            let images = nodes[path.last().copied().unwrap_or(ROOT)].has_image;
+            let frame = match frame_of.get(&(record.frame.as_str(), items_key, images)) {
                 Some(&frame) => frame,
                 None => {
                     let mut fields = trace.blob_value(index, &record.frame)?;
                     if let Value::Object(map) = &mut fields {
                         map.retain(|key, _| FRAME_FIELDS.contains(&key.as_str()));
                     }
-                    let key = format!("{items_key:?} {fields}");
+                    let key = format!("{items_key:?} {images} {fields}");
                     let frame = *frame_keys.entry(key).or_insert_with(|| {
                         frames.push(weight(&fields));
                         frames.len() - 1
                     });
-                    frame_of.insert((&record.frame, items_key), frame);
+                    frame_of.insert((&record.frame, items_key, images), frame);
                     frame
                 }
             };
@@ -368,7 +372,13 @@ impl Prefixes {
 
     /// Every entry that `calls` made, expired or not.
     fn entries(&self, calls: &[AcceptedCall]) -> Vec<Entry> {
-        let mut last: BTreeMap<(usize, usize), (Mark, AcceptedCall)> = BTreeMap::new();
+        struct Timer {
+            mark: Mark,
+            call: AcceptedCall,
+            ttl_s: f64,
+            expires_at: f64,
+        }
+        let mut last: BTreeMap<(usize, usize), Timer> = BTreeMap::new();
         // The exact size of the prefixes that were a whole request.
         let mut sizes: BTreeMap<(usize, usize), u64> = BTreeMap::new();
         for call in calls {
@@ -381,17 +391,44 @@ impl Prefixes {
             }
             sizes.insert((sent.frame, sent.end), call.input_tokens);
             for mark in &sent.marks {
-                last.insert((sent.frame, mark.node), (*mark, *call));
+                let key = (sent.frame, mark.node);
+                let made = (mark.ttl_s, call.sent_at + mark.ttl_s);
+                let (ttl_s, expires_at) = match last.get(&key) {
+                    // Reading an entry does not change its TTL. Whether a breakpoint with a
+                    // shorter TTL starts the longer timer again is not documented, so only what
+                    // is certain counts.
+                    Some(old) if call.sent_at < old.expires_at => (
+                        old.ttl_s,
+                        old.expires_at.max(call.sent_at + old.ttl_s.min(mark.ttl_s)),
+                    ),
+                    _ => made,
+                };
+                last.insert(
+                    key,
+                    Timer {
+                        mark: *mark,
+                        call: *call,
+                        ttl_s,
+                        expires_at,
+                    },
+                );
             }
         }
         last.into_iter()
-            .filter_map(|((frame, node), (mark, call))| {
+            .filter_map(|((frame, node), timer)| {
+                let Timer {
+                    mark,
+                    call,
+                    expires_at,
+                    ..
+                } = timer;
                 let end = self.sent.get(call.request)?.as_ref()?.end;
                 let tokens = self.tokens(&sizes, frame, node, (end, call.input_tokens));
                 (tokens >= call.min_cache_tokens).then_some(Entry {
                     frame,
                     mark,
                     call,
+                    expires_at,
                     tokens,
                 })
             })
@@ -436,6 +473,7 @@ impl Node {
             weight: before.weight + weight(item),
             positions: before.positions,
             last_kind: before.last_kind,
+            has_image: before.has_image || has_image(&item["content"]),
         };
         let mut add = |kind: BlockKind| {
             // Consecutive tool calls count as one, and so do consecutive results.
@@ -512,14 +550,24 @@ fn normalized(mut item: Value) -> Value {
     item
 }
 
+fn is_image(block: &Map<String, Value>) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "image_url")
+    )
+}
+
+/// Whether the `content` of a message, or of a tool result in it, has an image.
+fn has_image(content: &Value) -> bool {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|block| block.as_object().is_some_and(is_image) || has_image(&block["content"]))
+}
+
 /// Roughly the length of `value` as JSON, but an image counts [`IMAGE_WEIGHT`].
 fn weight(value: &Value) -> usize {
-    let is_image = |map: &Map<String, Value>| {
-        matches!(
-            map.get("type").and_then(Value::as_str),
-            Some("image" | "image_url")
-        )
-    };
     match value {
         Value::String(text) => text.len() + 2,
         Value::Array(items) => items.iter().map(weight).sum::<usize>() + 2,
