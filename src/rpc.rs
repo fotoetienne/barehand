@@ -215,9 +215,9 @@ pub fn run(opts: Options) -> i32 {
         }
     };
     let end = rt.block_on(run_async(opts, out.clone()));
-    // Everything is saved, and only a slow reader can keep the process from ending, for `STALL`
-    // at most. A `SIGHUP` waits for that: it can be the repeated one of a closed terminal, which
-    // must not cut off `session_end`.
+    // Everything is saved, and only a slow reader can keep the process from ending, until it has
+    // read nothing for `STALL`. A `SIGHUP` waits for that: it can be the repeated one of a closed
+    // terminal, which must not cut off `session_end`.
     exit_on(&[libc::SIGINT, libc::SIGTERM]);
     let last = AgentEvent::session_end(
         end.agent.as_deref(),

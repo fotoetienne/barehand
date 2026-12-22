@@ -333,8 +333,7 @@ fn stdin_cannot_be_polled() -> bool {
     ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() as libc::dev_t == stdin.st_rdev)
 }
 
-/// `POLLIN` if there is something to read on stdin, and `POLLHUP` or `POLLNVAL` if
-/// its other end is gone.
+/// `POLLIN` if there is something to read on stdin, and `POLLHUP` if its other end is gone.
 fn stdin_events() -> libc::c_short {
     let mut fd = libc::pollfd {
         fd: 0,
@@ -352,8 +351,16 @@ fn stdin_events() -> libc::c_short {
 
 /// Whether the terminal on stdin is gone. The editor would never notice.
 fn hung_up() -> bool {
-    // macOS revokes the terminal when the shell that owned it exits, and then reports `POLLNVAL`.
-    stdin_events() & (libc::POLLHUP | libc::POLLNVAL) != 0
+    if stdin_events() & libc::POLLHUP != 0 {
+        return true;
+    }
+    // macOS revokes the terminal when the shell that owned it exits. `poll` then reports
+    // `POLLNVAL`, but it does so for a live `/dev/tty` too.
+    // SAFETY: tcgetattr fills a zeroed termios.
+    unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut mode) != 0
+    }
 }
 
 /// What reading from a terminal that is gone comes to. The kernel sends `SIGHUP` to the shell,

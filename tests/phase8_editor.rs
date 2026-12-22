@@ -657,6 +657,21 @@ async fn stdin_from_dev_tty_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ctrl_d_on_dev_tty_is_no_hangup() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn_as(r#"run "$@" < /dev/tty; code=$?"#);
+    term.shows("> ").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    let mut sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+    let dir = sessions.next().unwrap().unwrap().path();
+    let meta = std::fs::read_to_string(dir.join(".state/meta.json")).unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["status"], "idle");
+    assert!(!dir.join("log/result.md").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ctrl_d_at_the_trust_prompt_ends_the_session() {
     let env = Env::new(vec![], json!({"projects": {}})).await;
     let term = env.spawn();
