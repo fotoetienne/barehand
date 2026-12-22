@@ -1022,6 +1022,7 @@ async fn run_async(opts: Options) -> i32 {
                 input.give_back(line);
                 continue;
             }
+            input.release_keys();
             if let Some(sig) = shell_command(&ui, &agent, &user, &mut outputs, &mut signals).await {
                 save_left_over(&mut agent);
                 return terminate(&mut agent, sig);
@@ -2291,6 +2292,8 @@ async fn command(
                 try_eprintln!("barehand: usage: /output [number of a tool call]");
                 return Command::Continue;
             }
+            // It can be long.
+            input.release_keys();
             match ui.printer.show(args.first().copied(), signals).await {
                 Shown::Done => Command::Continue,
                 Shown::Terminate(sig) => Command::Terminate(sig),

@@ -3,7 +3,8 @@
 //!
 //! The terminal is in raw mode only while the editor is on the screen: while [`Input::read`]
 //! waits, and during a turn ([`TypeAhead`]). `Ctrl-C` then sends the `SIGINT` that the terminal
-//! would send. In between, the terminal is in its normal mode.
+//! would send. In between, it keeps the keys for the next prompt ([`Input::hold_keys`]), except
+//! while something runs that can take long or use the terminal: then it is in its normal mode.
 
 use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
@@ -194,6 +195,8 @@ pub(crate) struct Input {
     look: Look,
     /// Something was printed since the last separator, other than empty or abandoned prompts.
     separate: bool,
+    /// While the terminal keeps the keys between prompts. See [`Input::hold_keys`].
+    held: Option<TerminalGuard>,
 }
 
 /// Where input comes from.
@@ -230,6 +233,27 @@ impl Input {
             from_terminal,
             look,
             separate: true,
+            held: None,
+        }
+    }
+
+    /// Has the terminal keep what is typed for the next prompt, also after the editor or the list
+    /// has closed, until [`Input::release_keys`]. In its normal mode it would act on some keys
+    /// itself: Linux drops `Ctrl-D`, and `Enter` would only start a new line in the next prompt.
+    fn hold_keys(&mut self) -> std::io::Result<()> {
+        if self.held.is_none() && in_foreground() {
+            self.held = Some(TerminalGuard::new()?);
+            hold_keys();
+        }
+        Ok(())
+    }
+
+    /// Puts the terminal in its normal mode until the next prompt. Comes before anything that uses
+    /// the terminal, or that takes long, so that the user sees what they type and can suspend it.
+    pub(crate) fn release_keys(&mut self) {
+        if self.held.is_some() {
+            release_keys();
+            self.held = None;
         }
     }
 
@@ -267,10 +291,15 @@ impl Input {
         let Source::Editor(e) = &mut self.source else {
             return None;
         };
-        if !self.look.terminal || !same_terminal() || !in_foreground() || hung_up() {
-            return None;
+        let ahead = if !self.look.terminal || !same_terminal() || !in_foreground() || hung_up() {
+            None
+        } else {
+            e.type_ahead(printer, label).ok()
+        };
+        if ahead.is_none() {
+            self.release_keys();
         }
-        e.type_ahead(printer, label).ok()
+        ahead
     }
 
     /// Takes the editor off the screen. The draft stays for the next prompt. Returns what the user
@@ -446,7 +475,8 @@ impl Input {
             try_eprintln!("barehand: the list of sessions failed ({e})");
             Picked::Failed
         };
-        let _guard = match TerminalGuard::new() {
+        let guard = self.hold_keys().and_then(|()| TerminalGuard::new());
+        let _guard = match guard {
             Ok(guard) => guard,
             Err(e) => return failed(e),
         };
@@ -467,6 +497,7 @@ impl Input {
             }
         };
         if done.is_none() {
+            self.release_keys();
             restore_terminal();
         }
         match (caught, done) {
@@ -491,6 +522,7 @@ impl Input {
         mut program: tokio::process::Command,
         signals: &mut Signals,
     ) -> std::io::Result<Ended> {
+        self.release_keys();
         let guard = if self.can_pick() {
             Some(TerminalGuard::new()?)
         } else {
@@ -532,8 +564,16 @@ impl Input {
 
     async fn read(&mut self, prompt: &str, message: bool, signals: &mut Signals) -> Read {
         let mut separate = message && self.separate;
+        if matches!(self.source, Source::Editor(_)) {
+            // If it fails, so does the editor, which reports it.
+            let _ = self.hold_keys();
+        }
         if let Source::Editor(e) = &mut self.source {
-            match e.read(prompt, message, separate, signals).await {
+            let result = e.read(prompt, message, separate, signals).await;
+            if matches!(result, Ok(Read::Eof) | Err(_)) {
+                self.release_keys();
+            }
+            match result {
                 Ok(read) => {
                     if matches!(read, Read::Eof) {
                         // As with a pipe, every later read finds the end again.
@@ -576,6 +616,12 @@ impl Input {
             try_eprintln!();
         }
         read
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.release_keys();
     }
 }
 
@@ -1505,6 +1551,8 @@ fn erase(rows_above: usize) {
 /// the thread is to end: a signal sent to a stopped job arrives when it is continued. Calls
 /// `meanwhile` again and again while the process runs in the background.
 fn suspend(stopping: impl Fn() -> bool, meanwhile: impl Fn()) {
+    // The shell gets the terminal.
+    leave_holding();
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
     // Another thread may take the signal, so the stop can come a moment after `kill` returns.
@@ -1902,12 +1950,77 @@ static RAW: AtomicBool = AtomicBool::new(false);
 pub(crate) fn exit_now(code: i32) -> ! {
     if RAW.load(Ordering::SeqCst) {
         restore_terminal();
+    } else {
+        leave_holding();
     }
     std::process::exit(code);
 }
 
-/// Records the current settings. Only call it while the editor is not reading.
+/// Whether [`RawMode`] is to leave the terminal holding the keys. Locked while the mode changes,
+/// because a thread that was given up can still leave raw mode later.
+static HOLD: Mutex<bool> = Mutex::new(false);
+
+/// The terminal holds the keys: it is neither in raw mode nor in its normal one.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+/// See [`Input::hold_keys`]. [`save_normal_mode`] comes first.
+fn hold_keys() {
+    let mut hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    *hold = true;
+    if !RAW.load(Ordering::SeqCst) {
+        start_holding();
+    }
+}
+
+/// See [`Input::release_keys`].
+fn release_keys() {
+    let mut hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    *hold = false;
+    leave_holding();
+}
+
+/// Like raw mode, except that `Ctrl-C` and `Ctrl-\` still send their signals, and that output looks
+/// as usual. Nothing is echoed: the prompt shows what was typed.
+fn start_holding() {
+    // SAFETY: as in `save_normal_mode`.
+    let Some(normal) = (unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    let mut mode = *normal;
+    // SAFETY: `mode` is a valid termios.
+    unsafe { libc::cfmakeraw(&mut mode) };
+    mode.c_oflag = normal.c_oflag;
+    mode.c_lflag |= normal.c_lflag & libc::ISIG;
+    // The prompt suspends `barehand` itself. Now, the shell would get the terminal in this mode.
+    mode.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+    #[cfg(target_os = "macos")]
+    {
+        mode.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+    }
+    HOLDING.store(true, Ordering::SeqCst);
+    // SAFETY: `mode` is a valid termios.
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &mode) };
+}
+
+/// Puts the terminal in its normal mode if it holds the keys.
+fn leave_holding() {
+    if !HOLDING.load(Ordering::SeqCst) || !in_foreground() {
+        return;
+    }
+    // SAFETY: as in `save_normal_mode`.
+    if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
+        // SAFETY: `normal` is a valid termios.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
+    }
+    HOLDING.store(false, Ordering::SeqCst);
+}
+
+/// Records the current settings, unless they are those of [`start_holding`]. Only call it while the
+/// editor is not reading.
 fn save_normal_mode() -> std::io::Result<()> {
+    if HOLDING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     // SAFETY: tcgetattr fills a zeroed termios.
     let mut now: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(0, &mut now) } != 0 {
@@ -1923,8 +2036,8 @@ fn save_normal_mode() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The terminal in raw mode, with bracketed paste, until this is dropped. [`save_normal_mode`]
-/// comes first.
+/// The terminal in raw mode, with bracketed paste, until this is dropped, which leaves it in its
+/// normal mode or holding the keys. [`save_normal_mode`] comes first.
 ///
 /// `reedline` could do both, but it undoes them whenever it returns, also when it was only woken to
 /// draw the prompt again. In between, the terminal would act on keys itself: `Ctrl-D` would be
@@ -1948,6 +2061,7 @@ impl RawMode {
             return Err(std::io::Error::last_os_error());
         }
         RAW.store(true, Ordering::SeqCst);
+        HOLDING.store(false, Ordering::SeqCst);
         write_stdout(b"\x1b[?2004h");
         Ok(Self)
     }
@@ -1956,8 +2070,12 @@ impl RawMode {
 impl Drop for RawMode {
     fn drop(&mut self) {
         write_stdout(b"\x1b[?2004l");
+        let hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: as in `save_normal_mode`.
-        if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
+        let normal = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() };
+        if *hold {
+            start_holding();
+        } else if let Some(normal) = normal {
             // SAFETY: `normal` is a valid termios.
             unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
         }
@@ -2089,6 +2207,7 @@ mod tests {
                 from_terminal: false,
                 look: PLAIN,
                 separate: false,
+                held: None,
             };
             let read = input.message(&mut signals).await;
             assert!(matches!(read, Read::Terminate(Sig::Hup)));
