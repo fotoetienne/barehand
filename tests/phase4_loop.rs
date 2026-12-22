@@ -3787,6 +3787,29 @@ async fn a_content_schema_422_or_an_unpaired_stream_failure_rolls_back_the_edit(
     }
 }
 
+/// Claude 5.6 refuses thinking whose earlier history was edited. The edit must survive.
+#[tokio::test]
+async fn an_edit_before_a_thinking_block_is_kept_and_the_thinking_removed() {
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    let bound = json!({"error": {"message": "messages.1.content.0: Invalid `signature` in \
+        `thinking` block. The block is bound to a different conversation. Remove the block, or \
+        set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}});
+    let (env, out, agent) = edited_run(
+        &[user_text("task"), reasoning.clone()],
+        &[user_text("EDITED"), reasoning],
+        vec![http_error(400, &bound.to_string()), say("recovered")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 3);
+    let retry = body_json(&env, 2);
+    assert!(retry.contains("EDITED"), "the edit stays: {retry}");
+    assert!(!retry.contains("encrypted_content\":\"abc"), "{retry}");
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
 #[tokio::test]
 async fn a_pending_edit_without_a_usable_last_good_is_repaired_in_place() {
     let reasoning =

@@ -227,8 +227,11 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     if overflow && !growth_rollback {
         return CascadeStep::ContextOverflow;
     }
+    // The edit is kept when only the thinking after it is refused: step 6 removes that.
+    let strip_keeps_edit = facts.has_reasoning && err.thinking_lost_its_prefix();
     if facts.edit_pending
         && facts.last_good_exists
+        && !strip_keeps_edit
         && err.rejects_transcript_edit(facts.edit_grew_context)
     {
         return CascadeStep::RollbackEdit;
@@ -2582,7 +2585,7 @@ impl Agent {
                     step,
                     step.name(),
                     &format!(
-                        "[harness] the API rejected reasoning items ({text}); they were removed (common after switching models)."
+                        "[harness] the API rejected reasoning items ({text}); they were removed (common after switching models or editing the transcript)."
                     ),
                 )
             }
