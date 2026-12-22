@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use barehand::agent::{SIGNAL_SETTLE, default_home as barehand_home};
+use barehand::agent::default_home as barehand_home;
 use barehand::cli::{Start, Target, exit_on_signals, exit_on_signals_after_hangup, resolve_start};
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -947,6 +947,10 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         exit_on_signals_after_hangup();
     } else {
         exit_on_signals();
+        // `run_headless` returned with every earlier signal recorded. One that came after that,
+        // but before these handlers, still counts for the exit code. If it is a `SIGHUP`, a
+        // second one ends the process at once, like any signal after the run.
+        rt.block_on(agent.settle_signals());
     }
     match result {
         Ok(outcome) => {
@@ -960,13 +964,7 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
                 // Not `println!`, for the same reason as in `say`.
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
-            // Not `outcome.exit_code`: a signal may have come since then, just before the handlers
-            // above took over. The watcher runs on another thread. If that signal is a `SIGHUP`,
-            // a second one from the closed terminal can still end the process before the output is
-            // complete, because `exit_on_signals` is active already. The exit code is then `129`.
-            if agent.caught_signal().is_none() {
-                std::thread::sleep(SIGNAL_SETTLE);
-            }
+            // Not `outcome.exit_code`, which does not know such a late signal.
             let exit_code = outcome.status.headless_exit_code(agent.caught_signal());
             emit_end(
                 events,

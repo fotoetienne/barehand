@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -1969,18 +1969,20 @@ impl Agent {
         })
     }
 
-    /// Lets the watcher record a signal that came during the final save. The save does not yield,
-    /// so on a current-thread runtime the watcher could not run until now.
-    async fn settle_signals(&self) {
-        let watching = self
+    /// Waits until the watcher of [`Agent::handle_signals`] has recorded every signal that has
+    /// arrived, so that [`Agent::caught_signal`] is up to date. Returns at once if there is none
+    /// to wait for. `run_headless` calls it after the final save.
+    pub async fn settle_signals(&self) {
+        let pending = self
             .signal_task
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if watching && self.caught_signal().is_none() {
-            tokio::time::sleep(SIGNAL_SETTLE).await;
-            // One wake-up may have ended the sleep and woken the watcher: let it go first.
-            tokio::task::yield_now().await;
+            .as_ref()
+            .map(|watcher| watcher.pending.clone());
+        let Some(pending) = pending else { return };
+        let deadline = Instant::now() + SIGNAL_SETTLE_LIMIT;
+        while pending.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -3885,10 +3887,8 @@ fn strip_known_tool_uses(
 #[cfg(unix)]
 pub(crate) const HANGUP_WINDOW: Duration = Duration::from_millis(100);
 
-/// How long a finished headless run waits for the watcher of [`Agent::handle_signals`] to record
-/// a signal that has already arrived. This is best effort: on a very busy machine the watcher may
-/// take longer, and the run then exits as if there had been no signal, such as with `0`.
-pub const SIGNAL_SETTLE: Duration = Duration::from_millis(10);
+/// The longest that [`Agent::settle_signals`] waits, in case the watcher cannot run at all.
+const SIGNAL_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The time after a `SIGHUP` in which a `SIGINT` or `SIGTERM` is no request to hurry. Signals
 /// sent together can arrive in any order, so one sent before the `SIGHUP` can come after it.
@@ -3924,6 +3924,42 @@ impl HangupWindow {
 struct SignalWatcher {
     task: tokio::task::JoinHandle<()>,
     stopped: Arc<std::sync::Mutex<bool>>,
+    /// One bit for each signal that has arrived and is not recorded yet. The signal handler sets
+    /// it, so it does not depend on when the watcher gets to run.
+    pending: Arc<AtomicU32>,
+    #[cfg(unix)]
+    _marks: PendingMarks,
+}
+
+/// The handlers that set [`SignalWatcher::pending`]; they are removed on drop.
+#[cfg(unix)]
+struct PendingMarks(Vec<signal_hook_registry::SigId>);
+
+#[cfg(unix)]
+impl PendingMarks {
+    fn install(signals: &[libc::c_int], pending: &Arc<AtomicU32>) -> std::io::Result<Self> {
+        let mut marks = Self(Vec::new());
+        for &sig in signals {
+            let pending = pending.clone();
+            // SAFETY: the action only changes an atomic, which is async-signal-safe.
+            let id = unsafe {
+                signal_hook_registry::register(sig, move || {
+                    pending.fetch_or(1 << sig, Ordering::SeqCst);
+                })
+            }?;
+            marks.0.push(id);
+        }
+        Ok(marks)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PendingMarks {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook_registry::unregister(id);
+        }
+    }
 }
 
 impl SignalWatcher {
@@ -3963,6 +3999,14 @@ fn watch_signals(
     } else {
         Some(unix_signal(SignalKind::hangup())?)
     };
+    let mut handled = vec![libc::SIGINT, libc::SIGTERM];
+    if sighup.is_some() {
+        handled.push(libc::SIGHUP);
+    }
+    let pending = Arc::new(AtomicU32::new(0));
+    // After Tokio's handlers, so that every signal that is marked also reaches the watcher.
+    let marks = PendingMarks::install(&handled, &pending)?;
+    let unrecorded = pending.clone();
     let stopped = Arc::new(std::sync::Mutex::new(false));
     let gate = stopped.clone();
     let task = tokio::spawn(async move {
@@ -3981,7 +4025,7 @@ fn watch_signals(
                 } => libc::SIGHUP,
                 () = window.close() => continue,
             };
-            {
+            let interrupts = 'record: {
                 let stopped = gate
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3998,21 +4042,30 @@ fn watch_signals(
                         if earlier == libc::SIGINT {
                             signal.store(got, Ordering::SeqCst);
                         }
-                        continue;
+                        break 'record false;
                     }
                 } else if window.is_open() {
-                    continue;
+                    break 'record false;
                 }
                 // Only an earlier signal counts: the host may have cancelled the token itself.
                 if signal.swap(got, Ordering::SeqCst) != 0 {
                     // A second signal: the cancellation path is taking too long.
                     std::process::exit(128 + got);
                 }
+                true
+            };
+            unrecorded.fetch_and(!(1 << got), Ordering::SeqCst);
+            if interrupts {
+                cancel.cancel();
             }
-            cancel.cancel();
         }
     });
-    Ok(SignalWatcher { task, stopped })
+    Ok(SignalWatcher {
+        task,
+        stopped,
+        pending,
+        _marks: marks,
+    })
 }
 
 /// Whether `sig` is currently set to be ignored, as `nohup` leaves `SIGHUP`.
@@ -4034,6 +4087,7 @@ fn watch_signals(
     Ok(SignalWatcher {
         task: tokio::spawn(async {}),
         stopped: Arc::default(),
+        pending: Arc::default(),
     })
 }
 
@@ -4226,9 +4280,12 @@ mod tests {
     #[tokio::test]
     async fn a_signal_during_the_final_save_decides_the_exit_code_unless_the_run_failed() {
         let _serial = SIGNAL_TESTS.lock().await;
-        for (task, status, code) in [
-            ("task", SessionStatus::StoppedMaxTurns, 143),
-            (" ", SessionStatus::Error, 1),
+        let (int, term, hup) = (libc::SIGINT, libc::SIGTERM, libc::SIGHUP);
+        for (task, status, earlier, sig, recorded, code) in [
+            ("task", SessionStatus::StoppedMaxTurns, 0, term, term, 143),
+            // `SIGHUP` replaces a `SIGINT` that is already recorded.
+            ("task", SessionStatus::StoppedMaxTurns, int, hup, hup, 129),
+            (" ", SessionStatus::Error, 0, term, term, 1),
         ] {
             let root = tempfile::TempDir::new().unwrap();
             let mut cfg = Config::defaults(false);
@@ -4240,7 +4297,12 @@ mod tests {
                 .task(task)
                 .build()
                 .unwrap();
+            // SAFETY: undoes a `nohup` of the test runner, with which `SIGHUP` is not handled.
+            if signal_ignored(libc::SIGHUP) {
+                unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+            }
             agent.handle_signals().unwrap();
+            agent.signal.store(earlier, Ordering::SeqCst);
             let meta_path = agent.session().meta_path();
             let saved_status = move || {
                 let meta = std::fs::read(&meta_path).unwrap();
@@ -4254,16 +4316,64 @@ mod tests {
             failpoint::watch(Some(Box::new(move || {
                 if now() == last && !once.swap(true, Ordering::SeqCst) {
                     // SAFETY: the handler is installed, so this only wakes the watcher.
-                    unsafe { libc::raise(libc::SIGTERM) };
+                    unsafe { libc::raise(sig) };
                 }
             })));
             let out = agent.run_headless().await.unwrap();
             failpoint::watch(None);
             assert!(raised.load(Ordering::SeqCst), "{status:?}");
-            assert_eq!(agent.caught_signal(), Some(InterruptSignal::Term));
+            assert_eq!(agent.signal.load(Ordering::SeqCst), recorded);
             assert_eq!((out.status, out.exit_code), (status, code));
             assert_eq!(saved_status(), want);
         }
+    }
+
+    /// The watcher is held up long after the signal arrived, as on a very busy machine.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_run_waits_for_a_delayed_signal_watcher() {
+        let _serial = SIGNAL_TESTS.lock().await;
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        cfg.max_turns = Some(0);
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .task("task")
+            .build()
+            .unwrap();
+        agent.handle_signals().unwrap();
+        let gate = agent
+            .signal_task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .stopped
+            .clone();
+        let meta_path = agent.session().meta_path();
+        let mut holder = None;
+        failpoint::watch(Some(Box::new(move || {
+            let meta = std::fs::read_to_string(&meta_path).unwrap();
+            if holder.is_none() && meta.contains("stopped_max_turns") {
+                let gate = gate.clone();
+                let (locked, wait) = std::sync::mpsc::channel();
+                holder = Some(std::thread::spawn(move || {
+                    // The watcher needs this lock to record a signal.
+                    let _held = gate.lock().unwrap();
+                    locked.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(500));
+                }));
+                wait.recv().unwrap();
+                // SAFETY: the handler is installed, so this only wakes the watcher.
+                unsafe { libc::raise(libc::SIGTERM) };
+            }
+        })));
+        let out = agent.run_headless().await.unwrap();
+        failpoint::watch(None);
+        assert_eq!(out.status, SessionStatus::StoppedMaxTurns);
+        assert_eq!(out.exit_code, 143);
     }
 
     /// A signal after the host cancelled the run itself is the first one, not the second.
