@@ -325,7 +325,7 @@ struct Baseline {
 #[derive(Debug)]
 pub struct CallTrace {
     dir: PathBuf,
-    lock: File,
+    _lock: TraceLock,
     blobs_file: File,
     requests_file: File,
     known_blobs: BTreeSet<String>,
@@ -339,14 +339,6 @@ pub struct CallTrace {
     baseline: Option<Baseline>,
     request_count: usize,
     last_items_hashed: usize,
-}
-
-impl Drop for CallTrace {
-    /// Unlocks before the file is closed, for the same reason as `SessionLock`.
-    fn drop(&mut self) {
-        // If this fails, closing the file still releases the lock.
-        let _ = self.lock.unlock();
-    }
 }
 
 impl CallTrace {
@@ -435,7 +427,7 @@ impl CallTrace {
 
         Ok(Self {
             dir,
-            lock,
+            _lock: lock,
             blobs_file,
             requests_file,
             known_blobs,
@@ -1602,7 +1594,19 @@ fn open_private_append_repaired(
     Ok(file)
 }
 
-fn acquire_trace_lock(dir: &Path) -> Result<File, CallTraceError> {
+/// The locked `trace.lock`.
+#[derive(Debug)]
+struct TraceLock(File);
+
+impl Drop for TraceLock {
+    /// Unlocks before the file is closed, for the same reason as `SessionLock`.
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_trace_lock(dir: &Path) -> Result<TraceLock, CallTraceError> {
     let lock_path = dir.join(LOCK_FILE);
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true).truncate(false);
@@ -1618,7 +1622,7 @@ fn acquire_trace_lock(dir: &Path) -> Result<File, CallTraceError> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(TraceLock(file)),
         Err(TryLockError::WouldBlock) => Err(CallTraceError::TraceBusy),
         Err(TryLockError::Error(err)) => Err(CallTraceError::Io(err)),
     }
@@ -1742,7 +1746,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let trace = CallTrace::open(dir.path()).unwrap();
         // Like the copy in a child that was forked and has not called exec yet.
-        let copy = trace.lock.try_clone().unwrap();
+        let copy = trace._lock.0.try_clone().unwrap();
         assert!(matches!(
             CallTrace::open(dir.path()),
             Err(CallTraceError::TraceBusy)
