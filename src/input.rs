@@ -199,6 +199,7 @@ impl Input {
                 separator: Arc::default(),
                 unsaved: Vec::new(),
                 message: None,
+                draft: String::new(),
                 answer: None,
                 control: Arc::default(),
             }))
@@ -259,11 +260,15 @@ impl Input {
         let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
         let mut editor = None;
         let mut stuck = false;
-        loop {
+        // `draft` is there if the editor has failed before.
+        while ahead.draft.is_none() {
             tokio::select! {
                 biased;
                 done = &mut ahead.editor => {
-                    editor = done.ok();
+                    match done.unwrap_or_else(|_| Err(Failed::panicked())) {
+                        Ok(done) => editor = Some(done),
+                        Err(failed) => ahead.draft = Some(failed.report(printer)),
+                    }
                     break;
                 }
                 sig = signals.next() => {
@@ -290,8 +295,9 @@ impl Input {
             try_eprintln!("barehand: the terminal does not respond; reading plain lines");
             self.source = Source::Lines(spawn_text_reader());
         } else if let Source::Editor(e) = &mut self.source {
-            // If it is lost, the next prompt builds another one.
+            // If it is lost, the next prompt builds another one, with the same draft.
             e.message = editor;
+            e.draft = ahead.draft.take().unwrap_or_default();
         }
         let typed = std::iter::from_fn(|| ahead.typed.try_recv().ok()).collect();
         (typed, stopped)
@@ -524,6 +530,8 @@ pub(crate) struct Editor {
     /// Built on first use, because that asks the terminal what it supports. `None` as well
     /// while a thread is reading with it.
     message: Option<Reedline>,
+    /// The draft of an editor that failed, for the next one.
+    draft: String,
     /// A second editor for questions, so answers never mix with messages.
     answer: Option<Reedline>,
     control: Arc<Control>,
@@ -627,10 +635,13 @@ impl Editor {
         };
         let editor = slot.take();
         let history = (message && self.history_on).then(|| self.history.clone());
-        let unsaved = if message {
-            std::mem::take(&mut self.unsaved)
+        let (unsaved, draft) = if message {
+            (
+                std::mem::take(&mut self.unsaved),
+                std::mem::take(&mut self.draft),
+            )
         } else {
-            Vec::new()
+            Default::default()
         };
         let control = self.control.clone();
         control.reset();
@@ -657,6 +668,7 @@ impl Editor {
                 build_editor(history, limit, styled, separator, control.clone())
             });
             add_unsaved(&mut editor, unsaved);
+            add_draft(&mut editor, draft);
             if message {
                 // The draft from during a turn.
                 prompt.make_room(editor.current_buffer_contents());
@@ -746,6 +758,7 @@ impl Editor {
         let editor = self.message.take();
         let history = self.history_on.then(|| self.history.clone());
         let unsaved = std::mem::take(&mut self.unsaved);
+        let draft = std::mem::take(&mut self.draft);
         let (typed_tx, typed) = tokio::sync::mpsc::unbounded_channel();
         let (done, stopped) = oneshot::channel();
         let shared = control.clone();
@@ -756,15 +769,17 @@ impl Editor {
                 build_editor(history, HISTORY_LIMIT, look.styled, separator, control)
             });
             add_unsaved(&mut editor, unsaved);
-            // After an error, the channels are closed without an editor.
-            if let Ok(editor) = read_ahead(editor, history, &prompt, &shared, &above, &typed_tx) {
-                let _ = done.send(editor);
-            }
+            add_draft(&mut editor, draft);
+            // This is sent before `typed_tx` is dropped, so it is there when `typed` closes.
+            let _ = done.send(read_ahead(
+                editor, history, &prompt, &shared, &above, &typed_tx,
+            ));
         });
         Ok(TypeAhead {
             control,
             typed,
             editor: stopped,
+            draft: None,
             _guard: guard,
         })
     }
@@ -775,7 +790,9 @@ pub(crate) struct TypeAhead {
     control: Arc<Control>,
     typed: UnboundedReceiver<Typed>,
     /// Gets the editor back once it has stopped.
-    editor: oneshot::Receiver<Reedline>,
+    editor: oneshot::Receiver<Result<Reedline, Failed>>,
+    /// What was being typed when the editor failed. Then nothing more comes from `editor`.
+    draft: Option<String>,
     _guard: TerminalGuard,
 }
 
@@ -783,6 +800,19 @@ impl TypeAhead {
     /// What the user enters next, or `None` once the editor has failed. Cancel-safe.
     pub(crate) async fn next(&mut self) -> Option<Typed> {
         self.typed.recv().await
+    }
+
+    /// Called when [`TypeAhead::next`] has returned `None`. Tells the user, keeps the draft for the
+    /// next prompt, and has `printer` print without the editor.
+    pub(crate) fn give_up(&mut self, printer: &Printer) {
+        if self.draft.is_none() {
+            let failed = match self.editor.try_recv() {
+                Ok(Err(failed)) => failed,
+                _ => Failed::panicked(),
+            };
+            self.draft = Some(failed.report(printer));
+        }
+        printer.print_directly();
     }
 
     pub(crate) fn set_label(&self, text: &str) {
@@ -796,6 +826,41 @@ impl Drop for TypeAhead {
         if std::thread::panicking() && RAW.load(Ordering::SeqCst) {
             restore_terminal();
         }
+    }
+}
+
+/// Why the editor stopped during a turn, and what was being typed.
+struct Failed {
+    error: std::io::Error,
+    draft: String,
+}
+
+impl Failed {
+    fn new(error: std::io::Error, draft: &str) -> Self {
+        Self {
+            error,
+            draft: draft.to_string(),
+        }
+    }
+
+    /// Unwinding restored the terminal, but the draft is gone.
+    fn panicked() -> Self {
+        Self::new(std::io::Error::other("it stopped unexpectedly"), "")
+    }
+
+    /// Tells the user and returns the draft.
+    fn report(self, printer: &Printer) -> String {
+        printer.note(&format!(
+            "barehand: the prompt editor failed ({}); it is back after the turn",
+            self.error
+        ));
+        self.draft
+    }
+}
+
+fn add_draft(editor: &mut Reedline, draft: String) {
+    if !draft.is_empty() {
+        editor.run_edit_commands(&[EditCommand::InsertString(draft)]);
     }
 }
 
@@ -918,11 +983,13 @@ fn read_ahead(
     control: &Control,
     above: &Above,
     typed: &UnboundedSender<Typed>,
-) -> std::io::Result<Reedline> {
-    let mut raw = RawMode::enter()?;
+) -> Result<Reedline, Failed> {
+    let failed = |e, editor: &Reedline| Failed::new(e, editor.current_buffer_contents());
+    let mut raw = RawMode::enter().map_err(|e| failed(e, &editor))?;
     prompt.make_room(editor.current_buffer_contents());
     loop {
-        match editor.read_line(prompt)? {
+        let signal = editor.read_line(prompt);
+        match signal.map_err(|e| failed(e, &editor))? {
             // The label or the line of a tool call changed. The prompt is drawn over the old one.
             Signal::ExternalBreak(_) if !control.is_stopping() && !above.has_lines() => {}
             Signal::ExternalBreak(_) => {
@@ -951,8 +1018,9 @@ fn read_ahead(
                 if control.is_stopping() {
                     return Ok(editor);
                 }
-                save_normal_mode()?;
-                raw = RawMode::enter()?;
+                raw = save_normal_mode()
+                    .and_then(|()| RawMode::enter())
+                    .map_err(|e| failed(e, &editor))?;
                 prompt.make_room(editor.current_buffer_contents());
             }
             // `CtrlC` is a signal during a turn; the enum is open.
@@ -967,12 +1035,13 @@ fn take_down(
     mut editor: Reedline,
     prompt: &IndentedPrompt,
     control: &Control,
-) -> std::io::Result<Reedline> {
+) -> Result<Reedline, Failed> {
     // A history search has something else than the draft on the screen. The wake-up ends it, and
     // the prompt is drawn once more.
     while control.searching.load(Ordering::SeqCst) {
         control.wake.store(true, Ordering::SeqCst);
-        editor.read_line(prompt)?;
+        let signal = editor.read_line(prompt);
+        signal.map_err(|e| Failed::new(e, editor.current_buffer_contents()))?;
     }
     let draft = editor.current_buffer_contents().to_string();
     let cursor = editor.current_insertion_point();
@@ -982,7 +1051,12 @@ fn take_down(
     // empty one, which does not go into the history.
     editor.run_edit_commands(&[EditCommand::Clear]);
     editor = editor.with_immediately_accept(true);
-    while !matches!(editor.read_line(&Blank)?, Signal::Success(_)) {}
+    loop {
+        let signal = editor.read_line(&Blank);
+        if let Signal::Success(_) = signal.map_err(|e| Failed::new(e, &draft))? {
+            break;
+        }
+    }
     editor = editor.with_immediately_accept(false);
     erase(1);
     editor.run_edit_commands(&[

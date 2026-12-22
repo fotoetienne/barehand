@@ -191,9 +191,17 @@ impl Env {
             10_000,
         )));
         let closed = Arc::new(AtomicBool::new(false));
-        answer_queries(writer.clone(), out.clone(), screen.clone(), closed.clone());
+        let stalled = Arc::new(AtomicBool::new(false));
+        answer_queries(
+            writer.clone(),
+            out.clone(),
+            screen.clone(),
+            closed.clone(),
+            stalled.clone(),
+        );
         Term {
             closed,
+            stalled,
             child,
             writer,
             out,
@@ -241,6 +249,7 @@ fn answer_queries(
     out: Arc<Mutex<String>>,
     screen: Arc<Mutex<vt100::Parser>>,
     closed: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
 ) {
     let mut reader = tty.lock().unwrap().try_clone().unwrap();
     std::thread::spawn(move || {
@@ -286,7 +295,9 @@ fn answer_queries(
                     _ => format!("\x1b[{};{}R", row + 1, column + 1),
                 };
                 drop(screen);
-                let _ = tty.lock().unwrap().write_all(reply.as_bytes());
+                if !stalled.load(Ordering::SeqCst) {
+                    let _ = tty.lock().unwrap().write_all(reply.as_bytes());
+                }
             }
             screen.lock().unwrap().process(&text.as_bytes()[drawn..]);
             drawn = text.len();
@@ -300,6 +311,8 @@ fn nonzero(size: u16) -> NonZeroU16 {
 
 struct Term {
     closed: Arc<AtomicBool>,
+    /// While set, queries get no answer.
+    stalled: Arc<AtomicBool>,
     child: Child,
     writer: Arc<Mutex<std::fs::File>>,
     out: Arc<Mutex<String>>,
@@ -1846,6 +1859,46 @@ async fn a_draft_taller_than_the_screen_costs_no_output() {
     term.keys("\r");
     wait_until("the draft", &term, || env.server.request_count() == 4).await;
     assert_eq!(env.user_text(3), tall().join("\n"));
+}
+
+/// The editor asks where the cursor is each time it prints output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_stalls_during_a_turn_does_not_cost_the_draft() {
+    let env = Env::new(
+        vec![
+            bash_call(&format!("{}; seq 3", wait_for("go"))),
+            bash_call(&wait_for("end")),
+            say("done"),
+            say("ok"),
+        ],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("[1]").await;
+    term.keys("one\nhalf");
+    term.shows("half").await;
+    term.stalled.store(true, Ordering::SeqCst);
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.shows("the prompt editor failed").await;
+    term.stalled.store(false, Ordering::SeqCst);
+    // The turn goes on, and shows its output.
+    term.shows("[2]").await;
+    std::fs::write(env.path("work/end"), "").unwrap();
+    term.prompt(2).await;
+    term.shows_prompt(&["> one", "  half"]).await;
+    let lines = term.lines();
+    for line in ["    1", "    2", "    3", "done"] {
+        assert!(lines.iter().any(|l| l == line), "{line:?} in {lines:#?}");
+    }
+    assert_eq!(term.output().matches("editor failed").count(), 1);
+    term.keys(" more\r");
+    term.prompt(3).await;
+    assert_eq!(env.user_text(3), "one\nhalf more");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
 }
 
 /// The prompt goes to stderr, so there is nothing to erase on the terminal.

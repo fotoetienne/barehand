@@ -1431,8 +1431,8 @@ async fn run_turns(
     let typed = Cell::new(0);
     let waiting = || queue.len().min(typed.get());
     // Returns whether a message was queued.
-    let mut typed_ahead = |entered: Typed| {
-        let message = ui.typed_ahead(entered, &queue, &look);
+    let mut typed_ahead = |entered: Typed, late: bool| {
+        let message = ui.typed_ahead(entered, late, &queue, &look);
         let queued = message.is_some();
         typed.set(typed.get() + usize::from(queued));
         if let (Some(sent), Some(message)) = (&mut sent, message) {
@@ -1462,10 +1462,10 @@ async fn run_turns(
                     };
                     let Some(typed) = typed else {
                         // The editor failed. The turn goes on without it.
-                        ui.printer.print_directly();
+                        ahead.give_up(&ui.printer);
                         return std::future::pending().await;
                     };
-                    after_cancel |= typed_ahead(typed) && cancel.is_cancelled();
+                    after_cancel |= typed_ahead(typed, false) && cancel.is_cancelled();
                 }
             })
             .await;
@@ -1495,7 +1495,7 @@ async fn run_turns(
                 .end_type_ahead(ahead, &ui.printer, signals, stopped)
                 .await;
             for typed in rest {
-                after_cancel |= typed_ahead(typed);
+                after_cancel |= typed_ahead(typed, true);
             }
             agent.hold_edit_reports(false);
             if !queue.is_empty() {
@@ -1519,19 +1519,23 @@ async fn run_turns(
 }
 
 impl Ui {
-    /// Handles what the user entered during a turn. Returns the message if it was one, which is
-    /// queued then.
+    /// Handles what the user entered during a turn, or `late`, before the editor noticed that the
+    /// turn was over. Returns the message if it was one, which is queued then.
     fn typed_ahead(
         &self,
         typed: Typed,
+        late: bool,
         queue: &MessageQueue,
         look: impl Fn(&str) -> String,
     ) -> Option<String> {
         let text = match typed {
             Typed::Text(text) => text,
             Typed::Eof => {
-                self.printer
-                    .note("barehand: a turn is running; Ctrl-C stops it, and Ctrl-D leaves then");
+                self.printer.note(if late {
+                    "barehand: Ctrl-D came just as the turn ended; press it again to leave"
+                } else {
+                    "barehand: a turn is running; Ctrl-C stops it, and Ctrl-D leaves then"
+                });
                 return None;
             }
         };
@@ -1542,11 +1546,15 @@ impl Ui {
         if let Some(cmd) = as_command(text) {
             match cmd.split_whitespace().next().unwrap_or("") {
                 "help" | "?" => self.printer.line(HELP),
-                name => self.printer.note(&format!(
-                    "barehand: /{} was not run: only /help works during a turn; wait for its end, \
-                     or stop it with Ctrl-C",
-                    sanitize(name)
-                )),
+                name => {
+                    let why = if late {
+                        "it came just as the turn ended; enter it again"
+                    } else {
+                        "only /help works during a turn; wait for its end, or stop it with Ctrl-C"
+                    };
+                    self.printer
+                        .note(&format!("barehand: /{} was not run: {why}", sanitize(name)));
+                }
             }
             return None;
         }

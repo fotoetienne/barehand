@@ -603,6 +603,7 @@ Steps 4 to 6 also run while `meta.transcript_edit_pending` is true, for what Ste
   - *`Ctrl-C`* sends `SIGINT` to the process group, as the terminal does outside raw mode. The draft stays for the next prompt. A second one while the turn is being stopped ends the process at once, with the terminal restored.
   - *After a turn that was cancelled, failed, or hit a limit*, messages that still wait are saved in `transcript.json` without an answer, as with `--rpc`. The next turn sends them. One entered after the `Ctrl-C` is answered right away.
   - *Output* appears within about 100 ms, in whole lines. The line of a running tool call is part of the prompt until its result is there. During a history search (`Ctrl-R`), output waits for the end of the search. Reports of edits that were set aside wait for the end of the turn.
+  - *If the editor fails*, for example because the terminal does not say within 2 seconds where the cursor is, a notice says so, and the turn goes on without the prompt. The next prompt has the draft.
 - **Unexpected failure.** In the top-level headless entrypoint, write diagnostics to `.state/last_error.txt`, increment `crashes`, call `save_transcript(false)` (so a crash never overwrites `transcript.last_good.json`), save `meta.json`, and exit 1.
 
 ## 7. Provider abstraction, prompt caching, and transport resilience
