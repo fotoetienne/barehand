@@ -4022,7 +4022,11 @@ pub fn trust_decision(projects: &BTreeMap<String, Value>, workdir: &Path) -> Opt
     trust_root(projects, workdir).map(|(_, decision)| decision)
 }
 
-fn trust_root(projects: &BTreeMap<String, Value>, workdir: &Path) -> Option<(PathBuf, bool)> {
+/// The deepest registered folder containing `workdir`, and whether it is trusted.
+pub(crate) fn trust_root(
+    projects: &BTreeMap<String, Value>,
+    workdir: &Path,
+) -> Option<(PathBuf, bool)> {
     let work = std::fs::canonicalize(workdir).ok()?;
     projects
         .iter()

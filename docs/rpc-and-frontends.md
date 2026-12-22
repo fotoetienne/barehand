@@ -93,7 +93,7 @@ A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the l
 
 - `barehand --rpc [--resume <id> | --continue] [--model ...]` in the session's working directory. New sessions are created as the CLI creates them.
 - A client that wants history sends `state` after `ready`. There is no replay by line number: a client that lost its connection starts a new process with `--resume` and requests the state again.
-- `--rpc` never reads the terminal. Folder trust is either recorded by the supervisor before spawning or answered through `trust_required`.
+- `--rpc` never reads the terminal. Folder trust is either recorded by the supervisor before spawning (`barehand trust <dir>`) or answered through `trust_required`.
 - Stdin and stdout are the only transport. A socket could be added later with the same messages.
 
 ## Lifecycle

@@ -1255,7 +1255,7 @@ async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder(
     assert_eq!((code, out.as_str()), (Some(0), "ok\n"), "{err}");
     let warning = format!("{SKIPPED}{rules:?}. ");
     assert_eq!(err.matches(&warning).count(), 1, "{err}");
-    let entry = format!("interactive run in {work:?}, or");
+    let entry = format!("run `barehand trust` in {work:?}, or");
     assert!(err.contains(&entry), "{err}");
     assert!(
         err.contains("Trust also covers every folder below it"),
@@ -1320,13 +1320,15 @@ async fn the_skipped_instructions_warning_names_the_repository_to_trust() {
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains(&format!("{SKIPPED}{rules:?}. ")), "{err}");
     assert!(
-        err.contains(&format!("interactive run in {work:?}, or")),
+        err.contains(&format!("run `barehand trust` in {work:?}, or")),
         "{err}"
     );
     assert!(!first_request_text(&env).contains("REPO RULES"));
 
-    // Trusting the folder it names loads them.
-    env.write_home_config(true);
+    // Doing what it says loads them.
+    let args = ["--api-key-env", "BH_TEST_API_KEY", "trust"];
+    let (code, _, err) = env.run_to_exit(&work, &args).await;
+    assert_eq!(code, Some(0), "{err}");
     let (code, _, err) = env.run_to_exit(&sub, &["-p", "go"]).await;
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains(SKIPPED), "{err}");
