@@ -13,7 +13,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::{Agent, AgentError, ModelSwitch, trust_decision};
 use crate::cli::{
-    Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on,
+    Driven, Options, Resuming, Sessions, Sig, Signals, Target, answers_queued, drive_turn, exit_on,
     exit_on_after_hangup, exit_on_signals, record_trust, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
@@ -488,16 +488,7 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
             Err(e) => (SessionStatus::Error, e.to_string()),
         };
         let exiting = stopped.filter(|sig| sig.ends_session());
-        // A message sent after a cancellation is meant to be answered; one that was already
-        // waiting is part of what was cancelled, also when the turn ended just before.
-        let answer = match stopped {
-            None => status == SessionStatus::Replied,
-            Some(_) => {
-                submitted_after_cancel
-                    && matches!(status, SessionStatus::Replied | SessionStatus::Interrupted)
-            }
-        };
-        if answer && exiting.is_none() && !queue.is_empty() {
+        if !queue.is_empty() && answers_queued(status, stopped, submitted_after_cancel) {
             continue;
         }
         // `End::saved` saves what is still queued.

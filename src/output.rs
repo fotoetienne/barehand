@@ -134,8 +134,70 @@ impl Write for Abandonable {
     }
 }
 
+/// Output that waits for the editor to print it above its prompt, which is on the screen while a
+/// turn runs. Only the [`Printer`] adds to it.
+pub(crate) struct Above {
+    text: Mutex<String>,
+    /// Asks the editor to print what is new.
+    redraw: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Above {
+    pub(crate) fn new(redraw: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            text: Mutex::default(),
+            redraw: Box::new(redraw),
+        }
+    }
+
+    fn text(&self) -> MutexGuard<'_, String> {
+        self.text.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the line starts that has no end yet.
+    fn open_at(text: &str) -> usize {
+        text.rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    fn push(&self, text: &str) {
+        if !text.is_empty() {
+            self.text().push_str(text);
+            (self.redraw)();
+        }
+    }
+
+    /// Adds whole lines in front of the line that has no end yet.
+    fn insert(&self, lines: &str) {
+        {
+            let mut text = self.text();
+            let at = Self::open_at(&text);
+            text.insert_str(at, lines);
+        }
+        (self.redraw)();
+    }
+
+    /// The line that has no end yet, such as that of a running tool call. The prompt shows it.
+    pub(crate) fn open_line(&self) -> String {
+        let text = self.text();
+        text[Self::open_at(&text)..].to_string()
+    }
+
+    pub(crate) fn has_lines(&self) -> bool {
+        self.text().contains('\n')
+    }
+
+    /// Removes and returns the lines that are complete.
+    pub(crate) fn take_lines(&self) -> String {
+        let mut text = self.text();
+        let at = Self::open_at(&text);
+        text.drain(..at).collect()
+    }
+}
+
 struct State {
     out: Box<dyn Write + Send>,
+    /// Set while the editor is on the screen, which then prints everything.
+    above: Option<Arc<Above>>,
     reply: Markdown,
     /// The current response sent text in pieces, so its full text is not printed again.
     streamed: bool,
@@ -187,6 +249,7 @@ impl Printer {
             styled,
             state: Arc::new(Mutex::new(State {
                 out,
+                above: None,
                 reply: Markdown::new(styled),
                 streamed: false,
                 line_open: false,
@@ -202,7 +265,42 @@ impl Printer {
     /// Prints a line of the user interface. It comes after an `/output` that was stopped while
     /// nobody read it.
     pub(crate) fn line(&self, text: &str) {
-        self.lock().print(&format!("{text}\n"));
+        let mut st = self.lock();
+        let line = format!("{text}\n");
+        match &st.above {
+            Some(above) => above.insert(&line),
+            None => {
+                st.print(&line);
+            }
+        }
+    }
+
+    /// Prints a line about the session: on stderr, or above the prompt if there is one.
+    pub(crate) fn note(&self, text: &str) {
+        let above = self.lock().above.clone();
+        match above {
+            Some(above) => above.insert(&format!("{text}\n")),
+            None => try_eprintln!("{text}"),
+        }
+    }
+
+    /// Hands everything to the editor from now on.
+    pub(crate) fn print_above(&self, above: Arc<Above>) {
+        self.lock().above = Some(above);
+    }
+
+    /// Prints directly again, starting with what the editor has left.
+    pub(crate) fn print_directly(&self) {
+        let mut st = self.lock();
+        if let Some(above) = st.above.take() {
+            let rest = std::mem::take(&mut *above.text());
+            st.print(&rest);
+        }
+    }
+
+    /// Shows a message that waits for the next model call. `message` is how the prompt shows it.
+    pub(crate) fn queued(&self, message: &str) {
+        self.line(&format!("{}\n{message}", self.style(DIM, "[queued]")));
     }
 
     fn style(&self, style: &str, text: &str) -> String {
@@ -446,6 +544,10 @@ struct Written {
 impl State {
     /// Returns whether it worked.
     fn print(&mut self, text: &str) -> bool {
+        if let Some(above) = &self.above {
+            above.push(text);
+            return true;
+        }
         self.out
             .write_all(text.as_bytes())
             .and_then(|()| self.out.flush())
@@ -556,6 +658,26 @@ pub(crate) fn terminal_size() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_go_above_the_prompt_and_the_open_line_into_it() {
+        let sink = Sink::default();
+        let p = Printer::new(false, Box::new(sink.clone()));
+        let above = Arc::new(Above::new(|| {}));
+        p.print_above(above.clone());
+        p.lock().print("one\n[1] $ cmd");
+        assert!(above.has_lines());
+        p.note("a note");
+        p.queued("> hi");
+        assert_eq!(above.take_lines(), "one\na note\n[queued]\n> hi\n");
+        assert_eq!(above.open_line(), "[1] $ cmd");
+        assert!(!above.has_lines());
+        assert!(sink.0.lock().unwrap().is_empty());
+        // What is left is printed when the prompt is gone.
+        p.print_directly();
+        p.lock().print("  (exit 0)\n");
+        assert_eq!(*sink.0.lock().unwrap(), b"[1] $ cmd  (exit 0)\n");
+    }
 
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);

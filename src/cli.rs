@@ -12,13 +12,15 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, AgentBuilder, AgentError, ModelSwitch, TurnOutcome, trust_decision};
+use crate::agent::{
+    Agent, AgentBuilder, AgentError, MessageQueue, ModelSwitch, TurnOutcome, trust_decision,
+};
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::digest::digest;
 use crate::events::{print_diagnostic, try_eprintln};
-use crate::input::{Control, Input, Read};
+use crate::input::{Control, Input, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
 use crate::output::{Printer, SessionPrinter, Shown};
@@ -83,7 +85,9 @@ const HELP: &str = "\
 /output [n]               show the full output of tool call n, or of the last one
 /exit                     leave (Ctrl-D also works)
 Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
-Ctrl-C interrupts the running turn; the session stays resumable.";
+Ctrl-C interrupts the running turn; the session stays resumable.
+What you send while a turn runs is queued: the model gets it with its next call.
+Of the commands, only /help works then.";
 
 // ----- signals at the end -----
 
@@ -801,37 +805,30 @@ async fn run_async(opts: Options) -> i32 {
                 Read::Text(line) => line,
                 // Ctrl-C at an idle prompt only abandons what was being typed.
                 Read::Interrupted => continue,
-                Read::Terminate(sig) => return terminate(&mut agent, sig),
-                Read::Eof => {
-                    let _ = agent.set_idle();
-                    return 0;
+                Read::Terminate(sig) => {
+                    save_left_over(&mut agent);
+                    return terminate(&mut agent, sig);
                 }
+                Read::Eof => return leave(&mut agent),
             },
         };
         // The first message goes out verbatim: its indentation may matter.
         let line = if is_initial {
             line.as_str()
-        } else if line.trim().contains('\n') {
-            // So may that of a pasted first line.
-            line.trim_start_matches('\n').trim_end()
         } else {
-            line.trim()
+            entered(&line)
         };
         if line.trim().is_empty() {
             continue;
         }
-        // Commands take one line, so pasted text that starts with a path is a message. A line
-        // end after the only line does not count: it comes with a copied command, and with one
-        // typed before the editor was open.
-        let is_message = is_initial || line.contains('\n');
-        if let Some(cmd) = line.strip_prefix('/').filter(|_| !is_message) {
+        if let Some(cmd) = as_command(line).filter(|_| !is_initial) {
             match command(&ui, &mut agent, cmd, resuming.exact(), &mut signals).await {
                 Command::Continue => {}
-                Command::Terminate(sig) => return terminate(&mut agent, sig),
-                Command::Exit => {
-                    let _ = agent.set_idle();
-                    return 0;
+                Command::Terminate(sig) => {
+                    save_left_over(&mut agent);
+                    return terminate(&mut agent, sig);
                 }
+                Command::Exit => return leave(&mut agent),
                 Command::Reopen => {
                     let old = match reopen(&ui, &mut agent, undo.as_ref()) {
                         Ok(old) => old,
@@ -855,7 +852,7 @@ async fn run_async(opts: Options) -> i32 {
                         try_eprintln!("barehand: {e}");
                     }
                     if submitted {
-                        match run_one_turn(&ui, &mut agent, &mut signals).await {
+                        match run_turns(&ui, &mut agent, &mut input, &mut signals, None).await {
                             TurnEnd::Finished => {}
                             TurnEnd::Terminated(sig) => return sig.exit_code(),
                         }
@@ -863,6 +860,8 @@ async fn run_async(opts: Options) -> i32 {
                 }
                 Command::Switch(target) => {
                     let forked = matches!(target, Target::Fork { .. });
+                    // Before the switch, so that a fork has them.
+                    save_left_over(&mut agent);
                     match switch(&ui, target, false, &mut input, &mut signals).await {
                         Switch::Opened(next, line, _) => {
                             pending = line.or(pending);
@@ -888,6 +887,7 @@ async fn run_async(opts: Options) -> i32 {
             Ok(Some((fresh, decision))) => {
                 try_eprintln!("{}", decision.report());
                 try_eprintln!("barehand: /reopen goes back, until a command has run here");
+                save_left_over(&mut agent);
                 let _ = agent.set_idle();
                 undo = Some(Undo {
                     old: agent.session().dir.clone(),
@@ -909,11 +909,46 @@ async fn run_async(opts: Options) -> i32 {
         if let Some(undo) = &mut undo {
             undo.prompts.push(line.to_string());
         }
-        match run_one_turn(&ui, &mut agent, &mut signals).await {
+        let sent = undo.as_mut().map(|u| &mut u.prompts);
+        match run_turns(&ui, &mut agent, &mut input, &mut signals, sent).await {
             TurnEnd::Finished => {}
             TurnEnd::Terminated(sig) => return sig.exit_code(),
         }
     }
+}
+
+/// Tries again to save queued messages that could not be saved after a turn, before `agent` is
+/// given up. Returns whether nothing is lost.
+fn save_left_over(agent: &mut Agent) -> bool {
+    let saved = agent.save_queued_messages();
+    if let Err(e) = &saved {
+        try_eprintln!("barehand: queued messages could not be saved: {e}");
+    }
+    saved.is_ok()
+}
+
+/// Ends the session at the prompt. Returns the exit code.
+fn leave(agent: &mut Agent) -> i32 {
+    let saved = save_left_over(agent);
+    let _ = agent.set_idle();
+    i32::from(!saved)
+}
+
+/// What counts of a line or a pasted text.
+fn entered(text: &str) -> &str {
+    if text.trim().contains('\n') {
+        // The indentation of a pasted first line may matter.
+        text.trim_start_matches('\n').trim_end()
+    } else {
+        text.trim()
+    }
+}
+
+/// The slash command in what [`entered`] returned, if it is one. Commands take one line, so pasted
+/// text that starts with a path is a message. A line end after the only line does not count: it
+/// comes with a copied command, and with one typed before the editor was open.
+fn as_command(entered: &str) -> Option<&str> {
+    entered.strip_prefix('/').filter(|c| !c.contains('\n'))
 }
 
 impl Ui {
@@ -1330,7 +1365,7 @@ pub(crate) async fn drive_turn(
                 r = &mut turn => break r,
                 sig = signals.next() => {
                     if signalled && sig != Sig::Hup {
-                        std::process::exit(sig.exit_code());
+                        exit_now(sig.exit_code());
                     }
                     signalled = true;
                     sig
@@ -1373,34 +1408,213 @@ pub(crate) async fn drive_turn(
     Driven { result, stopped }
 }
 
-/// Runs one turn and prints how it ended.
-async fn run_one_turn(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> TurnEnd {
-    let Driven { result, stopped } = drive_turn(agent, signals, std::future::pending).await;
-    ui.printer.end_turn();
-    match result {
-        Ok(outcome) => {
-            report(&outcome);
-            if outcome.status == SessionStatus::Interrupted && stopped == Some(Sig::Int) {
-                try_eprintln!("barehand: interrupted; the session can be resumed");
-            }
-        }
-        Err(e) => try_eprintln!("barehand: {e}"),
-    }
+/// Whether messages that are still queued when a turn is over get a turn of their own. One sent
+/// after a cancellation is meant to be answered. One that was already waiting is part of what was
+/// cancelled, also when the turn ended just before.
+pub(crate) fn answers_queued(
+    status: SessionStatus,
+    stopped: Option<Sig>,
+    sent_after_cancel: bool,
+) -> bool {
     match stopped {
-        Some(sig) if sig.ends_session() => TurnEnd::Terminated(sig),
-        _ => TurnEnd::Finished,
+        None => status == SessionStatus::Replied,
+        Some(sig) => {
+            !sig.ends_session()
+                && sent_after_cancel
+                && matches!(status, SessionStatus::Replied | SessionStatus::Interrupted)
+        }
     }
 }
 
-/// Shows why a turn ended early. The printer has shown a reply already.
-fn report(outcome: &TurnOutcome) {
-    match outcome.status {
-        SessionStatus::Replied | SessionStatus::Done | SessionStatus::Interrupted => {}
-        other => try_eprintln!(
-            "barehand: {}: {}",
-            status_name(other),
-            sanitize(&outcome.text)
-        ),
+/// How often the number of queued messages next to the prompt is brought up to date.
+const QUEUE_TICK: Duration = Duration::from_millis(200);
+
+fn turn_label(queued: usize) -> String {
+    match queued {
+        0 => "working".to_string(),
+        n => format!("working | {n} queued"),
+    }
+}
+
+/// Runs a turn and prints how it ended, and more while queued messages wait for an answer. On a
+/// terminal, the user can type meanwhile. Messages queued that way are added to `sent`.
+async fn run_turns(
+    ui: &Ui,
+    agent: &mut Agent,
+    input: &mut Input,
+    signals: &mut Signals,
+    mut sent: Option<&mut Vec<String>>,
+) -> TurnEnd {
+    let queue = agent.message_queue();
+    let look = input.look();
+    // The queue can also have the message the turn is for, which is the first one then.
+    let typed = Cell::new(0);
+    let waiting = || queue.len().min(typed.get());
+    // Returns whether a message was queued that was sent after the turn was cancelled.
+    let mut typed_ahead = |entered: Typed, late: bool| {
+        let after = matches!(&entered, Typed::Text { after_cancel, .. } if *after_cancel);
+        let message = ui.typed_ahead(entered, late, &queue, &look);
+        let queued = message.is_some();
+        typed.set(typed.get() + usize::from(queued));
+        if let (Some(sent), Some(message)) = (&mut sent, message) {
+            sent.push(message);
+        }
+        queued && after
+    };
+    loop {
+        let mut ahead = input.type_ahead(&ui.printer, &turn_label(waiting()));
+        let has_editor = ahead.is_some();
+        if has_editor {
+            // They go to stderr, where the prompt is.
+            agent.hold_edit_reports(true);
+        }
+        let (mut stopped, status, mut after_cancel) = loop {
+            if let Some(ahead) = &ahead {
+                ahead.start_turn(agent.cancel_token());
+            }
+            let mut after_cancel = false;
+            let Driven { result, stopped } = drive_turn(agent, signals, async || {
+                let Some(ahead) = &mut ahead else {
+                    return std::future::pending().await;
+                };
+                loop {
+                    ahead.set_label(&turn_label(waiting()));
+                    let typed = tokio::select! {
+                        typed = ahead.next() => typed,
+                        () = tokio::time::sleep(QUEUE_TICK) => continue,
+                    };
+                    let Some(typed) = typed else {
+                        // The editor failed. The turn goes on without it.
+                        ahead.give_up(&ui.printer);
+                        return std::future::pending().await;
+                    };
+                    after_cancel |= typed_ahead(typed, false);
+                }
+            })
+            .await;
+            ui.printer.end_turn();
+            let status = match &result {
+                Ok(outcome) => {
+                    ui.report(outcome);
+                    if outcome.status == SessionStatus::Interrupted && stopped == Some(Sig::Int) {
+                        ui.printer
+                            .note("barehand: interrupted; the session can be resumed");
+                    }
+                    outcome.status
+                }
+                Err(e) => {
+                    ui.printer.note(&format!("barehand: {e}"));
+                    SessionStatus::Error
+                }
+            };
+            if !has_editor || queue.is_empty() || !answers_queued(status, stopped, after_cancel) {
+                break (stopped, status, after_cancel);
+            }
+        };
+        if let Some(ahead) = ahead {
+            let in_turn = stopped;
+            let rest;
+            (rest, stopped) = input
+                .end_type_ahead(ahead, &ui.printer, signals, stopped)
+                .await;
+            for typed in rest {
+                after_cancel |= typed_ahead(typed, true);
+            }
+            let ending = stopped.is_some_and(Sig::ends_session);
+            if !queue.is_empty() {
+                if answers_queued(status, stopped, after_cancel) {
+                    agent.hold_edit_reports(false);
+                    continue;
+                }
+                // A terminal that takes no more output must not keep the session from ending.
+                ui.keep_queued(agent, if ending { 0 } else { waiting() });
+            }
+            if let Some(sig) = stopped.filter(|sig| sig.ends_session())
+                && !in_turn.is_some_and(Sig::ends_session)
+            {
+                // It came after the turn, as at the prompt.
+                terminate(agent, sig);
+            }
+            agent.hold_edit_reports(false);
+        }
+        return match stopped {
+            Some(sig) if sig.ends_session() => TurnEnd::Terminated(sig),
+            _ => TurnEnd::Finished,
+        };
+    }
+}
+
+impl Ui {
+    /// Handles what the user entered during a turn, or `late`, before the editor noticed that the
+    /// turn was over. Returns the message if it was one, which is queued then.
+    fn typed_ahead(
+        &self,
+        typed: Typed,
+        late: bool,
+        queue: &MessageQueue,
+        look: impl Fn(&str) -> String,
+    ) -> Option<String> {
+        let text = match typed {
+            Typed::Text { text, .. } => text,
+            Typed::Eof => {
+                self.printer.note(if late {
+                    "barehand: Ctrl-D came just as the turn ended; press it again to leave"
+                } else {
+                    "barehand: a turn is running; Ctrl-C stops it, and Ctrl-D leaves then"
+                });
+                return None;
+            }
+        };
+        let text = entered(&text);
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(cmd) = as_command(text) {
+            match cmd.split_whitespace().next().unwrap_or("") {
+                "help" | "?" => self.printer.line(HELP),
+                name => {
+                    let why = if late {
+                        "it came just as the turn ended; enter it again"
+                    } else {
+                        "only /help works during a turn; wait for its end, or stop it with Ctrl-C"
+                    };
+                    self.printer
+                        .note(&format!("barehand: /{} was not run: {why}", sanitize(name)));
+                }
+            }
+            return None;
+        }
+        self.printer.queued(&look(text));
+        queue.push(text);
+        Some(text.to_string())
+    }
+
+    /// Saves the messages a turn did not get to, of which the user typed `count` meanwhile. The
+    /// next turn sends them.
+    fn keep_queued(&self, agent: &mut Agent, count: usize) {
+        self.printer.note(&match agent.save_queued_messages() {
+            Ok(()) if count == 0 => return,
+            Ok(()) => {
+                let messages = match count {
+                    1 => "1 queued message was".to_string(),
+                    n => format!("{n} queued messages were"),
+                };
+                format!("barehand: {messages} not answered; the model gets them with your next one")
+            }
+            Err(e) => format!("barehand: queued messages could not be saved: {e}"),
+        });
+    }
+
+    /// Shows why a turn ended early. The printer has shown a reply already.
+    fn report(&self, outcome: &TurnOutcome) {
+        match outcome.status {
+            SessionStatus::Replied | SessionStatus::Done | SessionStatus::Interrupted => {}
+            other => self.printer.note(&format!(
+                "barehand: {}: {}",
+                status_name(other),
+                sanitize(&outcome.text)
+            )),
+        }
     }
 }
 

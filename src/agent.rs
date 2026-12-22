@@ -898,6 +898,11 @@ impl MessageQueue {
         self.lock().is_empty()
     }
 
+    /// How many messages wait.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
     fn pop(&self) -> Option<String> {
         self.lock().pop_front()
     }

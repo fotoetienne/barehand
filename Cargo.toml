@@ -27,7 +27,7 @@ workspace = true
 default = ["cli"]
 # The `barehand` binary, its argument parser, its prompt editor, and its Markdown output. The
 # library builds without it.
-cli = ["dep:clap", "dep:nu-ansi-term", "dep:pulldown-cmark", "dep:reedline", "dep:unicode-width"]
+cli = ["dep:clap", "dep:nu-ansi-term", "dep:pulldown-cmark", "dep:reedline", "dep:unicode-segmentation", "dep:unicode-width"]
 # Test-only crash injection between atomic renames in `transcript.rs`.
 crash-injection = []
 
@@ -63,6 +63,7 @@ tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "time", "signal", "fs", "io-util", "sync", "net"] }
 tokio-util = "0.7"
+unicode-segmentation = { version = "1.12", optional = true }
 unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1.16", features = ["v4"] }
 webpki-roots = "1"
