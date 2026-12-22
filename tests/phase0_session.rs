@@ -392,6 +392,12 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     legacy.as_object_mut().expect("object").remove("no_tools");
     let legacy: Config = serde_json::from_value(legacy).expect("legacy config");
     assert!(!legacy.no_tools);
+    let mut legacy = serde_json::to_value(&no_tools).expect("serialize");
+    for key in ["auto_savepoint", "savepoint_lead"] {
+        legacy.as_object_mut().expect("object").remove(key);
+    }
+    let legacy: Config = serde_json::from_value(legacy).expect("legacy config");
+    assert_eq!((legacy.auto_savepoint, legacy.savepoint_lead), (false, 180));
     assert!(Config::from_json_overlay(r#"{"cache_stride":0}"#, false).is_err());
     assert!(Config::from_json_overlay(r#"{"bash_timeout_s":0}"#, false).is_err());
 

@@ -7,6 +7,7 @@ pub mod calltrace;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod config;
+pub mod digest;
 pub mod events;
 pub mod headers;
 pub mod hooks;
@@ -23,6 +24,7 @@ pub mod providers;
 pub mod resume;
 #[cfg(feature = "cli")]
 pub mod rpc;
+pub mod savepoint;
 pub mod session;
 pub mod shellenv;
 mod switch_undo;

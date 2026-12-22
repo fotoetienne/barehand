@@ -3,20 +3,29 @@
 //!
 //! Input comes from `input.rs`: a multiline editor on a terminal, plain lines from a pipe.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, AgentBuilder, AgentError, ModelSwitch, TurnOutcome, trust_decision};
-use crate::config::{Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
+use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
+use crate::digest::digest;
 use crate::events::print_diagnostic;
-use crate::input::{Input, Read};
-use crate::journal::status_name;
+use crate::input::{Control, Input, Read};
+use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
 use crate::output::{Printer, SessionPrinter, Shown};
-use crate::resume::{ColdPolicy, ResumeDecision, continued_in, end_of_chain};
+use crate::resume::{
+    ColdPolicy, ResumeDecision, continued_in, end_of_chain, format_age, format_tokens,
+    latest_savepoint,
+};
+use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{Session, write_json_atomic};
+use crate::transcript::parse_items;
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
 /// directory, with command-line overrides applied. Warnings are the loader's business. After
@@ -455,6 +464,11 @@ impl Resuming {
         }
     }
 
+    /// Whether the next prompt to `agent` could go to a fresh session if the cache were cold.
+    fn may_resume_fresh(&self, agent: &Agent) -> bool {
+        self.policy != ColdPolicy::Reopen && self.whole_since != Some(agent.meta().last_call_ts)
+    }
+
     /// Called before a prompt is given to `agent`. Returns the fresh session it belongs in
     /// instead, if any.
     pub fn route(
@@ -598,6 +612,7 @@ async fn run_async(opts: Options) -> i32 {
     };
     let mut resuming = Resuming::new(cold, ColdPolicy::Auto, &agent, forked);
     let mut undo: Option<Undo> = None;
+    let mut watch = ExpiryWatch::default();
     loop {
         let is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
@@ -606,7 +621,10 @@ async fn run_async(opts: Options) -> i32 {
                 input.remember(&line).await;
                 line
             }
-            None => match input.message(&mut signals).await {
+            None => match watch
+                .message(&mut input, &mut agent, &resuming, &mut signals)
+                .await
+            {
                 Read::Text(line) => line,
                 // Ctrl-C at an idle prompt only abandons what was being typed.
                 Read::Interrupted => continue,
@@ -689,7 +707,7 @@ async fn run_async(opts: Options) -> i32 {
             continue;
         }
         match agent.sync_with_disk() {
-            Ok(true) => eprintln!("barehand: reloaded changes made by another process"),
+            Ok(true) => eprintln!("barehand: {RELOADED}"),
             Ok(false) => {}
             Err(e) => eprintln!("barehand: cannot sync with disk: {e}"),
         }
@@ -734,6 +752,292 @@ impl Ui {
         builder
             .on_event(move |ev| printer.event(ev))
             .confirm_events(move || reported.delivered())
+    }
+}
+
+const RELOADED: &str = "reloaded changes made by another process";
+
+/// How often the prompt cache is looked at while the user is away.
+const IDLE_TICK: Duration = Duration::from_secs(1);
+
+/// Follows the prompt cache of the open session while it waits for the user: shows when it
+/// expires, and has the session ask for a savepoint before that.
+#[derive(Default)]
+struct ExpiryWatch {
+    /// The session and its `last_call_ts` whose expiry was handled, so that this happens once.
+    /// A fork has the `last_call_ts` of its parent.
+    checked: Option<(PathBuf, f64)>,
+}
+
+impl ExpiryWatch {
+    /// Reads the next message. If a savepoint is being written when it arrives, waits for that.
+    async fn message(
+        &mut self,
+        input: &mut Input,
+        agent: &mut Agent,
+        resuming: &Resuming,
+        signals: &mut Signals,
+    ) -> Read {
+        let control = input.control();
+        let may_resume_fresh = resuming.may_resume_fresh(agent);
+        // Before the prompt is drawn for the first time.
+        set_label(control.as_deref(), &cache_label(agent, resume_limit(agent)));
+        let cancel = agent.cancel_token();
+        let idle = Idle::default();
+        let mut reports = Vec::new();
+        agent.hold_edit_reports(true);
+        let read = {
+            let away = self.while_away(
+                agent,
+                control.as_deref(),
+                may_resume_fresh,
+                &idle,
+                &mut reports,
+            );
+            tokio::pin!(away);
+            let mut read = {
+                let message = input.message(signals);
+                tokio::select! {
+                    biased;
+                    read = message => read,
+                    () = &mut away => unreachable!("it goes on until the message is there"),
+                }
+            };
+            idle.over.set(true);
+            if idle.asking.get() {
+                if matches!(read, Read::Text(_)) {
+                    eprintln!(
+                        "barehand: a savepoint is being written, and your message goes out after \
+                         it; Ctrl-C skips the savepoint"
+                    );
+                } else {
+                    cancel.cancel();
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut away => break,
+                        sig = signals.next() => {
+                            cancel.cancel();
+                            if sig == Sig::Term {
+                                read = Read::Terminate;
+                            }
+                        }
+                    }
+                }
+            }
+            read
+        };
+        if cancel.is_cancelled() {
+            // A cancelled token stays cancelled.
+            agent.rearm();
+        }
+        agent.hold_edit_reports(false);
+        for report in reports {
+            eprintln!("barehand: {report}");
+        }
+        read
+    }
+
+    /// Runs until `idle.over` is set while a savepoint is asked for. Otherwise the caller drops
+    /// it. What the user should know goes to `reports`, because the editor owns the terminal.
+    async fn while_away(
+        &mut self,
+        agent: &mut Agent,
+        control: Option<&Control>,
+        may_resume_fresh: bool,
+        idle: &Idle,
+        reports: &mut Vec<String>,
+    ) {
+        let mut limit = resume_limit(agent);
+        let mut was_warm = false;
+        let mut was_waiting = false;
+        // Wall-clock time, checked often: timers stand still while the computer sleeps.
+        let mut tick = tokio::time::interval(IDLE_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            set_label(control, &cache_label(agent, limit));
+            // What was typed before the prompt was there goes first. The editor needs a moment to
+            // read it, so nothing is sent until the prompt was idle at two looks in a row.
+            let waiting = control.is_none_or(Control::is_waiting);
+            let settled = std::mem::replace(&mut was_waiting, waiting) && waiting;
+            let cfg = agent.config();
+            let last_call = agent.meta().last_call_ts;
+            let checked = (agent.session().dir.clone(), last_call);
+            if !cfg.auto_savepoint || self.checked.as_ref() == Some(&checked) {
+                continue;
+            }
+            let due = match agent.cache_state(now_ts()) {
+                CacheState::Warm { secs_left } => {
+                    was_warm = true;
+                    secs_left <= cfg.savepoint_lead as f64
+                }
+                // It expired while the computer slept.
+                CacheState::Cold { .. } | CacheState::Unknown => was_warm,
+            };
+            if !due || !settled {
+                continue;
+            }
+            // An error comes up again in the check, which reports it.
+            if matches!(agent.sync_with_disk(), Ok(true)) {
+                reports.push(RELOADED.to_string());
+                limit = resume_limit(agent);
+                if agent.meta().last_call_ts != last_call {
+                    // The other process has used the cache, so it expires later.
+                    continue;
+                }
+            }
+            self.checked = Some(checked);
+            let context = format_tokens(agent.context_tokens());
+            let result = {
+                let check = agent.check_savepoint(may_resume_fresh);
+                tokio::pin!(check);
+                // It is only pending while it waits for the model.
+                std::future::poll_fn(|cx| {
+                    let polled = check.as_mut().poll(cx);
+                    if polled.is_pending() && !idle.asking.replace(true) {
+                        set_label(control, &format!("writing a savepoint | context {context}"));
+                    }
+                    polled
+                })
+                .await
+            };
+            match result {
+                Ok(Some(attempt)) => reports.push(savepoint_report(&attempt)),
+                Ok(None) => {}
+                Err(e) => {
+                    let e = sanitize(&e.to_string());
+                    reports.push(format!("the savepoint check failed: {e}"));
+                }
+            }
+            if idle.over.get() {
+                return;
+            }
+            idle.asking.set(false);
+            limit = resume_limit(agent);
+            set_label(control, &cache_label(agent, limit));
+        }
+    }
+}
+
+/// What [`ExpiryWatch::message`] and [`ExpiryWatch::while_away`], which run in turns, tell each
+/// other.
+#[derive(Default)]
+struct Idle {
+    /// The model is writing a savepoint.
+    asking: Cell<bool>,
+    /// The message is there.
+    over: Cell<bool>,
+}
+
+fn savepoint_report(attempt: &SavepointAttempt) -> String {
+    let cost = attempt
+        .cost_usd
+        .map_or("unknown cost".to_string(), |c| format!("${c:.4}"));
+    let unusable = |why: &str| {
+        format!("asked for a savepoint before the cache expired, but the reply {why} ({cost})")
+    };
+    match &attempt.outcome {
+        SavepointOutcome::Written => {
+            format!("the model wrote a savepoint before the cache expired ({cost})")
+        }
+        SavepointOutcome::Declined => {
+            format!("asked for a savepoint before the cache expired; the model wrote none ({cost})")
+        }
+        SavepointOutcome::Empty => unusable("was empty"),
+        SavepointOutcome::CutOff => unusable("was cut off"),
+        SavepointOutcome::ToolCall => unusable("was a tool call, which was not run"),
+        SavepointOutcome::Refused => unusable("was a refusal"),
+        SavepointOutcome::Cancelled => "the savepoint was skipped".to_string(),
+        SavepointOutcome::NotSaved(e) => format!(
+            "asked for a savepoint before the cache expired, but the session could not be saved \
+             after the reply: {} ({cost})",
+            sanitize(e)
+        ),
+        SavepointOutcome::Failed(e) => format!("asking for a savepoint failed: {}", sanitize(e)),
+    }
+}
+
+fn set_label(control: Option<&Control>, label: &str) {
+    if let Some(control) = control {
+        control.set_label(label);
+    }
+}
+
+/// The context size above which `agent` would be continued in a fresh session.
+fn resume_limit(agent: &Agent) -> u64 {
+    let cfg = agent.config();
+    let mut items = Cow::Borrowed(agent.items());
+    if items.is_empty() {
+        // A session that was opened loads them with its first prompt.
+        items = read_transcript(&agent.session().dir)
+            .unwrap_or_default()
+            .into();
+    }
+    if latest_savepoint(&items).is_some() {
+        cfg.resume_fresh_tokens_with_savepoint
+    } else {
+        cfg.resume_fresh_tokens
+    }
+}
+
+/// What the prompt says about the cache of a session with a context over `limit`. Empty for a
+/// smaller one, and when the state of the cache is not known.
+fn cache_label(agent: &Agent, limit: u64) -> String {
+    let tokens = agent.context_tokens();
+    if tokens <= limit {
+        return String::new();
+    }
+    let cache = match agent.cache_state(now_ts()) {
+        // Not in seconds, which would draw the prompt anew all the time.
+        CacheState::Warm { secs_left } if secs_left < 60.0 => "warm <1 min".to_string(),
+        CacheState::Warm { secs_left } => format!("warm {}", format_age(secs_left)),
+        CacheState::Cold { .. } => "cold".to_string(),
+        CacheState::Unknown => return String::new(),
+    };
+    format!("cache {cache} | context {}", format_tokens(tokens))
+}
+
+/// The items of the session in `dir`, without a lock or a repair.
+fn read_transcript(dir: &Path) -> Result<Vec<Value>, String> {
+    let path = dir.join("transcript.json");
+    let raw = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_items(&raw).map_err(|e| format!("{} is not a transcript: {e}", path.display()))
+}
+
+// ----- transcript digest -----
+
+/// Prints the digest of the transcript of `session`, which is a directory or the start of an id
+/// under `home`, from item `from` on. Only reads, so the session may be in use. Returns the exit
+/// code.
+pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
+    use std::io::Write;
+    let read = || -> Result<String, String> {
+        let path = Path::new(session);
+        let dir = if path.join("transcript.json").is_file() {
+            path.to_path_buf()
+        } else {
+            find_by_prefix(&home.join("sessions"), session)?.dir
+        };
+        Ok(sanitize(&digest(&read_transcript(&dir)?, from)))
+    };
+    let text = match read() {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("barehand: {e}");
+            return 1;
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => 0,
+        // The reader, such as `head`, has seen enough.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+        Err(e) => {
+            eprintln!("barehand: cannot write to stdout: {e}");
+            1
+        }
     }
 }
 

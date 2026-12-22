@@ -6718,3 +6718,294 @@ mod provider_switch {
         assert_eq!(agent.config().effective_api_key_env(), "ANTHROPIC_API_KEY");
     }
 }
+
+// ----- savepoints before the expiry -----
+
+/// A session that would be asked for a savepoint, after its first turn.
+async fn idle_agent(env: &Env, mut cfg: Config) -> Agent {
+    cfg.auto_savepoint = true;
+    cfg.resume_fresh_tokens_with_savepoint = 0;
+    // The cache of the Responses API expires at a known time only with this.
+    cfg.prompt_cache_retention = Some("24h".into());
+    let (_, mut agent) = run(env, cfg).await;
+    agent.set_idle().unwrap();
+    agent
+}
+
+#[tokio::test]
+async fn an_edit_made_while_a_savepoint_is_written_is_kept() {
+    use barehand::savepoint::SavepointOutcome;
+    for (reply, outcome) in [
+        (say("no savepoint"), SavepointOutcome::Declined),
+        (empty(), SavepointOutcome::Empty),
+    ] {
+        let kept = outcome == SavepointOutcome::Declined;
+        let slow = reply.delay(Duration::from_millis(300));
+        let env = Env::new(vec![say("one"), slow, say("two")]).await;
+        let mut agent = idle_agent(&env, env.cfg()).await;
+        let path = agent.session().dir.join("transcript.json");
+        let edit = async {
+            while env.server.request_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut items = disk_items(&path);
+            items.push(user_text("added by hand"));
+            std::fs::write(&path, json!({"items": items}).to_string()).unwrap();
+        };
+        let (attempt, ()) = tokio::join!(agent.check_savepoint(true), edit);
+        assert_eq!(attempt.unwrap().unwrap().outcome, outcome);
+
+        agent.submit_user_message("go on").unwrap();
+        agent.run_turn(false).await.unwrap();
+        assert_eq!(env.server.request_count(), 3);
+        let sent = env.server.requests()[2].json()["input"].to_string();
+        for (text, expected) in [
+            ("added by hand", 1),
+            ("go on", 1),
+            (
+                "the prompt cache for this session expires",
+                usize::from(kept),
+            ),
+            // The note has these words too.
+            ("no savepoint", 2 * usize::from(kept)),
+        ] {
+            assert_eq!(sent.matches(text).count(), expected, "{text}: {sent}");
+        }
+        assert_eq!(disk_items(&path), agent.items());
+    }
+}
+
+#[tokio::test]
+async fn a_savepoint_moves_the_cache_anchor_only_if_it_is_kept() {
+    for (reply, kept) in [
+        (Reply::sse("anthropic_text.sse"), true),
+        (Reply::status(500, "oops"), false),
+    ] {
+        let first = Reply::sse("anthropic_text.sse");
+        let env = Env::new(vec![first.clone(), reply, first]).await;
+        let mut cfg = env.cfg();
+        cfg.provider = barehand::config::ProviderKind::Anthropic;
+        cfg.api_base = Some(env.server.root());
+        let mut agent = idle_agent(&env, cfg).await;
+        let (items, anchors) = (agent.items().to_vec(), agent.meta().cache_anchors.clone());
+
+        agent.check_savepoint(true).await.unwrap().unwrap();
+        assert_eq!(env.server.request_count(), 2);
+        if kept {
+            // The request ended with the note, right after the old history.
+            let mut expected = anchors;
+            expected.push(items.len() + 1);
+            assert_eq!(agent.meta().cache_anchors, expected);
+            assert!(agent.items().starts_with(&items));
+            assert!(agent.items().len() > items.len() + 1);
+        } else {
+            assert_eq!(agent.meta().cache_anchors, anchors);
+            assert_eq!(agent.items(), items);
+        }
+        agent.submit_user_message("go on").unwrap();
+        agent.run_turn(false).await.unwrap();
+        assert_eq!(env.server.request_count(), 3);
+    }
+}
+
+#[tokio::test]
+async fn the_cost_of_a_savepoint_is_that_of_its_own_call() {
+    let env = Env::new(vec![
+        say("one"),
+        say("no savepoint"),
+        Reply::status(500, "oops"),
+    ])
+    .await;
+    let mut agent = idle_agent(&env, env.cfg()).await;
+    let before = agent.meta().cost_usd;
+    let attempt = agent.check_savepoint(true).await.unwrap().unwrap();
+    let cost = attempt.cost_usd.unwrap();
+    assert!(cost > 0.0);
+    assert!((agent.meta().cost_usd - before - cost).abs() < 1e-12);
+}
+
+/// The rollback of a rejected edit brings back a savepoint together with its request, and
+/// nothing of an attempt that was discarded.
+#[tokio::test]
+async fn a_rejected_edit_made_after_a_savepoint_keeps_the_savepoint() {
+    use barehand::savepoint::SavepointOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    let savepoint = "<!-- savepoint -->\ngoal: ship it";
+    for (reply, saved, kept) in [
+        (say(savepoint), true, true),
+        (say(savepoint), false, true),
+        (empty(), true, false),
+    ] {
+        let case = format!("saved {saved}, kept {kept}");
+        let env = Env::new(vec![
+            say("one"),
+            reply,
+            http_error(400, BAD_HISTORY),
+            say("two"),
+        ])
+        .await;
+        let mut agent = idle_agent(&env, env.cfg()).await;
+        let dir = agent.session().dir.clone();
+        let allow = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        if !saved {
+            // `transcript.json` cannot be replaced; the files in `.state` can.
+            allow(0o555);
+        }
+        let attempt = agent.check_savepoint(true).await;
+        allow(0o755);
+        let attempt = attempt.unwrap().unwrap();
+        let not_saved = matches!(attempt.outcome, SavepointOutcome::NotSaved(_));
+        assert_eq!(not_saved, !saved, "{case}: {attempt:?}");
+
+        append_bad_item(&dir);
+        agent.submit_user_message("go on").unwrap();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "{case}: {}", out.text);
+        assert_eq!(env.server.request_count(), 4, "{case}");
+        assert!(body_json(&env, 2).contains("BADEDIT"), "{case}");
+        let sent = body_json(&env, 3);
+        assert!(!sent.contains("BADEDIT"), "{case}: {sent}");
+        for (text, count) in [
+            (
+                "the prompt cache for this session expires",
+                usize::from(kept),
+            ),
+            ("goal: ship it", usize::from(kept)),
+            ("go on", 1),
+        ] {
+            assert_eq!(sent.matches(text).count(), count, "{case}, {text}: {sent}");
+        }
+        assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+    }
+}
+
+/// Every logged reason for not asking, or the outcome.
+fn savepoint_checks(agent: &Agent) -> Vec<String> {
+    journal(agent)
+        .iter()
+        .filter(|e| e["kind"] == "savepoint_check")
+        .map(|e| {
+            let what = e["stopped_by"].as_str().or(e["outcome"].as_str());
+            what.unwrap().to_string()
+        })
+        .collect()
+}
+
+/// Changed thinking settings make the API write the whole history to the cache again.
+#[tokio::test]
+async fn no_savepoint_is_asked_for_with_other_settings_than_the_last_request() {
+    use barehand::config::ProviderKind;
+    for provider in [ProviderKind::OpenaiResponses, ProviderKind::Anthropic] {
+        let anthropic = provider == ProviderKind::Anthropic;
+        let reply = || {
+            if anthropic {
+                Reply::sse("anthropic_text.sse")
+            } else {
+                say("ok")
+            }
+        };
+        let env = Env::new(vec![reply(), reply()]).await;
+        let mut cfg = env.cfg();
+        cfg.provider = provider;
+        cfg.reasoning_effort = "high".into();
+        if anthropic {
+            cfg.api_base = Some(env.server.root());
+        }
+        let agent = idle_agent(&env, cfg).await;
+        let (dir, cfg) = (agent.session().dir.clone(), agent.config().clone());
+        drop(agent);
+
+        let mut other = cfg.clone();
+        other.reasoning_effort = "low".into();
+        let mut agent = env.reopen(&dir, other);
+        assert_eq!(agent.check_savepoint(true).await.unwrap(), None);
+        assert_eq!(savepoint_checks(&agent), ["settings_changed"]);
+        drop(agent);
+        // A session from before the settings were recorded.
+        let path = dir.join(".state/meta.json");
+        let saved = std::fs::read(&path).unwrap();
+        let mut meta: Value = serde_json::from_slice(&saved).unwrap();
+        meta.as_object_mut()
+            .unwrap()
+            .remove("last_request_settings");
+        std::fs::write(&path, meta.to_string()).unwrap();
+        let mut agent = env.reopen(&dir, cfg.clone());
+        assert_eq!(agent.check_savepoint(true).await.unwrap(), None);
+        assert_eq!(env.server.request_count(), 1, "{provider:?}");
+        drop(agent);
+
+        std::fs::write(&path, saved).unwrap();
+        let mut agent = env.reopen(&dir, cfg);
+        assert!(agent.check_savepoint(true).await.unwrap().is_some());
+        assert_eq!(env.server.request_count(), 2, "{provider:?}");
+    }
+}
+
+/// Otherwise the session would pass for a small one, and be resent in full once the cache is cold.
+#[tokio::test]
+async fn a_savepoint_without_usage_keeps_the_context_size() {
+    let no_usage = sse(
+        "response.completed",
+        json!({"id": "r", "status": "completed", "model": "gpt-5.4",
+               "output": [message("<!-- savepoint -->\ngoal")]}),
+    );
+    let env = Env::new(vec![say("one"), no_usage]).await;
+    let mut agent = idle_agent(&env, env.cfg()).await;
+    let before = agent.meta().last_context_tokens;
+    assert_eq!(before, 100);
+    let attempt = agent.check_savepoint(true).await.unwrap().unwrap();
+    assert_eq!(attempt.cost_usd, None);
+    let meta = disk_meta(&agent.session().dir);
+    assert!(meta["last_context_tokens"].as_u64().unwrap() >= before);
+    // What is not known is still not claimed to be.
+    assert_eq!(meta["usage_complete"], false);
+    assert_eq!(meta["cost_known"], false);
+    assert_eq!(meta["input_tokens"], before);
+}
+
+/// The links of a chain lead to the session that counts what all of them have cost.
+#[tokio::test]
+async fn a_savepoint_respects_what_the_rest_of_the_chain_has_spent() {
+    let env = Env::new(vec![say("one"), say("other"), say("no savepoint")]).await;
+    let mut cfg = env.cfg();
+    cfg.max_cost_usd = Some(5.0);
+    let (_, holder) = run(&env, cfg.clone()).await;
+    let holder_dir = holder.session().dir.clone();
+    drop(holder);
+    let mut meta = disk_meta(&holder_dir);
+    meta["cost_usd"] = json!(6.0);
+    std::fs::write(holder_dir.join(".state/meta.json"), meta.to_string()).unwrap();
+
+    let mut agent = idle_agent(&env, cfg).await;
+    let link = agent.session().dir.join("session.json");
+    let session = json!({"counted_in": holder_dir.file_name().unwrap().to_str().unwrap()});
+    std::fs::write(&link, session.to_string()).unwrap();
+    assert_eq!(agent.check_savepoint(true).await.unwrap(), None);
+    assert_eq!(savepoint_checks(&agent), ["cost_cap"]);
+    assert_eq!(env.server.request_count(), 2);
+    assert!(agent.meta().chain_cost_usd() >= 6.0);
+}
+
+/// The one request of a savepoint must not be spent on finding out again what the API rejects.
+#[tokio::test]
+async fn a_reopened_chat_session_remembers_that_stream_options_are_rejected() {
+    let reject = http_error(400, "Unknown: stream_options");
+    let env = Env::new(vec![reject, Reply::sse("chat_text.sse")]).await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::OpenaiChat;
+    cfg.model = Some("m".into());
+    let agent = idle_agent(&env, cfg).await;
+    assert_eq!(env.server.request_count(), 2);
+    let (dir, cfg) = (agent.session().dir.clone(), agent.config().clone());
+    drop(agent);
+    let mut agent = env.reopen(&dir, cfg);
+    let attempt = agent.check_savepoint(true).await.unwrap();
+    assert!(attempt.is_some(), "{:?}", savepoint_checks(&agent));
+    let sent = |n: usize| env.server.requests()[n].json();
+    assert_eq!(env.server.request_count(), 3);
+    assert!(sent(0).get("stream_options").is_some());
+    assert!(sent(2).get("stream_options").is_none());
+    assert_eq!(savepoint_checks(&agent), ["declined"]);
+}

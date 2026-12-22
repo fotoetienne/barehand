@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reedline::{
@@ -69,7 +69,7 @@ impl Input {
             unsaved: Vec::new(),
             message: None,
             answer: None,
-            stop: Arc::default(),
+            control: Arc::default(),
         }))
     }
 
@@ -80,6 +80,14 @@ impl Input {
         {
             e.history_on = on;
             e.message = None;
+        }
+    }
+
+    /// What sets the label at the right end of the prompt, which only the editor has.
+    pub(crate) fn control(&self) -> Option<Arc<Control>> {
+        match self {
+            Self::Lines(_) => None,
+            Self::Editor(e) => Some(e.control.clone()),
         }
     }
 
@@ -164,8 +172,8 @@ fn stdin_cannot_be_polled() -> bool {
     ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() as libc::dev_t == stdin.st_rdev)
 }
 
-/// Whether the terminal on stdin is gone. The editor would never notice.
-fn hung_up() -> bool {
+/// `POLLIN` if there is something to read on stdin, and `POLLHUP` if its other end is gone.
+fn stdin_events() -> libc::c_short {
     let mut fd = libc::pollfd {
         fd: 0,
         // macOS reports a hangup only along with an event that was asked for.
@@ -173,7 +181,16 @@ fn hung_up() -> bool {
         revents: 0,
     };
     // SAFETY: one valid pollfd, and no waiting.
-    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLHUP != 0 }
+    if unsafe { libc::poll(&mut fd, 1, 0) } > 0 {
+        fd.revents
+    } else {
+        0
+    }
+}
+
+/// Whether the terminal on stdin is gone. The editor would never notice.
+fn hung_up() -> bool {
+    stdin_events() & libc::POLLHUP != 0
 }
 
 /// Whether this process may change the terminal. From the background, that would stop it.
@@ -228,8 +245,58 @@ pub(crate) struct Editor {
     message: Option<Reedline>,
     /// A second editor for questions, so answers never mix with messages.
     answer: Option<Reedline>,
-    /// Makes the reading thread return.
-    stop: Arc<AtomicBool>,
+    control: Arc<Control>,
+}
+
+/// Shared with the thread that reads with the editor.
+#[derive(Default)]
+pub(crate) struct Control {
+    /// Makes `reedline` return, which clears it.
+    wake: Arc<AtomicBool>,
+    /// The thread is to end. Otherwise it only draws the prompt again after a wake-up.
+    stopping: AtomicBool,
+    /// Shown at the right end of the line with the prompt for a message.
+    label: Mutex<String>,
+    /// The user searches the history. Waking `reedline` would end that.
+    searching: AtomicBool,
+    /// The prompt for a message is on the screen, and no message was entered yet.
+    waiting: AtomicBool,
+}
+
+impl Control {
+    fn stop(&self) {
+        // In this order, so that the thread knows why it was woken.
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+        self.searching.store(false, Ordering::SeqCst);
+        self.waiting.store(false, Ordering::SeqCst);
+        self.wake.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the editor waits for the user, with no keys left that it did not read yet.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) && stdin_events() & libc::POLLIN == 0
+    }
+
+    /// Changes the label, also while the user types. During a history search it shows with the
+    /// next key.
+    pub(crate) fn set_label(&self, text: &str) {
+        let mut label = self.label.lock().unwrap_or_else(PoisonError::into_inner);
+        if *label != text {
+            *label = text.to_string();
+            if !self.searching.load(Ordering::SeqCst) {
+                self.wake.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 impl Editor {
@@ -251,22 +318,26 @@ impl Editor {
         } else {
             Vec::new()
         };
-        let stop = self.stop.clone();
-        stop.store(false, Ordering::Relaxed);
-        let prompt = PlainPrompt(prompt.to_string());
+        let control = self.control.clone();
+        control.reset();
+        let prompt = PlainPrompt {
+            text: prompt.to_string(),
+            label: message.then(|| control.clone()),
+        };
         let _guard = TerminalGuard::new()?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         // Not `spawn_blocking`: the runtime would wait for a thread that is stuck at exit.
         std::thread::spawn(move || {
             let history = history.as_deref();
             let limit = if message { HISTORY_LIMIT } else { 0 };
-            let mut editor = editor.unwrap_or_else(|| build_editor(history, limit, stop.clone()));
+            let mut editor =
+                editor.unwrap_or_else(|| build_editor(history, limit, control.wake.clone()));
             for text in unsaved {
                 let _ = editor
                     .history_mut()
                     .save(HistoryItem::from_command_line(text));
             }
-            let read = read_with(&mut editor, history, &prompt, &stop);
+            let read = read_with(&mut editor, history, &prompt, &control);
             let _ = tx.send((editor, read));
         });
 
@@ -295,7 +366,7 @@ impl Editor {
                     .reset(tokio::time::Instant::now() + EDITOR_STOP);
             }
             caught = Some(term || caught == Some(true));
-            self.stop.store(true, Ordering::Relaxed);
+            self.control.stop();
         };
         let result = match done {
             Some(Ok((editor, read))) => {
@@ -317,7 +388,7 @@ impl Editor {
     }
 }
 
-fn build_editor(history: Option<&Path>, limit: usize, stop: Arc<AtomicBool>) -> Reedline {
+fn build_editor(history: Option<&Path>, limit: usize, wake: Arc<AtomicBool>) -> Reedline {
     let mut keys = default_emacs_keybindings();
     // `Shift+Enter` and `Alt+Enter` are bound to this by default.
     keys.add_binding(
@@ -341,9 +412,8 @@ fn build_editor(history: Option<&Path>, limit: usize, stop: Arc<AtomicBool>) -> 
     Reedline::create()
         .with_history(Box::new(history))
         .with_edit_mode(Box::new(Emacs::new(keys)))
-        .with_break_signal(stop)
+        .with_break_signal(wake)
         .with_ansi_colors(false)
-        .use_bracketed_paste(true)
         // Lets terminals that support it report `Shift+Enter`.
         .use_kitty_keyboard_enhancement(true)
 }
@@ -353,13 +423,21 @@ fn read_with(
     editor: &mut Reedline,
     history: Option<&Path>,
     prompt: &PlainPrompt,
-    stop: &AtomicBool,
+    control: &Control,
 ) -> std::io::Result<Read> {
     // Picks up what other sessions added.
     sync_history(editor, history);
+    let mut raw = RawMode::enter()?;
     loop {
-        return Ok(match editor.read_line(prompt)? {
+        let signal = editor.read_line(prompt)?;
+        if matches!(signal, Signal::ExternalBreak(_)) && !control.is_stopping() {
+            // The draft is still there, and the prompt is drawn over the old one.
+            continue;
+        }
+        drop(raw);
+        return Ok(match signal {
             Signal::Success(text) => {
+                control.waiting.store(false, Ordering::SeqCst);
                 // Now rather than on drop: the process may end without unwinding.
                 sync_history(editor, history);
                 Read::Text(text)
@@ -367,10 +445,11 @@ fn read_with(
             Signal::CtrlD => Read::Eof,
             Signal::HostCommand(_) => {
                 println!();
-                suspend(stop);
-                if !stop.load(Ordering::Relaxed) {
+                suspend(control);
+                if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
+                    raw = RawMode::enter()?;
                     continue;
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
@@ -391,30 +470,49 @@ fn read_with(
 }
 
 /// Stops the process group as `Ctrl-Z` does. Returns once it is back in the foreground, or
-/// `stop` is set: a signal sent to a stopped job arrives when it is continued.
-fn suspend(stop: &AtomicBool) {
+/// the thread is to end: a signal sent to a stopped job arrives when it is continued.
+fn suspend(control: &Control) {
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
     // Another thread may take the signal, so the stop can come a moment after `kill` returns.
     std::thread::sleep(Duration::from_millis(50));
-    while !in_foreground() && !stop.load(Ordering::Relaxed) {
+    while !in_foreground() && !control.is_stopping() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 /// `> ` in front of the first line and an indent of the same width in front of the others.
-struct PlainPrompt(String);
+struct PlainPrompt {
+    text: String,
+    label: Option<Arc<Control>>,
+}
 
+impl PlainPrompt {
+    fn set_searching(&self, on: bool) {
+        if let Some(control) = &self.label {
+            control.searching.store(on, Ordering::SeqCst);
+        }
+    }
+}
+
+// `reedline` renders one of the two indicators whenever it draws the prompt.
 impl Prompt for PlainPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.0)
+        if let Some(control) = &self.label {
+            control.waiting.store(true, Ordering::SeqCst);
+        }
+        Cow::Borrowed(&self.text)
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
-        Cow::Borrowed("")
+        self.label.as_ref().map_or(Cow::Borrowed(""), |control| {
+            let label = control.label.lock();
+            Cow::Owned(label.unwrap_or_else(PoisonError::into_inner).clone())
+        })
     }
 
     fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
+        self.set_searching(false);
         Cow::Borrowed("")
     }
 
@@ -423,6 +521,7 @@ impl Prompt for PlainPrompt {
     }
 
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
+        self.set_searching(true);
         Cow::Owned(format!("(history: {}) ", search.term))
     }
 }
@@ -552,6 +651,52 @@ fn save_normal_mode() -> std::io::Result<()> {
         NORMAL_MODE.store(Box::into_raw(Box::new(now)), Ordering::Release);
     }
     Ok(())
+}
+
+/// The terminal in raw mode, with bracketed paste, until this is dropped. [`save_normal_mode`]
+/// comes first.
+///
+/// `reedline` could do both, but it undoes them whenever it returns, also when it was only woken to
+/// draw the prompt again. In between, the terminal would act on keys itself: `Ctrl-D` would be
+/// lost, and `Enter` would not send the message. It puts back the mode it finds, which is now the
+/// raw one.
+struct RawMode;
+
+impl RawMode {
+    fn enter() -> std::io::Result<Self> {
+        // SAFETY: as in `save_normal_mode`.
+        let Some(normal) = (unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }) else {
+            return Err(std::io::Error::other("the terminal settings are not known"));
+        };
+        let mut raw = *normal;
+        // SAFETY: `raw` is a valid termios.
+        let set = unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(0, libc::TCSANOW, &raw)
+        };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        write_stdout(b"\x1b[?2004h");
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        write_stdout(b"\x1b[?2004l");
+        // SAFETY: as in `save_normal_mode`.
+        if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
+            // SAFETY: `normal` is a valid termios.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
+        }
+    }
+}
+
+/// A terminal that is gone is noticed elsewhere.
+fn write_stdout(sequence: &[u8]) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(sequence).and_then(|()| out.flush());
 }
 
 /// Signals that end the process at once by default, which would leave the terminal raw.

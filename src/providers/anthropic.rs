@@ -57,6 +57,15 @@ impl AnthropicProvider {
 
     /// Send one request through the unified retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> Retried<NormalizedResponse> {
+        self.send_with(ctx, false).await
+    }
+
+    /// [`Self::send`], or with `single` one HTTP request at most.
+    pub(crate) async fn send_with(
+        &self,
+        ctx: &mut SendContext<'_>,
+        single: bool,
+    ) -> Retried<NormalizedResponse> {
         // Request prep reads, hashes and encodes images; skip it when cancelled.
         if ctx.cancel.is_cancelled() {
             return Retried {
@@ -99,6 +108,7 @@ impl AnthropicProvider {
         let api_base = cfg.effective_api_base().trim_end_matches('/').to_string();
         let url = format!("{api_base}/v1/messages");
         let loopback = is_loopback_api_base(&api_base);
+        let retry_cfg = ctx.retry_config(single);
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
         let on_abandoned = ctx.on_abandoned;
@@ -112,7 +122,7 @@ impl AnthropicProvider {
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
         let user_agent = format!("barehand/{}", env!("CARGO_PKG_VERSION"));
 
-        run_with_retry(cfg, observer, &cancel, async |started| {
+        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let mut req = self
                 .client
                 .post(&url)

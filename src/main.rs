@@ -244,9 +244,25 @@ enum Cmd {
         #[arg(long, value_name = "ID")]
         session: Option<String>,
     },
+    /// Read the transcript of a session.
+    #[command(subcommand)]
+    Transcript(TranscriptCmd),
     /// Manage the skill that teaches other agents to use barehand.
     #[command(subcommand)]
     Skill(SkillCmd),
+}
+
+#[derive(Clone, Subcommand)]
+enum TranscriptCmd {
+    /// Print the prompts, replies, commands, and tool errors of a session, each after the index of
+    /// its transcript item.
+    Digest {
+        /// The start of a session id, or a session directory.
+        session: String,
+        /// Start at this item.
+        #[arg(long, value_name = "IDX", default_value_t = 0)]
+        from: usize,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -966,6 +982,13 @@ fn main() {
         Some(Cmd::Docs { name }) => std::process::exit(docs::run(name.as_deref())),
         Some(Cmd::BugReport { session }) => {
             std::process::exit(bug_report::run(&barehand_home(), session.as_deref()))
+        }
+        Some(Cmd::Transcript(TranscriptCmd::Digest { session, from })) => {
+            std::process::exit(barehand::cli::print_digest(
+                &barehand_home(),
+                session,
+                *from,
+            ));
         }
         Some(Cmd::Skill(SkillCmd::Install {
             project,

@@ -44,6 +44,15 @@ impl ResponsesProvider {
 
     /// Send one request through the unified retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> Retried<NormalizedResponse> {
+        self.send_with(ctx, false).await
+    }
+
+    /// [`Self::send`], or with `single` one HTTP request at most.
+    pub(crate) async fn send_with(
+        &self,
+        ctx: &mut SendContext<'_>,
+        single: bool,
+    ) -> Retried<NormalizedResponse> {
         // Request prep reads, hashes and encodes images; skip it when cancelled.
         if ctx.cancel.is_cancelled() {
             return Retried {
@@ -89,6 +98,7 @@ impl ResponsesProvider {
         let session_id = cfg
             .prompt_cache_key
             .then(|| hyphenate_uuid(&ctx.meta.cache_key));
+        let retry_cfg = ctx.retry_config(single);
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
         let on_abandoned = ctx.on_abandoned;
@@ -103,7 +113,7 @@ impl ResponsesProvider {
         // (the user can still cancel).
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
 
-        run_with_retry(cfg, observer, &cancel, async |started| {
+        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let mut req = self
                 .client
                 .post(&url)

@@ -96,6 +96,10 @@ name = "phase8_editor"
 required-features = ["cli"]
 
 [[test]]
+name = "savepoint"
+required-features = ["cli"]
+
+[[test]]
 name = "skill_cli"
 required-features = ["cli"]
 
