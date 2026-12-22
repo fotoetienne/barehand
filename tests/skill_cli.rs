@@ -120,3 +120,20 @@ fn without_a_home_directory_it_asks_for_dir() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--dir"));
     assert!(files(cwd.path()).is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_broken_link_in_place_of_the_folder_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("barehand");
+    std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+    let out = install(
+        dir.path(),
+        dir.path(),
+        &["--force", "--dir", dir.path().to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let expected = format!("cannot create the folder {}:", link.display());
+    assert!(err.contains(&expected), "{err}");
+}

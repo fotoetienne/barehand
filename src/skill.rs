@@ -53,10 +53,12 @@ fn install_to(target: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
     }
     let mut written = Vec::new();
     for (path, text) in outdated {
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, text))
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        // Names the folder itself, which may be a broken link.
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)
+                .map_err(|e| format!("cannot create the folder {}: {e}", folder.display()))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         written.push(path);
     }
     Ok(written)
