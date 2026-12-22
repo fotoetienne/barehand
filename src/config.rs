@@ -249,7 +249,7 @@ pub enum SessionStatus {
     StoppedUsageLimit,
 }
 
-/// The signal that interrupted a session, which decides the `interrupted` exit code.
+/// The signal that a headless run got, which decides its exit code unless the run failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterruptSignal {
     /// `SIGINT`, exit code `130`.
@@ -263,25 +263,26 @@ pub enum InterruptSignal {
 impl SessionStatus {
     /// Returns the headless process exit code for a session that ended in `self`.
     ///
-    /// `signal` is the signal that interrupted the session, if any. `Interrupted` maps to
-    /// `130` for `SIGINT` (and when no signal is given), `143` for `SIGTERM`, and `129` for
-    /// `SIGHUP`. A session still marked `Running` at exit did not finish cleanly, so it maps
-    /// to `1`.
+    /// `signal` is the signal that the run got, if any: `130` for `SIGINT`, `143` for
+    /// `SIGTERM`, and `129` for `SIGHUP`. It decides the code also when it came too late to
+    /// interrupt the run, such as during the final save of a `Done` one. A failed run maps to
+    /// `1` in any case, and so does a session still marked `Running` at exit, which did not
+    /// finish cleanly. `Interrupted` without a signal maps to `130`.
     pub fn headless_exit_code(self, signal: Option<InterruptSignal>) -> i32 {
+        let by_signal = signal.map(|signal| match signal {
+            InterruptSignal::Int => 130,
+            InterruptSignal::Term => 143,
+            InterruptSignal::Hup => 129,
+        });
         match self {
-            Self::Done | Self::Replied | Self::Idle => 0,
-            Self::Running => 1,
+            Self::Running | Self::Error | Self::StoppedUsageLimit => 1,
+            Self::Done | Self::Replied | Self::Idle => by_signal.unwrap_or(0),
             Self::StoppedMaxTurns
             | Self::StoppedMaxCost
             | Self::StoppedRefusal
             | Self::StoppedIncomplete
-            | Self::ContextFull => 2,
-            Self::Error | Self::StoppedUsageLimit => 1,
-            Self::Interrupted => match signal {
-                Some(InterruptSignal::Term) => 143,
-                Some(InterruptSignal::Hup) => 129,
-                Some(InterruptSignal::Int) | None => 130,
-            },
+            | Self::ContextFull => by_signal.unwrap_or(2),
+            Self::Interrupted => by_signal.unwrap_or(130),
         }
     }
 }

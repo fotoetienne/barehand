@@ -962,6 +962,10 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         exit_on_signals_after_hangup();
     } else {
         exit_on_signals();
+        // `run_headless` returned with every earlier signal recorded. One that came after that,
+        // but before these handlers, still counts for the exit code. If it is a `SIGHUP`, a
+        // second one ends the process at once, like any signal after the run.
+        rt.block_on(agent.settle_signals());
     }
     match result {
         Ok(outcome) => {
@@ -975,14 +979,16 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
                 // Not `println!`, for the same reason as in `say`.
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
+            // Not `outcome.exit_code`, which does not know such a late signal.
+            let exit_code = outcome.status.headless_exit_code(agent.caught_signal());
             emit_end(
                 events,
                 Some(&agent),
                 outcome.status,
                 &outcome.summary,
-                outcome.exit_code,
+                exit_code,
             );
-            outcome.exit_code
+            exit_code
         }
         Err(e) => fail_headless(events, Some(&agent), &e.to_string()),
     }
