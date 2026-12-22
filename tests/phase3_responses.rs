@@ -655,6 +655,81 @@ mod retry_loop {
     }
 
     #[test]
+    fn stream_quota_errors_are_read_from_the_whole_error() {
+        use barehand::providers::retry::classify;
+        use barehand_core::retry::RetryErrorClass;
+        let stream = |code: Option<&str>, body: serde_json::Value| ModelErrorKind::StreamFailure {
+            code: code.map(str::to_string),
+            body: body.to_string(),
+            retry_after: None,
+        };
+        let raw = serde_json::json!({"message": "Provider returned error", "code": 429,
+            "metadata": {"provider_name": "OpenAI",
+                "raw": r#"{"error":{"code":"insufficient_quota"}}"#}});
+        for (code, body) in [
+            (
+                None,
+                serde_json::json!({"error": "You exceeded your current quota"}),
+            ),
+            (Some("429"), serde_json::json!({"error": raw})),
+            (
+                Some("429"),
+                serde_json::json!({"choices": [{"index": 0, "error": raw}]}),
+            ),
+            (
+                Some("429"),
+                serde_json::json!({"type": "response.failed", "response": {"error": raw}}),
+            ),
+            // A flat error has no error object.
+            (
+                None,
+                serde_json::json!({"object": "error", "message": "Insufficient credits"}),
+            ),
+        ] {
+            let err = stream(code, body.clone());
+            assert!(err.is_quota_exhausted(), "{body}");
+            assert_eq!(classify(&err), RetryErrorClass::Fatal, "{body}");
+        }
+        // Gemini's per-minute evidence may be only in `details`. Each hint is enough.
+        for detail in [
+            serde_json::json!({"violations": [
+                {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]}),
+            serde_json::json!({"retryDelay": "7s"}),
+        ] {
+            let err = stream(
+                Some("429"),
+                serde_json::json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                    "message": "You exceeded your current quota", "details": [detail]}}),
+            );
+            // It still ends as a usage limit once the retries run out.
+            assert!(err.is_quota_exhausted(), "{detail}");
+            assert_eq!(
+                classify(&err),
+                RetryErrorClass::StreamRetryable {
+                    retry_after_ms: None
+                },
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limit_words_do_not_override_an_explicit_quota_code() {
+        use barehand::providers::retry::classify;
+        use barehand_core::retry::RetryErrorClass;
+        for code in ["insufficient_quota", "billing_hard_limit_reached"] {
+            let err = ModelErrorKind::HttpStatus {
+                status: 429,
+                body: serde_json::json!({"error": {"code": code, "message":
+                    "You exceeded your current quota. See https://example.com/docs/rate-limits"}})
+                .to_string(),
+                retry_after: None,
+            };
+            assert_eq!(classify(&err), RetryErrorClass::Fatal, "{code}");
+        }
+    }
+
+    #[test]
     fn connection_error_message_redacts_url() {
         // A closed port with a credential in the query string.
         let rt = tokio::runtime::Builder::new_current_thread()

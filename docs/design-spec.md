@@ -224,7 +224,7 @@ So `101` does not mean that nothing ran: look at the session's status before you
 | The model gave its final reply | `0` | `done` |
 | `--max-turns` or `--max-cost` reached, context full, refusal, or a reply cut off 5 times | `2` | `stopped_max_turns`, `stopped_max_cost`, `context_full`, `stopped_refusal`, `stopped_incomplete` |
 | HTTP 401, or another provider error left after retries | `1` | `error` |
-| Quota exhausted | `1`, after needless retries ([#125](https://github.com/fotoetienne/barehand/issues/125)) | `stopped_usage_limit` |
+| Quota exhausted | `1` | `stopped_usage_limit` |
 | `--max-cost` when the session's cost is unknown: a response had neither a cost reported by the provider nor usage that can be priced | `1`, after that response | `error` |
 | Bad arguments or configuration, missing API key, blank prompt, unknown session, session in use | `1` | None recorded |
 | `SIGINT` or `SIGTERM` during the run | `130`, `143` | `interrupted` |

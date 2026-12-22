@@ -652,50 +652,49 @@ impl ModelErrorKind {
 
     /// The account is out of quota or credit (not a rate limit, which clears).
     pub fn is_quota_exhausted(&self) -> bool {
-        const MARKERS: &[&str] = &[
-            "insufficient_quota",
-            "exceeded your current quota",
-            "usage_limit_reached",
-            "usage limit has been reached",
-            "billing_hard_limit_reached",
-            "credit balance is too low",
-            "insufficient credits",
-            "requires more credits",
-        ];
-        if matches!(self, ModelErrorKind::HttpStatus { status: 402, .. }) {
-            return true;
-        }
-        self.error_text()
-            .is_some_and(|t| MARKERS.iter().any(|m| t.contains(m)))
+        matches!(self, ModelErrorKind::HttpStatus { status: 402, .. })
+            || self
+                .error_text()
+                .is_some_and(|t| names_quota(&t) || t.contains(AMBIGUOUS_QUOTA))
     }
 
     /// Quota exhaustion that retrying cannot clear, so the transport never retries it, even
     /// as an HTTP 429. Gemini words its per-minute limits as "exceeded your current quota", so
-    /// an error that also shows rate-limit evidence (a retry delay, a per-minute quota, or the
-    /// words "rate limit") still retries.
+    /// an error with only that wording still retries when it also shows rate-limit evidence (a
+    /// retry delay, a per-minute quota, or the words "rate limit").
     pub fn is_unretryable_quota(&self) -> bool {
         const RATE_LIMIT_HINTS: &[&str] = &["retrydelay", "perminute", "per minute", "rate-limit"];
-        self.is_quota_exhausted()
-            && !self.error_text().is_some_and(|t| {
-                is_rate_limit_text(&t) || RATE_LIMIT_HINTS.iter().any(|h| t.contains(h))
-            })
+        self.error_text().is_some_and(|t| {
+            let rate_limit =
+                || is_rate_limit_text(&t) || RATE_LIMIT_HINTS.iter().any(|h| t.contains(h));
+            names_quota(&t) || (t.contains(AMBIGUOUS_QUOTA) && !rate_limit())
+        })
     }
 
     /// Lowercased text of the error itself: an HTTP body, or a stream failure's code plus its
-    /// error object. A `response.failed` event echoes the whole response (instructions, partial
+    /// error. A `response.failed` event echoes the whole response (instructions, partial
     /// output), whose text must not decide what the error is.
     fn error_text(&self) -> Option<String> {
         match self {
             ModelErrorKind::HttpStatus { body, .. } => Some(body.to_ascii_lowercase()),
             ModelErrorKind::StreamFailure { code, body, .. } => {
-                let detail = if serde_json::from_str::<Value>(body).is_ok() {
-                    ["code", "type", "message"]
-                        .iter()
-                        .filter_map(|k| error_field(body, k))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    body.clone()
+                let detail = match serde_json::from_str::<Value>(body) {
+                    Ok(v) => {
+                        // The whole error, because the cause may be in `details` or `metadata`.
+                        let whole = [
+                            v.get("error"),
+                            v.pointer("/response/error"),
+                            first_choice(&v).and_then(|c| c.get("error")),
+                        ];
+                        let whole = whole.into_iter().flatten().filter(|e| !e.is_null());
+                        // The fields of a flat error, which has no error object.
+                        let flat = ["code", "type", "message"]
+                            .iter()
+                            .filter_map(|k| error_field(body, k));
+                        let parts: Vec<_> = whole.map(Value::to_string).chain(flat).collect();
+                        parts.join(" ")
+                    }
+                    Err(_) => body.clone(),
                 };
                 Some(format!("{} {}", code.as_deref().unwrap_or(""), detail).to_ascii_lowercase())
             }
@@ -704,8 +703,33 @@ impl ModelErrorKind {
     }
 }
 
+/// Quota wording that Gemini also uses for limits that clear within a minute.
+const AMBIGUOUS_QUOTA: &str = "exceeded your current quota";
+
+/// Whether lowercased error text names quota or credit exhaustion unambiguously.
+fn names_quota(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "insufficient_quota",
+        "usage_limit_reached",
+        "usage limit has been reached",
+        "billing_hard_limit_reached",
+        "credit balance is too low",
+        "insufficient credits",
+        "requires more credits",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
 fn is_rate_limit_text(text: &str) -> bool {
     text.contains("rate limit") || text.contains("rate_limit")
+}
+
+/// The choice that the Chat provider reads: index 0, or else the first one.
+fn first_choice(v: &Value) -> Option<&Value> {
+    let all = v.get("choices").and_then(Value::as_array)?;
+    all.iter()
+        .find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
+        .or(all.first())
 }
 
 /// A string field of the error object in an error body: an HTTP body, a stream `error` event,
@@ -713,12 +737,7 @@ fn is_rate_limit_text(text: &str) -> bool {
 /// choice itself when the fields are flat).
 fn error_field(body: &str, key: &str) -> Option<String> {
     let v = serde_json::from_str::<Value>(body).ok()?;
-    let choices = v.get("choices").and_then(Value::as_array);
-    let choice = choices.and_then(|all| {
-        all.iter()
-            .find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
-            .or(all.first())
-    });
+    let choice = first_choice(&v);
     [
         v.get("error"),
         v.pointer("/response/error"),
