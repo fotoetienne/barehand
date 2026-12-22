@@ -28,6 +28,8 @@ pub enum SavepointOutcome {
     // There was no reply:
     Cancelled,
     Failed(String),
+    /// There was a reply, usable or not, but then the session could not be saved.
+    NotSaved(String),
 }
 
 /// One request for a savepoint.
@@ -49,6 +51,7 @@ impl SavepointOutcome {
             Self::Refused => "refused",
             Self::Cancelled => "cancelled",
             Self::Failed(_) => "failed",
+            Self::NotSaved(_) => "not_saved",
         }
     }
 }

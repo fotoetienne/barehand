@@ -780,6 +780,7 @@ impl ExpiryWatch {
         let cancel = agent.cancel_token();
         let idle = Idle::default();
         let mut reports = Vec::new();
+        agent.hold_edit_reports(true);
         let read = {
             let away = self.while_away(
                 agent,
@@ -826,6 +827,7 @@ impl ExpiryWatch {
             // A cancelled token stays cancelled.
             agent.rearm();
         }
+        agent.hold_edit_reports(false);
         for report in reports {
             eprintln!("barehand: {report}");
         }
@@ -893,7 +895,10 @@ impl ExpiryWatch {
             match result {
                 Ok(Some(attempt)) => reports.push(savepoint_report(&attempt)),
                 Ok(None) => {}
-                Err(e) => reports.push(format!("could not ask for a savepoint: {e}")),
+                Err(e) => {
+                    let e = sanitize(&e.to_string());
+                    reports.push(format!("the savepoint check failed: {e}"));
+                }
             }
             if idle.over.get() {
                 return;
@@ -934,6 +939,11 @@ fn savepoint_report(attempt: &SavepointAttempt) -> String {
         SavepointOutcome::ToolCall => unusable("was a tool call, which was not run"),
         SavepointOutcome::Refused => unusable("was a refusal"),
         SavepointOutcome::Cancelled => "the savepoint was skipped".to_string(),
+        SavepointOutcome::NotSaved(e) => format!(
+            "asked for a savepoint before the cache expired, but the session could not be saved \
+             after the reply: {} ({cost})",
+            sanitize(e)
+        ),
         SavepointOutcome::Failed(e) => format!("asking for a savepoint failed: {}", sanitize(e)),
     }
 }

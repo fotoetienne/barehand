@@ -597,6 +597,7 @@ impl AgentBuilder {
             events: self.events,
             confirm_events: self.confirm_events,
             edits_told: Vec::new(),
+            hold_edit_reports: false,
             partial_stream: Arc::new(AtomicBool::new(false)),
             interactive: self.interactive,
             task: self.task,
@@ -901,6 +902,8 @@ pub struct Agent {
     confirm_events: Option<ConfirmEvents>,
     /// Set-aside edits that were reported, but not confirmed to be delivered.
     edits_told: Vec<PathBuf>,
+    /// See [`Agent::hold_edit_reports`].
+    hold_edit_reports: bool,
     /// Deltas went out for a response that has not completed or been reset.
     partial_stream: Arc<AtomicBool>,
     interactive: bool,
@@ -2342,8 +2345,13 @@ impl Agent {
             Ok(Ok(reply)) => reply,
             Ok(Err(outcome)) => {
                 self.store.items.truncate(before);
-                self.store
-                    .persist_meta(&self.session.meta, &self.session.meta_path())?;
+                let saved = self
+                    .store
+                    .persist_meta(&self.session.meta, &self.session.meta_path());
+                let outcome = match saved {
+                    Ok(()) => outcome,
+                    Err(e) => SavepointOutcome::NotSaved(e.to_string()),
+                };
                 return Ok(SavepointAttempt { outcome, cost_usd });
             }
             Err(e) => {
@@ -2360,11 +2368,21 @@ impl Agent {
         // Unlike in a normal turn, the reply is added before the first save, so that no failed
         // save and no crash leaves the note without it.
         self.store.items.extend(new_items);
-        self.confirm_accepted(before + 1)?;
+        let outcome = match self.save_savepoint(before + 1, &reply) {
+            Ok(()) => outcome,
+            // The call is paid for, so this is not an `Err`, which would lose the cost. The items
+            // stay in memory, and the next save of the transcript includes them.
+            Err(e) => SavepointOutcome::NotSaved(e.to_string()),
+        };
+        Ok(SavepointAttempt { outcome, cost_usd })
+    }
+
+    /// Saves the request for a savepoint, which ends the first `sent` items, and its `reply`.
+    fn save_savepoint(&mut self, sent: usize, reply: &str) -> Result<(), AgentError> {
+        self.confirm_accepted(sent)?;
         let turn = self.session.meta.turn;
         self.journal.emit(turn, "assistant", json!({"text": reply}));
-        self.finish_turn_items()?;
-        Ok(SavepointAttempt { outcome, cost_usd })
+        self.finish_turn_items()
     }
 
     /// Sends the request of [`Agent::request_savepoint`] and returns the items and the text of the
@@ -3005,6 +3023,7 @@ impl Agent {
     /// once, but the next process does it again if that was not confirmed.
     pub(crate) fn report_edits_set_aside(&mut self) {
         if let Some(events) = &self.events
+            && !self.hold_edit_reports
             && !self.store.switch_is_unfinished()
         {
             report_edits(
@@ -3014,6 +3033,16 @@ impl Agent {
                 self.confirm_events.as_ref(),
                 &mut self.edits_told,
             );
+        }
+    }
+
+    /// While `hold` is set, [`Agent::report_edits_set_aside`] says nothing, because the user is
+    /// typing. Clearing it makes up for that.
+    #[cfg(feature = "cli")]
+    pub(crate) fn hold_edit_reports(&mut self, hold: bool) {
+        self.hold_edit_reports = hold;
+        if !hold {
+            self.report_edits_set_aside();
         }
     }
 
@@ -5718,7 +5747,12 @@ mod tests {
                     assert!(fail_at >= 4, "{case}");
                     break;
                 }
-                result.unwrap_err();
+                // Once the reply was counted, a failure comes with what it cost.
+                if let Ok(attempt) = &result {
+                    let not_saved = matches!(attempt.outcome, SavepointOutcome::NotSaved(_));
+                    assert!(not_saved && attempt.cost_usd.is_some(), "{case}");
+                }
+                assert_eq!(result.is_ok(), kept, "{case}");
             }
         }
     }

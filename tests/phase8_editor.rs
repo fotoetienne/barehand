@@ -871,3 +871,55 @@ async fn a_reopened_session_with_a_savepoint_shows_its_cache() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+/// The editor owns the terminal, so a warning that comes up during the check has to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_set_aside_during_the_check_is_reported_after_the_draft() {
+    let env = Env::new(
+        vec![say("first"), say("no savepoint"), say("second")],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            // Due 6 s after the turn.
+            "savepoint_lead": 86_400 - 6,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("cache warm").await;
+    let session = std::fs::read_dir(env.path("home/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let checked = || {
+        let journal = std::fs::read_to_string(session.join("log/journal.jsonl")).unwrap();
+        journal.contains("savepoint_check")
+    };
+    // As if undoing a provider switch had saved an edit.
+    let state = session.join(".state");
+    std::fs::write(state.join("switch_edit.0.json"), "{}").unwrap();
+    std::fs::write(
+        state.join("switch_edits.unreported"),
+        "switch_edit.0.json\n",
+    )
+    .unwrap();
+    assert!(!checked(), "the check came too early");
+    term.keys("a dra");
+    wait_until("the check", &term, checked).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let warning = "that edit was saved as";
+    assert!(!term.output().contains(warning), "{:?}", term.output());
+    term.keys("ft\r");
+    term.shows(warning).await;
+    term.shows("second").await;
+    assert_eq!(env.user_text(2), "a draft");
+    assert_eq!(term.output().matches(warning).count(), 1);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}

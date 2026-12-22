@@ -504,6 +504,31 @@ async fn changes_by_another_process_are_loaded_and_reported() {
     assert!(p.text().contains(report), "{}", p.text());
 }
 
+/// The call is paid for, so the user learns what it cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_cannot_be_saved_is_reported_with_its_cost() {
+    use std::os::unix::fs::PermissionsExt;
+    let slow = say(SAVEPOINT).delay(Duration::from_secs(1));
+    let env = Env::new(vec![say("one"), slow, say("two")], json!({})).await;
+    let mut p = env.spawn(&[]);
+    p.send("hello");
+    env.wait_for_requests(2).await;
+    // Only `transcript.json` is in this directory; the counters are in `.state`.
+    let dir = env.sessions()[0].clone();
+    let allow = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    allow(0o555).unwrap();
+    env.wait_for_checks(&["not_saved", "no_activity"]).await;
+    allow(0o755).unwrap();
+    p.send("go on");
+    p.wait_for("could not be saved after the reply: ").await;
+    p.wait_for("($1000.0000)").await;
+    p.wait_for("two").await;
+    // The reply was not lost.
+    assert!(env.request(2).to_string().contains("goal: ship it"));
+    assert_eq!(p.finish().await, Some(0));
+    assert!(env.read("transcript.json").contains("goal: ship it"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn headless_runs_never_ask() {
     let env = Env::new(vec![say("one")], json!({})).await;
