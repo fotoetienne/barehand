@@ -621,7 +621,9 @@ impl ModelError {
     pub fn is_request_too_large(&self) -> bool {
         self.is_context_overflow()
             && self.text().is_some_and(|text| {
-                text.contains(REQUEST_TOO_LARGE) || (self.is_413() && !names_context_window(&text))
+                // GitHub Models: "Request body too large", but the limit is in tokens.
+                let tokens = names_context_window(&text) || text.contains("tokens_limit_reached");
+                text.contains(REQUEST_TOO_LARGE) || (self.is_413() && !tokens)
             })
     }
 
@@ -1121,7 +1123,7 @@ impl ModelError {
         match &self.sent_images {
             Some(images) => format!(
                 "{}; the request had {images}",
-                error.trim_end().trim_end_matches('.')
+                error.trim_end_matches(['.', ':', ' '])
             ),
             None => error,
         }
@@ -1286,6 +1288,13 @@ mod overflow_tests {
             (stream(Some("413"), "too big"), true),
             // Tokens, not bytes.
             (http(413, "Prompt is too long"), false),
+            (
+                http(
+                    413,
+                    r#"{"error":{"code":"tokens_limit_reached","message":"Request body too large for gpt-4o model. Max size: 8000 tokens."}}"#,
+                ),
+                false,
+            ),
             (stream(Some("413"), "exceeds the context window"), false),
             (http(400, "context_length_exceeded"), false),
             (stream(Some("context_length_exceeded"), ""), false),
@@ -1297,6 +1306,10 @@ mod overflow_tests {
             assert_eq!(err.sent_images.is_some(), want, "{before}");
             assert_eq!(err.to_string() != before, want, "{before}");
         }
+        assert_eq!(
+            http(413, "").with_sent_images(&body).note_text(),
+            "HTTP 413; the request had 1 image of 1 KB (base64-encoded)"
+        );
     }
 
     #[test]
