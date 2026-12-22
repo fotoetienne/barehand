@@ -1167,7 +1167,8 @@ async fn a_headless_run_says_once_that_it_waits_for_the_network() {
     const WAITING: &str = "barehand: warning: cannot reach the API host";
     let env = Env::new(vec![]).await;
     // A label of more than 63 characters never resolves, and no name server is asked.
-    let base = format!("http://{}.invalid/v1", "x".repeat(64));
+    let host = format!("{}.invalid", "x".repeat(64));
+    let base = format!("http://user:hunter2@{host}/v1");
     let start = |args: &[&str]| {
         let mut cmd = Env::command_for(&base, &env.work(), &env.home(), args);
         // A proxy would resolve the name itself.
@@ -1185,6 +1186,8 @@ async fn a_headless_run_says_once_that_it_waits_for_the_network() {
     assert!(text.is_running() && json.is_running());
     let err = text.stderr();
     assert_eq!(err.matches(WAITING).count(), 1, "{err}");
+    assert!(err.contains(&format!("{WAITING} {host:?}: ")), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
     assert!(err.contains("\"retry_budget_s\""), "{err}");
     assert!(
         err.contains("\"unbounded_connection_retries\": false"),
