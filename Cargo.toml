@@ -100,6 +100,10 @@ name = "savepoint"
 required-features = ["cli"]
 
 [[test]]
+name = "skill_cli"
+required-features = ["cli"]
+
+[[test]]
 name = "version"
 required-features = ["cli"]
 

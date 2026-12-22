@@ -11,7 +11,7 @@ As of 2026-12-19, `barehand` ships a runnable interactive, headless, and contain
 - `crates/barehand-core`: zero-dependency pure types, cost accounting, UTF-8 middle truncation, image sniffing, retry decisions, and Anthropic cache-breakpoint selection with Kani proofs.
 - `src/providers/`: OpenAI Responses (`openai-responses`), Anthropic Messages (`anthropic`), and OpenAI Chat Completions (`openai-chat`, also for compatible hosts) providers with SSE streaming, 4-slot Anthropic prompt caching, custom HTTP headers, unified retries, and cross-provider transcript conversion.
 - `src/transcript.rs` and `src/agent.rs`: editable `transcript.json` persistence, two-stage rollback, `bash` execution, timed hooks, crash recovery, and the 8-step recovery cascade.
-- `src/cli.rs` and `src/main.rs`: interactive REPL with slash commands, headless (`-p`), and container (`--session`) modes, plus folder trust prompts and `SIGINT` and `SIGTERM` handling.
+- `src/cli.rs` and `src/main.rs`: interactive REPL with slash commands, headless (`-p`), and container (`--session`) modes, plus folder trust prompts and signal handling.
 - `verification/tla/`: TLA+ models for transcript lifecycle and recovery cascade invariants.
 
 Track remaining work in [docs/implementation-plan.md](docs/implementation-plan.md) and the repository issues.
@@ -49,7 +49,7 @@ Add `--json` to stream events (text, tool calls, usage, errors, and the final st
 
 To call `barehand` from a script or another agent, see [Headless delegation](docs/design-spec.md#headless-delegation): exit codes, what goes to stdout and stderr, folder trust, parallel runs, and how to find a session again. A headless run never asks for folder trust: in a folder you have not trusted, it leaves out `AGENTS.md`, `CLAUDE.md`, and project skills.
 
-To teach another agent to delegate to `barehand`, answer questions about it, and file issues, install the skill in [contrib/skills/barehand](contrib/skills/barehand/SKILL.md): copy the folder to where your agent reads skills, such as a project's `.agents/skills/` or `~/.agents/skills/` (`barehand` itself reads `$BAREHAND_HOME/skills/`, and `.agents/skills/` in trusted folders).
+To teach another agent to delegate to `barehand`, answer questions about it, and file issues, run `barehand skill install`. It copies the [skill](contrib/skills/barehand/SKILL.md) built into the binary to `~/.agents/skills/barehand/`. Pass `--project` to install into the current directory's `.agents/skills/`, or `--dir <path>` for the skills directory of another agent, such as `~/.claude/skills`. After you update `barehand`, run it again with `--force` to replace the old copy, including any edits you made to it. `barehand` itself reads skills from `$BAREHAND_HOME/skills/`, and from `.agents/skills/` in trusted folders.
 
 To drive a session from another program, such as an editor or a UI, run `barehand --rpc`: it reads commands from stdin and writes the same events to stdout. The protocol is in [docs/design-spec.md](docs/design-spec.md#rpc-mode---rpc).
 

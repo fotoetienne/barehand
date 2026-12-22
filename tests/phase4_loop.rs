@@ -1189,15 +1189,27 @@ mod binary {
     }
 
     fn spawn(env: &Env, dir: &Path) -> std::process::Child {
-        Command::new(env!("CARGO_BIN_EXE_barehand"))
-            .arg("--session")
+        spawn_with_sighup(env, dir, libc::SIG_DFL)
+    }
+
+    /// [`spawn`] with `SIGHUP` set to `action`, whatever the test runner inherited (`nohup`).
+    fn spawn_with_sighup(env: &Env, dir: &Path, action: libc::sighandler_t) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.arg("--session")
             .arg(dir)
             .env("BAREHAND_HOME", env.home())
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGHUP, action);
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
     }
 
     async fn wait(mut child: std::process::Child) -> std::process::Output {
@@ -1980,7 +1992,7 @@ mod binary {
         let child = spawn(&env, &dir);
         let pid = child.id() as i32;
         // Signal only once the request is in flight.
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if env.server.request_count() > 0 {
                 break;
             }
@@ -2009,6 +2021,129 @@ mod binary {
     #[tokio::test(flavor = "multi_thread")]
     async fn sigint_interrupts_and_exits_130() {
         interrupted_run(libc::SIGINT, 130).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_interrupts_and_exits_129() {
+        interrupted_run(libc::SIGHUP, 129).await;
+    }
+
+    /// A closed terminal stops the running command too, as `SIGTERM` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_kills_the_running_command() {
+        let env = Env::new(vec![
+            call("c1", "touch started; sleep 4; echo late > late"),
+            say("never asked"),
+        ])
+        .await;
+        let dir = container(&env, "run it");
+        let mut child = spawn(&env, &dir);
+        let pid = child.id() as i32;
+        let started = env.work().join("started");
+        for _ in 0..1200 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !started.exists() {
+            child.kill().unwrap();
+            panic!("the command did not start: {:?}", wait(child).await);
+        }
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after the signal");
+        assert_eq!(out.status.code(), Some(129), "{out:?}");
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+        let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+        assert!(result.starts_with("# interrupted"), "{result}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !env.work().join("late").exists(),
+            "the command outlived the run"
+        );
+    }
+
+    /// A closed terminal can send `SIGHUP` twice, from the shell and from the kernel, a few
+    /// milliseconds apart. The second one must not cut the cleanup short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_doubled_sighup_still_saves_the_session() {
+        for gap in [Duration::from_micros(500), Duration::from_millis(3)] {
+            let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+            let dir = container(&env, "wait for the signal");
+            let child = spawn(&env, &dir);
+            let pid = child.id() as i32;
+            for _ in 0..1200 {
+                if env.server.request_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(env.server.request_count() > 0, "no request arrived");
+            // SAFETY: `pid` is our own live child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            std::thread::sleep(gap);
+            // SAFETY: as above; the process cannot have been reaped yet.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+                .await
+                .expect("the process exits after the signal");
+            assert_eq!(out.status.code(), Some(129), "{gap:?}: {out:?}");
+            assert_eq!(disk_meta(&dir)["status"], "interrupted", "{gap:?}");
+            let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+            assert!(result.starts_with("# interrupted"), "{gap:?}: {result}");
+        }
+    }
+
+    /// After a hangup nothing can be written to the terminal; that must not cause a panic,
+    /// which would exit with `101`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_exits_129_when_stderr_is_gone() {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let mut child = spawn(&env, &dir);
+        for _ in 0..1200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // The session line is out by now; only the final lines are left to write.
+        drop(child.stderr.take());
+        // SAFETY: the pid is our own live child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGHUP) }, 0);
+        assert_eq!(exit_code(child).await, Some(129));
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+    }
+
+    /// Under `nohup` a hangup is not an interruption.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ignored_sighup_stays_ignored() {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let mut child = spawn_with_sighup(&env, &dir, libc::SIG_IGN);
+        let pid = child.id() as i32;
+        for _ in 0..1200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(child.try_wait().unwrap().is_none(), "SIGHUP ended the run");
+        assert_eq!(disk_meta(&dir)["status"], "running");
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after SIGTERM");
+        assert_eq!(out.status.code(), Some(143), "{out:?}");
     }
 }
 
@@ -2728,7 +2863,9 @@ async fn a_rejected_edit_after_a_clean_recovery_keeps_the_recovered_call_and_its
     assert_eq!(text.matches("lost: bash: make deploy").count(), 1, "{text}");
     // What was kept comes from the previous process, not from this turn.
     assert!(
-        text.contains("the tool calls and results since the last accepted request were kept"),
+        text.contains(
+            "the messages, tool calls and results this process added since the last accepted request were kept"
+        ),
         "{text}"
     );
     // Stage 2 still falls back to bare `last_good`.
@@ -2781,6 +2918,190 @@ async fn recovered_images_stripped_before_an_edit_stay_out_of_its_rollback() {
     assert!(!stage1.contains("BADEDIT"), "{stage1}");
     assert!(!stage1.contains("base64,AAAA"), "{stage1}");
     assert!(stage1.contains("lost: bash: make deploy"), "{stage1}");
+}
+
+/// A message whose request failed is in `transcript.json` but not in `last_good`. A rejected
+/// edit made before a request is accepted must keep it, with or without a recovered call.
+#[tokio::test]
+async fn a_rejected_edit_keeps_a_user_message_whose_request_failed() {
+    for recovered in [false, true] {
+        let env = Env::new(vec![
+            http_error(500, "down"),
+            http_error(400, BAD_HISTORY),
+            say("ok"),
+        ])
+        .await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        if recovered {
+            write_inflight(&dir, &[bash_item("c1", "make deploy", "completed")]);
+        }
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.submit_user_message("PRECIOUS").unwrap();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Error, "recovered={recovered}");
+        assert!(flat(&disk_items(&dir.join("transcript.json"))).contains("PRECIOUS"));
+        append_bad_item(&dir);
+
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "recovered={recovered}");
+        assert!(body_json(&env, 1).contains("BADEDIT"));
+        let stage1 = body_json(&env, 2);
+        assert!(!stage1.contains("BADEDIT"), "{stage1}");
+        assert_eq!(stage1.matches("PRECIOUS").count(), 1, "{stage1}");
+        let calls = usize::from(recovered);
+        assert_eq!(stage1.matches("lost: bash: make deploy").count(), calls);
+        assert_eq!(stage1.matches("function_call_output").count(), calls);
+        let saved = flat(&disk_items(&dir.join("transcript.json")));
+        assert_eq!(saved.matches("PRECIOUS").count(), 1, "{saved}");
+    }
+}
+
+/// An interrupted turn saves its calls, their results and the interrupt note without an
+/// acceptance. A rejected edit made before the next one keeps each of them once in Stage 1.
+#[tokio::test]
+async fn a_rejected_edit_keeps_the_output_of_an_interrupted_turn_once() {
+    use barehand::config::ProviderKind;
+    for provider in [ProviderKind::OpenaiResponses, ProviderKind::Anthropic] {
+        let anthropic = provider == ProviderKind::Anthropic;
+        let (calls, task, bad, done) = if anthropic {
+            let raw = String::from_utf8(mock_server::fixture("anthropic_tool_use.sse")).unwrap();
+            let slow = raw.replace(
+                r#"{\"command\": \"pwd\"}"#,
+                r#"{\"command\": \"touch started; sleep 30\"}"#,
+            );
+            assert_ne!(slow, raw);
+            (
+                Reply::sse_bytes(slow.as_bytes()),
+                json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+                json!({"role": "user", "content": [{"type": "text", "text": "BADEDIT"}]}),
+                Reply::sse("anthropic_text.sse"),
+            )
+        } else {
+            (
+                completed(json!([
+                    bash_item("toolu_01", "ls -la", "completed"),
+                    bash_item("toolu_02", "touch started; sleep 30", "completed"),
+                ])),
+                user_text("task"),
+                bad_item(),
+                say("ok"),
+            )
+        };
+        let env = Env::new(vec![calls, http_error(400, BAD_HISTORY), done]).await;
+        let mut cfg = env.cfg();
+        if anthropic {
+            cfg.api_base = Some(env.server.root());
+            cfg.model = Some("claude-sonnet-4-6".into());
+        }
+        cfg.provider = provider;
+        let dir = saved_session(&env, &[task]);
+        let mut agent = env.reopen(&dir, cfg);
+        let (token, started) = (agent.cancel_token(), env.work().join("started"));
+        tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            token.cancel();
+        });
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Interrupted, "{provider:?}");
+        assert!(!agent.meta().transcript_edit_pending);
+
+        let path = dir.join("transcript.json");
+        let mut items = disk_items(&path);
+        items.push(bad);
+        write_bytes_atomic(&path, &TranscriptStore::serialize_items(&items).unwrap()).unwrap();
+        agent.rearm();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(
+            out.status,
+            SessionStatus::Done,
+            "{provider:?}: {}",
+            out.text
+        );
+        assert!(body_json(&env, 1).contains("BADEDIT"));
+        let stage1 = body_json(&env, 2);
+        assert!(!stage1.contains("BADEDIT"), "{stage1}");
+        let note = "the user interrupted your previous turn";
+        assert_eq!(stage1.matches(note).count(), 1, "{stage1}");
+        for id in ["toolu_01", "toolu_02"] {
+            let (call, result) = if anthropic {
+                (
+                    format!(r#""id":"{id}""#),
+                    format!(r#""tool_use_id":"{id}""#),
+                )
+            } else {
+                (
+                    format!(r#""call_id":"{id}","name""#),
+                    format!(r#""call_id":"{id}","output""#),
+                )
+            };
+            assert_eq!(
+                stage1.matches(&call).count(),
+                1,
+                "{provider:?} {id}: {stage1}"
+            );
+            assert_eq!(
+                stage1.matches(&result).count(),
+                1,
+                "{provider:?} {id}: {stage1}"
+            );
+        }
+    }
+}
+
+/// The note must say so when a rollback removes a user message: in Stage 2, or already in
+/// Stage 1 when a restart emptied the tail (which then holds only the note about the edit).
+#[tokio::test]
+async fn a_rollback_that_removes_a_user_message_says_so() {
+    for restart in [false, true] {
+        let mut replies = vec![http_error(500, "down"), http_error(400, BAD_HISTORY)];
+        if !restart {
+            replies.push(http_error(400, BAD_HISTORY));
+        }
+        replies.push(say("ok"));
+        let last = replies.len() - 1;
+        let env = Env::new(replies).await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.submit_user_message("PRECIOUS").unwrap();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Error, "restart={restart}");
+        if restart {
+            drop(agent);
+            agent = env.reopen(&dir, env.cfg());
+            agent.start().unwrap();
+        }
+        append_bad_item(&dir);
+
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "restart={restart}");
+        assert_eq!(env.server.request_count(), last + 1, "restart={restart}");
+        let sent = body_json(&env, last);
+        assert!(!sent.contains("BADEDIT"), "{sent}");
+        assert!(!sent.contains("PRECIOUS"), "{sent}");
+        let note = if restart {
+            "such as user messages saved before a restart, was removed"
+        } else {
+            "anything added since then, including user messages, was removed"
+        };
+        assert_eq!(sent.matches(note).count(), 1, "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_user_message_leaves_the_tail_once_a_request_with_it_is_accepted() {
+    let env = Env::new(vec![say("ok"), http_error(400, BAD_HISTORY), say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.submit_user_message("PRECIOUS").unwrap();
+    agent.run_turn(false).await.unwrap();
+    append_bad_item(&dir);
+    agent.run_turn(false).await.unwrap();
+    // `last_good` holds it now, so the rollback must not add it again.
+    let restored = body_json(&env, 2);
+    assert!(!restored.contains("BADEDIT"), "{restored}");
+    assert_eq!(restored.matches("PRECIOUS").count(), 1, "{restored}");
 }
 
 /// A session whose process died in the save of a finished turn: `transcript.json` and
@@ -6501,4 +6822,61 @@ async fn the_cost_of_a_savepoint_is_that_of_its_own_call() {
     let cost = attempt.cost_usd.unwrap();
     assert!(cost > 0.0);
     assert!((agent.meta().cost_usd - before - cost).abs() < 1e-12);
+}
+
+/// The rollback of a rejected edit brings back a savepoint together with its request, and
+/// nothing of an attempt that was discarded.
+#[tokio::test]
+async fn a_rejected_edit_made_after_a_savepoint_keeps_the_savepoint() {
+    use barehand::savepoint::SavepointOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    let savepoint = "<!-- savepoint -->\ngoal: ship it";
+    for (reply, saved, kept) in [
+        (say(savepoint), true, true),
+        (say(savepoint), false, true),
+        (empty(), true, false),
+    ] {
+        let case = format!("saved {saved}, kept {kept}");
+        let env = Env::new(vec![
+            say("one"),
+            reply,
+            http_error(400, BAD_HISTORY),
+            say("two"),
+        ])
+        .await;
+        let mut agent = idle_agent(&env, env.cfg()).await;
+        let dir = agent.session().dir.clone();
+        let allow = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        if !saved {
+            // `transcript.json` cannot be replaced; the files in `.state` can.
+            allow(0o555);
+        }
+        let attempt = agent.check_savepoint(true).await;
+        allow(0o755);
+        let attempt = attempt.unwrap().unwrap();
+        let not_saved = matches!(attempt.outcome, SavepointOutcome::NotSaved(_));
+        assert_eq!(not_saved, !saved, "{case}: {attempt:?}");
+
+        append_bad_item(&dir);
+        agent.submit_user_message("go on").unwrap();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "{case}: {}", out.text);
+        assert_eq!(env.server.request_count(), 4, "{case}");
+        assert!(body_json(&env, 2).contains("BADEDIT"), "{case}");
+        let sent = body_json(&env, 3);
+        assert!(!sent.contains("BADEDIT"), "{case}: {sent}");
+        for (text, count) in [
+            (
+                "the prompt cache for this session expires",
+                usize::from(kept),
+            ),
+            ("goal: ship it", usize::from(kept)),
+            ("go on", 1),
+        ] {
+            assert_eq!(sent.matches(text).count(), count, "{case}, {text}: {sent}");
+        }
+        assert_eq!(disk_items(&dir.join("transcript.json")), agent.items());
+    }
 }

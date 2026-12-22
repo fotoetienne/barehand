@@ -1,5 +1,6 @@
 mod bug_report;
 mod docs;
+mod skill;
 
 use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
@@ -246,6 +247,9 @@ enum Cmd {
     /// Read the transcript of a session.
     #[command(subcommand)]
     Transcript(TranscriptCmd),
+    /// Manage the skill that teaches other agents to use barehand.
+    #[command(subcommand)]
+    Skill(SkillCmd),
 }
 
 #[derive(Clone, Subcommand)]
@@ -258,6 +262,22 @@ enum TranscriptCmd {
         /// Start at this item.
         #[arg(long, value_name = "IDX", default_value_t = 0)]
         from: usize,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum SkillCmd {
+    /// Copy the skill built into this binary to ~/.agents/skills/barehand/.
+    Install {
+        /// Install into ./.agents/skills/barehand/ instead.
+        #[arg(long, conflicts_with = "dir")]
+        project: bool,
+        /// Install into <PATH>/barehand/ instead, such as ~/.claude/skills.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Replace an installed skill that was edited or came from another version.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -756,15 +776,23 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     exit_on_signals();
     match result {
         Ok(outcome) => {
+            use std::io::Write;
+            // Not `eprintln!` or `println!`: after `SIGHUP` the terminal may be gone, and a
+            // failed write must not panic and change the exit code. A slow reader is waited
+            // for, so the reason for a failure is not cut off; a signal still ends the wait.
+            let mut stderr = std::io::stderr();
             let name = barehand::journal::status_name(outcome.status);
-            eprintln!("barehand: {name}");
+            let _ = writeln!(stderr, "barehand: {name}");
             if let Some(e) = &outcome.result_error {
-                eprintln!("barehand: warning: could not write log/result.md: {e}");
+                let _ = writeln!(
+                    stderr,
+                    "barehand: warning: could not write log/result.md: {e}"
+                );
             }
             if outcome.status != SessionStatus::Done {
-                eprintln!("barehand: {}", outcome.summary);
+                let _ = writeln!(stderr, "barehand: {}", outcome.summary);
             } else if !cli.json {
-                println!("{}", outcome.summary);
+                let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
             emit_end(
                 events,
@@ -962,6 +990,11 @@ fn main() {
                 *from,
             ));
         }
+        Some(Cmd::Skill(SkillCmd::Install {
+            project,
+            dir,
+            force,
+        })) => std::process::exit(skill::install(*project, dir.clone(), *force)),
         None => {}
     }
     if cli.rpc && std::io::stdin().is_terminal() {
