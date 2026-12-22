@@ -93,6 +93,26 @@ fn headless_exit_codes_follow_spec() {
         129
     );
     assert_eq!(S::Interrupted.headless_exit_code(None), 130);
+    // A signal that came too late to interrupt the run.
+    for (signal, code) in [
+        (InterruptSignal::Int, 130),
+        (InterruptSignal::Term, 143),
+        (InterruptSignal::Hup, 129),
+    ] {
+        for status in [
+            S::Done,
+            S::StoppedMaxTurns,
+            S::StoppedMaxCost,
+            S::StoppedRefusal,
+            S::StoppedIncomplete,
+            S::ContextFull,
+        ] {
+            assert_eq!(status.headless_exit_code(Some(signal)), code, "{status:?}");
+        }
+        for status in [S::Error, S::StoppedUsageLimit, S::Running] {
+            assert_eq!(status.headless_exit_code(Some(signal)), 1, "{status:?}");
+        }
+    }
 }
 
 #[test]

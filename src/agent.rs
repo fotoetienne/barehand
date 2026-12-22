@@ -1949,7 +1949,8 @@ impl Agent {
     /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
     /// task, write `log/result.md`, and map the status to an exit code. After
     /// [`Agent::handle_signals`], `SIGINT`, `SIGTERM`, and `SIGHUP` cancel the turn, close
-    /// open tool calls, and end the run as `interrupted`.
+    /// open tool calls, and end the run as `interrupted`. One that comes later, while the final
+    /// status is saved, only decides the exit code, unless the run failed.
     pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
         self.failure_recorded = false;
         self.result_error = None;
@@ -1958,6 +1959,7 @@ impl Agent {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
         };
+        self.settle_signals().await;
         let exit_code = outcome.status.headless_exit_code(self.caught_signal());
         Ok(HeadlessOutcome {
             status: outcome.status,
@@ -1965,6 +1967,19 @@ impl Agent {
             exit_code,
             result_error: self.result_error.take(),
         })
+    }
+
+    /// Lets the watcher record a signal that came during the final save. The save does not yield,
+    /// so on a current-thread runtime the watcher could not run until now.
+    async fn settle_signals(&self) {
+        let watching = self
+            .signal_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if watching && self.caught_signal().is_none() {
+            tokio::time::sleep(SIGNAL_SETTLE).await;
+        }
     }
 
     async fn run_headless_inner(&mut self) -> Result<TurnOutcome, AgentError> {
@@ -3868,6 +3883,10 @@ fn strip_known_tool_uses(
 #[cfg(unix)]
 pub(crate) const HANGUP_WINDOW: Duration = Duration::from_millis(100);
 
+/// How long a finished headless run waits for [`watch_signals`] to record a signal that has
+/// already arrived.
+const SIGNAL_SETTLE: Duration = Duration::from_millis(10);
+
 /// The time after a `SIGHUP` in which a `SIGINT` or `SIGTERM` is no request to hurry. Signals
 /// sent together can arrive in any order, so one sent before the `SIGHUP` can come after it.
 #[cfg(unix)]
@@ -4197,6 +4216,51 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), agent.cancel.cancelled())
             .await
             .expect("the watcher still acts on signals");
+    }
+
+    /// The save blocks the only thread, so the watcher sees the signal only afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_during_the_final_save_decides_the_exit_code_unless_the_run_failed() {
+        let _serial = SIGNAL_TESTS.lock().await;
+        for (task, status, code) in [
+            ("task", SessionStatus::StoppedMaxTurns, 143),
+            (" ", SessionStatus::Error, 1),
+        ] {
+            let root = tempfile::TempDir::new().unwrap();
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = root.path().to_path_buf();
+            cfg.max_turns = Some(0);
+            let mut agent = Agent::create(root.path().join("sessions"), cfg)
+                .barehand_home(root.path())
+                .task(task)
+                .build()
+                .unwrap();
+            agent.handle_signals().unwrap();
+            let meta_path = agent.session().meta_path();
+            let saved_status = move || {
+                let meta = std::fs::read(&meta_path).unwrap();
+                serde_json::from_slice::<Value>(&meta).unwrap()["status"].clone()
+            };
+            let want = json!(crate::journal::status_name(status));
+            let (now, last) = (saved_status.clone(), want.clone());
+            let raised = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let once = raised.clone();
+            // The write after the one of the final status: `log/result.md`.
+            failpoint::watch(Some(Box::new(move || {
+                if now() == last && !once.swap(true, Ordering::SeqCst) {
+                    // SAFETY: the handler is installed, so this only wakes the watcher.
+                    unsafe { libc::raise(libc::SIGTERM) };
+                }
+            })));
+            let out = agent.run_headless().await.unwrap();
+            failpoint::watch(None);
+            assert!(raised.load(Ordering::SeqCst), "{status:?}");
+            assert_eq!(agent.caught_signal(), Some(InterruptSignal::Term));
+            assert_eq!((out.status, out.exit_code), (status, code));
+            assert_eq!(saved_status(), want);
+        }
     }
 
     /// A signal after the host cancelled the run itself is the first one, not the second.

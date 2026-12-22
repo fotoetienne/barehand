@@ -191,6 +191,8 @@ Process exit codes in headless mode:
 | `error`, `stopped_usage_limit`, `SessionBusy`, invalid CLI or config | `1` |
 | `interrupted` (`SIGINT`, `SIGTERM`, or `SIGHUP`) | `130` (`SIGINT`), `143` (`SIGTERM`), or `129` (`SIGHUP`) after cancelling, running `interrupted()`, setting `status = "interrupted"`, and saving `transcript.json`, `meta.json`, and `log/result.md` |
 
+A signal that comes after the last cancellation check, while the final files are saved, changes `0` and `2` to `130`, `143`, or `129`. The status stays the final one, such as `done`, and the reply and `session_end` are still written, with that exit code in the event. A failed run keeps `1`.
+
 #### Headless delegation
 
 What a program or agent that calls `barehand -p` (or `--session <dir>`) can rely on. Bugs that break these rules, or make them surprising, are linked where they apply.
@@ -229,7 +231,8 @@ Text and tool output from before the final reply appear only with `--json` and i
 | `--max-cost` when the session's cost is unknown: a response had neither a cost reported by the provider nor usage that can be priced | `1`, after that response | `error` |
 | Bad arguments or configuration, missing API key, blank prompt, unknown session, session in use | `1` | None recorded |
 | `SIGINT`, `SIGTERM`, or `SIGHUP` during the run | `130`, `143`, `129` | `interrupted` |
-| `SIGINT`, `SIGTERM`, or `SIGHUP` after the run, while the final output is written | `130`, `143`, `129` | The final status, such as `done` |
+| `SIGINT`, `SIGTERM`, or `SIGHUP` after the run, while its final files are saved | `130`, `143`, `129`, after the final output is written; `1` if the run failed | The final status, such as `done` |
+| `SIGINT`, `SIGTERM`, or `SIGHUP` after the run, while the final output is written | `130`, `143`, `129`, at once | The final status, such as `done` |
 | `SIGINT`, `SIGTERM`, or `SIGHUP` during startup (before `session_start`, or up to just after the session line), for example while `-p -` waits for input | Killed by the signal (a shell also shows `130`, `143`, or `129`) | None recorded, or `idle` |
 | `SIGHUP` when the caller set it to be ignored (`nohup`) | No effect; the run goes on | Unchanged |
 

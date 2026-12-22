@@ -1984,6 +1984,73 @@ mod binary {
         }
     }
 
+    /// The run is over, so it stays `done` and its output is still written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signal_during_the_final_save_of_a_done_run_only_changes_the_exit_code() {
+        use std::io::{BufRead, BufReader, Read};
+        async fn round(json: bool, signal: i32) {
+            // The `finish` line of the journal holds the reply, which overfills the pipe, so the
+            // final save blocks between `meta.json` and `log/result.md` until the test reads on.
+            let reply = "x".repeat(1 << 20);
+            let env = Env::new(vec![say(&reply)]).await;
+            let dir = container(&env, "say a lot");
+            std::fs::create_dir_all(dir.join("log")).unwrap();
+            let journal = dir.join("log/journal.jsonl");
+            let made = Command::new("mkfifo").arg(&journal).status().unwrap();
+            assert!(made.success());
+            let mut cmd = json_command(&env, &dir);
+            if !json {
+                cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+                cmd.arg("--session")
+                    .arg(&dir)
+                    .env("BAREHAND_HOME", env.home())
+                    .env_remove("BAREHAND_SESSION")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
+            default_sighup(&mut cmd);
+            let child = cmd.spawn().unwrap();
+            let pid = child.id() as i32;
+            let session = dir.clone();
+            let run = tokio::task::spawn_blocking(move || {
+                let mut journal = BufReader::new(std::fs::File::open(journal).unwrap());
+                let mut line = String::new();
+                while !line.contains("\"kind\":\"assistant\"") {
+                    line.clear();
+                    assert!(journal.read_line(&mut line).unwrap() > 0, "early EOF");
+                }
+                while disk_meta(&session)["status"] != "done" {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // SAFETY: `pid` is our own child, not reaped yet.
+                assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!session.join("log/result.md").exists(), "still saving");
+                let rest = std::thread::spawn(move || journal.read_to_end(&mut Vec::new()));
+                let out = child.wait_with_output().unwrap();
+                rest.join().unwrap().unwrap();
+                out
+            });
+            let out = or_kill(pid, run).await;
+            assert_eq!(out.status.code(), Some(128 + signal), "{json}");
+            if json {
+                let events = parse_events(&out.stdout);
+                let end = events.last().unwrap();
+                assert_eq!(end["status"], "done", "{signal}");
+                assert_eq!(end["exit_code"], 128 + signal);
+                assert_eq!(end["summary"], reply);
+            } else {
+                assert!(out.stdout == format!("{reply}\n").as_bytes(), "{signal}");
+            }
+            assert_eq!(disk_meta(&dir)["status"], "done", "{signal}");
+            let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+            assert!(result.starts_with("# done\n"), "{signal}");
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            tokio::join!(round(false, signal), round(true, signal));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_signal_ends_a_final_write_the_reader_does_not_drain() {
         use std::io::{BufRead, BufReader};

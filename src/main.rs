@@ -960,14 +960,17 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
                 // Not `println!`, for the same reason as in `say`.
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
+            // Not `outcome.exit_code`: the watcher may have taken a signal since then, just before
+            // the handlers above replaced it.
+            let exit_code = outcome.status.headless_exit_code(agent.caught_signal());
             emit_end(
                 events,
                 Some(&agent),
                 outcome.status,
                 &outcome.summary,
-                outcome.exit_code,
+                exit_code,
             );
-            outcome.exit_code
+            exit_code
         }
         Err(e) => fail_headless(events, Some(&agent), &e.to_string()),
     }
