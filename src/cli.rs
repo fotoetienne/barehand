@@ -17,12 +17,14 @@ use crate::agent::{
 };
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
+use crate::attach;
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
 use crate::input::{Control, Input, Picked, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
+use crate::message::{ImageAttachment, ImageError, ImageReader, UserMessage};
 use crate::output::{Printer, SessionPrinter, Shown};
 use crate::picker::{Row, one_line};
 use crate::resume::{
@@ -84,8 +86,11 @@ const HELP: &str = "\
 /context                  show context size and cache state
 /cost                     show tokens and cost so far
 /output [n]               show the full output of tool call n, or of the last one
+/paste [message]          attach the image on the clipboard to message, or to the prompt
 /exit                     leave (Ctrl-D also works)
 Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
+@path/to/image.png in a message, or a dropped file, attaches an image; Ctrl-V attaches the one
+on the clipboard, also while a turn runs.
 Ctrl-C interrupts the running turn; the session stays resumable.
 What you send while a turn runs is queued: the model gets it with its next call.
 Of the commands, only /help works then.";
@@ -600,7 +605,7 @@ struct Undo {
     old: PathBuf,
     decision: ResumeDecision,
     /// What the user sent to the fresh session.
-    prompts: Vec<String>,
+    prompts: Vec<UserMessage>,
 }
 
 struct Ui {
@@ -886,7 +891,8 @@ async fn run_async(opts: Options) -> i32 {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(cmd) = as_command(line).filter(|_| !is_initial) {
+        let reader = agent.image_reader();
+        if let Some(cmd) = as_command(line, &reader).filter(|_| !is_initial) {
             let exact = resuming.exact();
             match command(&ui, &mut agent, cmd, exact, &mut input, &mut signals).await {
                 Command::Continue => {}
@@ -895,6 +901,15 @@ async fn run_async(opts: Options) -> i32 {
                     return terminate(&mut agent, sig);
                 }
                 Command::Exit => return leave(&mut agent),
+                Command::Paste(text) => match attach::paste() {
+                    Ok(image) if !text.is_empty() => pending = Some(format!("{image} {text}")),
+                    Ok(image) => {
+                        if !input.draft(&format!("{image} ")) {
+                            try_eprintln!("barehand: usage without the editor: /paste <message>");
+                        }
+                    }
+                    Err(e) => try_eprintln!("barehand: {}", sanitize(&e)),
+                },
                 Command::Reopen => {
                     let old = match reopen(&ui, &mut agent, undo.as_ref()) {
                         Ok(old) => old,
@@ -907,7 +922,7 @@ async fn run_async(opts: Options) -> i32 {
                     resuming.keep_whole(&agent);
                     let prompts = undo.take().map(|u| u.prompts).unwrap_or_default();
                     let mut submitted = false;
-                    for prompt in &prompts {
+                    for prompt in prompts {
                         match agent.submit_user_message(prompt) {
                             Ok(()) => submitted = true,
                             Err(e) => try_eprintln!("barehand: {e}"),
@@ -943,6 +958,18 @@ async fn run_async(opts: Options) -> i32 {
             }
             continue;
         }
+        // Before a fresh session is made for it.
+        let message = match attach::message(line, &reader) {
+            Ok(message) => message,
+            Err(e) => {
+                try_eprintln!("{}", not_attached(&e));
+                input.draft(line);
+                continue;
+            }
+        };
+        if let Some(note) = attached(&message) {
+            try_eprintln!("{note}");
+        }
         match agent.sync_with_disk() {
             Ok(true) => try_eprintln!("barehand: {RELOADED}"),
             Ok(false) => {}
@@ -968,12 +995,12 @@ async fn run_async(opts: Options) -> i32 {
                 continue;
             }
         }
-        if let Err(e) = agent.submit_user_message(line) {
+        if let Err(e) = agent.submit_user_message(message.clone()) {
             try_eprintln!("barehand: {e}");
             continue;
         }
         if let Some(undo) = &mut undo {
-            undo.prompts.push(line.to_string());
+            undo.prompts.push(message);
         }
         let sent = undo.as_mut().map(|u| &mut u.prompts);
         match run_turns(&ui, &mut agent, &mut input, &mut signals, sent).await {
@@ -1013,8 +1040,26 @@ fn entered(text: &str) -> &str {
 /// The slash command in what [`entered`] returned, if it is one. Commands take one line, so pasted
 /// text that starts with a path is a message. A line end after the only line does not count: it
 /// comes with a copied command, and with one typed before the editor was open.
-fn as_command(entered: &str) -> Option<&str> {
-    entered.strip_prefix('/').filter(|c| !c.contains('\n'))
+///
+/// Neither is a line that starts with the path of an image: the file was dropped on the prompt.
+fn as_command<'a>(entered: &'a str, reader: &ImageReader) -> Option<&'a str> {
+    entered
+        .strip_prefix('/')
+        .filter(|c| !c.contains('\n') && !attach::starts_with_image(entered, &reader.workdir))
+}
+
+/// What to print when an image in a message cannot be attached.
+fn not_attached(e: &ImageError) -> String {
+    format!(
+        "barehand: the message was not sent: {}; to send the name as text, put it in backquotes",
+        sanitize(&e.to_string())
+    )
+}
+
+/// Names the images of `message`, if it has any.
+fn attached(message: &UserMessage) -> Option<String> {
+    let paths: Vec<&str> = message.images.iter().map(ImageAttachment::path).collect();
+    (!paths.is_empty()).then(|| format!("barehand: attached {}", sanitize(&paths.join(", "))))
 }
 
 impl Ui {
@@ -1552,23 +1597,25 @@ async fn run_turns(
     agent: &mut Agent,
     input: &mut Input,
     signals: &mut Signals,
-    mut sent: Option<&mut Vec<String>>,
+    mut sent: Option<&mut Vec<UserMessage>>,
 ) -> TurnEnd {
     let queue = agent.message_queue();
+    let reader = agent.image_reader();
     let look = input.look();
     // The queue can also have the message the turn is for, which is the first one then.
     let typed = Cell::new(0);
     let waiting = || queue.len().min(typed.get());
-    // Returns whether a message was queued that was sent after the turn was cancelled.
+    // Returns whether a message was queued that was sent after the turn was cancelled. The error is
+    // what to print about one that was not sent, and its text.
     let mut typed_ahead = |entered: Typed, late: bool| {
         let after = matches!(&entered, Typed::Text { after_cancel, .. } if *after_cancel);
-        let message = ui.typed_ahead(entered, late, &queue, &look);
+        let message = ui.typed_ahead(entered, late, &queue, &reader, &look)?;
         let queued = message.is_some();
         typed.set(typed.get() + usize::from(queued));
         if let (Some(sent), Some(message)) = (&mut sent, message) {
             sent.push(message);
         }
-        queued && after
+        Ok::<_, (String, String)>(queued && after)
     };
     loop {
         let mut ahead = input.type_ahead(&ui.printer, &turn_label(waiting()));
@@ -1597,7 +1644,14 @@ async fn run_turns(
                         ahead.give_up(&ui.printer);
                         return std::future::pending().await;
                     };
-                    after_cancel |= typed_ahead(typed, false);
+                    match typed_ahead(typed, false) {
+                        Ok(after) => after_cancel |= after,
+                        Err((note, text)) => {
+                            // In this order: the note wakes the editor.
+                            ahead.give_back(text);
+                            ui.printer.note(&note);
+                        }
+                    }
                 }
             })
             .await;
@@ -1627,7 +1681,13 @@ async fn run_turns(
                 .end_type_ahead(ahead, &ui.printer, signals, stopped)
                 .await;
             for typed in rest {
-                after_cancel |= typed_ahead(typed, true);
+                match typed_ahead(typed, true) {
+                    Ok(after) => after_cancel |= after,
+                    Err((note, text)) => {
+                        ui.printer.note(&note);
+                        input.draft(&text);
+                    }
+                }
             }
             let ending = stopped.is_some_and(Sig::ends_session);
             if !queue.is_empty() {
@@ -1655,14 +1715,16 @@ async fn run_turns(
 
 impl Ui {
     /// Handles what the user entered during a turn, or `late`, before the editor noticed that the
-    /// turn was over. Returns the message if it was one, which is queued then.
+    /// turn was over. Returns the message if it was one, which is queued then. The error is what
+    /// to print about one whose image cannot be attached, and its text.
     fn typed_ahead(
         &self,
         typed: Typed,
         late: bool,
         queue: &MessageQueue,
+        reader: &ImageReader,
         look: impl Fn(&str) -> String,
-    ) -> Option<String> {
+    ) -> Result<Option<UserMessage>, (String, String)> {
         let text = match typed {
             Typed::Text { text, .. } => text,
             Typed::Eof => {
@@ -1671,14 +1733,14 @@ impl Ui {
                 } else {
                     "barehand: a turn is running; Ctrl-C stops it, and Ctrl-D leaves then"
                 });
-                return None;
+                return Ok(None);
             }
         };
         let text = entered(&text);
         if text.is_empty() {
-            return None;
+            return Ok(None);
         }
-        if let Some(cmd) = as_command(text) {
+        if let Some(cmd) = as_command(text, reader) {
             match cmd.split_whitespace().next().unwrap_or("") {
                 "help" | "?" => self.printer.line(HELP),
                 name => {
@@ -1691,11 +1753,16 @@ impl Ui {
                         .note(&format!("barehand: /{} was not run: {why}", sanitize(name)));
                 }
             }
-            return None;
+            return Ok(None);
         }
+        let message =
+            attach::message(text, reader).map_err(|e| (not_attached(&e), text.to_string()))?;
         self.printer.queued(&look(text));
-        queue.push(text);
-        Some(text.to_string())
+        if let Some(note) = attached(&message) {
+            self.printer.note(&note);
+        }
+        queue.push(message.clone());
+        Ok(Some(message))
     }
 
     /// Saves the messages a turn did not get to, of which the user typed `count` meanwhile. The
@@ -1747,6 +1814,8 @@ enum Command {
     Terminate(Sig),
     Switch(Target),
     Reopen,
+    /// Attach the image on the clipboard to this message, or to the next one if it is empty.
+    Paste(String),
 }
 
 /// Whether the session in `dir` is the one `agent` has open. Compares directory names: the listed path
@@ -1822,6 +1891,7 @@ async fn command(
             running: Some(agent.config().provider),
         }),
         "reopen" => Command::Reopen,
+        "paste" => Command::Paste(cmd.trim_start()[name.len()..].trim().to_string()),
         "resume" => match args.first() {
             None => {
                 let sessions = list_sessions(&ui.sessions.root);

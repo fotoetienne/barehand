@@ -83,7 +83,7 @@ The clock compares nothing else. An edited transcript, a history that a provider
 
 Every line in `log/journal.jsonl` is a JSON object with `{"ts": <f64 unix secs>, "turn": <u64>, "kind": <string>, ...}`:
 
-- `user`: `text`, `images` (usize), `queued` (bool), `context_only` (bool).
+- `user`: `text`, `images` (usize, how many are attached), `queued` (bool), `context_only` (bool).
 - `assistant`: `text`.
 - `reasoning`: `text` (streamed reasoning summary, written only after the response succeeds).
 - `model_call`: `request` (trace index), `model`, `request_model`, `status`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd` (or `null`), `latency_s`, `incomplete`.
@@ -157,7 +157,7 @@ Stdout carries one JSON object per line, flushed as each event occurs, and nothi
 
 | `type` | Fields | When | Effect and `result` |
 |---|---|---|---|
-| `submit` | `text` | after `ready` | Starts a turn (`{"queued": false}`), or queues the message during one (`{"queued": true}`). |
+| `submit` | `text`, optional `images` (array of paths) | after `ready` | Starts a turn (`{"queued": false}`), or queues the message during one (`{"queued": true}`). Relative paths start at the session's `workdir`. With an image, `text` can be empty. If an image is missing, unsupported, or too large, the command fails and nothing is sent. The files are not needed after the response. |
 | `cancel` | | during a turn | Cancels it, as `SIGINT` does. |
 | `model` | `model`, optional `provider`, `effort`; with another provider also `api_base`, `api_key_env`, `no_key` (bool), `send_headers` (bool) | between turns | Switches the model for this run, or to another provider for the session (see [Cross-provider transcript conversion](#cross-provider-transcript-conversion)). `model` can be a [preset](#presets), whose effort `effort` replaces. Returns `provider`, `model`, `effort`. With custom headers set, another provider is refused without `send_headers`: the error names them, but not their values. |
 | `trust` | `trusted` (bool) | after `trust_required` | Records the decision in `$BAREHAND_HOME/config.json` and goes on, in an untrusted folder without its instructions. |
@@ -622,6 +622,11 @@ Steps 4 to 6 also run while `meta.transcript_edit_pending` is true, for what Ste
   - *After a turn that was cancelled, failed, or hit a limit*, messages that still wait are saved in `transcript.json` without an answer, as with `--rpc`. The next turn sends them. If they cannot be saved, it is tried again before the session is left. One entered after the `Ctrl-C` is answered right away.
   - *Output* appears within about 100 ms, in whole lines. The line of a running tool call is part of the prompt until its result is there. During a history search (`Ctrl-R`), output waits for the end of the search. Reports of edits that were set aside wait for the end of the turn.
   - *If the editor fails*, for example because the terminal does not say within 2 seconds where the cursor is, a notice says so, and the turn goes on without the prompt. The next prompt has the draft.
+- **Attaching images (interactive mode).** An image named in a prompt is sent with it, and the text stays as typed. This works for the first message, later ones, and those typed during a turn.
+  - *What counts:* `@path` at the start of a word, if the path has the extension of an image or is an image file; without the `@`, an absolute path (also `~/` or `file://`, which is what a terminal inserts for a dropped file) of an existing file with such an extension. Paths can be quoted or escaped as in a shell, and punctuation after them is ignored. Every other `@name` is text, and so is a path in backquotes.
+  - *Clipboard:* `Ctrl-V` inserts the image as an `@path` to a file (mode 0600) in the temporary directory, or the path of a copied file on macOS. `/paste <message>` sends it with the message, and `/paste` alone puts it into the next prompt; neither works during a turn, but `Ctrl-V` does. It is read with `osascript` on macOS, and else with `wl-paste` if `WAYLAND_DISPLAY` is set or `xclip` if `DISPLAY` is. A notice says what is missing.
+  - *Errors:* The files are read and checked when the message is entered, before anything is sent and before a fresh session is started for it. If one is missing, unsupported, or too large, a notice says why, and the text goes back into the prompt (if there is a new draft, `Up` recalls it).
+  - *Storage:* The message holds the bytes from then on, so a file can change or vanish while the message is queued. They are stored in `.state/images/`, and the user message gets `path` blocks with their `snapshot` after its text.
 - **Unexpected failure.** In the top-level headless entrypoint, write diagnostics to `.state/last_error.txt`, increment `crashes`, call `save_transcript(false)` (so a crash never overwrites `transcript.last_good.json`), save `meta.json`, and exit 1.
 
 ## 7. Provider abstraction, prompt caching, and transport resilience
@@ -777,6 +782,8 @@ src/
   session.rs            # Session dir creation, atomic sync_all writes, File::try_lock, sync, context_block
   resume.rs             # Switch to a fresh session when the cache is cold, session links
   images.rs             # .state/images/ snapshots and wire materializer (delegates parsing to barehand-core)
+  message.rs            # UserMessage: text with attached images, read and checked by ImageReader
+  attach.rs             # `@path` and dropped images in a prompt, clipboard images (cli feature only)
   transcript.rs         # Editable transcript loader, SHA + structural diff, in-memory tail rollback, inflight report, image view classifier
   bash.rs               # Process-group execution, ProcessGroupGuard, file-backed stdio, seeked header strip, truncation
   headers.rs            # extra_headers, --header, and ANTHROPIC_CUSTOM_HEADERS parsing, validation, and precedence

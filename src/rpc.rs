@@ -60,6 +60,8 @@ enum RpcEvent<'a> {
 enum Command {
     Submit {
         text: String,
+        /// Paths, relative to the working directory of the session.
+        images: Option<Vec<String>>,
     },
     Cancel,
     Model {
@@ -357,14 +359,25 @@ async fn run_session(opts: Options, mut client: Client, signals: &mut Signals) -
             break;
         };
         match command {
-            Command::Submit { text } => {
+            Command::Submit { text, images } => {
+                // Before a fresh session is made for it.
+                let message = match agent
+                    .image_reader()
+                    .message(text, images.unwrap_or_default())
+                {
+                    Ok(message) => message,
+                    Err(e) => {
+                        client.respond(id, Err(e.to_string()));
+                        continue;
+                    }
+                };
                 // Changes another process made to the files come first.
                 let submitted = agent
                     .sync_with_disk()
                     // The next check would find an empty message only after the switch.
-                    .and_then(|_| match text.trim() {
-                        "" => Ok(None),
-                        _ => {
+                    .and_then(|_| match message.is_empty() {
+                        true => Ok(None),
+                        false => {
                             let sink = client.out.clone();
                             resuming.route(&mut agent, |b| b.on_event(move |e| sink.write(&e)))
                         }
@@ -376,7 +389,7 @@ async fn run_session(opts: Options, mut client: Client, signals: &mut Signals) -
                             *agent = fresh;
                             client.out.write(&AgentEvent::session_start(&agent));
                         }
-                        agent.submit_user_message(&text)
+                        agent.submit_user_message(message)
                     });
                 if let Err(e) = submitted {
                     client.respond(id, Err(e.to_string()));
@@ -440,6 +453,7 @@ enum Next {
 async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client) -> Next {
     loop {
         let queue = agent.message_queue();
+        let reader = agent.image_reader();
         let cancel = agent.cancel_token();
         let mut submitted_after_cancel = false;
         let mut closing = false;
@@ -453,13 +467,18 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
                     Command::Submit { .. } if closing => {
                         client.respond(id, Err("the session is shutting down".to_string()));
                     }
-                    Command::Submit { text } if text.trim().is_empty() => {
-                        client.respond(id, Err("the message is empty".to_string()));
-                    }
-                    Command::Submit { text } => {
-                        queue.push(text);
-                        submitted_after_cancel |= cancel.is_cancelled();
-                        client.confirm(id, json!({"queued": true}));
+                    Command::Submit { text, images } => {
+                        match reader.message(text, images.unwrap_or_default()) {
+                            Err(e) => client.respond(id, Err(e.to_string())),
+                            Ok(message) if message.is_empty() => {
+                                client.respond(id, Err("the message is empty".to_string()));
+                            }
+                            Ok(message) => {
+                                queue.push(message);
+                                submitted_after_cancel |= cancel.is_cancelled();
+                                client.confirm(id, json!({"queued": true}));
+                            }
+                        }
                     }
                     Command::Cancel => {
                         // Also covers what was sent after an earlier one.

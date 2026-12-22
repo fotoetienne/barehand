@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use barehand::{
     Agent, AgentBuilder, AnyProvider, Config, ModelError, Session, SessionLock, SessionStatus,
-    StreamEvent,
+    StreamEvent, UserMessage,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use mock_server::{MockServer, Reply};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -181,6 +183,148 @@ async fn every_provider_is_reachable_through_the_configuration() {
         assert_eq!(agent.meta().model_calls, 2, "{provider}");
         let last: Value = server.requests()[1].json();
         assert!(last.to_string().contains("hello again"), "{provider}");
+    }
+}
+
+/// The start of a PNG file, different for each `tag`.
+fn png(tag: u8) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".to_vec();
+    bytes.push(tag);
+    bytes
+}
+
+/// The `images` of each `user` line in the journal.
+fn journaled_images(session: &Session) -> Vec<Value> {
+    let journal = std::fs::read_to_string(session.dir.join("log/journal.jsonl")).unwrap();
+    let lines = journal
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    lines
+        .filter(|l| l["kind"] == "user")
+        .map(|l| l["images"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn images_reach_every_provider_from_every_kind_of_message() {
+    for (provider, text, tool, as_sent) in [
+        (
+            "openai-responses",
+            "responses_text.sse",
+            "responses_function_calls.sse",
+            r#""image_url":"data:image/png;base64,"#,
+        ),
+        (
+            "anthropic",
+            "anthropic_text.sse",
+            "anthropic_tool_use.sse",
+            r#""data":""#,
+        ),
+        (
+            "openai-chat",
+            "chat_text.sse",
+            "chat_tool_calls.sse",
+            r#""image_url":{"url":"data:image/png;base64,"#,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let server = MockServer::start([text, text, tool, text, text].map(Reply::sse).into()).await;
+        let api_base = match provider {
+            "anthropic" => server.root(),
+            _ => server.api_base(),
+        };
+        let cfg = config(provider, &api_base, root.path());
+        let home = root.path().join("home");
+        let queued = Arc::new(Mutex::new(
+            None::<(barehand::agent::MessageQueue, UserMessage)>,
+        ));
+        let from_stream = queued.clone();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(&home)
+            .interactive(true)
+            .on_stream(move |_| {
+                if let Some((queue, message)) = from_stream.lock().unwrap().take() {
+                    queue.push(message);
+                }
+            })
+            .build()
+            .unwrap();
+        // The file is gone before the message is submitted.
+        let attach = |agent: &Agent, text: &str, tag: u8| {
+            let path = root.path().join("shot.png");
+            std::fs::write(&path, png(tag)).unwrap();
+            let message = agent.image_reader().message(text, ["shot.png"]).unwrap();
+            std::fs::remove_file(path).unwrap();
+            message
+        };
+        let sent = |request: usize, tag: u8| {
+            let body = server.requests()[request].json().to_string();
+            let image = format!("{as_sent}{}", STANDARD.encode(png(tag)));
+            assert!(body.contains(&image), "{provider} {request} {tag}: {body}");
+        };
+
+        let first = attach(&agent, "the first", 1);
+        agent.submit_user_message(first).unwrap();
+        agent.run_turn(true).await.unwrap();
+        sent(0, 1);
+        // An image needs no text.
+        let later = attach(&agent, "", 2);
+        agent.submit_user_message(later).unwrap();
+        agent.run_turn(true).await.unwrap();
+        sent(1, 2);
+        // The next request of a running turn has a queued one.
+        *queued.lock().unwrap() = Some((agent.message_queue(), attach(&agent, "third", 3)));
+        say(&mut agent, "run it").await;
+        assert_eq!(server.request_count(), 4, "{provider}");
+        sent(3, 3);
+
+        let session = agent.session().clone();
+        assert_eq!(journaled_images(&session), [1, 1, 0, 1], "{provider}");
+        drop(agent);
+        // The session still has them all.
+        let (mut agent, _) = build(Agent::open(&session.dir), &home);
+        say(&mut agent, "again").await;
+        for tag in 1..=3 {
+            sent(4, tag);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
+    let root = TempDir::new().unwrap();
+    for (provider, limit) in [("anthropic", 5), ("openai-responses", 20)] {
+        let cfg = config(provider, "http://127.0.0.1:9", root.path());
+        let sessions = root.path().join("sessions");
+        let (agent, _) = build(Agent::create(sessions, cfg), &root.path().join("home"));
+        let mut large = png(0);
+        large.resize(limit * 1024 * 1024 + 1, 0);
+        std::fs::write(root.path().join("large.png"), &large).unwrap();
+        std::fs::write(root.path().join("text.png"), "text").unwrap();
+        std::fs::write(root.path().join("ok.png"), png(0)).unwrap();
+        for (path, why) in [
+            ("missing.png", "cannot read missing.png"),
+            (
+                "text.png",
+                "text.png is not a PNG, JPEG, GIF, or WEBP image",
+            ),
+            ("large.png", "byte limit"),
+            (".", "not a regular file"),
+        ] {
+            let e = agent.image_reader().message("look", ["ok.png", path]);
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains(path), "{e}");
+        }
+        assert!(agent.items().is_empty());
+        assert_eq!(
+            std::fs::read_dir(agent.session().images_dir())
+                .unwrap()
+                .count(),
+            0
+        );
+        large.pop();
+        std::fs::write(root.path().join("large.png"), &large).unwrap();
+        assert!(agent.image_reader().read("large.png").is_ok(), "{provider}");
     }
 }
 

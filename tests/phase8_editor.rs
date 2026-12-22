@@ -2570,3 +2570,156 @@ async fn the_list_can_be_suspended() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+// ----- images -----
+
+fn png(name: &str) -> Vec<u8> {
+    [b"\x89PNG\r\n\x1a\n", name.as_bytes()].concat()
+}
+
+/// How many images request `n` has.
+fn images(env: &Env, n: usize) -> usize {
+    let body = env.server.requests()[n].json().to_string();
+    body.matches("data:image/png;base64,").count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn images_are_attached_at_the_prompt_and_during_a_turn() {
+    let env = Env::new(
+        vec![say("first"), bash_call(&wait_for("go")), say("done")],
+        json!({}),
+    )
+    .await;
+    std::fs::write(env.path("work/a.png"), png("a")).unwrap();
+    std::fs::write(env.path("work/b c.png"), png("b")).unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    // The message comes back to be corrected.
+    term.keys("@typo.png @bob\r");
+    term.shows("the message was not sent: cannot read typo.png")
+        .await;
+    term.prompt(2).await;
+    term.shows_prompt(&["> @typo.png @bob"]).await;
+    assert_eq!(env.server.request_count(), 0);
+    term.keys("\x01\x0b@a.png @bob\r");
+    term.shows("barehand: attached a.png").await;
+    term.prompt(3).await;
+    assert!(env.user_text(0).ends_with("@a.png @bob"));
+    assert_eq!(images(&env, 0), 1);
+
+    // A dropped file is no command.
+    let dropped = env.path("work/b c.png").to_str().unwrap().to_string();
+    term.paste(&format!("{} ", dropped.replace(' ', "\\ ")));
+    term.keys("\r");
+    term.turn_prompt_after("$ while").await;
+    assert_eq!(images(&env, 1), 2);
+
+    // The same during a turn.
+    term.keys("@typo.png two\r");
+    term.shows("the message was not sent: cannot read typo.png")
+        .await;
+    let line = "─".repeat(79);
+    let label = working("> @typo.png two", "working");
+    term.ends_with(&[&line, &label]).await;
+    std::fs::write(env.path("work/typo.png"), png("typo")).unwrap();
+    term.keys("\r");
+    term.shows("barehand: attached typo.png").await;
+    std::fs::remove_file(env.path("work/typo.png")).unwrap();
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(4).await;
+    assert_eq!(env.user_text(2), "@typo.png two");
+    assert_eq!(images(&env, 2), 3);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// Puts tools in front of the real ones that act as if `png` were on the clipboard, or nothing.
+fn fake_clipboard(env: &Env, png: Option<&[u8]>) {
+    let bin = env.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(env.path("image"), png.unwrap_or_default()).unwrap();
+    let hex: String = png
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let (mac, linux) = match png {
+        Some(_) => (
+            format!("echo '«data PNGf{hex}»'"),
+            r#"cat "$OUT/image""#.to_string(),
+        ),
+        None => ("exit 1".to_string(), "exit 1".to_string()),
+    };
+    for (name, does) in [("osascript", mac), ("wl-paste", linux)] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_image_on_the_clipboard_is_attached() {
+    const CTRL_V: &str = "\x16";
+    let env = Env::new(
+        vec![
+            say("first"),
+            say("second"),
+            bash_call(&wait_for("go")),
+            say("done"),
+        ],
+        json!({}),
+    )
+    .await;
+    fake_clipboard(&env, None);
+    let term = env.spawn_as(
+        r#"export PATH="$OUT/bin:$PATH" WAYLAND_DISPLAY=w TMPDIR="$OUT"; run "$@"; code=$?"#,
+    );
+    term.prompt(1).await;
+    term.keys("dra");
+    term.shows("dra").await;
+    term.keys(CTRL_V);
+    term.shows("barehand: there is no image on the clipboard")
+        .await;
+    // The draft is still there.
+    term.shows_prompt(&["> dra"]).await;
+    fake_clipboard(&env, Some(&png("one")));
+    term.keys(&format!("ft{CTRL_V}"));
+    term.shows("barehand-clipboard-").await;
+    term.keys("end\r");
+    term.prompt(3).await;
+    let text = env.user_text(0);
+    assert!(
+        text.contains("draft @/") && text.ends_with(".png end"),
+        "{text}"
+    );
+    assert_eq!(images(&env, 0), 1);
+
+    term.keys("/paste what is this?\r");
+    term.prompt(4).await;
+    assert!(env.user_text(1).ends_with(".png what is this?"));
+    assert_eq!(images(&env, 1), 2);
+
+    // Without a message, it waits in the prompt.
+    term.keys("/paste\r");
+    term.prompt(5).await;
+    assert_eq!(env.server.request_count(), 2);
+    term.keys("go\r");
+    term.turn_prompt_after("$ while").await;
+    assert_eq!(images(&env, 2), 3);
+
+    fake_clipboard(&env, None);
+    term.keys(&format!("x{CTRL_V}"));
+    let line = "─".repeat(79);
+    let none = "barehand: there is no image on the clipboard";
+    let call = "[1] $ while [ ! -e go ]; do sleep 0.05; done";
+    term.ends_with(&[none, call, &line, &working("> x", "working")])
+        .await;
+    fake_clipboard(&env, Some(&png("two")));
+    term.keys(&format!("{CTRL_V}\r"));
+    term.shows("working | 1 queued").await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(6).await;
+    assert_eq!(images(&env, 3), 4);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}

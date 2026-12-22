@@ -37,7 +37,9 @@ use crate::events::{
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
+use crate::images::{attachment_block, default_max_bytes, store_attachment};
 use crate::journal::{Journal, now_ts, status_name, write_result};
+use crate::message::{ImageReader, UserMessage};
 use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
@@ -63,7 +65,6 @@ const MAX_EMPTY_REPLIES: u32 = 3;
 /// The 5th consecutive cutoff without a tool call stops the loop.
 const MAX_INCOMPLETE_CONTINUATIONS: u32 = 5;
 const EMPTY_RETRY_DELAY: Duration = Duration::from_millis(200);
-const DEFAULT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
 const INTERRUPTED_OUTPUT: &str = "[interrupted by the user before this finished]";
 
 #[derive(Debug, Error)]
@@ -879,10 +880,10 @@ fn apply_prompt_override(
 /// User messages waiting for the loop, shared with whoever adds them while
 /// [`Agent::run_turn`] borrows the agent. Clones refer to the same queue.
 #[derive(Clone, Default)]
-pub struct MessageQueue(Arc<std::sync::Mutex<VecDeque<String>>>);
+pub struct MessageQueue(Arc<std::sync::Mutex<VecDeque<UserMessage>>>);
 
 impl MessageQueue {
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<UserMessage>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -890,8 +891,8 @@ impl MessageQueue {
 
     /// Adds a message. The running turn sends it with its next model call. If the turn ends
     /// without another call, the message stays here for the next one.
-    pub fn push(&self, text: impl Into<String>) {
-        self.lock().push_back(text.into());
+    pub fn push(&self, message: impl Into<UserMessage>) {
+        self.lock().push_back(message.into());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -903,7 +904,7 @@ impl MessageQueue {
         self.lock().len()
     }
 
-    fn pop(&self) -> Option<String> {
+    fn pop(&self) -> Option<UserMessage> {
         self.lock().pop_front()
     }
 }
@@ -1256,8 +1257,16 @@ impl Agent {
     }
 
     /// Queues a user message; the next iteration of the loop appends it.
-    pub fn queue_user_message(&mut self, text: impl Into<String>) {
-        self.queued.push(text);
+    pub fn queue_user_message(&mut self, message: impl Into<UserMessage>) {
+        self.queued.push(message);
+    }
+
+    /// Reads images to attach to a [`UserMessage`], checked as the session's provider needs it.
+    pub fn image_reader(&self) -> ImageReader {
+        ImageReader {
+            workdir: self.cfg.workdir.clone(),
+            max_bytes: self.max_image_bytes(),
+        }
     }
 
     /// The queue behind [`Agent::queue_user_message`], for adding messages during a turn.
@@ -1300,15 +1309,24 @@ impl Agent {
     /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
     /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
     /// After an error the message is not part of the session.
-    pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
-        if text.trim().is_empty() {
+    pub fn submit_user_message(
+        &mut self,
+        message: impl Into<UserMessage>,
+    ) -> Result<(), AgentError> {
+        let message = message.into();
+        if message.is_empty() {
             return Err(AgentError::Usage("the message is empty".to_string()));
         }
         self.start()?;
         self.sync_transcript("between turns")?;
+        // Now, while the caller can still be told.
+        for image in &message.images {
+            store_attachment(image, &self.store.images_dir)
+                .map_err(|e| AgentError::Other(format!("cannot attach {}: {e}", image.path())))?;
+        }
         if self.store.items.is_empty() {
             let context = self.context_block()?;
-            let item = self.provider.user_message(&[&context, text]);
+            let item = self.message_item(Some(&context), &message);
             self.push_item(item);
             if let Err(e) = self.commit(false) {
                 // Take the message back, so the caller can submit it again. Also from the
@@ -1322,13 +1340,32 @@ impl Agent {
             self.journal.emit(
                 turn,
                 "user",
-                json!({"text": text, "images": 0, "queued": false, "context_only": false}),
+                json!({
+                    "text": message.text,
+                    "images": message.images.len(),
+                    "queued": false,
+                    "context_only": false,
+                }),
             );
         } else {
             self.leave_chain()?;
-            self.queue_user_message(text);
+            self.queue_user_message(message);
         }
         Ok(())
+    }
+
+    /// The transcript item for `message`, with its images stored in the session.
+    fn message_item(&self, context: Option<&str>, message: &UserMessage) -> Value {
+        // Providers reject empty text, which a message with an image can have.
+        let text = Some(message.text.as_str())
+            .filter(|t| message.images.is_empty() || !t.trim().is_empty());
+        let parts: Vec<&str> = context.into_iter().chain(text).collect();
+        let images = message
+            .images
+            .iter()
+            .map(|image| attachment_block(image, &self.store.images_dir))
+            .collect();
+        self.provider.user_message_with_images(&parts, images)
     }
 
     /// Adopts a turn another process committed to this session directory. Holds
@@ -3120,7 +3157,9 @@ impl Agent {
     }
 
     fn max_image_bytes(&self) -> usize {
-        self.cfg.image_max_bytes.unwrap_or(DEFAULT_IMAGE_MAX_BYTES)
+        self.cfg
+            .image_max_bytes
+            .unwrap_or_else(|| default_max_bytes(self.cfg.provider))
     }
 
     /// Whether `transcript.json` still holds the unusable edit found earlier. Clears the
@@ -3177,14 +3216,19 @@ impl Agent {
     }
 
     fn drain_queue(&mut self) {
-        while let Some(text) = self.queued.pop() {
+        while let Some(message) = self.queued.pop() {
             let turn = self.session.meta.turn;
             self.journal.emit(
                 turn,
                 "user",
-                json!({"text": text, "images": 0, "queued": true, "context_only": false}),
+                json!({
+                    "text": message.text,
+                    "images": message.images.len(),
+                    "queued": true,
+                    "context_only": false,
+                }),
             );
-            let item = self.provider.user_message(&[&text]);
+            let item = self.message_item(None, &message);
             self.push_item(item);
         }
     }
