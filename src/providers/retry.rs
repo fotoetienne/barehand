@@ -219,6 +219,7 @@ pub async fn run_with_retry_jittered<T>(
         state.set_jitter_permille(jitter_permille());
         // The budget counts retry sleep only, never time spent in attempts.
         let elapsed_ms = u64::try_from(retry_sleep.as_millis()).unwrap_or(u64::MAX);
+        let network_waits = state.connection_retries();
         match state.on_error(classify(&err.kind), started.get(), elapsed_ms) {
             RetryDecision::Fail(_) => {
                 return Retried {
@@ -232,12 +233,14 @@ pub async fn run_with_retry_jittered<T>(
                 emit_reset,
             } => {
                 if let Some(obs) = observer {
+                    let waits = state.connection_retries();
                     if emit_reset {
                         obs(StreamEvent::Reset);
                     }
                     obs(StreamEvent::Retrying {
                         error: err.to_string(),
                         delay_ms: sleep_ms,
+                        network_wait: (waits > network_waits).then_some(waits),
                     });
                 }
                 let slept = tokio::time::Instant::now();

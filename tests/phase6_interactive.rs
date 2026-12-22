@@ -121,8 +121,12 @@ impl Env {
     }
 
     fn command(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Command {
+        Self::command_for(&self.server.api_base(), cwd, home, extra)
+    }
+
+    fn command_for(api_base: &str, cwd: &Path, home: &Path, extra: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
-        cmd.args(["--api-base", &self.server.api_base()])
+        cmd.args(["--api-base", api_base])
             .args(["--api-key-env", "BH_TEST_API_KEY"])
             .args(extra)
             .current_dir(cwd)
@@ -1156,6 +1160,46 @@ async fn a_headless_run_in_an_undecided_folder_neither_asks_nor_waits() {
         std::fs::read(env.home().join("config.json")).unwrap(),
         config
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_run_says_once_that_it_waits_for_the_network() {
+    const WAITING: &str = "barehand: warning: cannot reach the API host";
+    let env = Env::new(vec![]).await;
+    // A label of more than 63 characters never resolves, and no name server is asked.
+    let host = format!("{}.invalid", "x".repeat(64));
+    let base = format!("http://user:hunter2@{host}/v1");
+    let start = |args: &[&str]| {
+        let mut cmd = Env::command_for(&base, &env.work(), &env.home(), args);
+        // A proxy would resolve the name itself.
+        cmd.env("no_proxy", "*").env("NO_PROXY", "*");
+        let mut p = Interactive::start(cmd);
+        p.read_stdout();
+        p
+    };
+    let mut text = start(&["-p", "go"]);
+    text.wait_for(WAITING, 1).await;
+    // Started later, so that its second retry comes after the one of the other run.
+    let mut json = start(&["--json", "-p", "go"]);
+    json.wait_for(r#""type":"retry""#, 2).await;
+
+    assert!(text.is_running() && json.is_running());
+    let err = text.stderr();
+    assert_eq!(err.matches(WAITING).count(), 1, "{err}");
+    assert!(err.contains(&format!("{WAITING} {host:?}: ")), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
+    assert!(err.contains("\"retry_budget_s\""), "{err}");
+    assert!(
+        err.contains("\"unbounded_connection_retries\": false"),
+        "{err}"
+    );
+    assert_eq!(text.stdout(), "");
+    let err = json.stderr();
+    assert!(!err.contains(WAITING), "{err}");
+    for p in [&mut text, &mut json] {
+        p.signal(libc::SIGTERM);
+        assert_eq!(p.exit_code().await, Some(143));
+    }
 }
 
 const SKIPPED: &str = "barehand: warning: not loaded, because the folder has no trust decision: ";

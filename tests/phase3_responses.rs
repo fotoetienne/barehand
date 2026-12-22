@@ -391,6 +391,46 @@ mod retry_loop {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_the_network_are_counted_apart_from_other_retries() {
+        let down = || {
+            ModelError::new(ModelErrorKind::Connection {
+                message: "down".into(),
+                is_local_refused: false,
+                is_tls_cert: false,
+                is_network_down: true,
+            })
+        };
+        for (unbounded, expected) in [
+            (true, [Some(1), None, Some(2)]),
+            // A limited retry like any other.
+            (false, [None, None, None]),
+        ] {
+            let config = Config {
+                unbounded_connection_retries: unbounded,
+                ..cfg(4, 5)
+            };
+            let waits = Mutex::new(Vec::new());
+            let obs = |e: StreamEvent| {
+                if let StreamEvent::Retrying { network_wait, .. } = e {
+                    waits.lock().unwrap().push(network_wait);
+                }
+            };
+            let n = AtomicU32::new(0);
+            let cancel = CancellationToken::new();
+            let out = run_with_retry(&config, Some(&obs), &cancel, async |_| {
+                match n.fetch_add(1, Ordering::SeqCst) {
+                    0 | 2 => Err(down()),
+                    1 => Err(http(503, None)),
+                    _ => Ok(()),
+                }
+            })
+            .await;
+            assert!(out.result.is_ok());
+            assert_eq!(*waits.lock().unwrap(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn tls_cert_and_fatal_fail_immediately() {
         let cancel = CancellationToken::new();

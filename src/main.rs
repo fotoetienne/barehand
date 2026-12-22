@@ -14,6 +14,7 @@ use barehand::cli::{Start, Target, exit_on_signals, exit_on_signals_after_hangup
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
+use barehand::providers::StreamEvent;
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
 use barehand::resume::ColdPolicy;
 use barehand::{Agent, AgentBuilder, PromptOverride, Session, SessionStatus};
@@ -339,6 +340,31 @@ fn say(message: &str) {
 /// Prints a configuration warning.
 fn warn(message: &str) {
     print_diagnostic(&format!("warning: {message}"));
+}
+
+/// The host of the API base URL, without the rest, which may hold credentials.
+fn api_host(cfg: &Config) -> String {
+    reqwest::Url::parse(cfg.effective_api_base())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Says once per model call that it waits for the network, which may take forever.
+fn warn_network_wait(event: &StreamEvent, api_host: &str) {
+    if let StreamEvent::Retrying {
+        network_wait: Some(1),
+        ..
+    } = event
+    {
+        warn(&format!(
+            "cannot reach the API host {api_host:?}: the network is down, or the host (or a proxy) \
+             is unreachable or its name does not resolve. Retrying without a limit, unless \
+             \"retry_budget_s\" is set. To limit the wait, set that or \
+             \"unbounded_connection_retries\": false, in $BAREHAND_HOME/config.json for new \
+             sessions or in config.json of an existing session"
+        ));
+    }
 }
 
 /// Applies the runtime-override flags on top of the loaded configuration.
@@ -681,10 +707,12 @@ impl Held {
         self.lock().is_none() && self.out.delivered(CONFIRM_LIMIT)
     }
 
-    fn observe(this: Option<&Self>, builder: AgentBuilder) -> AgentBuilder {
+    fn observe(this: Option<&Self>, builder: AgentBuilder, api_host: String) -> AgentBuilder {
         let builder = builder.on_context_skipped(|skipped| say(&format!("warning: {skipped}")));
         let Some(this) = this else {
-            return builder.print_edits_set_aside();
+            return builder
+                .print_edits_set_aside()
+                .on_stream(move |e| warn_network_wait(&e, &api_host));
         };
         let (events, confirm) = (this.clone(), this.clone());
         builder
@@ -720,21 +748,27 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
         Target::New | Target::Fork { .. } => None,
     };
     let mut forked = None;
-    let mut builder = match target {
-        Target::New => Agent::create(root, load_headless_config(cli, home, None)?),
+    let (mut builder, host) = match target {
+        Target::New => {
+            let cfg = load_headless_config(cli, home, None)?;
+            let host = api_host(&cfg);
+            (Agent::create(root, cfg), host)
+        }
         Target::Dir(dir) => {
             let cfg = if cli.session.is_some() {
                 load_headless_config(cli, home, Some(&dir))?
             } else {
                 load_resumed_config(cli, home, &dir)?
             };
-            Agent::open(dir).config(cfg)
+            let host = api_host(&cfg);
+            (Agent::open(dir).config(cfg), host)
         }
         Target::Fork { dir: parent, .. } => {
             let (child, cfg) =
                 Session::fork_and_load(&parent, &root, |dir| load_resumed_config(cli, home, dir))?;
             forked = Some(child.dir.clone());
-            Agent::open(child.dir).config(cfg)
+            let host = api_host(&cfg);
+            (Agent::open(child.dir).config(cfg), host)
         }
     };
     builder = builder.barehand_home(home);
@@ -742,7 +776,7 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
         builder = builder.task(p.clone());
     }
     let held = events.clone().map(|w| Held::new(w, policy.is_some()));
-    builder = Held::observe(held.as_ref(), builder);
+    builder = Held::observe(held.as_ref(), builder, host.clone());
     if let Some(change) = cli.prompt_override() {
         builder = builder.prompt_override(change);
     }
@@ -757,7 +791,7 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
         let fresh_held = events.clone().map(|w| Held::new(w, true));
         let fresh = agent.continue_if_cold(policy, |b| {
             let task = cli.prompt.clone().unwrap_or_default();
-            Held::observe(fresh_held.as_ref(), b).task(task)
+            Held::observe(fresh_held.as_ref(), b, host).task(task)
         });
         match fresh {
             Ok(Some((fresh, decision))) => {
