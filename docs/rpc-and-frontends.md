@@ -6,11 +6,11 @@ Status: `--rpc` accepted 2026-12-20 and built (#95). [design-spec.md](design-spe
 
 ## What exists today
 
-- **Frontends.** The spec's architecture diagram names "Frontends (CLI, TUI, Container runner)" above the core loop. The only interactive frontend is `src/cli.rs`, gated behind the default-on `cli` Cargo feature, which drives the agent purely through the public library API: `Agent::create`/`Agent::open`, `AgentBuilder::on_event`, `submit_user_message`, `run_turn`, `cancel_token`, `rearm`, `set_idle`, `write_final`, `switch_model`, `items()`, and `meta()`.
+- **Frontends.** The spec's architecture diagram names "Frontends (CLI, TUI, Container runner)" above the core loop. The only interactive frontend is `src/cli.rs`, gated behind the default-on `cli` Cargo feature, which drives the agent purely through the public library API: `Agent::create`/`Agent::open`, `AgentBuilder::on_event`, `submit_user_message`, `submit_message`, `run_turn`, `cancel_token`, `rearm`, `set_idle`, `write_final`, `switch_model`, `items()`, and `meta()`.
 - **Live events.** `AgentBuilder::on_event` delivers `AgentEvent`s: streamed text and reasoning, tool calls and results, usage, errors, and recoveries. `barehand --json` writes them to stdout as JSON lines in the format documented in [design-spec.md](design-spec.md#headless-jsonl-events---json). The terminal CLI shows replies and tool calls from the same events (`src/output.rs`).
 - **Journal.** `Journal::emit` appends `{"ts", "turn", "kind", ...fields}` lines to `log/journal.jsonl` (mode 0600). Kinds emitted today include `user`, `model_call`, `assistant`, `tool_call`, `tool_result`, `tool_error`, `tool_result_repair`, `model_error`, `recovery`, `refusal`, `transcript_edit`, `interrupt`, and `finish`. The spec already describes the journal as being "for replay, export, UI".
 - **Locking and sync.** An `Agent` holds the exclusive `.state/session.lock` from the moment it is created or opened until it is dropped. The interactive CLI therefore keeps it between turns, and a second process that opens the session gets `SessionBusy`. `Agent::sync_with_disk` reloads changes made to the files before a turn.
-- **Input.** Messages are text only. `run_turn` borrows the `Agent` mutably; `Agent::message_queue` returns a shared handle that adds messages while a turn runs.
+- **Input.** Messages are text, images, or both (`UserMessage`; `Agent::image_reader` reads the images). `run_turn` borrows the `Agent` mutably; `Agent::message_queue` returns a shared handle that adds messages while a turn runs.
 - **Process-global state.** The runtime does not call `set_current_dir`, `set_var`, or `remove_var`, and keeps no global mutable statics. Signal handling is opt-in (`Agent::handle_signals`, and `cli.rs` installs its own handlers). The bash tool's working directory comes from each session's config. Several `Agent`s can therefore coexist in one process, which keeps option C below open.
 
 ## Options considered
@@ -78,7 +78,7 @@ Events are queued as for `--json`, so a slow reader never blocks a turn. If the 
 
 | `type` | Fields | Effect |
 |---|---|---|
-| `submit` | `text` | Starts a turn, or queues the message if one is running. |
+| `submit` | `text`, optional `images` (paths) | Starts a turn, or queues the message if one is running. |
 | `cancel` | | Same as `SIGINT` in the CLI: cancel the turn, `set_idle`, `rearm`. |
 | `model` | `model`, optional `provider`, `effort`, `api_base`, `api_key_env`, `no_key`, `send_headers` | Switches between turns, to another provider too. `model` can name a preset. |
 | `trust` | `trusted` (bool) | Answers `trust_required`; records it via `record_trust`. |
@@ -87,7 +87,7 @@ Events are queued as for `--json`, so a slow reader never blocks a turn. If the 
 
 Commands may carry an `id`; the matching `response` echoes it. Commands that are invalid for the current state (for example `model` mid-turn) get `ok: false` rather than being queued.
 
-A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the loop drains before each model call. Type-ahead in the CLI (Phase 8 item 2) uses the same. A cancelled or failed turn saves the messages that were waiting without answering them; a `submit` after the last `cancel` starts a new turn. Image attachments wait until the library accepts them in messages.
+A `submit` mid-turn goes into a shared queue (`Agent::message_queue`) that the loop drains before each model call. Type-ahead in the CLI (Phase 8 item 2) uses the same. A cancelled or failed turn saves the messages that were waiting without answering them; a `submit` after the last `cancel` starts a new turn. `images` lists paths, as the library takes them, and not image data: client and session share a file system, and a line stays short. A file is read when the command arrives, so the client can delete it after the response; if one cannot be used, the command fails and the message is not sent.
 
 ### Startup and reconnecting
 

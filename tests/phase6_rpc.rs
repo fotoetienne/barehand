@@ -1321,3 +1321,47 @@ async fn startup_failures_end_the_stream() {
     }
     assert!(env.sessions().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn images_can_be_submitted_between_and_during_turns() {
+    let env = Env::new(vec![call(WAIT_FOR_GO), say("done"), say("bye")]).await;
+    let png = |name: &str| {
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+        let path = env.work().join(name);
+        std::fs::write(path, [header, name.as_bytes()].concat()).unwrap();
+    };
+    let images = |request: usize| {
+        let body = env.server.requests()[request].json().to_string();
+        body.matches("data:image/png;base64,").count()
+    };
+    png("one.png");
+    png("two.png");
+    let mut p = env.ready(&[]).await;
+    let bad = json!({"type": "submit", "text": "look", "images": ["one.png", "none.png"]});
+    let refused = p.ask("a", bad.clone()).await;
+    assert_eq!(refused["ok"], false);
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("cannot read none.png"), "{error}");
+    assert_eq!(env.server.request_count(), 0);
+
+    let good = json!({"type": "submit", "text": "look", "images": ["one.png"]});
+    let started = p.ask("b", good).await;
+    assert_eq!(started["result"], json!({"queued": false}));
+    env.bash_started().await;
+    assert_eq!(p.ask("c", bad).await["ok"], false);
+    // The text can be empty, but only with an image.
+    let absolute = env.work().join("two.png");
+    let only_image = json!({"type": "submit", "text": "", "images": [absolute]});
+    assert_eq!(
+        p.ask("d", only_image).await["result"],
+        json!({"queued": true})
+    );
+    let empty = json!({"type": "submit", "text": " ", "images": []});
+    assert_eq!(p.ask("e", empty).await["ok"], false);
+    std::fs::remove_file(env.work().join("two.png")).unwrap();
+    env.go();
+    p.idle(1).await;
+    assert_eq!((images(0), images(1)), (1, 2));
+    p.send(json!({"type": "shutdown"}));
+    assert_eq!(p.exit_code().await, Some(0));
+}

@@ -30,7 +30,23 @@ impl SnapshotSummary {
     }
 }
 
-struct Snapshot {
+/// The size limit of `path` images for `provider` when `image_max_bytes` is unset.
+pub fn default_max_bytes(provider: ProviderKind) -> usize {
+    match provider {
+        ProviderKind::Anthropic => 5 * 1024 * 1024,
+        ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat => 20 * 1024 * 1024,
+    }
+}
+
+/// The longest side of an image that `provider` documents, in pixels.
+pub(crate) fn max_side(provider: ProviderKind) -> Option<u32> {
+    match provider {
+        ProviderKind::Anthropic => Some(8000),
+        ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat => None,
+    }
+}
+
+pub(crate) struct Snapshot {
     sha256: String,
     ext: &'static str,
 }
@@ -135,17 +151,25 @@ fn snapshot_block(
     if pinned {
         return;
     }
-    let snapshot = match take_snapshot(&path, workdir, images_dir, max_bytes) {
-        Ok(s) => {
-            summary.snapshotted += 1;
-            json!({"path": path, "sha256": s.sha256, "ext": s.ext})
-        }
-        Err(error) => {
-            summary.failed += 1;
-            json!({"path": path, "error": error})
-        }
-    };
-    obj.insert("snapshot".into(), snapshot);
+    let taken = take_snapshot(&path, workdir, images_dir, max_bytes);
+    match taken {
+        Ok(_) => summary.snapshotted += 1,
+        Err(_) => summary.failed += 1,
+    }
+    obj.insert("snapshot".into(), snapshot_field(&path, taken));
+}
+
+fn snapshot_field(path: &str, taken: Result<Snapshot, String>) -> Value {
+    match taken {
+        Ok(s) => json!({"path": path, "sha256": s.sha256, "ext": s.ext}),
+        Err(error) => json!({"path": path, "error": error}),
+    }
+}
+
+/// The `path` block of an attached image, pinned to its snapshot, or to the reason why there is
+/// none.
+pub(crate) fn attachment_block(path: &str, stored: Result<Snapshot, String>) -> Value {
+    json!({"type": "image", "path": path, "snapshot": snapshot_field(path, stored)})
 }
 
 fn take_snapshot(
@@ -155,7 +179,15 @@ fn take_snapshot(
     max_bytes: usize,
 ) -> Result<Snapshot, String> {
     let (bytes, mime) = read_validated(path, workdir, max_bytes)?;
-    let sha256 = sha256_hex(&bytes);
+    store_snapshot(&bytes, mime, images_dir)
+}
+
+pub(crate) fn store_snapshot(
+    bytes: &[u8],
+    mime: ImageMime,
+    images_dir: &Path,
+) -> Result<Snapshot, String> {
+    let sha256 = sha256_hex(bytes);
     let ext = mime.ext();
     let target = images_dir.join(format!("{sha256}.{ext}"));
     // Skip the write only when the cached file already holds exactly these bytes; a missing,
@@ -163,7 +195,7 @@ fn take_snapshot(
     if cache_matches(&target, &sha256, bytes.len()) {
         return Ok(Snapshot { sha256, ext });
     }
-    write_bytes_atomic(&target, &bytes).map_err(|e| format!("cannot store snapshot: {e}"))?;
+    write_bytes_atomic(&target, bytes).map_err(|e| format!("cannot store snapshot: {e}"))?;
     Ok(Snapshot { sha256, ext })
 }
 
@@ -207,7 +239,7 @@ fn resolve(path: &str, workdir: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
+pub(crate) fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
     if len > max_bytes {
         Err(format!(
             "image is {len} bytes, over the {max_bytes} byte limit"
@@ -231,7 +263,7 @@ fn read_capped(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// Reads `path` from disk and validates it as a sendable image.
-fn read_validated(
+pub(crate) fn read_validated(
     path: &str,
     workdir: &Path,
     max_bytes: usize,
@@ -242,7 +274,7 @@ fn read_validated(
         return Err(format!("{path} is not a regular file"));
     }
     if let Ok(len) = usize::try_from(meta.len()) {
-        check_size(len, max_bytes)?;
+        check_size(len, max_bytes).map_err(|e| format!("{path}: {e}"))?;
     }
     let file = std::fs::File::open(&resolved).map_err(|e| format!("cannot read {path}: {e}"))?;
     // Cap the read so a file growing after `metadata` cannot exhaust memory.
@@ -253,7 +285,7 @@ fn read_validated(
     file.take(cap)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read {path}: {e}"))?;
-    check_size(bytes.len(), max_bytes)?;
+    check_size(bytes.len(), max_bytes).map_err(|e| format!("{path}: {e}"))?;
     let mime = sniff_image_mime(&bytes)
         .ok_or_else(|| format!("{path} is not a PNG, JPEG, GIF, or WEBP image"))?;
     Ok((bytes, mime))

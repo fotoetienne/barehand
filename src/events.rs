@@ -23,6 +23,9 @@ const OUTPUT_SUMMARY_CHARS: usize = 2_000;
 /// The `action` of the [`AgentEvent::Recovery`] that says where an edit was saved.
 pub(crate) const UNDO_SWITCH: &str = "undo_switch";
 
+/// The `action` of the [`AgentEvent::Recovery`] about an image that a queued message goes without.
+pub(crate) const IMAGE_NOT_STORED: &str = "image_not_stored";
+
 /// The same for an edit in the format of the provider used before a switch.
 pub(crate) const STALE_EDIT: &str = "stale_edit";
 

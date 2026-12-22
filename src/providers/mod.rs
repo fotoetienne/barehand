@@ -333,6 +333,27 @@ impl AnyProvider {
             Self::Chat(_) => chat::user_message(parts),
         }
     }
+
+    /// [`AnyProvider::user_message`] with `path` image blocks after the text.
+    pub(crate) fn user_message_with_images(
+        &self,
+        parts: &[&str],
+        images: Vec<serde_json::Value>,
+    ) -> Value {
+        let mut item = self.user_message(parts);
+        if images.is_empty() {
+            return item;
+        }
+        let content = &mut item["content"];
+        // The Chat format has a single text as a string.
+        if let Value::String(text) = content {
+            *content = serde_json::json!([{"type": "text", "text": text}]);
+        }
+        if let Value::Array(blocks) = content {
+            blocks.extend(images);
+        }
+        item
+    }
 }
 
 /// Map the configured reasoning effort to what `provider` accepts.

@@ -23,11 +23,8 @@ use super::{
 };
 use crate::config::{Config, ProviderKind, base_model};
 use crate::headers::custom_headers;
-use crate::images::materialize_path_image;
+use crate::images::{default_max_bytes, materialize_path_image};
 use crate::session::sha256_hex;
-
-/// Default cap for `path` images when `image_max_bytes` is unset.
-const DEFAULT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
 
 /// Why a cut-off tool call must not run.
 pub const CUT_OFF_REASON: &str = "response cut off before tool arguments completed";
@@ -855,7 +852,10 @@ fn wire_message(item: &Value, ctx: &SendContext<'_>, host: Host) -> Option<Value
         return Some(msg);
     }
     if let Some(Value::Array(parts)) = obj.get_mut("content") {
-        let max_bytes = ctx.cfg.image_max_bytes.unwrap_or(DEFAULT_IMAGE_MAX_BYTES);
+        let max_bytes = ctx
+            .cfg
+            .image_max_bytes
+            .unwrap_or_else(|| default_max_bytes(ProviderKind::OpenaiChat));
         for part in parts.iter_mut() {
             *part = wire_part(part, ctx, max_bytes);
         }

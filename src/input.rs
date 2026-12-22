@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::attach;
 use crate::cli::{Sig, Signals};
 use crate::events::{try_eprint, try_eprintln};
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
@@ -326,6 +327,9 @@ impl Input {
             // If it is lost, the next prompt builds another one, with the same draft.
             e.message = editor;
             e.draft = ahead.draft.take().unwrap_or_default();
+            if let Some(text) = control.take_returned().filter(|_| !e.has_draft()) {
+                e.draft = text;
+            }
         }
         let typed = std::iter::from_fn(|| ahead.typed.try_recv().ok()).collect();
         (typed, stopped)
@@ -335,6 +339,26 @@ impl Input {
     pub(crate) fn look(&self) -> impl Fn(&str) -> String + use<> {
         let look = self.look;
         move |text| look.message(text)
+    }
+
+    /// Puts `text` into the next prompt, unless there is a draft. Returns whether an editor is
+    /// there to do that.
+    pub(crate) fn draft(&mut self, text: &str) -> bool {
+        let Source::Editor(e) = &mut self.source else {
+            return false;
+        };
+        if !e.has_draft() {
+            e.draft = text.to_string();
+        }
+        true
+    }
+
+    /// Returns the text of a message that was not sent: to the next prompt, or by printing it if
+    /// there is no editor.
+    pub(crate) fn give_back(&mut self, text: &str) {
+        if !self.draft(text) {
+            try_eprintln!("barehand: not sent, enter it again: {}", sanitize(text));
+        }
     }
 
     /// Adds a message that [`Input::message`] did not read to the history.
@@ -656,9 +680,18 @@ pub(crate) struct Control {
     late_interrupt: AtomicBool,
     /// Cancelled along with the turn, by whatever signal.
     cancel: Mutex<CancellationToken>,
+    /// Text of a message that was not sent, for when the prompt is empty.
+    returned: Mutex<Option<String>>,
 }
 
 impl Control {
+    fn take_returned(&self) -> Option<String> {
+        let mut returned = self.returned.lock();
+        returned
+            .as_mut()
+            .map_or_else(|e| e.get_mut().take(), |r| r.take())
+    }
+
     fn stop(&self) {
         // In this order, so that the thread knows why it was woken.
         self.stopping.store(true, Ordering::SeqCst);
@@ -733,6 +766,12 @@ struct Separator {
 }
 
 impl Editor {
+    /// Whether the next prompt already has text.
+    fn has_draft(&self) -> bool {
+        let editor = self.message.as_ref();
+        !self.draft.is_empty() || editor.is_some_and(|e| !e.current_buffer_contents().is_empty())
+    }
+
     /// With `separate`, a separator goes in front of the prompt.
     async fn read(
         &mut self,
@@ -1015,6 +1054,17 @@ impl TypeAhead {
         self.control.set_label(text);
     }
 
+    /// Puts the text of a message that was not sent back into the prompt, once that is empty and
+    /// something is printed.
+    pub(crate) fn give_back(&self, text: String) {
+        let returned = self.control.returned.lock();
+        let mut returned = returned.unwrap_or_else(PoisonError::into_inner);
+        *returned = Some(match returned.take() {
+            Some(earlier) => format!("{earlier}\n{text}"),
+            None => text,
+        });
+    }
+
     /// Called before each turn, with what cancels it.
     pub(crate) fn start_turn(&self, cancel: CancellationToken) {
         self.control.start_turn(cancel);
@@ -1094,6 +1144,11 @@ fn build_editor(
         KeyCode::Char('z'),
         ReedlineEvent::ExecuteHostCommand(String::new()),
     );
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('v'),
+        ReedlineEvent::ExecuteHostCommand(PASTE.to_string()),
+    );
     let on_disk = history.and_then(|path| {
         open_history(path)
             .inspect_err(|e| warn_history(path, e))
@@ -1143,6 +1198,13 @@ fn read_with(
                 Read::Text(text)
             }
             Signal::CtrlD => Read::Eof,
+            Signal::HostCommand(notice) if !notice.is_empty() => {
+                write_stdout(b"\n");
+                try_eprintln!("{notice}");
+                prompt.show_separator();
+                raw = RawMode::enter()?;
+                continue;
+            }
             Signal::HostCommand(_) => {
                 write_stdout(b"\n");
                 suspend(|| control.is_stopping(), || {});
@@ -1189,6 +1251,12 @@ fn read_ahead(
     let mut raw = RawMode::enter().map_err(|e| failed(e, &editor))?;
     prompt.make_room(editor.current_buffer_contents());
     loop {
+        if editor.current_buffer_contents().is_empty()
+            && let Some(text) = control.take_returned()
+        {
+            prompt.make_room(&text);
+            add_draft(&mut editor, text);
+        }
         let signal = editor.read_line(prompt);
         match signal.map_err(|e| failed(e, &editor))? {
             // The label or the line of a tool call changed. The prompt is drawn over the old one.
@@ -1212,6 +1280,16 @@ fn read_ahead(
             Signal::CtrlD => {
                 erase(prompt.rows_above_the_end("") + 1);
                 let _ = typed.send(Typed::Eof);
+            }
+            Signal::HostCommand(notice) if !notice.is_empty() => {
+                editor = take_down(editor, prompt, control)?;
+                let lines = format!("{}{notice}\n", above.take_lines());
+                write_stdout(lines.replace('\n', "\r\n").as_bytes());
+                // It took a while, and `take_down` may have used up the wake-up.
+                if control.is_stopping() {
+                    return Ok(editor);
+                }
+                prompt.make_room(editor.current_buffer_contents());
             }
             Signal::HostCommand(_) => {
                 editor = take_down(editor, prompt, control)?;
@@ -1313,6 +1391,10 @@ fn mask_controls(text: &str) -> String {
         .collect()
 }
 
+/// The host command that `Ctrl-V` is bound to. [`Keys`] replaces it with the text that attaches the
+/// image, or else with a command that is the notice to print. An empty command is `Ctrl-Z`.
+const PASTE: &str = "paste";
+
 /// The keys of the editor. `Ctrl-L` also removes a separator above an earlier prompt, so the prompt
 /// that is drawn next gets one. A host command could do that as well, but `reedline` drops the keys
 /// it has read together with one.
@@ -1335,6 +1417,15 @@ impl EditMode for Keys {
             }
             interrupt();
             return ReedlineEvent::None;
+        }
+        if matches!(&event, ReedlineEvent::ExecuteHostCommand(command) if command == PASTE) {
+            return match attach::paste() {
+                // An image only counts at the start of a word.
+                Ok(image) => {
+                    ReedlineEvent::Edit(vec![EditCommand::InsertString(format!(" {image} "))])
+                }
+                Err(e) => ReedlineEvent::ExecuteHostCommand(format!("barehand: {}", sanitize(&e))),
+            };
         }
         if let (ReedlineEvent::ClearScreen, Some(separator)) = (&event, &self.separator) {
             separator.shown.store(true, Ordering::Relaxed);
