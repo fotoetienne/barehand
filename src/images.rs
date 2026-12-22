@@ -255,7 +255,7 @@ fn resolve(path: &str, workdir: &Path) -> Result<PathBuf, String> {
 pub(crate) fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
     if len > max_bytes {
         Err(format!(
-            "image is {len} bytes, over the {max_bytes} byte limit"
+            "image is {len} bytes, over the {max_bytes} byte limit (`image_max_bytes`)"
         ))
     } else {
         Ok(())

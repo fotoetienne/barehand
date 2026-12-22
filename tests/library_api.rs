@@ -377,7 +377,7 @@ async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
                 "text.png",
                 "text.png is not a PNG, JPEG, GIF, or WEBP image",
             ),
-            ("large.png", "byte limit"),
+            ("large.png", "byte limit (`image_max_bytes`)"),
             (".", "not a regular file"),
             ("cut.png", "cut.png: the image is damaged"),
         ] {

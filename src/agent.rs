@@ -2513,8 +2513,8 @@ impl Agent {
             on_abandoned: None,
             cancel: self.cancel.clone(),
         });
-        // These change how the history is sent.
-        let history = (self.cfg.send_reasoning, self.cfg.image_max_bytes);
+        // These change how the history is sent. The limit in effect, because its default can change.
+        let history = (self.cfg.send_reasoning, self.cfg.max_image_bytes());
         sha256_hex(json!([body, history]).to_string().as_bytes())
     }
 
@@ -4150,6 +4150,26 @@ mod tests {
                 assert_eq!(snapshot["error"].is_string(), !fits, "edited: {case}");
             }
         }
+    }
+
+    #[test]
+    fn request_settings_have_the_image_limit_in_effect() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.provider = ProviderKind::Anthropic;
+        cfg.auth = "none".into();
+        cfg.api_base = Some("http://127.0.0.1:9".into());
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .build()
+            .unwrap();
+        let by_default = agent.request_settings();
+        agent.cfg.image_max_bytes = Some(3_932_160);
+        assert_eq!(agent.request_settings(), by_default);
+        // The default before it depended on the host.
+        agent.cfg.image_max_bytes = Some(5 * 1024 * 1024);
+        assert_ne!(agent.request_settings(), by_default);
     }
 
     #[test]
