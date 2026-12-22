@@ -414,7 +414,6 @@ fn build_editor(history: Option<&Path>, limit: usize, wake: Arc<AtomicBool>) -> 
         .with_edit_mode(Box::new(Emacs::new(keys)))
         .with_break_signal(wake)
         .with_ansi_colors(false)
-        .use_bracketed_paste(true)
         // Lets terminals that support it report `Shift+Enter`.
         .use_kitty_keyboard_enhancement(true)
 }
@@ -428,8 +427,15 @@ fn read_with(
 ) -> std::io::Result<Read> {
     // Picks up what other sessions added.
     sync_history(editor, history);
+    let mut raw = RawMode::enter()?;
     loop {
-        return Ok(match editor.read_line(prompt)? {
+        let signal = editor.read_line(prompt)?;
+        if matches!(signal, Signal::ExternalBreak(_)) && !control.is_stopping() {
+            // The draft is still there, and the prompt is drawn over the old one.
+            continue;
+        }
+        drop(raw);
+        return Ok(match signal {
             Signal::Success(text) => {
                 control.waiting.store(false, Ordering::SeqCst);
                 // Now rather than on drop: the process may end without unwinding.
@@ -443,13 +449,12 @@ fn read_with(
                 if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
+                    raw = RawMode::enter()?;
                     continue;
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
                 Read::Interrupted
             }
-            // The draft is still there, and the prompt is drawn over the old one.
-            Signal::ExternalBreak(_) if !control.is_stopping() => continue,
             Signal::ExternalBreak(_) => {
                 editor.run_edit_commands(&[EditCommand::Clear]);
                 println!();
@@ -646,6 +651,52 @@ fn save_normal_mode() -> std::io::Result<()> {
         NORMAL_MODE.store(Box::into_raw(Box::new(now)), Ordering::Release);
     }
     Ok(())
+}
+
+/// The terminal in raw mode, with bracketed paste, until this is dropped. [`save_normal_mode`]
+/// comes first.
+///
+/// `reedline` could do both, but it undoes them whenever it returns, also when it was only woken to
+/// draw the prompt again. In between, the terminal would act on keys itself: `Ctrl-D` would be
+/// lost, and `Enter` would not send the message. It puts back the mode it finds, which is now the
+/// raw one.
+struct RawMode;
+
+impl RawMode {
+    fn enter() -> std::io::Result<Self> {
+        // SAFETY: as in `save_normal_mode`.
+        let Some(normal) = (unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }) else {
+            return Err(std::io::Error::other("the terminal settings are not known"));
+        };
+        let mut raw = *normal;
+        // SAFETY: `raw` is a valid termios.
+        let set = unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(0, libc::TCSANOW, &raw)
+        };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        write_stdout(b"\x1b[?2004h");
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        write_stdout(b"\x1b[?2004l");
+        // SAFETY: as in `save_normal_mode`.
+        if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
+            // SAFETY: `normal` is a valid termios.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
+        }
+    }
+}
+
+/// A terminal that is gone is noticed elsewhere.
+fn write_stdout(sequence: &[u8]) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(sequence).and_then(|()| out.flush());
 }
 
 /// Signals that end the process at once by default, which would leave the terminal raw.

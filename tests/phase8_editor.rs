@@ -26,17 +26,27 @@ const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
 
 fn completed(output: Value) -> Reply {
+    completed_with(1, output)
+}
+
+fn completed_with(input_tokens: u64, output: Value) -> Reply {
     let data = json!({"type": "response.completed", "response": {
         "id": "r", "status": "completed", "model": "gpt-5.4", "output": output,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "usage": {"input_tokens": input_tokens, "output_tokens": 1},
     }});
     Reply::sse_bytes(format!("event: response.completed\ndata: {data}\n\n").as_bytes())
 }
 
 fn say(text: &str) -> Reply {
-    completed(
+    say_with(1, text)
+}
+
+/// A reply to a request that had `input_tokens`.
+fn say_with(input_tokens: u64, text: &str) -> Reply {
+    completed_with(
+        input_tokens,
         json!([{"type": "message", "role": "assistant", "status": "completed",
-                      "content": [{"type": "output_text", "text": text}]}]),
+                "content": [{"type": "output_text", "text": text}]}]),
     )
 }
 
@@ -254,6 +264,17 @@ impl Term {
     async fn prompt(&self, count: usize) {
         wait_until("the prompt", self, || {
             self.output().matches(PASTE_ON).count() >= count
+        })
+        .await;
+    }
+
+    /// Waits until the editor has been opened again after it printed `text`. A key sent before
+    /// that may reach the terminal while it is not in raw mode, where `Ctrl-D` gets lost.
+    async fn prompt_after(&self, text: &str) {
+        wait_until("the next prompt", self, || {
+            let out = self.output();
+            out.rfind(text)
+                .is_some_and(|at| out[at..].contains(PASTE_ON))
         })
         .await;
     }
@@ -730,14 +751,15 @@ async fn a_draft_survives_the_savepoint_and_the_countdown() {
     let savepoint = "<!-- savepoint -->\ngoal: ship it";
     let env = Env::new(
         vec![
-            say("first"),
-            say(savepoint).delay(Duration::from_secs(2)),
+            say_with(10, "first"),
+            say_with(10, savepoint).delay(Duration::from_secs(2)),
+            // Below the limit, so no other savepoint comes due.
             say("second"),
         ],
         json!({
             "prompt_cache_retention": "24h",
-            "resume_fresh_tokens": 0,
-            "resume_fresh_tokens_with_savepoint": 0,
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
             "auto_savepoint": true,
             "savepoint_lead": 90_000,
         }),
@@ -756,14 +778,14 @@ async fn a_draft_survives_the_savepoint_and_the_countdown() {
     })
     .await;
     term.keys("ft\r");
-    // Another check is due after that turn, so there may be a fourth.
     wait_until("the third request", &term, || {
-        env.server.request_count() >= 3
+        env.server.request_count() == 3
     })
     .await;
     assert_eq!(env.user_text(2), "a draft");
     term.shows("wrote a savepoint").await;
     term.shows("second").await;
+    term.prompt_after("second").await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -772,14 +794,15 @@ async fn a_draft_survives_the_savepoint_and_the_countdown() {
 async fn a_prompt_entered_during_the_savepoint_is_sent_after_it() {
     let env = Env::new(
         vec![
-            say("first"),
-            say("no savepoint").delay(Duration::from_secs(2)),
+            say_with(10, "first"),
+            say_with(10, "no savepoint").delay(Duration::from_secs(2)),
+            // Below the limit, so no other savepoint comes due.
             say("second"),
         ],
         json!({
             "prompt_cache_retention": "24h",
-            "resume_fresh_tokens": 0,
-            "resume_fresh_tokens_with_savepoint": 0,
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
             "auto_savepoint": true,
             "savepoint_lead": 90_000,
         }),
@@ -794,6 +817,7 @@ async fn a_prompt_entered_during_the_savepoint_is_sent_after_it() {
     assert_eq!(env.server.request_count(), 2);
     term.shows("second").await;
     assert_eq!(env.user_text(2), "go on");
+    term.prompt_after("second").await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -877,11 +901,15 @@ async fn a_reopened_session_with_a_savepoint_shows_its_cache() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_set_aside_during_the_check_is_reported_after_the_draft() {
     let env = Env::new(
-        vec![say("first"), say("no savepoint"), say("second")],
+        vec![
+            say_with(10, "first"),
+            say_with(10, "no savepoint"), // Below the limit, so no other savepoint comes due.
+            say("second"),
+        ],
         json!({
             "prompt_cache_retention": "24h",
-            "resume_fresh_tokens": 0,
-            "resume_fresh_tokens_with_savepoint": 0,
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
             "auto_savepoint": true,
             // Due 6 s after the turn.
             "savepoint_lead": 86_400 - 6,
@@ -921,6 +949,7 @@ async fn an_edit_set_aside_during_the_check_is_reported_after_the_draft() {
     term.shows("second").await;
     assert_eq!(env.user_text(2), "a draft");
     assert_eq!(term.output().matches(warning).count(), 1);
+    term.prompt_after("second").await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -972,4 +1001,40 @@ async fn a_prompt_typed_ahead_goes_before_a_savepoint() {
     })
     .await;
     assert!(env.user_text(3).starts_with("[harness] the prompt cache"));
+}
+
+/// Otherwise the terminal would be in normal mode for a moment, and act on keys itself: a `Ctrl-D`
+/// would get lost. That moment is too short to observe, but bracketed paste, which goes on and off
+/// together with raw mode, leaves a trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_label_does_not_give_the_terminal_back() {
+    let env = Env::new(
+        vec![
+            say("first"),
+            say("no savepoint").delay(Duration::from_secs(1)),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt_after("first").await;
+
+    term.shows("writing a savepoint").await;
+    wait_until("the savepoint", &term, || {
+        let out = term.output();
+        out.rfind("cache warm") > out.rfind("writing a savepoint")
+    })
+    .await;
+    // Only once, after the first message.
+    assert_eq!(term.output().matches(PASTE_OFF).count(), 1);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
 }
