@@ -230,49 +230,71 @@ impl Input {
     }
 
     /// Puts the editor on the screen while a turn runs, below everything `printer` prints. `None`
-    /// if there is no editor, or if this process is in the background, where using the terminal
-    /// would stop it. [`Input::end_type_ahead`] comes after it.
+    /// if there is no editor, if it draws somewhere else because stderr is not the terminal, or if
+    /// this process is in the background, where using the terminal would stop it.
+    /// [`Input::end_type_ahead`] comes after it.
     pub(crate) fn type_ahead(&mut self, printer: &Printer, label: &str) -> Option<TypeAhead> {
         let Source::Editor(e) = &mut self.source else {
             return None;
         };
-        if !in_foreground() || hung_up() {
+        if !self.look.terminal || !in_foreground() || hung_up() {
             return None;
         }
         e.type_ahead(printer, label).ok()
     }
 
     /// Takes the editor off the screen. The draft stays for the next prompt. Returns what the user
-    /// entered that [`TypeAhead::next`] did not return.
+    /// entered that [`TypeAhead::next`] did not return, and `stopped`, which says how the turn was
+    /// stopped, with the signals that came meanwhile.
     pub(crate) async fn end_type_ahead(
         &mut self,
         mut ahead: TypeAhead,
         printer: &Printer,
-    ) -> Vec<Typed> {
+        signals: &mut Signals,
+        mut stopped: Option<Sig>,
+    ) -> (Vec<Typed>, Option<Sig>) {
         ahead.control.stop();
-        let stopped = tokio::time::timeout(EDITOR_STOP, async {
-            let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
-            loop {
-                tokio::select! {
-                    biased;
-                    editor = &mut ahead.editor => return editor.ok(),
-                    // The editor never stops then, and there is no terminal to give back.
-                    _ = hangup_check.tick() => if hung_up() {
-                        return None;
-                    },
+        let deadline = tokio::time::sleep(EDITOR_STOP);
+        tokio::pin!(deadline);
+        let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
+        let mut editor = None;
+        let mut stuck = false;
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut ahead.editor => {
+                    editor = done.ok();
+                    break;
                 }
+                sig = signals.next() => {
+                    if !stopped.is_some_and(Sig::ends_session) {
+                        stopped = Some(sig);
+                    } else if sig != Sig::Hup {
+                        exit_now(sig.exit_code());
+                    }
+                }
+                () = &mut deadline => {
+                    restore_terminal();
+                    stuck = true;
+                    break;
+                }
+                // The editor never stops then, and there is no terminal to give back.
+                _ = hangup_check.tick() => if hung_up() {
+                    break;
+                },
             }
-        })
-        .await;
-        if stopped.is_err() {
-            restore_terminal();
-        }
-        if let Source::Editor(e) = &mut self.source {
-            // If it is lost, the next prompt builds another one.
-            e.message = stopped.ok().flatten();
         }
         printer.print_directly();
-        std::iter::from_fn(|| ahead.typed.try_recv().ok()).collect()
+        if stuck {
+            // Its thread may still go on, so another editor would compete with it for the keys.
+            try_eprintln!("barehand: the terminal does not respond; reading plain lines");
+            self.source = Source::Lines(spawn_text_reader());
+        } else if let Source::Editor(e) = &mut self.source {
+            // If it is lost, the next prompt builds another one.
+            e.message = editor;
+        }
+        let typed = std::iter::from_fn(|| ahead.typed.try_recv().ok()).collect();
+        (typed, stopped)
     }
 
     /// A message as the prompt shows it.
@@ -635,6 +657,10 @@ impl Editor {
                 build_editor(history, limit, styled, separator, control.clone())
             });
             add_unsaved(&mut editor, unsaved);
+            if message {
+                // The draft from during a turn.
+                prompt.make_room(editor.current_buffer_contents());
+            }
             let read = read_with(&mut editor, history, &prompt, &control);
             if let (true, Ok(Read::Text(text))) = (message, &read) {
                 look.reprint_tall(text);
@@ -894,21 +920,18 @@ fn read_ahead(
     typed: &UnboundedSender<Typed>,
 ) -> std::io::Result<Reedline> {
     let mut raw = RawMode::enter()?;
+    prompt.make_room(editor.current_buffer_contents());
     loop {
         match editor.read_line(prompt)? {
-            Signal::ExternalBreak(_) if control.searching.load(Ordering::SeqCst) => {
-                // The search is over. Its result is still on the screen, so the prompt is drawn
-                // once more, and then this comes again.
-                control.wake.store(true, Ordering::SeqCst);
-            }
             // The label or the line of a tool call changed. The prompt is drawn over the old one.
             Signal::ExternalBreak(_) if !control.is_stopping() && !above.has_lines() => {}
             Signal::ExternalBreak(_) => {
-                editor = take_down(editor, prompt)?;
+                editor = take_down(editor, prompt, control)?;
                 write_stdout(above.take_lines().replace('\n', "\r\n").as_bytes());
                 if control.is_stopping() {
                     return Ok(editor);
                 }
+                prompt.make_room(editor.current_buffer_contents());
             }
             Signal::Success(text) => {
                 // The cursor is on the line below the text.
@@ -921,7 +944,7 @@ fn read_ahead(
                 let _ = typed.send(Typed::Eof);
             }
             Signal::HostCommand(_) => {
-                editor = take_down(editor, prompt)?;
+                editor = take_down(editor, prompt, control)?;
                 drop(raw);
                 // In the background, the turn goes on and shows its output.
                 suspend(control, || write_stdout(above.take_lines().as_bytes()));
@@ -930,6 +953,7 @@ fn read_ahead(
                 }
                 save_normal_mode()?;
                 raw = RawMode::enter()?;
+                prompt.make_room(editor.current_buffer_contents());
             }
             // `CtrlC` is a signal during a turn; the enum is open.
             _ => {}
@@ -939,7 +963,17 @@ fn read_ahead(
 
 /// Removes the prompt from the screen after `reedline` was woken or a host command was entered.
 /// The cursor is then where the prompt started, and the draft is still in the editor.
-fn take_down(mut editor: Reedline, prompt: &IndentedPrompt) -> std::io::Result<Reedline> {
+fn take_down(
+    mut editor: Reedline,
+    prompt: &IndentedPrompt,
+    control: &Control,
+) -> std::io::Result<Reedline> {
+    // A history search has something else than the draft on the screen. The wake-up ends it, and
+    // the prompt is drawn once more.
+    while control.searching.load(Ordering::SeqCst) {
+        control.wake.store(true, Ordering::SeqCst);
+        editor.read_line(prompt)?;
+    }
     let draft = editor.current_buffer_contents().to_string();
     let cursor = editor.current_insertion_point();
     erase(prompt.rows_above_the_end(&draft[..cursor]));
@@ -967,7 +1001,9 @@ fn erase(rows_above: usize) {
         0 => String::new(),
         n => format!("\x1b[{n}A"),
     };
-    write_stdout(format!("\r{up}\x1b[J").as_bytes());
+    // `tmux` copies the screen to its history when it is cleared from the first cell on, so that
+    // cell is cleared separately, as `reedline` does.
+    write_stdout(format!("\r{up}\x1b[C\x1b[J\r\x1b[K").as_bytes());
 }
 
 /// Stops the process group as `Ctrl-Z` does. Returns once it is back in the foreground, or
@@ -1002,7 +1038,7 @@ fn mask_controls(text: &str) -> String {
 /// it has read together with one.
 ///
 /// During a turn, `Ctrl-C` does what it does on a terminal in its normal mode. `reedline` does not
-/// see it, because it would drop the draft.
+/// see it, because it would drop the draft. Once the turn is over, there is nothing to interrupt.
 struct Keys {
     emacs: Emacs,
     separator: Option<Arc<Separator>>,
@@ -1013,8 +1049,10 @@ impl EditMode for Keys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let event = self.emacs.parse_event(event);
         if matches!(event, ReedlineEvent::CtrlC) && self.control.in_turn.load(Ordering::SeqCst) {
-            // SAFETY: signals the caller's own process group.
-            unsafe { libc::kill(0, libc::SIGINT) };
+            if !self.control.is_stopping() {
+                // SAFETY: signals the caller's own process group.
+                unsafe { libc::kill(0, libc::SIGINT) };
+            }
             return ReedlineEvent::None;
         }
         if let (ReedlineEvent::ClearScreen, Some(separator)) = (&event, &self.separator) {
@@ -1071,14 +1109,17 @@ impl IndentedPrompt {
 
     /// How many rows the prompt has above the one where `text` ends, which was drawn with it.
     fn rows_above_the_end(&self, text: &str) -> usize {
-        let columns = terminal_width();
-        let text = mask_controls(text).replace('\n', &format!("\n{INDENT}"));
         let drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        let rows: usize = sanitize(&format!("{drawn}{MARKER}{text}"))
-            .split('\n')
-            .map(|line| wrapped_rows(line, columns))
-            .sum();
-        rows - 1
+        prompt_rows(&drawn, text) - 1
+    }
+
+    /// Called before the prompt is drawn below new output. With a `draft` that fills the screen,
+    /// `reedline` draws over everything on it, so that is moved to the scrollback first.
+    fn make_room(&self, draft: &str) {
+        let rows = terminal_size().1;
+        if !draft.is_empty() && prompt_rows(&self.render_above(), draft) >= rows {
+            write_stdout("\r\n".repeat(rows - 1).as_bytes());
+        }
     }
 
     /// What goes above the line with the marker.
@@ -1110,6 +1151,16 @@ impl IndentedPrompt {
             separator.shown.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// The rows of a prompt with `above` over the line with the marker.
+fn prompt_rows(above: &str, text: &str) -> usize {
+    let columns = terminal_width();
+    let text = mask_controls(text).replace('\n', &format!("\n{INDENT}"));
+    sanitize(&format!("{above}{MARKER}{text}"))
+        .split('\n')
+        .map(|line| wrapped_rows(line, columns))
+        .sum()
 }
 
 // `reedline` renders one of the two indicators whenever it draws the prompt.

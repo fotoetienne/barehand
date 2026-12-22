@@ -1447,7 +1447,7 @@ async fn run_turns(
             // They go to stderr, where the prompt is.
             agent.hold_edit_reports(true);
         }
-        let (stopped, status, mut after_cancel) = loop {
+        let (mut stopped, status, mut after_cancel) = loop {
             let cancel = agent.cancel_token();
             let mut after_cancel = false;
             let Driven { result, stopped } = drive_turn(agent, signals, async || {
@@ -1489,7 +1489,12 @@ async fn run_turns(
             }
         };
         if let Some(ahead) = ahead {
-            for typed in input.end_type_ahead(ahead, &ui.printer).await {
+            let in_turn = stopped;
+            let rest;
+            (rest, stopped) = input
+                .end_type_ahead(ahead, &ui.printer, signals, stopped)
+                .await;
+            for typed in rest {
                 after_cancel |= typed_ahead(typed);
             }
             agent.hold_edit_reports(false);
@@ -1498,6 +1503,12 @@ async fn run_turns(
                     continue;
                 }
                 ui.keep_queued(agent, waiting());
+            }
+            if let Some(sig) = stopped.filter(|sig| sig.ends_session())
+                && !in_turn.is_some_and(Sig::ends_session)
+            {
+                // It came after the turn, as at the prompt.
+                terminate(agent, sig);
             }
         }
         return match stopped {

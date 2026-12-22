@@ -1672,7 +1672,7 @@ async fn a_message_typed_during_a_tool_call_is_in_the_next_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_too_late_for_another_call_is_answered() {
     let env = Env::new(
-        vec![say("first").delay(Duration::from_secs(1)), say("second")],
+        vec![say("first").delay(Duration::from_secs(2)), say("second")],
         json!({}),
     )
     .await;
@@ -1727,7 +1727,7 @@ async fn ctrl_c_keeps_the_draft_and_the_queued_messages() {
 async fn a_failed_turn_saves_the_queued_messages() {
     let env = Env::new(
         vec![
-            Reply::status(400, "no").delay(Duration::from_secs(1)),
+            Reply::status(400, "no").delay(Duration::from_secs(2)),
             say("ok"),
         ],
         json!({}),
@@ -1808,6 +1808,64 @@ async fn a_draft_survives_output_of_many_lines() {
     }
 }
 
+/// The editor draws over the whole screen then, also over output it printed just before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_taller_than_the_screen_costs_no_output() {
+    let env = Env::new(
+        vec![
+            bash_call(&format!("{}; seq 3", wait_for("go"))),
+            bash_call(&format!("{}; seq 4 5", wait_for("end"))),
+            stream("para\n\nend"),
+            say("ok"),
+        ],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("[1]").await;
+    term.paste(&tall().join("\r"));
+    term.shows("line 30").await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.shows("(exit 0").await;
+    std::fs::write(env.path("work/end"), "").unwrap();
+    // The label has no room next to the draft.
+    term.shows("end\r\n").await;
+    term.prompt_after("end\r\n").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = term.lines();
+    let results: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| ["1", "2", "3", "4", "5", "para", "end"].contains(l) || l.contains("(exit 0"))
+        .map(|l| if l.contains("(exit 0") { "call" } else { l })
+        .collect();
+    let expected = ["call", "1", "2", "3", "call", "4", "5", "para", "end"];
+    assert_eq!(results, expected, "{lines:#?}");
+    term.keys("\r");
+    wait_until("the draft", &term, || env.server.request_count() == 4).await;
+    assert_eq!(env.user_text(3), tall().join("\n"));
+}
+
+/// The prompt goes to stderr, so there is nothing to erase on the terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_is_left_alone_when_stderr_is_not_the_terminal() {
+    let env = Env::new(vec![bash_call("seq 5"), say("done")], json!({})).await;
+    let term = env.spawn_as(r#"run "$@" 2> "$OUT/err"; code=$?"#);
+    term.shows(PASTE_ON).await;
+    term.keys("run\r");
+    term.shows("done\r\n").await;
+    let lines = term.lines();
+    let call = lines.iter().position(|l| l.starts_with("[1] ")).unwrap();
+    let output = ["1", "2", "3", "4", "5"].map(|n| format!("    {n}"));
+    assert_eq!(lines[call + 1..call + 6], output, "{lines:#?}");
+    term.prompt_after("done").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.read("err").contains(WORKING));
+}
+
 /// Output would end the search, so it waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_search_during_a_turn_holds_the_output_back() {
@@ -1885,12 +1943,41 @@ async fn signals_during_a_turn_restore_the_terminal() {
     assert_eq!(codes, (143, 128 + libc::SIGHUP, 128 + libc::SIGQUIT));
 }
 
+/// Leaves its process group, so it outlives a cancellation, and the turn waits for it until there
+/// is a file `end`.
+const STUBBORN: &str = r#"exec perl -e '$SIG{INT} = "IGNORE"; setpgrp(0, getpgrp(getppid())); open(F, ">on"); select(undef, undef, undef, 0.05) until -e "end"'"#;
+
+/// A message sent after the cancellation is meant for the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_after_ctrl_c_is_answered() {
+    let env = Env::new(vec![bash_call(STUBBORN), say("done")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    wait_until("the command", &term, || env.path("work/on").exists()).await;
+    term.keys("before\r");
+    term.shows("1 queued").await;
+    term.keys(CTRL_C);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    term.keys("after\r");
+    term.shows("2 queued").await;
+    std::fs::write(env.path("work/end"), "").unwrap();
+    term.shows("interrupted; the session can be resumed").await;
+    term.shows("done").await;
+    let texts = user_texts(&env, 1);
+    assert!(
+        texts.ends_with(&["before".into(), "after".into()]),
+        "{texts:?}"
+    );
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
 /// The second `Ctrl-C` ends the process while the editor is on the screen.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_ctrl_c_restores_the_terminal() {
-    // Leaves its process group, so it outlives the cancellation, and the turn waits for it.
-    let command = r#"exec perl -e '$SIG{INT} = "IGNORE"; setpgrp(0, getpgrp(getppid())); open(F, ">on"); sleep 30'"#;
-    let env = Env::new(vec![bash_call(command)], json!({})).await;
+    let env = Env::new(vec![bash_call(STUBBORN)], json!({})).await;
     let term = env.spawn();
     term.prompt(1).await;
     term.keys("run\r");
@@ -1925,6 +2012,30 @@ async fn a_turn_can_be_suspended_and_goes_on() {
     term.prompt(3).await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+/// The search shows fewer rows than the draft has.
+#[tokio::test(flavor = "multi_thread")]
+async fn suspending_a_history_search_during_a_turn_erases_only_the_prompt() {
+    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    let term = env.spawn_as(r#"run "$@"; echo STOPPED; fg %1; code=$?"#);
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("[1]").await;
+    term.keys("one\ntwo\nthree");
+    term.shows("three").await;
+    term.keys(&format!("{CTRL_R}ru"));
+    term.shows("(history: ru)").await;
+    term.keys("\x1a");
+    term.shows("STOPPED").await;
+    term.turn_prompt_after("STOPPED").await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+    term.shows_prompt(&["> one", "  two", "  three"]).await;
+    let lines = term.lines();
+    assert!(lines.iter().any(|l| l == "> run"), "{lines:#?}");
+    assert_eq!(term.separators('─'), [79, 79], "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("history:")), "{lines:#?}");
 }
 
 /// Using the terminal would stop a process in the background.
