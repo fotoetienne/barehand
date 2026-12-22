@@ -1599,6 +1599,8 @@ impl Agent {
         let sig = match signal.load(Ordering::SeqCst) {
             libc::SIGTERM => Some(InterruptSignal::Term),
             libc::SIGINT => Some(InterruptSignal::Int),
+            // Windows has no `SIGHUP`.
+            #[cfg(unix)]
             libc::SIGHUP => Some(InterruptSignal::Hup),
             _ => None,
         };
