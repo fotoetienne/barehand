@@ -43,7 +43,7 @@ echo "exit $?"
 | `0` | `done`: the final reply is on stdout | Verify it |
 | `2` | Stopped cleanly: `--max-turns`, `--max-cost`, a full context, a refusal, or a reply cut off repeatedly | Read stderr. After a turn or cost limit, resume with a higher limit (`--max-cost` counts the whole session); otherwise change the task |
 | `1` | Provider error, quota exhausted, bad arguments, missing key, or session locked | Read stderr and fix the cause. If stderr has a `barehand: session <dir>` line, the run may have done work: `--resume` it rather than starting over. If the session's cost became unknown, start a new session |
-| `130`, `143`, `101`, or killed | Signal, or a closed output stream | The work may have finished: read `status` in `<session dir>/.state/meta.json` before you retry, because a retry may repeat finished work (`log/result.md` may be left from an earlier run). `done` finished, `interrupted` was cut short, and `running` means the process died partway or is still going |
+| `129`, `130`, `143`, or killed | Signal | The work may have finished: read `status` in `<session dir>/.state/meta.json` before you retry, because a retry may repeat finished work (`log/result.md` may be left from an earlier run). `done` finished, `interrupted` was cut short, and `running` means the process died partway or is still going |
 
 ## 2. Answer questions about barehand
 

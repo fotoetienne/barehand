@@ -213,7 +213,7 @@ printf '%s' "$task" | barehand -p - --max-cost 1 --max-turns 50 >reply.txt 2>sta
 
 With `--json`, a stream without a final `session_end` is incomplete, even if the exit code is `0`: once more than 16 MiB of events wait for a slow reader, the rest are dropped with a warning on stderr, and the run goes on. The final state is in the session's `.state/meta.json` and `log/result.md`.
 
-Text and tool output from before the final reply appear only with `--json` and in the session's `log/`. Check the exit code before using stdout, and keep reading both streams until the process ends. A stderr closed from the start can currently end the process with a panic and exit code `101` at the session line, before the first model call, or at a startup error ([#126](https://github.com/fotoetienne/barehand/issues/126)). The final status line on stderr, and a `done` run's reply on stdout, are lost without a panic when their stream is closed, and the exit code stays as above.
+Text and tool output from before the final reply appear only with `--json` and in the session's `log/`. Check the exit code before using stdout, and keep reading both streams until the process ends. A closed stderr or stdout never stops a run or changes its exit code: what is written to it is lost.
 
 **Exit codes.** The table above maps every `SessionStatus`. By cause:
 
