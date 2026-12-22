@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -551,7 +552,10 @@ impl Resuming {
             default,
             whole_since: None,
         };
-        if forked {
+        // A fresh session would not have an edit that waits for its first request. `--fresh` asks
+        // for that.
+        let edited = policy == ColdPolicy::Auto && agent.meta().transcript_edit_pending;
+        if forked || edited {
             this.keep_whole(agent);
         }
         this
@@ -900,7 +904,7 @@ async fn run_async(opts: Options) -> i32 {
             continue;
         }
         if let Some(user) = UserCommand::parse(line).filter(|_| !is_initial) {
-            if user.command.contains('\n') {
+            if line.contains('\n') {
                 // Pasted text that only happens to start like a command must not run.
                 try_eprintln!("barehand: not run: a ! command has to be on one line");
                 input.give_back(line);
@@ -1101,17 +1105,17 @@ async fn shell_command(
     outputs: &mut Vec<Attached>,
     signals: &mut Signals,
 ) -> Option<Sig> {
+    if user.command.is_empty() && user.attach && !outputs.is_empty() {
+        outputs.clear();
+        try_eprintln!("barehand: your next message goes out without command output");
+        return None;
+    }
     if agent.config().no_tools {
         try_eprintln!("barehand: not run: this session has no tools (--no-tools)");
         return None;
     }
     if user.command.is_empty() {
-        if user.attach && !outputs.is_empty() {
-            outputs.clear();
-            try_eprintln!("barehand: your next message goes out without command output");
-        } else {
-            try_eprintln!("barehand: usage: !<command>, or !!<command> to show the model too");
-        }
+        try_eprintln!("barehand: usage: !<command>, or !!<command> to show the model too");
         return None;
     }
     match crate::shell::run(user, agent, &ui.printer, signals).await {
@@ -2080,6 +2084,26 @@ fn skill_prompt(name: &str, path: &Path, args: &str) -> String {
     }
 }
 
+/// The shell script that opens its arguments in `editor`, which can have arguments of its own, such as
+/// `code --wait`. The editor replaces the shell, so that a signal reaches it and not only the
+/// shell, unless `editor` is more than one command.
+fn editor_script(editor: &OsStr) -> OsString {
+    let text = editor.to_string_lossy();
+    let compound = text
+        .trim()
+        .contains([';', '&', '|', '<', '>', '(', ')', '\n']);
+    let first = text.split_whitespace().next().unwrap_or("");
+    let mut script = OsString::from(match first.contains('=') {
+        _ if compound => "",
+        // `exec` takes no variables in front of the command.
+        true => "exec env ",
+        false => "exec ",
+    });
+    script.push(editor);
+    script.push(" \"$@\"");
+    script
+}
+
 /// `/edit`: has the user edit `transcript.json`, and loads what changed. A file that cannot be
 /// used stays as the user left it.
 async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signals) -> Command {
@@ -2105,9 +2129,7 @@ async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signal
     }
     let path = agent.session().dir.join("transcript.json");
     let path = std::path::absolute(&path).unwrap_or(path);
-    // The variable can have arguments, such as `code --wait`.
-    let mut script = editor.clone();
-    script.push(" \"$@\"");
+    let script = editor_script(&editor);
     let mut program = tokio::process::Command::new("sh");
     program.arg("-c").arg(script).arg(&editor).arg(&path);
     match input.run_program(program, signals).await {
@@ -2398,6 +2420,18 @@ mod tests {
         assert_eq!(trust_decision(&projects, &inner), Some(true));
         projects.insert(inner.to_string_lossy().into_owned(), json!(false));
         assert_eq!(trust_decision(&projects, &inner), Some(false));
+    }
+
+    #[test]
+    fn an_editor_replaces_its_shell_if_it_is_one_command() {
+        for (editor, script) in [
+            ("vim", r#"exec vim "$@""#),
+            ("code --wait", r#"exec code --wait "$@""#),
+            ("LANG=C vim -n", r#"exec env LANG=C vim -n "$@""#),
+            ("stty sane; vim", r#"stty sane; vim "$@""#),
+        ] {
+            assert_eq!(editor_script(OsStr::new(editor)), script);
+        }
     }
 
     /// A session directory with this `transcript.json`.

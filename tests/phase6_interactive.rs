@@ -2440,3 +2440,30 @@ async fn an_edit_lasts_when_the_session_is_left() {
     p.send("/exit");
     assert_eq!(p.exit_code().await, Some(0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn output_can_be_dropped_in_a_session_without_tools() {
+    let env = Env::new(vec![say("first reply"), say("second reply")]).await;
+    env.write_home_config(true);
+    let mut p = spawn_with(&env, &[], &["--no-tools", "--", "hello"]);
+    p.wait_for("first reply", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    let id = id_of(&env.session_dirs().remove(0));
+
+    let mut p = spawn_with(&env, &[], &[]);
+    p.wait_for("> ", 1).await;
+    p.send("!!echo secret");
+    p.wait_for("your next message will have this", 1).await;
+    p.send(&format!("/resume {id}"));
+    p.wait_for("barehand: session ", 2).await;
+    p.send("!!echo refused");
+    p.wait_for("this session has no tools", 1).await;
+    p.send("!!");
+    p.wait_for("goes out without command output", 1).await;
+    p.send("next");
+    p.wait_for("second reply", 1).await;
+    assert_eq!(user_text(&env, 1), "next");
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}

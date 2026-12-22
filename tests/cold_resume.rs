@@ -1028,6 +1028,33 @@ async fn a_provider_switch_continues_in_a_fresh_session_with_the_new_provider() 
 /// A fresh session would not have the edit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_after_an_edit_stays_in_the_cold_session() {
+    for restart in [false, true] {
+        let env = Env::new(vec![say("one"), say("two")]).await;
+        let old = env.cold_session().await;
+        let mut cmd = env.command(&["-c"]);
+        cmd.env_remove("VISUAL")
+            .env("EDITOR", "sed -i.bak 's/old prompt/edited prompt/'");
+        let mut p = env.spawn_command(cmd);
+        p.wait_for("> ").await;
+        p.send("/edit");
+        p.wait_for("your next message goes out with it").await;
+        if restart {
+            p.finish().await;
+            p = env.spawn(&["-c"]);
+            p.wait_for("> ").await;
+        }
+        p.send("new prompt");
+        p.wait_for("two").await;
+        p.finish().await;
+        let sent = env.last_request();
+        assert!(sent.contains("edited prompt") && sent.contains("new prompt"));
+        assert_eq!(env.sessions(), [old]);
+    }
+}
+
+/// The user asks for a session without the history, edited or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_goes_before_a_pending_edit() {
     let env = Env::new(vec![say("one"), say("two")]).await;
     let old = env.cold_session().await;
     let mut cmd = env.command(&["-c"]);
@@ -1037,10 +1064,12 @@ async fn a_message_after_an_edit_stays_in_the_cold_session() {
     p.wait_for("> ").await;
     p.send("/edit");
     p.wait_for("your next message goes out with it").await;
+    p.finish().await;
+    let mut p = env.spawn(&["-c", "--fresh"]);
+    p.wait_for("> ").await;
     p.send("new prompt");
     p.wait_for("two").await;
     p.finish().await;
-    let sent = env.last_request();
-    assert!(sent.contains("edited prompt") && sent.contains("new prompt"));
-    assert_eq!(env.sessions(), [old]);
+    assert!(!env.last_request().contains("edited prompt"));
+    env.other_session(&[&old]);
 }

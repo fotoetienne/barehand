@@ -2851,7 +2851,8 @@ async fn the_terminal_works_after_an_editor() {
             r#"stty raw -echo; printf "\\033[?1049h\\033[?25l"; kill -9 $$; :"#,
             "failed (signal: 9",
         ),
-        ("/nonexistent/editor", "failed (exit status: 127)"),
+        // 126 or 127, depending on the shell.
+        ("/nonexistent/editor", "failed (exit status: 12"),
         ("", "no editor is set"),
     ] {
         let env = Env::new(vec![say("one"), say("two")], json!({})).await;
@@ -2908,27 +2909,40 @@ async fn ctrl_c_in_an_editor_does_not_end_the_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_that_ends_the_session_ends_the_editor() {
-    let env = Env::new(vec![say("one")], json!({})).await;
-    std::fs::write(
-        env.path("editor.sh"),
-        "stty raw -echo; echo $$ > \"$OUT/editor.pid\"; echo open; exec sleep 60",
-    )
-    .unwrap();
-    let term =
-        env.spawn_as(r#"unset VISUAL; export EDITOR="sh $OUT/editor.sh"; run "$@"; code=$?"#);
-    term.prompt(1).await;
-    term.keys("first\r");
-    term.prompt(2).await;
-    term.keys("/edit\r");
-    term.shows("open").await;
-    env.kill(libc::SIGTERM);
-    assert_eq!(env.finish(&term).await, 143);
-    let editor: i32 = env.read("editor.pid").trim().parse().unwrap();
-    wait_until("the editor to end", &term, || {
-        // SAFETY: signal 0 only looks whether the process is there.
-        unsafe { libc::kill(editor, 0) != 0 }
-    })
-    .await;
+    // Also with a shell that waits for its last command instead of being replaced by it.
+    for path in ["$PATH", "$OUT/bin:$PATH"] {
+        let env = Env::new(vec![say("one")], json!({})).await;
+        let shell = env.path("bin/sh");
+        std::fs::create_dir_all(env.path("bin")).unwrap();
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nscript=$2; shift 3\neval \"$script\"\nexit $?\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            env.path("editor.sh"),
+            "stty raw -echo; echo $$ > \"$OUT/editor.pid\"; echo open; exec sleep 60",
+        )
+        .unwrap();
+        let term =
+        env.spawn_as(&format!(
+            r#"unset VISUAL; export EDITOR="/bin/sh $OUT/editor.sh"; run env PATH="{path}" "$@"; code=$?"#
+        ));
+        term.prompt(1).await;
+        term.keys("first\r");
+        term.prompt(2).await;
+        term.keys("/edit\r");
+        term.shows("open").await;
+        env.kill(libc::SIGTERM);
+        assert_eq!(env.finish(&term).await, 143);
+        let editor: i32 = env.read("editor.pid").trim().parse().unwrap();
+        wait_until("the editor to end", &term, || {
+            // SAFETY: signal 0 only looks whether the process is there.
+            unsafe { libc::kill(editor, 0) != 0 }
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2943,8 +2957,17 @@ async fn pasted_lines_after_a_mark_are_neither_run_nor_sent() {
     // The text is back in the prompt.
     term.keys(CTRL_C);
     term.prompt(3).await;
+    // Also with nothing else on the line with the mark.
+    for (mark, prompts) in [("!", 4), ("!!", 6)] {
+        term.paste(&format!("{mark}\rtouch ran"));
+        term.keys("\r");
+        term.prompt(prompts).await;
+        term.keys(CTRL_C);
+        term.prompt(prompts + 1).await;
+    }
+    assert_eq!(term.output().matches("has to be on one line").count(), 3);
     term.keys("![a shot](a.png)\r");
-    term.prompt(4).await;
+    term.prompt(8).await;
     assert!(env.user_text(0).ends_with("![a shot](a.png)"));
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
