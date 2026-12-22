@@ -100,9 +100,10 @@ impl Picker {
         let down = |n: usize| (self.selected + n).min(last);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('c' | 'd' | 'g') => return Step::Cancel,
-                KeyCode::Char('p' | 'k') => self.selected = up(1),
-                KeyCode::Char('n' | 'j') => self.selected = down(1),
+                KeyCode::Char('c' | 'd') => return Step::Cancel,
+                KeyCode::Char('p') => self.selected = up(1),
+                // Not `Ctrl-J`, which arrives as `Enter`.
+                KeyCode::Char('n') => self.selected = down(1),
                 KeyCode::Char('u') => {
                     self.filter.clear();
                     self.search();

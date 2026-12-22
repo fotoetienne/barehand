@@ -59,6 +59,17 @@ const CONVERSATION_KEYS: &[&str] = &[
     "stop_sequences",
 ];
 
+/// `request_extra` keys that set how much the model thinks. A Chat host may need the spelling the
+/// user chose. The other APIs have only one, which `reasoning_effort` covers.
+#[cfg(feature = "cli")]
+const THINKING_KEYS: &[&str] = &[
+    "reasoning",
+    "reasoning_effort",
+    "thinking",
+    "enable_thinking",
+    "output_config",
+];
+
 /// Room for a title and a little thinking.
 #[cfg(feature = "cli")]
 const TITLE_MAX_OUTPUT_TOKENS: u64 = 2_048;
@@ -1270,11 +1281,13 @@ impl Config {
     pub(crate) fn for_title(&self) -> Self {
         use crate::providers::anthropic::is_effort_off;
         let mut cfg = self.clone();
+        let chat = self.provider == ProviderKind::OpenaiChat;
         cfg.request_extra.retain(|key, _| {
             let mut dropped = TOOL_REQUEST_KEYS
                 .iter()
                 .chain(NO_SAVEPOINT_KEYS)
-                .chain(CONVERSATION_KEYS);
+                .chain(CONVERSATION_KEYS)
+                .chain(THINKING_KEYS.iter().filter(|_| !chat));
             !dropped.any(|k| k == key)
         });
         cfg.no_tools = true;
@@ -1284,8 +1297,9 @@ impl Config {
         if !is_effort_off(&cfg.reasoning_effort) && cfg.reasoning_effort != "minimal" {
             cfg.reasoning_effort = "low".to_string();
         }
-        // A thinking budget has to be smaller than the limit.
-        if !cfg.request_extra.contains_key("thinking") {
+        // The thinking the user asked for may need more.
+        let thinks = |key: &&str| cfg.request_extra.contains_key(*key);
+        if !THINKING_KEYS.iter().any(thinks) {
             let max = cfg.max_output_tokens.unwrap_or(TITLE_MAX_OUTPUT_TOKENS);
             cfg.max_output_tokens = Some(max.min(TITLE_MAX_OUTPUT_TOKENS));
         }
@@ -2531,5 +2545,30 @@ mod tests {
                 assert_eq!(matching, [entry.prefix], "{id}");
             }
         }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_title_request_keeps_only_the_endpoint_settings() {
+        let raw = r#"{"request_extra": {
+            "tools": [], "input": "x", "instructions": "x", "user": "u",
+            "reasoning": {"effort": "high"}, "output_config": {"format": {}}
+        }, "max_output_tokens": 9000}"#;
+        let mut cfg = Config::from_json_overlay(raw, true).unwrap();
+        let keys = |cfg: &Config| cfg.request_extra.keys().cloned().collect::<Vec<_>>();
+        for provider in [ProviderKind::OpenaiResponses, ProviderKind::Anthropic] {
+            cfg.provider = provider;
+            let title = cfg.for_title();
+            assert_eq!(keys(&title), ["user"]);
+            assert_eq!(title.max_output_tokens, Some(TITLE_MAX_OUTPUT_TOKENS));
+            assert_eq!(title.reasoning_effort, "low");
+        }
+        // The host may need that spelling.
+        cfg.provider = ProviderKind::OpenaiChat;
+        let title = cfg.for_title();
+        assert_eq!(keys(&title), ["output_config", "reasoning", "user"]);
+        assert_eq!(title.max_output_tokens, Some(9_000));
+        cfg.reasoning_effort = "none".into();
+        assert_eq!(cfg.for_title().reasoning_effort, "none");
     }
 }

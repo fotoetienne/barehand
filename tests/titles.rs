@@ -270,12 +270,13 @@ async fn a_title_is_asked_for_once_with_a_request_of_its_own() {
 /// The next turn sends the same bytes with and without a title, cache markers included.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_title_does_not_change_the_next_request() {
-    for provider in ["openai-responses", "anthropic"] {
+    for provider in ["openai-responses", "anthropic", "openai-chat"] {
         let mut sent = Vec::new();
         let mut metas = Vec::new();
         for auto_title in [false, true] {
             let reply = |text| match provider {
                 "anthropic" => Reply::sse("anthropic_text.sse"),
+                "openai-chat" => Reply::sse("chat_text.sse"),
                 _ => say(10, text),
             };
             let mut replies = vec![reply("one"), reply("two")];
@@ -391,4 +392,26 @@ async fn headless_and_rpc_runs_ask_for_no_title() {
     tokio::time::sleep(IDLE).await;
     p.finish().await;
     assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_skips_the_title_and_the_next_turn_runs() {
+    let slow = say(1, "A title").delay(Duration::from_secs(30));
+    let replies = vec![say(1, "one"), slow, say(1, "two")];
+    let env = Env::new(replies, json!({"auto_title": true})).await;
+    let mut p = env.spawn(&[]);
+    p.send("hello");
+    wait_until(|| env.server.request_count() == 2, || p.text()).await;
+    // SAFETY: the pid is our own live child.
+    assert_eq!(unsafe { libc::kill(p.child.id() as i32, libc::SIGINT) }, 0);
+    env.wait_for_outcome("cancelled").await;
+    let meta = env.json(".state/meta.json");
+    // It may be billed.
+    assert_eq!(meta["usage_complete"], false);
+    assert_eq!(meta["usage_pending"], false);
+    p.send("go on");
+    p.wait_for("two").await;
+    assert_eq!(p.finish().await, Some(0));
+    assert_eq!(env.server.request_count(), 3);
+    assert!(!env.read("session.json").contains("title"));
 }

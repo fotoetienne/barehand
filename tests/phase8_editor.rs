@@ -2519,3 +2519,19 @@ async fn a_signal_in_the_list_gives_the_terminal_back() {
         assert!(term.output().contains(FIRST_SCREEN));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_terminal_in_the_list_ends_the_session() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("/resume\r");
+    on_screen(&term, "1/1").await;
+    let pid: i32 = env.read("pid").trim().parse().unwrap();
+    term.close();
+    wait_until("the process to end", &term, || {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    })
+    .await;
+}
