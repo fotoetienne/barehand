@@ -9,6 +9,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Only main saves Rust caches. Pull requests restore them, and saving their own copies would push
+# main's out of the repository's cache quota.
 env:
   CARGO_TERM_COLOR: always
 
@@ -23,6 +25,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy strict
@@ -34,21 +38,16 @@ jobs:
           COUNT=$(cargo tree -p rustls --depth 0 | grep -c '^rustls ')
           echo "rustls versions found: $COUNT"
           test "$COUNT" -eq 1
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cargo-nextest
+      # Runs the tests of all binaries together, where `cargo test` runs one binary at a time.
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked --profile ci
+      # nextest does not run these.
+      - name: Run documentation tests
+        run: cargo test --workspace --locked --doc
       - name: Run the library API tests without the CLI feature
         run: cargo test --locked --test library_api --no-default-features
-      # The Python suites skip the tests that need this binary when it is missing.
-      - name: Build the release binary
-        run: |
-          cargo build --release --locked
-          test -x target/release/barehand
-      - name: Run the bench tests
-        timeout-minutes: 10
-        run: python3 bench/test_bench.py -v
-      - name: Run the Harbor adapter tests
-        timeout-minutes: 10
-        run: python3 contrib/harbor/test_barehand_agent.py -v
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
       - name: Cargo deny
@@ -61,8 +60,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # `+1.89` overrides the `stable` channel in rust-toolchain.toml.
+      - name: Build the workspace and its tests on the MSRV
+        run: cargo +1.89 test --workspace --locked --no-run
+      # Pull requests run the tests on stable only.
       - name: Run workspace tests on the MSRV
+        if: github.event_name != 'pull_request'
         run: cargo +1.89 test --workspace --locked
 
   kani:
@@ -111,12 +116,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: mlugg/setup-zig@v2
         with:
           # Pinned so the action doesn't re-fetch the version index (to resolve
           # "latest") in its post step, where a network blip fails the job.
           version: 0.17.1
-          cache-key: ${{ matrix.target }}
+          # Saving it takes longer than it is worth, and fills the repository's cache quota.
+          use-cache: false
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
       - name: Build static ${{ matrix.target }} binary
@@ -144,6 +151,17 @@ jobs:
             echo "::error::Expected 'statically linked' in file output: ${INFO}" >&2
             exit 1
           fi
+      # The Python suites skip the tests that need the binary when it is missing. They run here to
+      # use the release binary that this job has already built.
+      - name: Run the bench and Harbor adapter tests
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        timeout-minutes: 10
+        env:
+          BAREHAND_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/barehand
+        run: |
+          test -x "$BAREHAND_BIN"
+          python3 bench/test_bench.py -v
+          python3 contrib/harbor/test_barehand_agent.py -v
       - name: Upload x86_64 binary
         if: matrix.target == 'x86_64-unknown-linux-musl'
         # Keep the required musl check independent of artifact storage.

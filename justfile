@@ -22,8 +22,20 @@ update:
     git pull --ff-only
     cargo build --workspace --release
 
-# Run all tests (requires cargo-nextest: cargo install cargo-nextest)
+# Tests that repeat a scenario for every write that can fail. They are the slowest ones by far on
+# macOS, where file operations can be slow.
+crash_tests := 'test(/^agent::tests::(a_crash_at_any_write_|a_failed_api_switch_keeps_|a_failed_write_never_leaves_|a_fork_during_|a_fork_while_a_failed_api_switch_|an_agent_works_on_after_a_failed_api_switch)/)'
+
+# Run all tests but the slowest crash tests (requires cargo-nextest: cargo install cargo-nextest)
 test:
+    cargo nextest run --workspace -E "not {{crash_tests}}"
+
+# Run only the crash tests that `just test` leaves out
+test-crash:
+    cargo nextest run --workspace -E "{{crash_tests}}"
+
+# Run all tests, as CI does
+test-all:
     cargo nextest run --workspace
 
 # Run tests with output
@@ -86,7 +98,7 @@ tla:
         --out "$OUT_BASE/recovery"
 
 # Full verification gate: check + deny + Kani + mutants + TLA+
-verify: check deny kani mutants tla
+verify: check test-crash deny kani mutants tla
     @echo "All verification gates passed!"
 
 # Clean build artifacts

@@ -1,0 +1,5 @@
+[profile.ci]
+# Most of the time, a test waits for a child process or a timer, so more of them than there are
+# CPUs (4 on GitHub's runners) can run at once.
+test-threads = 12
+fail-fast = false
