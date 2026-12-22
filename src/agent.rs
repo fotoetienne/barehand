@@ -1540,8 +1540,9 @@ impl Agent {
 
     // ----- headless -----
 
-    /// Cancels the running turn on `SIGINT` or `SIGTERM`, so `run_headless` ends as
-    /// `interrupted` with exit code 130 or 143. Opt-in: installing process-wide handlers is
+    /// Cancels the running turn on `SIGINT`, `SIGTERM`, or `SIGHUP`, so `run_headless` ends as
+    /// `interrupted` with exit code 130, 143, or 129. `SIGHUP` is left alone when the process
+    /// started with it ignored (`nohup`). Opt-in: installing process-wide handlers is
     /// the host's decision, so `run_headless` does not do it. Tokio keeps its handlers for
     /// the life of the process; the watcher of this agent ends only when the agent is dropped
     /// or [`Agent::stop_handling_signals`] is called, so a signal is never ignored while a run
@@ -1566,8 +1567,8 @@ impl Agent {
     /// runs another: otherwise the signal meant to cancel the new run may be the second one
     /// for the old agent, and end the process. Once this returns, the old watcher takes no
     /// further signal and cannot end the process, whichever thread it runs on; a signal it had
-    /// already taken may still cancel this agent, and only this one. The default action of `SIGINT` and `SIGTERM`
-    /// does not come back: while no agent handles them, they are lost, not deferred, unless the
+    /// already taken may still cancel this agent, and only this one. The default action of
+    /// `SIGINT`, `SIGTERM`, and `SIGHUP` does not come back: while no agent handles them, they are lost, not deferred, unless the
     /// host handles them itself. To keep that gap short, build the next agent first, then call
     /// this right before its [`Agent::handle_signals`].
     pub fn stop_handling_signals(&self) {
@@ -1583,8 +1584,8 @@ impl Agent {
 
     /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
     /// task, write `log/result.md`, and map the status to an exit code. After
-    /// [`Agent::handle_signals`], `SIGINT` and `SIGTERM` cancel the turn, close open tool
-    /// calls, and end the run as `interrupted`.
+    /// [`Agent::handle_signals`], `SIGINT`, `SIGTERM`, and `SIGHUP` cancel the turn, close
+    /// open tool calls, and end the run as `interrupted`.
     pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
         let signal = self.signal.clone();
         self.failure_recorded = false;
@@ -1597,6 +1598,7 @@ impl Agent {
         let sig = match signal.load(Ordering::SeqCst) {
             libc::SIGTERM => Some(InterruptSignal::Term),
             libc::SIGINT => Some(InterruptSignal::Int),
+            libc::SIGHUP => Some(InterruptSignal::Hup),
             _ => None,
         };
         let exit_code = outcome.status.headless_exit_code(sig);
@@ -3072,8 +3074,10 @@ impl SignalWatcher {
     }
 }
 
-/// Cancels `cancel` on `SIGINT` or `SIGTERM` and records which one in `signal`. The handlers
-/// are installed before this returns, so a signal sent right after cannot kill the process.
+/// Cancels `cancel` on `SIGINT`, `SIGTERM`, or `SIGHUP` and records which one in `signal`.
+/// The handlers are installed before this returns, so a signal sent right after cannot kill
+/// the process. `SIGHUP` is not handled when it is ignored (`nohup`): a closed terminal must
+/// not interrupt a run its caller detached from it.
 /// Tokio's handlers are never reset (it installs each only once per process); a second
 /// signal while the run is being cancelled ends the process.
 #[cfg(unix)]
@@ -3084,6 +3088,13 @@ fn watch_signals(
     use tokio::signal::unix::{SignalKind, signal as unix_signal};
     let mut sigint = unix_signal(SignalKind::interrupt())?;
     let mut sigterm = unix_signal(SignalKind::terminate())?;
+    // Checked before Tokio's handler replaces `SIG_IGN`; once installed it stays, so a later
+    // call sees Tokio's handler and installs it again, which is a no-op.
+    let mut sighup = if signal_ignored(libc::SIGHUP) {
+        None
+    } else {
+        Some(unix_signal(SignalKind::hangup())?)
+    };
     let stopped = Arc::new(std::sync::Mutex::new(false));
     let gate = stopped.clone();
     let task = tokio::spawn(async move {
@@ -3091,6 +3102,12 @@ fn watch_signals(
             let got = tokio::select! {
                 _ = sigint.recv() => libc::SIGINT,
                 _ = sigterm.recv() => libc::SIGTERM,
+                Some(_) = async {
+                    match sighup.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => libc::SIGHUP,
             };
             {
                 let stopped = gate
@@ -3109,6 +3126,16 @@ fn watch_signals(
         }
     });
     Ok(SignalWatcher { task, stopped })
+}
+
+/// Whether `sig` is currently set to be ignored, as `nohup` leaves `SIGHUP`.
+#[cfg(unix)]
+pub(crate) fn signal_ignored(sig: libc::c_int) -> bool {
+    // SAFETY: a null new action only reads the current one into `old`.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// Signals are only handled on Unix; elsewhere the host cancels through `cancel_token`.

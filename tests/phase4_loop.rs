@@ -2010,6 +2010,91 @@ mod binary {
     async fn sigint_interrupts_and_exits_130() {
         interrupted_run(libc::SIGINT, 130).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_interrupts_and_exits_129() {
+        interrupted_run(libc::SIGHUP, 129).await;
+    }
+
+    /// A closed terminal stops the running command too, as `SIGTERM` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sighup_kills_the_running_command() {
+        let env = Env::new(vec![
+            call("c1", "touch started; sleep 4; echo late > late"),
+            say("never asked"),
+        ])
+        .await;
+        let dir = container(&env, "run it");
+        let mut child = spawn(&env, &dir);
+        let pid = child.id() as i32;
+        let started = env.work().join("started");
+        for _ in 0..1200 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !started.exists() {
+            child.kill().unwrap();
+            panic!("the command did not start: {:?}", wait(child).await);
+        }
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after the signal");
+        assert_eq!(out.status.code(), Some(129), "{out:?}");
+        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+        let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+        assert!(result.starts_with("# interrupted"), "{result}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !env.work().join("late").exists(),
+            "the command outlived the run"
+        );
+    }
+
+    /// Under `nohup` a hangup is not an interruption.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ignored_sighup_stays_ignored() {
+        use std::os::unix::process::CommandExt;
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        let dir = container(&env, "wait for the signal");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.arg("--session")
+            .arg(&dir)
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as i32;
+        for _ in 0..200 {
+            if env.server.request_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(env.server.request_count() > 0, "no request arrived");
+        // SAFETY: `pid` is our own live child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(child.try_wait().unwrap().is_none(), "SIGHUP ended the run");
+        assert_eq!(disk_meta(&dir)["status"], "running");
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
+            .await
+            .expect("the process exits after SIGTERM");
+        assert_eq!(out.status.code(), Some(143), "{out:?}");
+    }
 }
 
 #[tokio::test]

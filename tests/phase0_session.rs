@@ -88,6 +88,10 @@ fn headless_exit_codes_follow_spec() {
         S::Interrupted.headless_exit_code(Some(InterruptSignal::Term)),
         143
     );
+    assert_eq!(
+        S::Interrupted.headless_exit_code(Some(InterruptSignal::Hup)),
+        129
+    );
     assert_eq!(S::Interrupted.headless_exit_code(None), 130);
 }
 

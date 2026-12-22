@@ -124,7 +124,7 @@ Expose a clean CLI surface usable by both humans and automated benchmark runners
 
 Stdout carries one JSON object per line, flushed as each event occurs, and nothing else; status logs and warnings stay on stderr. Every object has `type` and `ts` (f64 Unix seconds). All but `session_start` and `session_end` have `turn`. Consumers should ignore unknown types and fields.
 
-- `session_start`: `session_id`, `session_dir`, `provider`, `model` (as requests name it, so `request_extra.model` wins). Absent when startup fails. `SIGINT` and `SIGTERM` are handled from this event on.
+- `session_start`: `session_id`, `session_dir`, `provider`, `model` (as requests name it, so `request_extra.model` wins). Absent when startup fails. `SIGINT`, `SIGTERM`, and `SIGHUP` are handled from this event on.
 - `text_delta`, `reasoning_delta`: `text`. `reasoning_part_done`, `response_completed`: no other fields.
 - `stream_reset`: the response failed midway and is requested again, by a `retry` or after a `recovery`; discard the deltas since the last `response_completed`.
 - `retry`: `error`, `delay_ms`. The failed request is sent again after the delay.
@@ -183,7 +183,7 @@ Process exit codes in headless mode:
 | `done` | `0` |
 | `stopped_max_turns`, `stopped_max_cost`, `stopped_refusal`, `stopped_incomplete`, `context_full` | `2` (cleanly bounded or refused stop, distinct from `0` so CI scripts do not confuse non-completion with success) |
 | `error`, `stopped_usage_limit`, `SessionBusy`, invalid CLI or config | `1` |
-| `interrupted` (`SIGINT` or `SIGTERM`) | `130` (`SIGINT`) or `143` (`SIGTERM`) after cancelling, running `interrupted()`, setting `status = "interrupted"`, and saving `transcript.json`, `meta.json`, and `log/result.md` |
+| `interrupted` (`SIGINT`, `SIGTERM`, or `SIGHUP`) | `130` (`SIGINT`), `143` (`SIGTERM`), or `129` (`SIGHUP`) after cancelling, running `interrupted()`, setting `status = "interrupted"`, and saving `transcript.json`, `meta.json`, and `log/result.md` |
 
 #### Headless delegation
 
@@ -227,12 +227,12 @@ So `101` does not mean that nothing ran: look at the session's status before you
 | Quota exhausted | `1`, after needless retries ([#125](https://github.com/fotoetienne/barehand/issues/125)) | `stopped_usage_limit` |
 | `--max-cost` when the session's cost is unknown: a response had neither a cost reported by the provider nor usage that can be priced | `1`, after that response | `error` |
 | Bad arguments or configuration, missing API key, blank prompt, unknown session, session in use | `1` | None recorded |
-| `SIGINT` or `SIGTERM` during the run | `130`, `143` | `interrupted` |
-| `SIGINT` or `SIGTERM` after the run, while the final output is written | `130`, `143` | The final status, such as `done` |
-| `SIGINT` or `SIGTERM` during startup (before `session_start`, or up to just after the session line), for example while `-p -` waits for input | Killed by the signal (a shell also shows `130` or `143`) | None recorded, or `idle` |
-| `SIGHUP` at any time | Killed by the signal; a running command goes on ([#130](https://github.com/fotoetienne/barehand/issues/130)) | Whatever was saved last: `running` during the run, the final status after it |
+| `SIGINT`, `SIGTERM`, or `SIGHUP` during the run | `130`, `143`, `129` | `interrupted` |
+| `SIGINT`, `SIGTERM`, or `SIGHUP` after the run, while the final output is written | `130`, `143`, `129` | The final status, such as `done` |
+| `SIGINT`, `SIGTERM`, or `SIGHUP` during startup (before `session_start`, or up to just after the session line), for example while `-p -` waits for input | Killed by the signal (a shell also shows `130`, `143`, or `129`) | None recorded, or `idle` |
+| `SIGHUP` when the caller set it to be ignored (`nohup`) | No effect; the run goes on | Unchanged |
 
-So `130` or `143` alone does not mean that the task was cut short; the saved status tells. Exit `0` means that the model stopped calling tools, not that the task succeeded.
+So `129`, `130`, or `143` alone does not mean that the task was cut short; the saved status tells. Exit `0` means that the model stopped calling tools, not that the task succeeded.
 
 **Limits.** Without flags or configuration, a headless run stops after 1000 turns and has no cost limit. `--max-turns` counts the model turns of this run. `--max-cost` counts the whole session, earlier runs, a fork's parent, and the sessions it continues included, and is checked before each turn: a run can overshoot it by one turn, and a final reply that crosses it still exits `0`. It limits the *recorded* cost and is not a hard spending ceiling: a request that failed or was cancelled midway may be billed without being counted (`usage.complete` is then `false`). A session created by `-p` saves both, and they apply when it is resumed; flags given on resume hold for that run only. So continuing after `stopped_max_cost` takes a higher `--max-cost` each time. An unknown cost is permanent for the session and its forks, also when it came from a run without a cap: every later run with a cap, given or saved, exits `1` before any model call, and neither a higher `--max-cost` nor adding a price helps. Start a new session instead. A `--session <dir>` container does not save them: pass them on every run, or put `max_turns` and `max_cost_usd` in its `config.json`.
 

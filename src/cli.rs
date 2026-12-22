@@ -65,16 +65,20 @@ Ctrl-C interrupts the running turn; the session stays resumable.";
 
 // ----- signals at the end -----
 
-/// Makes `SIGINT` and `SIGTERM` end the process at once with `128 + signal`. Called when the
-/// run is over and saved: there is nothing left to cancel, and writing the result may block
-/// on a reader that stopped draining stdout.
+/// Makes `SIGINT`, `SIGTERM`, and `SIGHUP` end the process at once with `128 + signal`.
+/// Called when the run is over and saved: there is nothing left to cancel, and writing the
+/// result may block on a reader that stopped draining stdout. An ignored `SIGHUP` (`nohup`)
+/// stays ignored.
 #[cfg(unix)]
 pub fn exit_on_signals() {
     extern "C" fn exit_now(sig: libc::c_int) {
         // SAFETY: `_exit` is async-signal-safe.
         unsafe { libc::_exit(128 + sig) }
     }
-    for sig in [libc::SIGINT, libc::SIGTERM] {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if sig == libc::SIGHUP && crate::agent::signal_ignored(sig) {
+            continue;
+        }
         // SAFETY: the handler only calls `_exit`.
         unsafe { libc::signal(sig, exit_now as *const () as libc::sighandler_t) };
     }
