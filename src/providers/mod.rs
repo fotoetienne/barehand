@@ -617,13 +617,13 @@ impl ModelError {
 
     /// Whether [`Self::is_context_overflow`] is about the size of the request in bytes, which
     /// images add to, and not about the tokens in the context window. Some APIs report the
-    /// latter with a 413 too.
+    /// latter with a 413 too, so wording about tokens decides.
     pub fn is_request_too_large(&self) -> bool {
         self.is_context_overflow()
             && self.text().is_some_and(|text| {
                 // GitHub Models: "Request body too large", but the limit is in tokens.
                 let tokens = names_context_window(&text) || text.contains("tokens_limit_reached");
-                text.contains(REQUEST_TOO_LARGE) || (self.is_413() && !tokens)
+                !tokens && (self.is_413() || text.contains(REQUEST_TOO_LARGE))
             })
     }
 
@@ -1288,6 +1288,13 @@ mod overflow_tests {
             (stream(Some("413"), "too big"), true),
             // Tokens, not bytes.
             (http(413, "Prompt is too long"), false),
+            (
+                http(
+                    413,
+                    r#"{"error":{"type":"request_too_large","message":"Prompt is too long"}}"#,
+                ),
+                false,
+            ),
             (
                 http(
                     413,

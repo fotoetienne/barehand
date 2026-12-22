@@ -4611,6 +4611,36 @@ async fn an_edit_made_during_a_rejected_request_is_sent_before_it_can_be_rolled_
     }
 }
 
+#[tokio::test]
+async fn the_note_about_an_edit_made_during_a_too_large_request_has_the_size_of_its_images() {
+    let env = Env::new(vec![http_error(413, TOO_LARGE), say("done")]).await;
+    let dir = saved_session(&env, &[image_message()]);
+    let path = dir.join("transcript.json");
+    let once = std::sync::Once::new();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |ev| {
+            if matches!(ev, barehand::events::AgentEvent::Error { .. }) {
+                once.call_once(|| {
+                    let doc = json!({"items": [user_text("EDITED")]});
+                    std::fs::write(&path, doc.to_string()).unwrap();
+                });
+            }
+        })
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    let resent = body_json(&env, 1);
+    assert!(resent.contains("EDITED"), "{resent}");
+    assert!(
+        resent.contains("rejected the previous request (HTTP 413: Request exceeds the maximum allowed number of bytes; the request had 1 image of 1 KB (base64-encoded)). transcript.json was edited"),
+        "{resent}"
+    );
+    assert!(!resent.contains("start a new session"), "{resent}");
+}
+
 /// `last_good` holds an image that the server now refuses: after a strip and a rollback it is
 /// stripped again at once, so the turn's output is not lost to Stage 2.
 #[tokio::test]
