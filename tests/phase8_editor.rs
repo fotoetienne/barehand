@@ -147,6 +147,8 @@ impl Env {
             .env("BAREHAND_HOME", self.path("home"))
             .env("BH_TEST_API_KEY", "sk-test")
             .env_remove("BAREHAND_SESSION")
+            // Tests of plain output set it themselves.
+            .env_remove("NO_COLOR")
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);

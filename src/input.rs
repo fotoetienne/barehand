@@ -158,7 +158,8 @@ enum Source {
 }
 
 impl Input {
-    /// The editor needs a terminal on both ends: it reads keys from stdin and draws on stdout.
+    /// The editor reads keys from stdin and draws on stderr. It is not used when stdout is not a
+    /// terminal.
     pub(crate) fn new(home: &Path) -> Self {
         let look = Look::detect();
         let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
