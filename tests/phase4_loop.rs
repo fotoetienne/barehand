@@ -2728,7 +2728,9 @@ async fn a_rejected_edit_after_a_clean_recovery_keeps_the_recovered_call_and_its
     assert_eq!(text.matches("lost: bash: make deploy").count(), 1, "{text}");
     // What was kept comes from the previous process, not from this turn.
     assert!(
-        text.contains("the tool calls and results since the last accepted request were kept"),
+        text.contains(
+            "the messages, tool calls and results added since the last accepted request were kept"
+        ),
         "{text}"
     );
     // Stage 2 still falls back to bare `last_good`.
@@ -2781,6 +2783,57 @@ async fn recovered_images_stripped_before_an_edit_stay_out_of_its_rollback() {
     assert!(!stage1.contains("BADEDIT"), "{stage1}");
     assert!(!stage1.contains("base64,AAAA"), "{stage1}");
     assert!(stage1.contains("lost: bash: make deploy"), "{stage1}");
+}
+
+/// A message whose request failed is in `transcript.json` but not in `last_good`. A rejected
+/// edit made before a request is accepted must keep it, with or without a recovered call.
+#[tokio::test]
+async fn a_rejected_edit_keeps_a_user_message_whose_request_failed() {
+    for recovered in [false, true] {
+        let env = Env::new(vec![
+            http_error(500, "down"),
+            http_error(400, BAD_HISTORY),
+            say("ok"),
+        ])
+        .await;
+        let dir = saved_session(&env, &[user_text("task")]);
+        if recovered {
+            write_inflight(&dir, &[bash_item("c1", "make deploy", "completed")]);
+        }
+        let mut agent = env.reopen(&dir, env.cfg());
+        agent.submit_user_message("PRECIOUS").unwrap();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Error, "recovered={recovered}");
+        assert!(flat(&disk_items(&dir.join("transcript.json"))).contains("PRECIOUS"));
+        append_bad_item(&dir);
+
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Done, "recovered={recovered}");
+        assert!(body_json(&env, 1).contains("BADEDIT"));
+        let stage1 = body_json(&env, 2);
+        assert!(!stage1.contains("BADEDIT"), "{stage1}");
+        assert_eq!(stage1.matches("PRECIOUS").count(), 1, "{stage1}");
+        let calls = usize::from(recovered);
+        assert_eq!(stage1.matches("lost: bash: make deploy").count(), calls);
+        assert_eq!(stage1.matches("function_call_output").count(), calls);
+        let saved = flat(&disk_items(&dir.join("transcript.json")));
+        assert_eq!(saved.matches("PRECIOUS").count(), 1, "{saved}");
+    }
+}
+
+#[tokio::test]
+async fn a_user_message_leaves_the_tail_once_a_request_with_it_is_accepted() {
+    let env = Env::new(vec![say("ok"), http_error(400, BAD_HISTORY), say("ok")]).await;
+    let dir = saved_session(&env, &[user_text("task")]);
+    let mut agent = env.reopen(&dir, env.cfg());
+    agent.submit_user_message("PRECIOUS").unwrap();
+    agent.run_turn(false).await.unwrap();
+    append_bad_item(&dir);
+    agent.run_turn(false).await.unwrap();
+    // `last_good` holds it now, so the rollback must not add it again.
+    let restored = body_json(&env, 2);
+    assert!(!restored.contains("BADEDIT"), "{restored}");
+    assert_eq!(restored.matches("PRECIOUS").count(), 1, "{restored}");
 }
 
 /// A session whose process died in the save of a finished turn: `transcript.json` and

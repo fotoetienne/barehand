@@ -39,7 +39,9 @@
 //!   The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
-//! `last_good`) lives only in memory. A restart loses it, so a rejected edit after a restart
+//! `last_good`) lives only in memory. Before any edit it already collects every item saved
+//! since the last accepted transcript, so an edit adopted later rolls back to those items
+//! too. A restart loses it, so a rejected edit after a restart
 //! rolls back to `last_good` plus only what that restart's own recovery added (through
 //! [`TranscriptStore::append_pending_tail`]). The store does not merge `inflight.json`: recovery
 //! returns the calls it records so the caller can tell the model they may have run, and
@@ -165,8 +167,8 @@ pub struct TranscriptStore {
     pub saved_bytes: usize,
     pub context_est: Option<u64>,
     /// The pending edit's tail: what Stage 1 appends to `last_good`. Memory only. Without a
-    /// pending edit it holds only what crash recovery added since the last accepted request,
-    /// for an edit adopted before the next one.
+    /// pending edit it holds what was saved (or added by crash recovery) since the last
+    /// accepted transcript, for an edit adopted before the next acceptance.
     tail: Vec<Value>,
     /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`, or in
     /// `last_good` when an acceptance left an edit made during the request on disk.
@@ -279,9 +281,11 @@ impl TranscriptStore {
 
     /// Saves `self.items` and `meta` in crash-safe order and clears `inflight.json`.
     ///
+    /// Items added since the tail was last extended join it first, so Stage 1 of a rollback
+    /// keeps them; with `good`, writing `last_good` empties the tail again.
+    ///
     /// While an edit is pending: `meta.json` marked pending with a blank `transcript_sha`,
-    /// then `transcript.json`, then `meta.json` with the new SHA. Turn output added since the
-    /// tail was last extended joins the tail first, so Stage 1 keeps it. Otherwise:
+    /// then `transcript.json`, then `meta.json` with the new SHA. Otherwise:
     /// `transcript.json`, `last_good` when `good`, then `meta.json`.
     pub fn commit(
         &mut self,
@@ -301,8 +305,10 @@ impl TranscriptStore {
         meta_path: &Path,
     ) -> Result<(), SessionError> {
         self.undo_unfinished_switch()?;
+        // Until a request is accepted, every saved item joins the tail, so a rollback of an
+        // edit made before then keeps it. An acceptance below writes it to `last_good` instead.
+        self.record_tail();
         if meta.transcript_edit_pending {
-            self.record_tail();
             let bytes = Self::serialize_items(&self.items)?;
             meta.transcript_sha.clear();
             self.save_meta(meta, meta_path)?;
@@ -319,8 +325,8 @@ impl TranscriptStore {
     /// with a blank SHA goes between `transcript.json` and `last_good`, so `last_good`
     /// never changes while `meta.json` on disk is pending. Without `write_live`,
     /// `transcript.json` is left as it is and `meta.json` records the SHA of `self.items`,
-    /// which then no longer describes the file. Without `good`, the tail keeps what crash
-    /// recovery added, since `last_good` still lacks it.
+    /// which then no longer describes the file. Without `good`, the tail keeps what was saved
+    /// since the last accepted transcript, since `last_good` still lacks it.
     fn commit_clean(
         &mut self,
         good: bool,
@@ -417,8 +423,9 @@ impl TranscriptStore {
         read_item_file(&self.inflight_path)
     }
 
-    /// The pending edit's tail. A restart empties it. Without a pending edit it holds only
-    /// what [`Self::append_pending_tail`] added since the last accepted transcript.
+    /// The pending edit's tail. A restart empties it. Without a pending edit it holds what
+    /// was saved, or added by [`Self::append_pending_tail`], since the last accepted
+    /// transcript.
     pub fn pending_tail(&self) -> &[Value] {
         &self.tail
     }
