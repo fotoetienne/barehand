@@ -3,7 +3,7 @@ mod docs;
 mod skill;
 
 use std::borrow::Cow;
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -286,6 +286,13 @@ fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, raw: &str) -> Result<T
         .map_err(|_| format!("invalid value for --{flag}: {raw}"))
 }
 
+/// Prints `barehand: message` on stderr. Not `eprintln!`, which panics when nobody reads
+/// stderr any more: that must neither stop a headless run nor change its exit code. A slow
+/// reader is waited for, unlike with [`print_diagnostic`], so no message is cut off.
+fn say(message: &str) {
+    let _ = std::io::stderr().write_all(format!("barehand: {message}\n").as_bytes());
+}
+
 /// Prints a configuration warning.
 fn warn(message: &str) {
     print_diagnostic(&format!("warning: {message}"));
@@ -464,10 +471,10 @@ impl Cli {
 fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Config, String> {
     let loaded = Config::load(home, dir, false).map_err(|e| e.to_string())?;
     for w in &loaded.warnings {
-        eprintln!("barehand: warning: {w}");
+        say(&format!("warning: {w}"));
     }
     if let Some(w) = switched_flags_warning(&loaded, cli) {
-        eprintln!("barehand: warning: {w}");
+        say(&format!("warning: {w}"));
     }
     let mut cfg = loaded.config;
     apply_overrides(&mut cfg, cli)?;
@@ -718,7 +725,7 @@ fn emit_end(
 
 /// Reports a failure outside the agent loop and returns the exit code.
 fn fail_headless(events: &Events, agent: Option<&Agent>, message: &str) -> i32 {
-    eprintln!("barehand: {message}");
+    say(message);
     if let Some(w) = events {
         w.write(&AgentEvent::Error {
             turn: agent.map_or(0, |a| a.meta().turn),
@@ -741,9 +748,9 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         Ok(built) => built,
         Err(e) => return fail_headless(events, None, &e),
     };
-    eprintln!("barehand: session {}", agent.session().dir.display());
+    say(&format!("session {}", agent.session().dir.display()));
     if let Some(report) = switched {
-        eprintln!("{report}");
+        let _ = writeln!(std::io::stderr(), "{report}");
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -776,22 +783,14 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     exit_on_signals();
     match result {
         Ok(outcome) => {
-            use std::io::Write;
-            // Not `eprintln!` or `println!`: after `SIGHUP` the terminal may be gone, and a
-            // failed write must not panic and change the exit code. A slow reader is waited
-            // for, so the reason for a failure is not cut off; a signal still ends the wait.
-            let mut stderr = std::io::stderr();
-            let name = barehand::journal::status_name(outcome.status);
-            let _ = writeln!(stderr, "barehand: {name}");
+            say(&barehand::journal::status_name(outcome.status));
             if let Some(e) = &outcome.result_error {
-                let _ = writeln!(
-                    stderr,
-                    "barehand: warning: could not write log/result.md: {e}"
-                );
+                say(&format!("warning: could not write log/result.md: {e}"));
             }
             if outcome.status != SessionStatus::Done {
-                let _ = writeln!(stderr, "barehand: {}", outcome.summary);
+                say(&outcome.summary);
             } else if !cli.json {
+                // Not `println!`, for the same reason as in `say`.
                 let _ = writeln!(std::io::stdout(), "{}", outcome.summary);
             }
             emit_end(
@@ -974,7 +973,7 @@ fn main() {
         }
     };
     if let Some(e) = cli.usage_error() {
-        eprintln!("barehand: {e}");
+        say(e);
         std::process::exit(1);
     }
     match &cli.command {
@@ -998,7 +997,7 @@ fn main() {
         None => {}
     }
     if cli.rpc && std::io::stdin().is_terminal() {
-        eprintln!("barehand: --rpc reads commands from another program, but stdin is a terminal");
+        say("--rpc reads commands from another program, but stdin is a terminal");
         std::process::exit(1);
     }
     if cli.prompt.is_none() && cli.session.is_none() {
@@ -1011,7 +1010,7 @@ fn main() {
     if cli.prompt.as_deref() == Some(STDIN_PROMPT) {
         let stdin = std::io::stdin();
         if stdin.is_terminal() {
-            eprintln!("barehand: reading the prompt from stdin; end it with EOF (Ctrl-D on Unix)");
+            say("reading the prompt from stdin; end it with EOF (Ctrl-D on Unix)");
         }
         match read_prompt(stdin.lock()) {
             Ok(text) => cli.prompt = Some(text),

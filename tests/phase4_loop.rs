@@ -2119,6 +2119,98 @@ mod binary {
         assert_eq!(disk_meta(&dir)["status"], "interrupted");
     }
 
+    /// A pipe that nobody reads, from the start.
+    fn closed_pipe() -> Stdio {
+        let (_, writer) = std::io::pipe().unwrap();
+        writer.into()
+    }
+
+    /// The binary with `args` and a `$BAREHAND_HOME/config.json` for the test server.
+    fn prompt_command(env: &Env, args: &[&str]) -> Command {
+        let dir = container(env, "unused");
+        std::fs::create_dir_all(env.home()).unwrap();
+        std::fs::copy(dir.join("config.json"), env.home().join("config.json")).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.args(args)
+            .env("BAREHAND_HOME", env.home())
+            .env_remove("BAREHAND_SESSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// The status of the only session in `$BAREHAND_HOME`.
+    fn only_status(env: &Env) -> Value {
+        let mut dirs = std::fs::read_dir(env.home().join("sessions")).unwrap();
+        let dir = dirs.next().unwrap().unwrap().path();
+        assert!(dirs.next().is_none());
+        disk_meta(&dir)["status"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_stderr_does_not_stop_the_run() {
+        let env = Env::new(vec![say("the final reply")]).await;
+        let mut cmd = prompt_command(&env, &["-p", "go"]);
+        let out = wait(cmd.stderr(closed_pipe()).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "the final reply\n");
+        assert_eq!(only_status(&env), "done");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_config_warning_on_a_closed_stderr_does_not_stop_the_run() {
+        let env = Env::new(vec![say("one"), say("two")]).await;
+        let dir = container(&env, "go");
+        let path = dir.join("config.json");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cfg["projects"] = json!({});
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        let args = ["--session", dir.to_str().unwrap(), "-p", "go"];
+        let command = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+            cmd.args(args)
+                .env("BAREHAND_HOME", env.home())
+                .env_remove("BAREHAND_SESSION")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        };
+        let out = wait(command().spawn().unwrap()).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("barehand: warning: "), "{stderr}");
+        let out = wait(command().stderr(closed_pipe()).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "two\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_stdout_does_not_change_the_exit_code() {
+        let env = Env::new(vec![say("the final reply")]).await;
+        let mut cmd = prompt_command(&env, &["-p", "go"]);
+        let out = wait(cmd.stdout(closed_pipe()).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.ends_with("barehand: done\n"), "{stderr}");
+        assert_eq!(only_status(&env), "done");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_stderr_keeps_the_exit_code_of_a_startup_error() {
+        let env = Env::new(vec![]).await;
+        for args in [
+            &["-p", " "][..],
+            &["-p", "go", "--provider", "nope"],
+            &["--json"],
+        ] {
+            let mut cmd = prompt_command(&env, args);
+            let out = wait(cmd.stderr(closed_pipe()).spawn().unwrap()).await;
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        }
+        assert_eq!(env.server.request_count(), 0);
+    }
+
     /// Under `nohup` a hangup is not an interruption.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ignored_sighup_stays_ignored() {
