@@ -19,7 +19,7 @@ Delegate a subtask that stands on its own: a search, a refactor in a separate wo
 ```sh
 out=$(mktemp -d)
 printf '%s' "$task" | barehand -p - --max-cost 1 --max-turns 50 \
-  --provider anthropic --model claude-sonnet-4-6 --effort low >"$out/reply.txt" 2>"$out/status.txt"
+  --provider anthropic --model claude-sonnet-5-5 --effort low >"$out/reply.txt" 2>"$out/status.txt"
 echo "exit $?"
 ```
 

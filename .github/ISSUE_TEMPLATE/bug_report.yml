@@ -40,7 +40,7 @@ body:
     attributes:
       label: Model
       description: The model name you passed or configured. For a gateway or compatible host, say which one. Enter "n/a" if no model was involved.
-      placeholder: claude-sonnet-4-6
+      placeholder: claude-sonnet-5-5
     validations:
       required: true
   - type: dropdown
@@ -63,7 +63,7 @@ body:
     attributes:
       label: Exact command
       description: The full command line, with secrets such as `-H` header values and credentials in the `--api-base` URL replaced by `REDACTED`.
-      placeholder: barehand --provider anthropic --model claude-sonnet-4-6 -p "Summarize this repository."
+      placeholder: barehand --provider anthropic --model claude-sonnet-5-5 -p "Summarize this repository."
       render: shell
     validations:
       required: true
