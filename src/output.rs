@@ -474,14 +474,22 @@ pub(crate) fn styled_stdout() -> bool {
 
 /// The width of the terminal on stdout, 80 when it cannot be read.
 pub(crate) fn terminal_width() -> usize {
+    terminal_size().0
+}
+
+/// The columns and rows of the terminal on stdout, 80 and 24 when they cannot be read.
+pub(crate) fn terminal_size() -> (usize, usize) {
     // SAFETY: TIOCGWINSZ fills a zeroed winsize on a valid fd.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0;
-    if ok && ws.ws_col > 0 {
-        usize::from(ws.ws_col)
-    } else {
-        80
-    }
+    let or = |size: u16, default| {
+        if ok && size > 0 {
+            usize::from(size)
+        } else {
+            default
+        }
+    };
+    (or(ws.ws_col, 80), or(ws.ws_row, 24))
 }
 
 #[cfg(test)]

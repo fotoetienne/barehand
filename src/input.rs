@@ -19,10 +19,11 @@ use reedline::{
     StyledText, default_emacs_keybindings,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
+use unicode_width::UnicodeWidthStr;
 
 use crate::cli::Signals;
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
-use crate::output::{styled_stdout, terminal_width};
+use crate::output::{styled_stdout, terminal_size, terminal_width};
 
 /// In front of the first line of a message.
 const MARKER: &str = "> ";
@@ -104,12 +105,35 @@ impl Look {
         }
     }
 
+    /// Prints a submitted message again if it filled the screen. The editor then showed only its
+    /// end, over whatever was there, the separator included.
+    fn reprint_tall(self, text: &str) {
+        let (columns, rows) = terminal_size();
+        if self.terminal && editor_rows(text, columns) >= rows {
+            let mut err = std::io::stderr();
+            // The whole screen belongs to the message, so it can be cleared.
+            let _ = write!(err, "\x1b[H\x1b[J");
+            self.print_separator();
+            let _ = writeln!(err, "{}", self.message(text));
+        }
+    }
+
     /// A message as the editor would have left it on the screen.
     fn message(self, text: &str) -> String {
         let text = sanitize(text);
         let lines: Vec<String> = text.split('\n').map(|l| self.style(BOLD, l)).collect();
         format!("{}{}", self.marker(), lines.join(&format!("\n{INDENT}")))
     }
+}
+
+/// The rows `reedline` counts for a message on a terminal with this many columns.
+fn editor_rows(text: &str, columns: usize) -> usize {
+    text.split('\n')
+        .map(|line| {
+            let width = INDENT.width() + mask_controls(line).width();
+            width.div_ceil(columns).max(1)
+        })
+        .sum()
 }
 
 pub(crate) struct Input {
@@ -389,6 +413,9 @@ impl Editor {
                 }
             };
             let read = read_with(&mut editor, history, &prompt, resumed, &stop);
+            if let (true, Ok(Read::Text(text))) = (message, &read) {
+                look.reprint_tall(text);
+            }
             let _ = tx.send((editor, read));
         });
 
@@ -472,6 +499,8 @@ fn build_editor(
         .with_highlighter(Box::new(BoldText))
         // Without colors, `reedline` removes what the highlighter adds.
         .with_ansi_colors(styled)
+        // The default background can be as light as the text.
+        .with_visual_selection_style(Style::new().bold().reverse())
         .use_bracketed_paste(true)
         // Lets terminals that support it report `Shift+Enter`.
         .use_kitty_keyboard_enhancement(true)
@@ -500,6 +529,8 @@ fn read_with(
                 if !stop.load(Ordering::Relaxed) {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
+                    // `reedline` can draw over this when a draft of several lines was at the
+                    // bottom of the screen.
                     resumed();
                     continue;
                 }
@@ -532,24 +563,26 @@ fn suspend(stop: &AtomicBool) {
     }
 }
 
+/// Replaces control characters, so that pasted ones do not reach the terminal while editing. The
+/// cursor is a byte offset, so the length stays the same. Those outside ASCII take two bytes.
+fn mask_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' => c,
+            c if c.is_ascii_control() => ' ',
+            c if c.is_control() => '\u{a0}',
+            c => c,
+        })
+        .collect()
+}
+
 /// Makes the text bold, so a submitted message stands out from the output around it.
 struct BoldText;
 
 impl Highlighter for BoldText {
     fn highlight(&self, text: &str, _cursor: usize) -> StyledText {
-        // Pasted control characters must not reach the terminal. The cursor is a byte offset, so
-        // what replaces them has the same length. Those outside ASCII take two bytes.
-        let shown = text
-            .chars()
-            .map(|c| match c {
-                '\n' => c,
-                c if c.is_ascii_control() => ' ',
-                c if c.is_control() => '\u{a0}',
-                c => c,
-            })
-            .collect();
         let mut styled = StyledText::new();
-        styled.push((Style::new().bold(), shown));
+        styled.push((Style::new().bold(), mask_controls(text)));
         styled
     }
 }
@@ -785,6 +818,20 @@ mod tests {
             assert_eq!(PLAIN.separator(width), "-".repeat(width - 1));
         }
         assert_eq!(PLAIN.separator(1), "-");
+    }
+
+    #[test]
+    fn rows_count_wrapped_lines() {
+        for (text, rows) in [
+            ("", 1),
+            ("12345678", 1),
+            ("123456789", 2),
+            ("a\n\nb\n", 4),
+            ("日本語日", 1),
+            ("日本語日本", 2),
+        ] {
+            assert_eq!(editor_rows(text, 10), rows, "{text:?}");
+        }
     }
 
     #[test]

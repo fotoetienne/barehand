@@ -209,12 +209,20 @@ fn answer_queries(tty: Arc<Mutex<std::fs::File>>, out: Arc<Mutex<String>>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut answered = 0;
+        // The start of a character that a read cut off.
+        let mut cut: Vec<u8> = Vec::new();
         while let Ok(n) = reader.read(&mut buf) {
             if n == 0 {
                 break;
             }
             let mut text = out.lock().unwrap();
-            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+            cut.extend_from_slice(&buf[..n]);
+            let whole = match std::str::from_utf8(&cut) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => cut.len(),
+            };
+            text.push_str(&String::from_utf8_lossy(&cut[..whole]));
+            cut.drain(..whole);
             while let Some((at, query, reply)) = [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?62c")]
                 .iter()
                 .filter_map(|(q, r)| text[answered..].find(q).map(|at| (at, *q, *r)))
@@ -833,6 +841,21 @@ async fn a_message_from_the_trust_prompt_is_shown_as_a_prompt() {
         "─\x1b[0m\r\n\x1b[1;32m> \x1b[0m\x1b[1mfix\x1b[0m\r\n  \x1b[1mthis\x1b[0m\r\nok\r\n",
     )
     .await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_taller_than_the_screen_is_shown_whole() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    let term = env.spawn_as(r#"export NO_COLOR=1; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    term.paste(&lines.join("\r"));
+    term.keys("\r");
+    let shown = format!("{}\r\n> {}\r\nok\r\n", "-".repeat(79), lines.join("\r\n  "));
+    term.shows(&shown).await;
+    term.prompt(2).await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
