@@ -358,7 +358,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 | `shell_environment_policy` | `null` | Subprocess env filter (`inherit`, `ignore_default_excludes`, `exclude`, `include_only`, `set`). |
 | `hooks` | `{}` | User-level lifecycle hooks (`pre_bash`, `post_bash`, `post_turn`) with command and optional `timeout_s` (`1..=120`, default 15s). Never loaded from a repository. |
 | `mcp_servers` | `{}` | User-level MCP server definitions (stdio or streamable HTTP) for Phase 7 CLI bridging. Never loaded from a repository. |
-| `projects` | `{}` | User-level trusted folder registry (in `$BAREHAND_HOME/config.json`) gating repository `AGENTS.md`, `CLAUDE.md`, and project skills. `barehand trust` edits it. |
+| `projects` | `{}` | User-level trusted folder registry (in `$BAREHAND_HOME/config.json`) gating repository `AGENTS.md`, `CLAUDE.md`, and project skills. Keys are absolute paths; relative ones are ignored. `barehand trust` edits it. |
 | `prompt_history` | `true` | Keep the prompts typed on a terminal in `$BAREHAND_HOME/history`: one file for all projects, mode `0600`, the last 10,000 prompts. User-level only. |
 | `auto_title` | `false` | In interactive mode, ask the model for a title after the first reply of a session. A paid model call that nobody typed, see [Session list and titles](#session-list-and-titles). User-level only. |
 | `notify` | `"off"` | In interactive mode on a terminal, tell the user when a long turn is over: `"bell"`, `"osc9"`, or `"off"`. See "Notifications" under [Crash, signal, and interrupt hygiene](#crash-signal-and-interrupt-hygiene). User-level only. |

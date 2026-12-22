@@ -256,7 +256,7 @@ enum Cmd {
         name: Option<String>,
     },
     /// Trust a folder and those below it: new sessions there load its AGENTS.md, CLAUDE.md, and
-    /// skills. Refuses to run inside a barehand session.
+    /// skills. Folders below that have their own decision keep it. Refuses to run inside a barehand session.
     Trust {
         /// The folder [default: the current directory].
         dir: Option<PathBuf>,

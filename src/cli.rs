@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
-    trust_decision, trust_root,
+    trust_decision, trust_root, trust_root_by,
 };
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
@@ -302,8 +302,10 @@ fn set_trust(home: &Path, workdir: &Path, trusted: bool) -> Result<BTreeSet<Path
 }
 
 /// Whether the `projects` key `path` stands for `folder`, a path from [`resolve_folder`].
+/// A relative one stands for no folder, see [`trust_root_by`].
 fn names_folder(path: &str, folder: &Path) -> bool {
-    resolve_folder(Path::new(path)).is_ok_and(|p| p == folder)
+    let path = Path::new(path);
+    path.is_absolute() && resolve_folder(path).is_ok_and(|p| p == folder)
 }
 
 /// The absolute path of `dir`, which may no longer exist, without `..`, and without links in the
@@ -432,14 +434,15 @@ fn remove_trust(home: &Path, dir: &Path) -> Result<String, String> {
     if !home.join("config.json").exists() {
         return Ok(format!("no trust decision is recorded for {folder:?}\n"));
     }
-    let existing = folder.ancestors().find(|p| p.exists()).unwrap_or(&folder);
     let mut removed = false;
     let mut left = None;
     edit_projects(home, |projects| {
         let before = projects.len();
         projects.retain(|path, _| !names_folder(path, &folder));
         removed = projects.len() < before;
-        left = trust_root(&projects.clone().into_iter().collect(), existing);
+        // Also counts missing folders, whose decisions apply once they exist again.
+        let rest = projects.clone().into_iter().collect();
+        left = trust_root_by(&rest, &folder, resolve_folder);
         Ok(removed)
     })
     .map_err(|e| format!("cannot remove the trust decision: {e}"))?;
@@ -2855,6 +2858,16 @@ mod tests {
         assert_eq!(trust_decision(&projects, &inner), Some(true));
         projects.insert(inner.to_string_lossy().into_owned(), json!(false));
         assert_eq!(trust_decision(&projects, &inner), Some(false));
+    }
+
+    #[test]
+    fn a_relative_folder_is_not_a_trust_decision() {
+        // Both name the working directory of the test.
+        let cwd = std::env::current_dir().unwrap();
+        let mut projects = std::collections::BTreeMap::from([(".".to_string(), json!(true))]);
+        assert_eq!(trust_decision(&projects, &cwd), None);
+        projects.insert(cwd.to_string_lossy().into_owned(), json!(false));
+        assert_eq!(trust_decision(&projects, &cwd), Some(false));
     }
 
     #[test]

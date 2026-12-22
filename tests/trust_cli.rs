@@ -160,6 +160,36 @@ fn a_parent_component_after_a_missing_folder_is_resolved() {
     env.trust(&["sub"]);
     env.trust(&["--remove", "gone/../sub"]);
     assert_eq!(env.projects(), json!({}));
+
+    env.trust(&["sub/../sub"]);
+    std::fs::remove_dir(env.work().join("sub")).unwrap();
+    env.trust(&["--remove", "sub/../sub"]);
+    assert_eq!(env.projects(), json!({}));
+}
+
+#[test]
+fn the_decision_that_is_left_can_be_for_a_deleted_folder() {
+    let env = Env::new();
+    let (work, a) = (env.work(), env.work().join("a"));
+    let b = a.join("b");
+    env.write_config(&json!({"projects": {key(&work): false, key(&a): true, key(&b): false}}));
+    let out = env.trust(&["--remove", "a/b"]);
+    let still = format!("it is still trusted, because of the decision for {a:?}\n");
+    assert_eq!(
+        out,
+        format!("removed the trust decision for {b:?}\n{still}")
+    );
+}
+
+#[test]
+fn a_relative_entry_is_no_decision() {
+    let env = Env::new();
+    env.write_config(&json!({"projects": {".": true}}));
+    let out = env.trust(&["--remove"]);
+    let work = env.work();
+    assert_eq!(out, format!("no trust decision is recorded for {work:?}\n"));
+    env.trust(&["--decline"]);
+    assert_eq!(env.projects(), json!({".": true, key(&work): false}));
 }
 
 #[test]
