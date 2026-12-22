@@ -2,10 +2,14 @@
 
 use crate::cache_state::CacheState;
 
+/// With less time than this left, the request could reach the API after the expiry and pay for the
+/// whole context at the full rate.
+const MIN_SECS_LEFT: f64 = 15.0;
+
 /// What the choice depends on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SavepointFacts {
-    /// The cache now. Only a warm one makes the request cheap.
+    /// The cache now. Only one that stays warm for a moment makes the request cheap.
     pub cache: CacheState,
     /// The next request does not start with what the last one sent, so it cannot read the cache.
     pub prefix_changed: bool,
@@ -54,7 +58,7 @@ impl SavepointStop {
 pub fn savepoint_stop(facts: &SavepointFacts) -> Option<SavepointStop> {
     [
         (
-            !matches!(facts.cache, CacheState::Warm { .. }),
+            !matches!(facts.cache, CacheState::Warm { secs_left } if secs_left >= MIN_SECS_LEFT),
             SavepointStop::CacheNotWarm,
         ),
         (!facts.idle, SavepointStop::NotIdle),
@@ -75,7 +79,7 @@ mod tests {
     #[test]
     fn every_condition_must_hold() {
         let go = SavepointFacts {
-            cache: CacheState::Warm { secs_left: 1.0 },
+            cache: CacheState::Warm { secs_left: 15.0 },
             prefix_changed: false,
             resumes_fresh: true,
             idle: true,
@@ -92,7 +96,15 @@ mod tests {
         };
         assert_eq!(savepoint_stop(&never_asked), None);
         let cold = CacheState::Cold { secs_since: 0.0 };
+        let too_late = CacheState::Warm { secs_left: 14.9 };
         for (facts, stop) in [
+            (
+                SavepointFacts {
+                    cache: too_late,
+                    ..go
+                },
+                "cache_not_warm",
+            ),
             (SavepointFacts { cache: cold, ..go }, "cache_not_warm"),
             (
                 SavepointFacts {

@@ -278,7 +278,8 @@ async fn a_savepoint_is_written_once_counted_and_used_by_the_fresh_session() {
     // The savepoint restarted the clock, so the next check is due too, but nothing happened since.
     env.wait_for_checks(&["written", "no_activity"]).await;
     assert_eq!(p.finish().await, Some(0));
-    assert!(p.text().contains("wrote a savepoint"), "{}", p.text());
+    let report = "wrote a savepoint before the cache expired ($1000.0000)";
+    assert!(p.text().contains(report), "{}", p.text());
     assert!(!p.text().contains("goal: ship it"), "{}", p.text());
     assert_eq!(env.server.request_count(), 2);
 
@@ -467,6 +468,40 @@ async fn each_condition_stops_it() {
         assert_eq!(p.finish().await, Some(0));
         assert_eq!(env.server.request_count(), 1, "{args:?}");
     }
+}
+
+/// What another process saved while this one was idle is noticed before the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_by_another_process_are_loaded_and_reported() {
+    // Due 6 s after the turn.
+    let extra = json!({"savepoint_lead": 86_400 - 6});
+    let env = Env::new(vec![say("one"), say("no savepoint")], extra).await;
+    let mut p = env.spawn(&[]);
+    p.send("hello");
+    p.wait_for("one").await;
+    wait_until(
+        || env.meta()["status"] == "replied",
+        || env.meta().to_string(),
+    )
+    .await;
+
+    let dir = &env.sessions()[0];
+    let mut transcript: Value = serde_json::from_str(&env.read("transcript.json")).unwrap();
+    let added = json!({"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "from elsewhere"}]});
+    transcript["items"].as_array_mut().unwrap().push(added);
+    let raw = transcript.to_string();
+    let mut meta = env.meta();
+    meta["transcript_sha"] = json!(barehand::session::sha256_hex(raw.as_bytes()));
+    std::fs::write(dir.join("transcript.json"), raw).unwrap();
+    std::fs::write(dir.join(".state/meta.json"), meta.to_string()).unwrap();
+    assert_eq!(env.checks(), [""; 0], "the check came too early");
+
+    env.wait_for_checks(&["declined"]).await;
+    assert!(env.request(1).to_string().contains("from elsewhere"));
+    assert_eq!(p.finish().await, Some(0));
+    let report = "reloaded changes made by another process";
+    assert!(p.text().contains(report), "{}", p.text());
 }
 
 #[tokio::test(flavor = "multi_thread")]

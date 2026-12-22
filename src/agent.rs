@@ -45,7 +45,7 @@ use crate::providers::{
     ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
 };
 use crate::resume::{PriorSession, latest_savepoint};
-use crate::savepoint::SavepointOutcome;
+use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{
     Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
     generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
@@ -2328,7 +2328,7 @@ impl Agent {
     pub(crate) async fn request_savepoint(
         &mut self,
         note: &str,
-    ) -> Result<SavepointOutcome, AgentError> {
+    ) -> Result<SavepointAttempt, AgentError> {
         // This spends too.
         self.leave_chain()?;
         self.repair_and_save()?;
@@ -2337,13 +2337,14 @@ impl Agent {
         self.session.meta.turn += 1;
         // `call_model` saves this before it sends the request, so a crash does not repeat it.
         self.session.meta.savepoint_attempt_turn = self.session.meta.turn;
-        let (new_items, reply) = match self.savepoint_reply().await {
+        let mut cost_usd = None;
+        let (new_items, reply) = match self.savepoint_reply(&mut cost_usd).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(unusable)) => {
+            Ok(Err(outcome)) => {
                 self.store.items.truncate(before);
                 self.store
                     .persist_meta(&self.session.meta, &self.session.meta_path())?;
-                return Ok(unusable);
+                return Ok(SavepointAttempt { outcome, cost_usd });
             }
             Err(e) => {
                 self.store.items.truncate(before);
@@ -2356,19 +2357,21 @@ impl Agent {
             SavepointOutcome::Declined
         };
 
-        // From here on as in a normal turn.
+        // Unlike in a normal turn, the reply is added before the first save, so that no failed
+        // save and no crash leaves the note without it.
+        self.store.items.extend(new_items);
         self.confirm_accepted(before + 1)?;
         let turn = self.session.meta.turn;
         self.journal.emit(turn, "assistant", json!({"text": reply}));
-        self.store.items.extend(new_items);
         self.finish_turn_items()?;
-        Ok(outcome)
+        Ok(SavepointAttempt { outcome, cost_usd })
     }
 
     /// Sends the request of [`Agent::request_savepoint`] and returns the items and the text of the
-    /// reply, or why there is none to use.
+    /// reply, or why there is none to use. `cost_usd` is set if there was a reply with a known cost.
     async fn savepoint_reply(
         &mut self,
+        cost_usd: &mut Option<f64>,
     ) -> Result<Result<(Vec<Value>, String), SavepointOutcome>, AgentError> {
         let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
         let started = Instant::now();
@@ -2383,7 +2386,7 @@ impl Agent {
             Err(e) if e.is_cancelled() => return Ok(Err(SavepointOutcome::Cancelled)),
             Err(e) => return Ok(Err(SavepointOutcome::Failed(e.to_string()))),
         };
-        self.account_response(&resp, &times)?;
+        *cost_usd = self.account_response(&resp, &times)?;
         let digest = self.provider.digest(&resp, self.cfg.keep_reasoning_items);
         Ok(if is_refusal(&resp) {
             Err(SavepointOutcome::Refused)
@@ -2774,12 +2777,12 @@ impl Agent {
     }
 
     /// Adds an answered request to the counters, the journal, and the cache clock, and saves
-    /// them. The transcript is not touched.
+    /// them. The transcript is not touched. Returns what the call cost, if that is known.
     fn account_response(
         &mut self,
         resp: &NormalizedResponse,
         call: &CallTimes,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<f64>, AgentError> {
         // All are about the previous call, so they are read before `account`.
         let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed)
             || self.session.meta.transcript_edit_pending;
@@ -2841,7 +2844,7 @@ impl Agent {
             latency_s: account.latency_s,
             total: UsageTotals::from(&self.session.meta),
         });
-        Ok(())
+        Ok(account.cost_usd)
     }
 
     /// Records that the API accepted the first `sent` items of the history.
@@ -5627,6 +5630,96 @@ mod tests {
             let saved = saved_meta(&session.dir);
             assert_eq!(saved.cache_expiry_logged.is_some(), !crash);
             assert!(saved.usage_pending, "the usage is not counted yet");
+        }
+    }
+
+    /// An API that gives every request the same reply. Ends with the test process.
+    fn serve_reply(text: &str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let event = json!({"type": "response.completed", "response": {
+            "id": "r", "status": "completed", "model": "gpt-5.4",
+            "output": [{"type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": text}]}],
+            "usage": {"input_tokens": 1000, "output_tokens": 10},
+        }});
+        let body = format!("event: response.completed\ndata: {event}\n\n");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.get_mut().write_all((head + &body).as_bytes());
+            }
+        });
+        base
+    }
+
+    /// Whichever write fails, alone or with all later ones, neither the session in memory nor
+    /// the files hold the request for a savepoint without the reply.
+    #[tokio::test]
+    async fn a_failed_write_never_leaves_a_savepoint_request_without_its_reply() {
+        let api_base = serve_reply("<!-- savepoint -->\ngoal: ship it");
+        for (renamed, crash) in [(false, false), (true, false), (false, true), (true, true)] {
+            for fail_at in 0.. {
+                let case = format!("write {fail_at}, renamed {renamed}, crash {crash}");
+                let root = tempfile::TempDir::new().unwrap();
+                let mut cfg = Config::defaults(false);
+                cfg.auth = "none".into();
+                cfg.workdir = root.path().to_path_buf();
+                cfg.api_base = Some(api_base.clone());
+                let mut agent = Agent::create(root.path().join("sessions"), cfg.clone())
+                    .barehand_home(root.path())
+                    .build()
+                    .unwrap();
+                agent.start().unwrap();
+                agent.push_item(json!({"type": "message", "role": "user", "content": "hi"}));
+                agent.commit(true).unwrap();
+
+                let crash_at = if crash { fail_at + 1 } else { usize::MAX };
+                arm_switch(fail_at, renamed, crash_at);
+                let result = agent.request_savepoint("the note").await;
+                let writes = failpoint::disarm();
+                let check = |items: &[Value], place: &str| {
+                    let text = serde_json::to_string(items).unwrap();
+                    let (note, reply) = (text.contains("the note"), text.contains("ship it"));
+                    assert_eq!(note, reply, "{case}, {place}");
+                    note
+                };
+                let kept = check(agent.items(), "in memory");
+                let dir = agent.session.dir.clone();
+                drop(agent);
+                let mut agent = Agent::open(&dir)
+                    .barehand_home(root.path())
+                    .config(cfg)
+                    .build()
+                    .unwrap();
+                agent.start().unwrap();
+                let saved = check(agent.items(), "on disk");
+                if writes <= fail_at {
+                    assert_eq!(result.unwrap().outcome, SavepointOutcome::Written);
+                    assert!(kept && saved, "{case}");
+                    assert!(fail_at >= 4, "{case}");
+                    break;
+                }
+                result.unwrap_err();
+            }
         }
     }
 }

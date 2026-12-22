@@ -248,6 +248,8 @@ pub(crate) struct Control {
     stopping: AtomicBool,
     /// Shown at the right end of the line with the prompt for a message.
     label: Mutex<String>,
+    /// The user searches the history. Waking `reedline` would end that.
+    searching: AtomicBool,
 }
 
 impl Control {
@@ -263,15 +265,19 @@ impl Control {
 
     fn reset(&self) {
         self.stopping.store(false, Ordering::SeqCst);
+        self.searching.store(false, Ordering::SeqCst);
         self.wake.store(false, Ordering::SeqCst);
     }
 
-    /// Changes the label, also while the user types.
+    /// Changes the label, also while the user types. During a history search it shows with the
+    /// next key.
     pub(crate) fn set_label(&self, text: &str) {
         let mut label = self.label.lock().unwrap_or_else(PoisonError::into_inner);
         if *label != text {
             *label = text.to_string();
-            self.wake.store(true, Ordering::SeqCst);
+            if !self.searching.load(Ordering::SeqCst) {
+                self.wake.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -458,6 +464,15 @@ struct PlainPrompt {
     label: Option<Arc<Control>>,
 }
 
+impl PlainPrompt {
+    fn set_searching(&self, on: bool) {
+        if let Some(control) = &self.label {
+            control.searching.store(on, Ordering::SeqCst);
+        }
+    }
+}
+
+// `reedline` renders one of the two indicators whenever it draws the prompt.
 impl Prompt for PlainPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.text)
@@ -471,6 +486,7 @@ impl Prompt for PlainPrompt {
     }
 
     fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
+        self.set_searching(false);
         Cow::Borrowed("")
     }
 
@@ -479,6 +495,7 @@ impl Prompt for PlainPrompt {
     }
 
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
+        self.set_searching(true);
         Cow::Owned(format!("(history: {}) ", search.term))
     }
 }

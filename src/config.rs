@@ -713,8 +713,8 @@ pub struct Config {
     pub resume_fresh_tokens: u64,
     /// The same for a session with a savepoint, which a fresh one can start from.
     pub resume_fresh_tokens_with_savepoint: u64,
-    /// In the terminal, ask the model for a savepoint shortly before the prompt cache of an idle
-    /// session expires. This is a paid model call that the user did not type.
+    /// In interactive mode, ask the model for a savepoint shortly before the prompt cache of an
+    /// idle session expires. This is a paid model call that the user did not type.
     pub auto_savepoint: bool,
     /// How many seconds before the expiry it is asked for.
     pub savepoint_lead: u64,

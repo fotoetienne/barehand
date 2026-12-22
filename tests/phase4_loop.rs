@@ -6397,3 +6397,108 @@ mod provider_switch {
         assert_eq!(agent.config().effective_api_key_env(), "ANTHROPIC_API_KEY");
     }
 }
+
+// ----- savepoints before the expiry -----
+
+/// A session that would be asked for a savepoint, after its first turn.
+async fn idle_agent(env: &Env, mut cfg: Config) -> Agent {
+    cfg.auto_savepoint = true;
+    cfg.resume_fresh_tokens_with_savepoint = 0;
+    // The cache of the Responses API expires at a known time only with this.
+    cfg.prompt_cache_retention = Some("24h".into());
+    let (_, mut agent) = run(env, cfg).await;
+    agent.set_idle().unwrap();
+    agent
+}
+
+#[tokio::test]
+async fn an_edit_made_while_a_savepoint_is_written_is_kept() {
+    use barehand::savepoint::SavepointOutcome;
+    for (reply, outcome) in [
+        (say("no savepoint"), SavepointOutcome::Declined),
+        (empty(), SavepointOutcome::Empty),
+    ] {
+        let kept = outcome == SavepointOutcome::Declined;
+        let slow = reply.delay(Duration::from_millis(300));
+        let env = Env::new(vec![say("one"), slow, say("two")]).await;
+        let mut agent = idle_agent(&env, env.cfg()).await;
+        let path = agent.session().dir.join("transcript.json");
+        let edit = async {
+            while env.server.request_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut items = disk_items(&path);
+            items.push(user_text("added by hand"));
+            std::fs::write(&path, json!({"items": items}).to_string()).unwrap();
+        };
+        let (attempt, ()) = tokio::join!(agent.check_savepoint(true), edit);
+        assert_eq!(attempt.unwrap().unwrap().outcome, outcome);
+
+        agent.submit_user_message("go on").unwrap();
+        agent.run_turn(false).await.unwrap();
+        assert_eq!(env.server.request_count(), 3);
+        let sent = env.server.requests()[2].json()["input"].to_string();
+        for (text, expected) in [
+            ("added by hand", 1),
+            ("go on", 1),
+            (
+                "the prompt cache for this session expires",
+                usize::from(kept),
+            ),
+            // The note has these words too.
+            ("no savepoint", 2 * usize::from(kept)),
+        ] {
+            assert_eq!(sent.matches(text).count(), expected, "{text}: {sent}");
+        }
+        assert_eq!(disk_items(&path), agent.items());
+    }
+}
+
+#[tokio::test]
+async fn a_savepoint_moves_the_cache_anchor_only_if_it_is_kept() {
+    for (reply, kept) in [
+        (Reply::sse("anthropic_text.sse"), true),
+        (Reply::status(500, "oops"), false),
+    ] {
+        let first = Reply::sse("anthropic_text.sse");
+        let env = Env::new(vec![first.clone(), reply, first]).await;
+        let mut cfg = env.cfg();
+        cfg.provider = barehand::config::ProviderKind::Anthropic;
+        cfg.api_base = Some(env.server.root());
+        let mut agent = idle_agent(&env, cfg).await;
+        let (items, anchors) = (agent.items().to_vec(), agent.meta().cache_anchors.clone());
+
+        agent.check_savepoint(true).await.unwrap().unwrap();
+        assert_eq!(env.server.request_count(), 2);
+        if kept {
+            // The request ended with the note, right after the old history.
+            let mut expected = anchors;
+            expected.push(items.len() + 1);
+            assert_eq!(agent.meta().cache_anchors, expected);
+            assert!(agent.items().starts_with(&items));
+            assert!(agent.items().len() > items.len() + 1);
+        } else {
+            assert_eq!(agent.meta().cache_anchors, anchors);
+            assert_eq!(agent.items(), items);
+        }
+        agent.submit_user_message("go on").unwrap();
+        agent.run_turn(false).await.unwrap();
+        assert_eq!(env.server.request_count(), 3);
+    }
+}
+
+#[tokio::test]
+async fn the_cost_of_a_savepoint_is_that_of_its_own_call() {
+    let env = Env::new(vec![
+        say("one"),
+        say("no savepoint"),
+        Reply::status(500, "oops"),
+    ])
+    .await;
+    let mut agent = idle_agent(&env, env.cfg()).await;
+    let before = agent.meta().cost_usd;
+    let attempt = agent.check_savepoint(true).await.unwrap().unwrap();
+    let cost = attempt.cost_usd.unwrap();
+    assert!(cost > 0.0);
+    assert!((agent.meta().cost_usd - before - cost).abs() < 1e-12);
+}

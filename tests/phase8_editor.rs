@@ -20,6 +20,7 @@ use tempfile::TempDir;
 
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
+const CTRL_R: &str = "\x12";
 const UP: &str = "\x1b[A";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
@@ -792,6 +793,81 @@ async fn a_prompt_entered_during_the_savepoint_is_sent_after_it() {
     assert_eq!(env.server.request_count(), 2);
     term.shows("second").await;
     assert_eq!(env.user_text(2), "go on");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// Drawing a new label would end the search.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_search_survives_a_change_of_the_label() {
+    let env = Env::new(
+        vec![
+            say("first"),
+            say("no savepoint").delay(Duration::from_secs(3)),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint").await;
+    term.keys(CTRL_R);
+    term.keys("hel");
+    term.shows("(history: hel)").await;
+    let session = std::fs::read_dir(env.path("home/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let journal = session.path().join("log/journal.jsonl");
+    let answered = || {
+        let events = std::fs::read_to_string(&journal).unwrap();
+        events.contains("savepoint_check")
+    };
+    assert!(!answered(), "the label changed before the search began");
+    wait_until("the savepoint", &term, answered).await;
+    // The editor looks for a wake-up every 100 ms.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    term.keys("lo");
+    term.shows("(history: hello)").await;
+    // The next key shows the new label.
+    let out = term.output();
+    assert!(out.rfind("cache warm") > out.rfind("writing a savepoint"));
+    let prompts = out.matches(PASTE_ON).count();
+    term.keys(CTRL_C);
+    term.prompt(prompts + 1).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// The lower limit applies before the first prompt has loaded the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_session_with_a_savepoint_shows_its_cache() {
+    let env = Env::new(
+        vec![say("<!-- savepoint -->\ngoal: ship it")],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 1_000_000,
+            "resume_fresh_tokens_with_savepoint": 0,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("cache warm 23h").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    term.shows("cache warm 23h").await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }

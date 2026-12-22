@@ -2771,6 +2771,16 @@ mod abandoned {
         DropStreaming,
     }
 
+    fn provider(kind: ProviderKind, api_base: &str) -> AnyProvider {
+        let client = build_client(api_base).unwrap();
+        let key = Some("key".to_string());
+        match kind {
+            Anthropic => AnyProvider::Anthropic(AnthropicProvider::new(client, key)),
+            OpenaiResponses => AnyProvider::Responses(ResponsesProvider::new(client, key)),
+            OpenaiChat => AnyProvider::Chat(ChatProvider::new(client, key)),
+        }
+    }
+
     /// The result of `send` (`None` if it was dropped) and how often it called `on_abandoned`.
     async fn run(
         kind: ProviderKind,
@@ -2789,13 +2799,7 @@ mod abandoned {
             ..Config::default()
         };
         adjust(&mut cfg);
-        let client = build_client(api_base).unwrap();
-        let key = Some("key".to_string());
-        let provider = match kind {
-            Anthropic => AnyProvider::Anthropic(AnthropicProvider::new(client, key)),
-            OpenaiResponses => AnyProvider::Responses(ResponsesProvider::new(client, key)),
-            OpenaiChat => AnyProvider::Chat(ChatProvider::new(client, key)),
-        };
+        let provider = provider(kind, api_base);
         let dir = TempDir::new().unwrap();
         let meta = Meta::new("sid".into(), "0".repeat(32), 0.0, None);
         let items = [provider.user_message(&["hi"])];
@@ -2967,6 +2971,66 @@ mod abandoned {
                 assert_eq!(refused, stop == Stop::No, "{kind:?} {err}");
                 assert_eq!(err.is_cancelled(), stop == Stop::CancelFirst, "{err}");
                 assert_eq!(calls, 0, "{kind:?} {stop:?}");
+            }
+        }
+    }
+
+    /// Retries are on, as by default.
+    #[tokio::test]
+    async fn a_single_request_is_never_followed_by_another() {
+        let slow_down = Reply::status(429, "slow down").retry_after("0");
+        let no_options = Reply::status(400, r#"{"error":{"message":"Unknown: stream_options"}}"#);
+        for (kind, text) in PROVIDERS {
+            let mut failures = vec![
+                (slow_down.clone(), true),
+                (Reply::status(500, "oops"), false),
+                (Reply::status(200, "{oops"), false),
+                (Reply::sse(text).abort_after_frames(1), false),
+            ];
+            if kind == OpenaiChat {
+                failures.push((no_options.clone(), true));
+            }
+            // The flag: a normal request is sent again without a wait, which is checked too.
+            for (failure, resent_at_once) in failures {
+                for single_request in [true, false] {
+                    if !single_request && !resent_at_once {
+                        continue;
+                    }
+                    let server = MockServer::start(vec![failure.clone(), Reply::sse(text)]).await;
+                    let base = match kind {
+                        Anthropic => server.root(),
+                        _ => server.api_base(),
+                    };
+                    let cfg = Config {
+                        provider: kind,
+                        model: Some("test-model".into()),
+                        api_base: Some(base.clone()),
+                        ..Config::default()
+                    };
+                    let provider = provider(kind, &base);
+                    let dir = TempDir::new().unwrap();
+                    let meta = Meta::new("sid".into(), "0".repeat(32), 0.0, None);
+                    let sent = provider
+                        .send(&mut SendContext {
+                            cfg: &cfg,
+                            meta: &meta,
+                            system_prompt: "be brief",
+                            tools: &[],
+                            items: &[provider.user_message(&["hi"])],
+                            workdir: dir.path(),
+                            images_dir: dir.path(),
+                            trace: None,
+                            observer: None,
+                            on_abandoned: None,
+                            cancel: CancellationToken::new(),
+                            single_request,
+                        })
+                        .await;
+                    let case = format!("{kind:?} {failure:?} {single_request}");
+                    assert_eq!(sent.result.is_err(), single_request, "{case}");
+                    let count = if single_request { 1 } else { 2 };
+                    assert_eq!(server.request_count(), count, "{case}");
+                }
             }
         }
     }

@@ -30,6 +30,14 @@ pub enum SavepointOutcome {
     Failed(String),
 }
 
+/// One request for a savepoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavepointAttempt {
+    pub outcome: SavepointOutcome,
+    /// `None` if there was no reply, or its cost is unknown.
+    pub cost_usd: Option<f64>,
+}
+
 impl SavepointOutcome {
     fn name(&self) -> &'static str {
         match self {
@@ -66,7 +74,7 @@ impl Agent {
     pub async fn check_savepoint(
         &mut self,
         may_resume_fresh: bool,
-    ) -> Result<Option<SavepointOutcome>, AgentError> {
+    ) -> Result<Option<SavepointAttempt>, AgentError> {
         if !self.config().auto_savepoint {
             return Ok(None);
         }
@@ -107,7 +115,7 @@ impl Agent {
             _ => None,
         };
         let outcome = match &result {
-            Some(Ok(outcome)) => Some(outcome.name()),
+            Some(Ok(attempt)) => Some(attempt.outcome.name()),
             Some(Err(_)) => Some("error"),
             None => None,
         };

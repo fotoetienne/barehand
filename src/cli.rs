@@ -3,6 +3,7 @@
 //!
 //! Input comes from `input.rs`: a multiline editor on a terminal, plain lines from a pipe.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use crate::resume::{
     ColdPolicy, ResumeDecision, continued_in, end_of_chain, format_age, format_tokens,
     latest_savepoint,
 };
-use crate::savepoint::SavepointOutcome;
+use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{Session, write_json_atomic};
 use crate::transcript::parse_items;
 
@@ -702,7 +703,7 @@ async fn run_async(opts: Options) -> i32 {
             continue;
         }
         match agent.sync_with_disk() {
-            Ok(true) => eprintln!("barehand: reloaded changes made by another process"),
+            Ok(true) => eprintln!("barehand: {RELOADED}"),
             Ok(false) => {}
             Err(e) => eprintln!("barehand: cannot sync with disk: {e}"),
         }
@@ -749,6 +750,8 @@ impl Ui {
             .confirm_events(move || reported.delivered())
     }
 }
+
+const RELOADED: &str = "reloaded changes made by another process";
 
 /// How often the prompt cache is looked at while the user is away.
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -863,9 +866,17 @@ impl ExpiryWatch {
             if !due {
                 continue;
             }
+            // An error comes up again in the check, which reports it.
+            if matches!(agent.sync_with_disk(), Ok(true)) {
+                reports.push(RELOADED.to_string());
+                limit = resume_limit(agent);
+                if agent.meta().last_call_ts != last_call {
+                    // The other process has used the cache, so it expires later.
+                    continue;
+                }
+            }
             self.checked = Some(last_call);
             let context = format_tokens(agent.context_tokens());
-            let spent = agent.meta().cost_usd;
             let result = {
                 let check = agent.check_savepoint(may_resume_fresh);
                 tokio::pin!(check);
@@ -880,15 +891,7 @@ impl ExpiryWatch {
                 .await
             };
             match result {
-                Ok(Some(outcome)) => {
-                    let meta = agent.meta();
-                    let cost = if meta.cost_known && meta.usage_is_complete() {
-                        format!("${:.4}", meta.cost_usd - spent)
-                    } else {
-                        "unknown cost".to_string()
-                    };
-                    reports.push(savepoint_report(&outcome, &cost));
-                }
+                Ok(Some(attempt)) => reports.push(savepoint_report(&attempt)),
                 Ok(None) => {}
                 Err(e) => reports.push(format!("could not ask for a savepoint: {e}")),
             }
@@ -912,11 +915,14 @@ struct Idle {
     over: Cell<bool>,
 }
 
-fn savepoint_report(outcome: &SavepointOutcome, cost: &str) -> String {
+fn savepoint_report(attempt: &SavepointAttempt) -> String {
+    let cost = attempt
+        .cost_usd
+        .map_or("unknown cost".to_string(), |c| format!("${c:.4}"));
     let unusable = |why: &str| {
         format!("asked for a savepoint before the cache expired, but the reply {why} ({cost})")
     };
-    match outcome {
+    match &attempt.outcome {
         SavepointOutcome::Written => {
             format!("the model wrote a savepoint before the cache expired ({cost})")
         }
@@ -941,7 +947,14 @@ fn set_label(control: Option<&Control>, label: &str) {
 /// The context size above which `agent` would be continued in a fresh session.
 fn resume_limit(agent: &Agent) -> u64 {
     let cfg = agent.config();
-    if latest_savepoint(agent.items()).is_some() {
+    let mut items = Cow::Borrowed(agent.items());
+    if items.is_empty() {
+        // A session that was opened loads them with its first prompt.
+        items = read_transcript(&agent.session().dir)
+            .unwrap_or_default()
+            .into();
+    }
+    if latest_savepoint(&items).is_some() {
         cfg.resume_fresh_tokens_with_savepoint
     } else {
         cfg.resume_fresh_tokens
@@ -965,6 +978,13 @@ fn cache_label(agent: &Agent, limit: u64) -> String {
     format!("cache {cache} | context {}", format_tokens(tokens))
 }
 
+/// The items of the session in `dir`, without a lock or a repair.
+fn read_transcript(dir: &Path) -> Result<Vec<Value>, String> {
+    let path = dir.join("transcript.json");
+    let raw = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_items(&raw).map_err(|e| format!("{} is not a transcript: {e}", path.display()))
+}
+
 // ----- transcript digest -----
 
 /// Prints the digest of the transcript of `session`, which is a directory or the start of an id
@@ -979,12 +999,7 @@ pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
         } else {
             find_by_prefix(&home.join("sessions"), session)?.dir
         };
-        let path = dir.join("transcript.json");
-        let raw =
-            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let items = parse_items(&raw)
-            .map_err(|e| format!("{} is not a transcript: {e}", path.display()))?;
-        Ok(sanitize(&digest(&items, from)))
+        Ok(sanitize(&digest(&read_transcript(&dir)?, from)))
     };
     let text = match read() {
         Ok(text) => text,
