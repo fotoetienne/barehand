@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -22,9 +22,10 @@ use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::attach;
 use crate::cache_entries::{accepted_calls, live_entries};
 use crate::calltrace::{CallTraceError, TraceReader, default_trace_dir};
+use crate::complete::Completion;
 use crate::config::{
-    CacheState, Config, Meta, PromptOverride, ProviderKind, SessionStatus, min_cache_tokens,
-    redact_url,
+    CacheState, Config, Meta, Notify, PromptOverride, ProviderKind, SessionStatus,
+    min_cache_tokens, redact_url,
 };
 use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
@@ -80,33 +81,138 @@ pub struct Options {
     pub cold: ColdPolicy,
 }
 
-const HELP: &str = "\
+/// The commands that are built in. [`builtin`] reads their names, [`help`] prints them, and `Tab`
+/// completes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    Help,
+    Model,
+    New,
+    Resume,
+    Fork,
+    Edit,
+    Reopen,
+    Session,
+    Context,
+    Cost,
+    Output,
+    Paste,
+    Exit,
+}
+
+struct BuiltinHelp {
+    command: Builtin,
+    /// What the user can call it.
+    names: &'static [&'static str],
+    help: &'static str,
+}
+
+const BUILTINS: &[BuiltinHelp] = &[
+    BuiltinHelp {
+        command: Builtin::Help,
+        names: &["help", "?"],
+        help: "/help                     show this list",
+    },
+    BuiltinHelp {
+        command: Builtin::Model,
+        names: &["model"],
+        help: "\
 /model [provider] <name>  switch model (and provider, which converts the history); <name> can
                           be a preset from config.json
       --api-base <url>    with a provider: where it is, if not at its usual address
       --api-key-env <var> with a provider: the variable with its key
       --send-headers      with a provider: also send it your custom headers
-      --no-key            with a provider: send it no key
-/new                      start a new session
-/resume [prefix]          choose a session, or switch to the one starting with prefix
-/fork                     continue in a copy of this session
-/edit                     open transcript.json in $VISUAL or $EDITOR
-/reopen                   go back to the session that a fresh one was started for
-/session                  show this session's id, directory, and cache key
-/context                  show context size and cache state
-/cost                     show tokens and cost so far
-/output [n]               show the full output of tool call n, or of the last one
-/paste [message]          attach the image on the clipboard to message, or to the prompt
-/exit                     leave (Ctrl-D also works)
+      --no-key            with a provider: send it no key",
+    },
+    BuiltinHelp {
+        command: Builtin::New,
+        names: &["new"],
+        help: "/new                      start a new session",
+    },
+    BuiltinHelp {
+        command: Builtin::Resume,
+        names: &["resume"],
+        help: "/resume [prefix]          choose a session, or switch to the one starting with prefix",
+    },
+    BuiltinHelp {
+        command: Builtin::Fork,
+        names: &["fork"],
+        help: "/fork                     continue in a copy of this session",
+    },
+    BuiltinHelp {
+        command: Builtin::Edit,
+        names: &["edit"],
+        help: "/edit                     open transcript.json in $VISUAL or $EDITOR",
+    },
+    BuiltinHelp {
+        command: Builtin::Reopen,
+        names: &["reopen"],
+        help: "/reopen                   go back to the session that a fresh one was started for",
+    },
+    BuiltinHelp {
+        command: Builtin::Session,
+        names: &["session"],
+        help: "/session                  show this session's id, directory, and cache key",
+    },
+    BuiltinHelp {
+        command: Builtin::Context,
+        names: &["context"],
+        help: "/context                  show context size and cache state",
+    },
+    BuiltinHelp {
+        command: Builtin::Cost,
+        names: &["cost"],
+        help: "/cost                     show tokens and cost so far",
+    },
+    BuiltinHelp {
+        command: Builtin::Output,
+        names: &["output"],
+        help: "/output [n]               show the full output of tool call n, or of the last one",
+    },
+    BuiltinHelp {
+        command: Builtin::Paste,
+        names: &["paste"],
+        help: "/paste [message]          attach the image on the clipboard to message, or to the prompt",
+    },
+    BuiltinHelp {
+        command: Builtin::Exit,
+        names: &["exit", "quit"],
+        help: "/exit                     leave (Ctrl-D also works)",
+    },
+];
+
+const MORE_HELP: &str = "\
 /<skill> [arguments]      have the model use one of your skills, or of this project if trusted
 !<command>                run a shell command here; the model does not see it
 !!<command>               also add it and its output to your next message; !! alone drops them
+Tab completes commands, skills, and the path after an @.
 Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompts.
 @path/to/image.png in a message, or a dropped file, attaches an image; Ctrl-V attaches the one
 on the clipboard, also while a turn runs.
 Ctrl-C interrupts the running turn; the session stays resumable.
 What you send while a turn runs is queued: the model gets it with its next call.
 Of the commands, only /help works then; ! commands do not.";
+
+fn help() -> String {
+    let mut lines: Vec<&str> = BUILTINS.iter().map(|b| b.help).collect();
+    lines.push(MORE_HELP);
+    lines.join("\n")
+}
+
+fn builtin(name: &str) -> Option<Builtin> {
+    let found = BUILTINS.iter().find(|b| b.names.contains(&name));
+    found.map(|b| b.command)
+}
+
+/// Whether `name` is a built-in command, also by one of its other names.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    builtin(name).is_some()
+}
+
+/// The name of each built-in command, without its other names.
+pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTINS.iter().map(|b| b.names[0])
+}
 
 // ----- signals at the end -----
 
@@ -1199,6 +1305,7 @@ impl ExpiryWatch {
         resuming: &Resuming,
         signals: &mut Signals,
     ) -> Read {
+        input.set_completion(Completion::new(agent));
         let control = input.control();
         let may_resume_fresh = resuming.may_resume_fresh(agent);
         // Before the prompt is drawn for the first time.
@@ -1841,6 +1948,9 @@ async fn run_turns(
     let queue = agent.message_queue();
     let reader = agent.image_reader();
     let look = input.look();
+    input.set_completion(Completion::new(agent));
+    // Since when the user waits.
+    let mut since = Instant::now();
     // The queue can also have the message the turn is for, which is the first one then.
     let typed = Cell::new(0);
     let waiting = || queue.len().min(typed.get());
@@ -1917,6 +2027,9 @@ async fn run_turns(
             if !has_editor || queue.is_empty() || !answers_queued(status, stopped, after_cancel) {
                 break (stopped, status, after_cancel);
             }
+            if stopped.is_some() {
+                since = Instant::now();
+            }
         };
         if let Some(ahead) = ahead {
             let in_turn = stopped;
@@ -1937,6 +2050,9 @@ async fn run_turns(
             if !queue.is_empty() {
                 if answers_queued(status, stopped, after_cancel) {
                     agent.hold_edit_reports(false);
+                    if stopped.is_some() {
+                        since = Instant::now();
+                    }
                     continue;
                 }
                 // A terminal that takes no more output must not keep the session from ending.
@@ -1952,8 +2068,29 @@ async fn run_turns(
         }
         return match stopped {
             Some(sig) if sig.ends_session() => TurnEnd::Terminated(sig),
-            _ => TurnEnd::Finished,
+            // The user is there.
+            Some(_) => TurnEnd::Finished,
+            None => {
+                notify(agent.config(), since.elapsed());
+                TurnEnd::Finished
+            }
         };
+    }
+}
+
+/// Tells the user, who may look at something else, that a turn is over which took this long. Does
+/// nothing unless that is configured.
+fn notify(cfg: &Config, took: Duration) {
+    use std::io::{IsTerminal, Write};
+    let sequence: &[u8] = match cfg.notify {
+        Notify::Off => return,
+        Notify::Bell => b"\x07",
+        Notify::Osc9 => b"\x1b]9;barehand: the turn is over\x07",
+    };
+    let mut out = std::io::stdout();
+    if took >= Duration::from_secs(cfg.notify_min_s) && out.is_terminal() {
+        // A terminal that is gone is noticed elsewhere.
+        let _ = out.write_all(sequence).and_then(|()| out.flush());
     }
 }
 
@@ -1996,9 +2133,10 @@ impl Ui {
             return Ok(None);
         }
         if let Some(cmd) = as_command(text, reader) {
-            match cmd.split_whitespace().next().unwrap_or("") {
-                "help" | "?" => self.printer.line(HELP),
-                name => {
+            let name = cmd.split_whitespace().next().unwrap_or("");
+            match builtin(name) {
+                Some(Builtin::Help) => self.printer.line(&help()),
+                _ => {
                     let why = if late {
                         "it came just as the turn ended; enter it again"
                     } else {
@@ -2113,29 +2251,42 @@ async fn command(
     let mut parts = cmd.split_whitespace();
     let name = parts.next().unwrap_or("");
     let args: Vec<&str> = parts.collect();
-    match name {
-        "exit" | "quit" => Command::Exit,
-        "help" | "?" => {
-            ui.printer.line(HELP);
+    let Some(builtin) = builtin(name) else {
+        // Looked up last, so that a skill cannot take the place of a command.
+        return match agent.find_skill(name) {
+            Some(path) => {
+                let args = cmd.trim_start()[name.len()..].trim();
+                Command::Skill(skill_prompt(name, &path, args))
+            }
+            None => {
+                try_eprintln!("barehand: unknown command /{name}; /help lists them");
+                Command::Continue
+            }
+        };
+    };
+    match builtin {
+        Builtin::Exit => Command::Exit,
+        Builtin::Help => {
+            ui.printer.line(&help());
             Command::Continue
         }
-        "model" => {
+        Builtin::Model => {
             model_command(&ui.printer, &ui.sessions.home, agent, &args);
             Command::Continue
         }
-        "session" => {
+        Builtin::Session => {
             ui.printer.line(&session_report(agent));
             Command::Continue
         }
-        "context" => {
+        Builtin::Context => {
             ui.printer.line(&context_report(agent));
             Command::Continue
         }
-        "cost" => {
+        Builtin::Cost => {
             ui.printer.line(&cost_report(agent));
             Command::Continue
         }
-        "output" => {
+        Builtin::Output => {
             if args.len() > 1 {
                 try_eprintln!("barehand: usage: /output [number of a tool call]");
                 return Command::Continue;
@@ -2145,19 +2296,19 @@ async fn command(
                 Shown::Terminate(sig) => Command::Terminate(sig),
             }
         }
-        "edit" if args.is_empty() => edit_command(agent, input, signals).await,
-        "edit" => {
+        Builtin::Edit if args.is_empty() => edit_command(agent, input, signals).await,
+        Builtin::Edit => {
             try_eprintln!("barehand: usage: /edit");
             Command::Continue
         }
-        "new" => Command::Switch(Target::New),
-        "fork" => Command::Switch(Target::Fork {
+        Builtin::New => Command::Switch(Target::New),
+        Builtin::Fork => Command::Switch(Target::Fork {
             dir: agent.session().dir.clone(),
             running: Some(agent.config().provider),
         }),
-        "reopen" => Command::Reopen,
-        "paste" => Command::Paste(cmd.trim_start()[name.len()..].trim().to_string()),
-        "resume" => match args.first() {
+        Builtin::Reopen => Command::Reopen,
+        Builtin::Paste => Command::Paste(cmd.trim_start()[name.len()..].trim().to_string()),
+        Builtin::Resume => match args.first() {
             None => {
                 let sessions = list_sessions(&ui.sessions.root);
                 if sessions.is_empty() {
@@ -2200,17 +2351,6 @@ async fn command(
                     Command::Continue
                 }
             },
-        },
-        // Last, so that a skill cannot take the place of a command.
-        other => match agent.find_skill(other) {
-            Some(path) => {
-                let args = cmd.trim_start()[name.len()..].trim();
-                Command::Skill(skill_prompt(other, &path, args))
-            }
-            None => {
-                try_eprintln!("barehand: unknown command /{other}; /help lists them");
-                Command::Continue
-            }
         },
     }
 }

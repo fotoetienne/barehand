@@ -3419,17 +3419,22 @@ impl Agent {
     /// tools, the model cannot open it.
     #[cfg(feature = "cli")]
     pub(crate) fn find_skill(&self, name: &str) -> Option<PathBuf> {
+        self.skill_places()?.find(name)
+    }
+
+    /// Where [`Agent::find_skill`] looks. `None` if the session cannot use skills.
+    #[cfg(feature = "cli")]
+    pub(crate) fn skill_places(&self) -> Option<crate::session::SkillPlaces> {
         if self.cfg.no_tools {
             return None;
         }
         let user_home = std::env::var_os("HOME").filter(|home| !home.is_empty());
-        crate::session::find_skill(
-            name,
-            &self.cfg.workdir,
-            user_home.as_deref().map(Path::new),
-            &self.home,
-            trusted_root(&self.cfg).as_deref(),
-        )
+        Some(crate::session::SkillPlaces {
+            workdir: self.cfg.workdir.clone(),
+            user_home: user_home.map(PathBuf::from),
+            barehand_home: self.home.clone(),
+            trust_root: trusted_root(&self.cfg),
+        })
     }
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
