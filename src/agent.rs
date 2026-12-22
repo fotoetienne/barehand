@@ -227,11 +227,13 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
     if overflow && !growth_rollback {
         return CascadeStep::ContextOverflow;
     }
-    // The edit is kept when only the thinking after it is refused: step 6 removes that.
-    let strip_keeps_edit = facts.has_reasoning && err.thinking_lost_its_prefix();
+    // Only the thinking after a change is refused, so remove that. This goes before the steps
+    // that would revert the edit or, if the message names an image, drop the images.
+    if facts.has_reasoning && err.thinking_lost_its_prefix() {
+        return CascadeStep::StripReasoning;
+    }
     if facts.edit_pending
         && facts.last_good_exists
-        && !strip_keeps_edit
         && err.rejects_transcript_edit(facts.edit_grew_context)
     {
         return CascadeStep::RollbackEdit;

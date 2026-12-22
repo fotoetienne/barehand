@@ -533,6 +533,28 @@
    "expected_step": 6
   },
   {
+   "name": "anthropic thinking bound to the history before an edit, naming an image",
+   "provider": "anthropic",
+   "source": "https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "type": "error",
+     "error": {
+      "type": "invalid_request_error",
+      "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". An image before it changed."
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "has_images": true,
+    "has_reasoning": true
+   },
+   "expected_step": 6
+  },
+  {
    "name": "anthropic thinking bound to another history, no edit pending",
    "provider": "anthropic",
    "source": "https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation",
