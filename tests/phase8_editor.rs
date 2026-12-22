@@ -22,6 +22,7 @@ use tempfile::TempDir;
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
 const CTRL_L: &str = "\x0c";
+const CTRL_R: &str = "\x12";
 const UP: &str = "\x1b[A";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
@@ -29,17 +30,27 @@ const COLUMNS: u16 = 80;
 const ROWS: u16 = 24;
 
 fn completed(output: Value) -> Reply {
+    completed_with(1, output)
+}
+
+fn completed_with(input_tokens: u64, output: Value) -> Reply {
     let data = json!({"type": "response.completed", "response": {
         "id": "r", "status": "completed", "model": "gpt-5.4", "output": output,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "usage": {"input_tokens": input_tokens, "output_tokens": 1},
     }});
     Reply::sse_bytes(format!("event: response.completed\ndata: {data}\n\n").as_bytes())
 }
 
 fn say(text: &str) -> Reply {
-    completed(
+    say_with(1, text)
+}
+
+/// A reply to a request that had `input_tokens`.
+fn say_with(input_tokens: u64, text: &str) -> Reply {
+    completed_with(
+        input_tokens,
         json!([{"type": "message", "role": "assistant", "status": "completed",
-                      "content": [{"type": "output_text", "text": text}]}]),
+                "content": [{"type": "output_text", "text": text}]}]),
     )
 }
 
@@ -351,6 +362,17 @@ impl Term {
                     && lines[0].chars().all(|c| c == '─')
                     && lines[1..] == *prompt
             })
+        })
+        .await;
+    }
+
+    /// Waits until the editor has been opened again after it printed `text`. A key sent before
+    /// that may reach the terminal while it is not in raw mode, where `Ctrl-D` gets lost.
+    async fn prompt_after(&self, text: &str) {
+        wait_until("the next prompt", self, || {
+            let out = self.output();
+            out.rfind(text)
+                .is_some_and(|at| out[at..].contains(PASTE_ON))
         })
         .await;
     }
@@ -821,6 +843,300 @@ async fn ctrl_c_stops_a_long_output() {
     assert_eq!(env.finish(&term).await, 0);
 }
 
+/// The countdown and the savepoint leave what is being typed alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_survives_the_savepoint_and_the_countdown() {
+    let savepoint = "<!-- savepoint -->\ngoal: ship it";
+    let env = Env::new(
+        vec![
+            say_with(10, "first"),
+            say_with(10, savepoint).delay(Duration::from_secs(2)),
+            // Below the limit, so no other savepoint comes due.
+            say("second"),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint | context 1").await;
+    term.keys("a dra");
+    // Drawn anew when the savepoint is there.
+    term.shows("cache warm 23h | context 1").await;
+    wait_until("the savepoint", &term, || {
+        let out = term.output();
+        out.rfind("cache warm") > out.rfind("writing a savepoint")
+    })
+    .await;
+    term.keys("ft\r");
+    wait_until("the third request", &term, || {
+        env.server.request_count() == 3
+    })
+    .await;
+    assert_eq!(env.user_text(2), "a draft");
+    term.shows("wrote a savepoint").await;
+    term.shows("second").await;
+    term.prompt_after("second").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_entered_during_the_savepoint_is_sent_after_it() {
+    let env = Env::new(
+        vec![
+            say_with(10, "first"),
+            say_with(10, "no savepoint").delay(Duration::from_secs(2)),
+            // Below the limit, so no other savepoint comes due.
+            say("second"),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint").await;
+    term.keys("go on\r");
+    term.shows("your message goes out after it").await;
+    assert_eq!(env.server.request_count(), 2);
+    term.shows("second").await;
+    assert_eq!(env.user_text(2), "go on");
+    term.prompt_after("second").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// Drawing a new label would end the search.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_search_survives_a_change_of_the_label() {
+    let env = Env::new(
+        vec![
+            say("first"),
+            say("no savepoint").delay(Duration::from_secs(3)),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint").await;
+    term.keys(CTRL_R);
+    term.keys("hel");
+    term.shows("(history: hel)").await;
+    let session = std::fs::read_dir(env.path("home/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let journal = session.path().join("log/journal.jsonl");
+    let answered = || {
+        let events = std::fs::read_to_string(&journal).unwrap();
+        events.contains("savepoint_check")
+    };
+    assert!(!answered(), "the label changed before the search began");
+    wait_until("the savepoint", &term, answered).await;
+    // The editor looks for a wake-up every 100 ms.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    term.keys("lo");
+    term.shows("(history: hello)").await;
+    // The next key shows the new label.
+    let out = term.output();
+    assert!(out.rfind("cache warm") > out.rfind("writing a savepoint"));
+    let prompts = out.matches(PASTE_ON).count();
+    term.keys(CTRL_C);
+    term.prompt(prompts + 1).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// The lower limit applies before the first prompt has loaded the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_session_with_a_savepoint_shows_its_cache() {
+    let env = Env::new(
+        vec![say("<!-- savepoint -->\ngoal: ship it")],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 1_000_000,
+            "resume_fresh_tokens_with_savepoint": 0,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("cache warm 23h").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    term.shows("cache warm 23h").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// The editor owns the terminal, so a warning that comes up during the check has to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_set_aside_during_the_check_is_reported_after_the_draft() {
+    let env = Env::new(
+        vec![
+            say_with(10, "first"),
+            say_with(10, "no savepoint"), // Below the limit, so no other savepoint comes due.
+            say("second"),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
+            "auto_savepoint": true,
+            // Due 6 s after the turn.
+            "savepoint_lead": 86_400 - 6,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("cache warm").await;
+    let session = std::fs::read_dir(env.path("home/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let checked = || {
+        let journal = std::fs::read_to_string(session.join("log/journal.jsonl")).unwrap();
+        journal.contains("savepoint_check")
+    };
+    // As if undoing a provider switch had saved an edit.
+    let state = session.join(".state");
+    std::fs::write(state.join("switch_edit.0.json"), "{}").unwrap();
+    std::fs::write(
+        state.join("switch_edits.unreported"),
+        "switch_edit.0.json\n",
+    )
+    .unwrap();
+    assert!(!checked(), "the check came too early");
+    term.keys("a dra");
+    wait_until("the check", &term, checked).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let warning = "that edit was saved as";
+    assert!(!term.output().contains(warning), "{:?}", term.output());
+    term.keys("ft\r");
+    term.shows(warning).await;
+    term.shows("second").await;
+    assert_eq!(env.user_text(2), "a draft");
+    assert_eq!(term.output().matches(warning).count(), 1);
+    term.prompt_after("second").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// What was typed before the prompt was there goes out first, even if a savepoint is due at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_typed_ahead_goes_before_a_savepoint() {
+    let env = Env::new(
+        vec![say("first"), say("no savepoint"), say("second")],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    wait_until("the savepoint", &term, || env.server.request_count() == 2).await;
+    term.shows("cache warm").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    // As if there had been another turn since that attempt.
+    let session = std::fs::read_dir(env.path("home/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let path = session.path().join(".state/meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    meta["savepoint_attempt_turn"] = json!(0);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    // The terminal is ready, but the editor has read nothing yet.
+    term.prompt(1).await;
+    term.keys("typed ahead\r");
+    wait_until("the third request", &term, || {
+        env.server.request_count() >= 3
+    })
+    .await;
+    assert_eq!(env.user_text(2), "typed ahead");
+    // The check still comes after the turn.
+    wait_until("the fourth request", &term, || {
+        env.server.request_count() >= 4
+    })
+    .await;
+    assert!(env.user_text(3).starts_with("[harness] the prompt cache"));
+}
+
+/// Otherwise the terminal would be in normal mode for a moment, and act on keys itself: a `Ctrl-D`
+/// would get lost. That moment is too short to observe, but bracketed paste, which goes on and off
+/// together with raw mode, leaves a trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_label_does_not_give_the_terminal_back() {
+    let env = Env::new(
+        vec![
+            say("first"),
+            say("no savepoint").delay(Duration::from_secs(1)),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt_after("first").await;
+
+    term.shows("writing a savepoint").await;
+    wait_until("the savepoint", &term, || {
+        let out = term.output();
+        out.rfind("cache warm") > out.rfind("writing a savepoint")
+    })
+    .await;
+    // Only once, after the first message.
+    assert_eq!(term.output().matches(PASTE_OFF).count(), 1);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
 // ----- prompts in the scrollback -----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -939,19 +1255,19 @@ async fn a_cleared_screen_keeps_the_separator() {
     let term = env.spawn();
     term.shows_prompt(&[">"]).await;
     term.keys("/co");
-    term.keys(CTRL_L);
-    term.prompt(2).await;
-    term.keys("st\r");
+    term.shows("/co").await;
+    // At once, as when typing fast: no key gets lost.
+    term.keys(&format!("{CTRL_L}st\r"));
     term.shows_prompt(&["> /cost"]).await;
     // Also when the separator was above an earlier, empty prompt.
-    term.prompt(3).await;
+    term.prompt(2).await;
     term.keys("\r");
-    term.prompt(4).await;
-    term.keys(CTRL_L);
-    term.prompt(5).await;
-    term.keys("/context\r");
+    term.prompt(3).await;
+    term.keys(&format!("{CTRL_L}/context\r"));
     term.shows_prompt(&["> /context"]).await;
-    term.prompt(6).await;
+    term.prompt(4).await;
+    // The terminal stayed in raw mode: one switch for each prompt.
+    assert_eq!(term.output().matches(PASTE_ON).count(), 4);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -1028,6 +1344,130 @@ async fn a_separator_starts_a_new_line_after_echoed_keys() {
     term.shows_prompt(&["> typed"]).await;
     term.keys(CTRL_C);
     term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// The configuration for a savepoint that is due so many seconds after a turn.
+fn savepoint_after(seconds: u64) -> Value {
+    json!({
+        "prompt_cache_retention": "24h",
+        "resume_fresh_tokens": 5,
+        "resume_fresh_tokens_with_savepoint": 5,
+        "auto_savepoint": true,
+        "savepoint_lead": 86_400 - seconds,
+    })
+}
+
+const LABEL: &str = "cache warm 23h | context 10";
+
+/// The line with the marker of a message and the label, which ends in the last column.
+fn labelled(text: &str, columns: u16) -> String {
+    let room = usize::from(columns) - LABEL.len();
+    format!("{text:room$}{LABEL}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_label_is_next_to_the_marker_and_not_on_the_separator() {
+    let mut config = savepoint_after(0);
+    config["auto_savepoint"] = json!(false);
+    let env = Env::new(vec![say_with(10, "first")], config).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows_prompt(&[&labelled(">", COLUMNS)]).await;
+    term.keys("draft");
+    term.shows_prompt(&[&labelled("> draft", COLUMNS)]).await;
+    // The label does not fit next to the input at 20 columns, and comes back with the width.
+    for (columns, line) in [
+        (40, labelled("> draft", 40)),
+        (20, "> draft".to_string()),
+        (COLUMNS, labelled("> draft", COLUMNS)),
+    ] {
+        term.resize(columns);
+        let separator = "─".repeat(usize::from(columns) - 1);
+        wait_until(&format!("the prompt at {columns} columns"), &term, || {
+            let lines = term.lines();
+            let last = lines.iter().rposition(|l| l.starts_with('>')).unwrap();
+            lines[last] == line && lines[last - 1] == separator
+        })
+        .await;
+    }
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_labels_leave_one_separator_and_the_draft() {
+    let env = Env::new(
+        vec![
+            say_with(10, "first"),
+            say_with(10, "no savepoint").delay(Duration::from_secs(1)),
+            say("second"),
+        ],
+        savepoint_after(5),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // Fills the screen, so that the prompt is at the bottom, where another line would scroll.
+    term.keys("/help\r");
+    term.prompt(2).await;
+    term.keys("hello\r");
+    term.shows_prompt(&[&labelled(">", COLUMNS)]).await;
+    term.keys("one\ntwo");
+    let draft = [labelled("> one", COLUMNS), "  two".to_string()];
+    term.shows_prompt(&[&draft[0], &draft[1]]).await;
+    let before = term.lines();
+    assert_eq!(term.separators('─'), [79, 79, 79]);
+    assert_eq!(
+        env.server.request_count(),
+        1,
+        "the savepoint came too early"
+    );
+
+    term.shows("writing a savepoint").await;
+    wait_until("the savepoint", &term, || {
+        let out = term.output();
+        out.rfind("cache warm") > out.rfind("writing a savepoint")
+    })
+    .await;
+    wait_until("the draft as it was", &term, || term.lines() == before).await;
+    term.keys(" three\r");
+    term.shows("second").await;
+    assert_eq!(env.user_text(2), "one\ntwo three");
+    term.prompt_after("second").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_after_a_notice_about_a_savepoint_has_a_separator() {
+    let env = Env::new(
+        vec![
+            say_with(10, "first"),
+            say_with(10, "no savepoint").delay(Duration::from_secs(2)),
+        ],
+        savepoint_after(0),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint").await;
+    // An empty message alone would not get the next prompt a separator.
+    term.keys("\r");
+    term.shows("the model wrote none").await;
+    term.prompt_after("the model wrote none").await;
+    term.shows_prompt(&[&labelled(">", COLUMNS)]).await;
+    let lines = term.lines();
+    let notice = lines
+        .iter()
+        .rposition(|l| l.contains("asked for a savepoint"));
+    let separator = lines.iter().rposition(|l| l.starts_with('─'));
+    assert!(notice.is_some() && notice < separator, "{lines:#?}");
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }

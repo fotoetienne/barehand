@@ -99,5 +99,8 @@ fn only_interactive_sessions_default_to_the_long_ttl() {
         assert_eq!(set.cache_ttl, CacheTtl::FiveMin);
         assert_eq!(set.resume_fresh_tokens, 150_000);
         assert_eq!(set.resume_fresh_tokens_with_savepoint, 100_000);
+        // A paid call that the user did not type.
+        assert!(!set.auto_savepoint);
+        assert_eq!(set.savepoint_lead, 180);
     }
 }

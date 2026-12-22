@@ -11,5 +11,6 @@ pub mod images;
 pub mod pricing;
 pub mod resume;
 pub mod retry;
+pub mod savepoint;
 pub mod truncate;
 pub mod types;

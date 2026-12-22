@@ -114,7 +114,7 @@ impl ResumeDecision {
     }
 }
 
-fn format_tokens(n: u64) -> String {
+pub(crate) fn format_tokens(n: u64) -> String {
     if n < 1_000 {
         n.to_string()
     } else {
@@ -122,7 +122,7 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
-fn format_age(secs: f64) -> String {
+pub(crate) fn format_age(secs: f64) -> String {
     let secs = secs as u64;
     match secs {
         0..60 => format!("{secs}s"),
@@ -151,7 +151,7 @@ pub(crate) struct PriorSession {
 pub(crate) const SAVED_SETTINGS: &[&str] = &["extra_headers", "max_turns", "max_cost_usd"];
 
 /// The latest savepoint among `items`, in any provider's format.
-fn latest_savepoint(items: &[Value]) -> Option<String> {
+pub(crate) fn latest_savepoint(items: &[Value]) -> Option<String> {
     items.iter().rev().find_map(|item| {
         if item.get("role")?.as_str()? != "assistant" {
             return None;
@@ -445,7 +445,9 @@ impl Agent {
              They can be large, so search them or read them from the end. `transcript` is the \
              latest history. `journal` logs every message, command, and result, with full outputs \
              in log/outputs/. `trace` has each request as it was sent, including what was later \
-             removed from the history.{}\n</prior_session>",
+             removed from the history. If `barehand` is installed, `barehand transcript digest \
+             <dir>` prints a short version of `transcript` with the index of each item.{}\n\
+             </prior_session>",
             meta.session_id,
             session.dir.display(),
             session.transcript_path().display(),

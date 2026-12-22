@@ -8,15 +8,15 @@ use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nu_ansi_term::Style;
 use reedline::{
-    Color, EditCommand, Emacs, FileBackedHistory, Highlighter, History, HistoryItem, KeyCode,
-    KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, Signal,
-    StyledText, default_emacs_keybindings,
+    Color, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
+    KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
+    ReedlineRawEvent, Signal, StyledText, default_emacs_keybindings,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use unicode_width::UnicodeWidthStr;
@@ -30,9 +30,6 @@ const MARKER: &str = "> ";
 /// In front of its other lines.
 const INDENT: &str = "  ";
 const MARKER_STYLE: &str = "\x1b[1;32m";
-
-/// What the editor returns for `Ctrl-L`. `Ctrl-Z` returns an empty string.
-const CLEAR_SCREEN: &str = "clear";
 
 /// Prompts kept in the history file.
 const HISTORY_LIMIT: usize = 10_000;
@@ -175,7 +172,7 @@ impl Input {
                 unsaved: Vec::new(),
                 message: None,
                 answer: None,
-                stop: Arc::default(),
+                control: Arc::default(),
             }))
         };
         Self {
@@ -192,6 +189,14 @@ impl Input {
         {
             e.history_on = on;
             e.message = None;
+        }
+    }
+
+    /// What sets the label at the right end of the prompt, which only the editor has.
+    pub(crate) fn control(&self) -> Option<Arc<Control>> {
+        match &self.source {
+            Source::Lines(_) => None,
+            Source::Editor(e) => Some(e.control.clone()),
         }
     }
 
@@ -237,6 +242,11 @@ impl Input {
                 eprintln!("{text}");
             }
         }
+    }
+
+    /// Something was printed since the last prompt, so the next one needs a separator.
+    pub(crate) fn printed(&mut self) {
+        self.separate = true;
     }
 
     /// Reads the next message.
@@ -308,8 +318,8 @@ fn stdin_cannot_be_polled() -> bool {
     ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() as libc::dev_t == stdin.st_rdev)
 }
 
-/// Whether the terminal on stdin is gone. The editor would never notice.
-fn hung_up() -> bool {
+/// `POLLIN` if there is something to read on stdin, and `POLLHUP` if its other end is gone.
+fn stdin_events() -> libc::c_short {
     let mut fd = libc::pollfd {
         fd: 0,
         // macOS reports a hangup only along with an event that was asked for.
@@ -317,7 +327,16 @@ fn hung_up() -> bool {
         revents: 0,
     };
     // SAFETY: one valid pollfd, and no waiting.
-    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLHUP != 0 }
+    if unsafe { libc::poll(&mut fd, 1, 0) } > 0 {
+        fd.revents
+    } else {
+        0
+    }
+}
+
+/// Whether the terminal on stdin is gone. The editor would never notice.
+fn hung_up() -> bool {
+    stdin_events() & libc::POLLHUP != 0
 }
 
 /// Whether this process may change the terminal. From the background, that would stop it.
@@ -374,8 +393,58 @@ pub(crate) struct Editor {
     message: Option<Reedline>,
     /// A second editor for questions, so answers never mix with messages.
     answer: Option<Reedline>,
-    /// Makes the reading thread return.
-    stop: Arc<AtomicBool>,
+    control: Arc<Control>,
+}
+
+/// Shared with the thread that reads with the editor.
+#[derive(Default)]
+pub(crate) struct Control {
+    /// Makes `reedline` return, which clears it.
+    wake: Arc<AtomicBool>,
+    /// The thread is to end. Otherwise it only draws the prompt again after a wake-up.
+    stopping: AtomicBool,
+    /// Shown at the right end of the line with the prompt for a message.
+    label: Mutex<String>,
+    /// The user searches the history. Waking `reedline` would end that.
+    searching: AtomicBool,
+    /// The prompt for a message is on the screen, and no message was entered yet.
+    waiting: AtomicBool,
+}
+
+impl Control {
+    fn stop(&self) {
+        // In this order, so that the thread knows why it was woken.
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+        self.searching.store(false, Ordering::SeqCst);
+        self.waiting.store(false, Ordering::SeqCst);
+        self.wake.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the editor waits for the user, with no keys left that it did not read yet.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) && stdin_events() & libc::POLLIN == 0
+    }
+
+    /// Changes the label, also while the user types. During a history search it shows with the
+    /// next key.
+    pub(crate) fn set_label(&self, text: &str) {
+        let mut label = self.label.lock().unwrap_or_else(PoisonError::into_inner);
+        if *label != text {
+            *label = text.to_string();
+            if !self.searching.load(Ordering::SeqCst) {
+                self.wake.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 /// The separator in front of a message. It is a part of the prompt, so that `reedline` draws it
@@ -408,8 +477,8 @@ impl Editor {
         } else {
             Vec::new()
         };
-        let stop = self.stop.clone();
-        stop.store(false, Ordering::Relaxed);
+        let control = self.control.clone();
+        control.reset();
         let look = self.look;
         self.separator.shown.store(separate, Ordering::Relaxed);
         self.separator.lost.store(false, Ordering::Relaxed);
@@ -418,6 +487,7 @@ impl Editor {
             marker: prompt.to_string(),
             look,
             separator: separator.clone(),
+            label: message.then(|| control.clone()),
         };
         let _guard = TerminalGuard::new()?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
@@ -426,16 +496,15 @@ impl Editor {
             let history = history.as_deref();
             let limit = if message { HISTORY_LIMIT } else { 0 };
             let styled = message && look.styled;
-            let mut editor = editor
-                .unwrap_or_else(|| build_editor(history, limit, styled, separator, stop.clone()));
+            let mut editor = editor.unwrap_or_else(|| {
+                build_editor(history, limit, styled, separator, control.wake.clone())
+            });
             for text in unsaved {
                 let _ = editor
                     .history_mut()
                     .save(HistoryItem::from_command_line(text));
             }
-            // Picks up what other sessions added. It may print a warning.
-            sync_history(&mut editor, history);
-            let read = read_with(&mut editor, history, &prompt, &stop);
+            let read = read_with(&mut editor, history, &prompt, &control);
             if let (true, Ok(Read::Text(text))) = (message, &read) {
                 look.reprint_tall(text);
             }
@@ -467,7 +536,7 @@ impl Editor {
                     .reset(tokio::time::Instant::now() + EDITOR_STOP);
             }
             caught = Some(term || caught == Some(true));
-            self.stop.store(true, Ordering::Relaxed);
+            self.control.stop();
         };
         let result = match done {
             Some(Ok((editor, read))) => {
@@ -494,7 +563,7 @@ fn build_editor(
     limit: usize,
     styled: bool,
     separator: Option<Arc<Separator>>,
-    stop: Arc<AtomicBool>,
+    wake: Arc<AtomicBool>,
 ) -> Reedline {
     let mut keys = default_emacs_keybindings();
     // `Shift+Enter` and `Alt+Enter` are bound to this by default.
@@ -509,12 +578,6 @@ fn build_editor(
         KeyCode::Char('z'),
         ReedlineEvent::ExecuteHostCommand(String::new()),
     );
-    // `reedline` would clear the screen itself, and with it a separator above the prompt.
-    keys.add_binding(
-        KeyModifiers::CONTROL,
-        KeyCode::Char('l'),
-        ReedlineEvent::ExecuteHostCommand(CLEAR_SCREEN.to_string()),
-    );
     let on_disk = history.and_then(|path| {
         open_history(path)
             .inspect_err(|e| warn_history(path, e))
@@ -524,14 +587,16 @@ fn build_editor(
         .unwrap_or_else(|| FileBackedHistory::new(limit).expect("the limit is below usize::MAX"));
     Reedline::create()
         .with_history(Box::new(history))
-        .with_edit_mode(Box::new(Emacs::new(keys)))
-        .with_break_signal(stop)
+        .with_edit_mode(Box::new(Keys {
+            emacs: Emacs::new(keys),
+            separator: separator.clone(),
+        }))
+        .with_break_signal(wake)
         .with_highlighter(Box::new(BoldText { separator }))
         // Without colors, `reedline` removes what the highlighter adds.
         .with_ansi_colors(styled)
         // The default background can be as light as the text.
         .with_visual_selection_style(Style::new().bold().reverse())
-        .use_bracketed_paste(true)
         // Lets terminals that support it report `Shift+Enter`.
         .use_kitty_keyboard_enhancement(true)
 }
@@ -541,28 +606,34 @@ fn read_with(
     editor: &mut Reedline,
     history: Option<&Path>,
     prompt: &IndentedPrompt,
-    stop: &AtomicBool,
+    control: &Control,
 ) -> std::io::Result<Read> {
+    // Picks up what other sessions added.
+    sync_history(editor, history);
+    let mut raw = RawMode::enter()?;
     loop {
-        return Ok(match editor.read_line(prompt)? {
+        let signal = editor.read_line(prompt)?;
+        if matches!(signal, Signal::ExternalBreak(_)) && !control.is_stopping() {
+            // The draft is still there, and the prompt is drawn over the old one.
+            continue;
+        }
+        drop(raw);
+        return Ok(match signal {
             Signal::Success(text) => {
+                control.waiting.store(false, Ordering::SeqCst);
                 // Now rather than on drop: the process may end without unwinding.
                 sync_history(editor, history);
                 Read::Text(text)
             }
             Signal::CtrlD => Read::Eof,
-            Signal::HostCommand(command) if command == CLEAR_SCREEN => {
-                let _ = write!(std::io::stderr(), "\x1b[2J\x1b[H");
-                prompt.show_separator();
-                continue;
-            }
             Signal::HostCommand(_) => {
                 println!();
-                suspend(stop);
-                if !stop.load(Ordering::Relaxed) {
+                suspend(control);
+                if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
                     prompt.show_separator();
+                    raw = RawMode::enter()?;
                     continue;
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
@@ -587,13 +658,13 @@ fn read_with(
 }
 
 /// Stops the process group as `Ctrl-Z` does. Returns once it is back in the foreground, or
-/// `stop` is set: a signal sent to a stopped job arrives when it is continued.
-fn suspend(stop: &AtomicBool) {
+/// the thread is to end: a signal sent to a stopped job arrives when it is continued.
+fn suspend(control: &Control) {
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
     // Another thread may take the signal, so the stop can come a moment after `kill` returns.
     std::thread::sleep(Duration::from_millis(50));
-    while !in_foreground() && !stop.load(Ordering::Relaxed) {
+    while !in_foreground() && !control.is_stopping() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -609,6 +680,28 @@ fn mask_controls(text: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// The keys of the editor. `Ctrl-L` also removes a separator above an earlier prompt, so the prompt
+/// that is drawn next gets one. A host command could do that as well, but `reedline` drops the keys
+/// it has read together with one.
+struct Keys {
+    emacs: Emacs,
+    separator: Option<Arc<Separator>>,
+}
+
+impl EditMode for Keys {
+    fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
+        let event = self.emacs.parse_event(event);
+        if let (ReedlineEvent::ClearScreen, Some(separator)) = (&event, &self.separator) {
+            separator.shown.store(true, Ordering::Relaxed);
+        }
+        event
+    }
+
+    fn edit_mode(&self) -> PromptEditMode {
+        self.emacs.edit_mode()
+    }
 }
 
 /// Makes the text bold, so a submitted message stands out from the output around it.
@@ -637,9 +730,17 @@ struct IndentedPrompt {
     look: Look,
     /// `None` for a question.
     separator: Option<Arc<Separator>>,
+    /// Has the label, and learns what the editor does. `None` for a question.
+    label: Option<Arc<Control>>,
 }
 
 impl IndentedPrompt {
+    fn set_searching(&self, on: bool) {
+        if let Some(control) = &self.label {
+            control.searching.store(on, Ordering::SeqCst);
+        }
+    }
+
     fn show_separator(&self) {
         if let Some(separator) = &self.separator {
             separator.shown.store(true, Ordering::Relaxed);
@@ -647,11 +748,19 @@ impl IndentedPrompt {
     }
 }
 
+// `reedline` renders one of the two indicators whenever it draws the prompt.
 impl Prompt for IndentedPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
+        if let Some(control) = &self.label {
+            control.waiting.store(true, Ordering::SeqCst);
+        }
         match &self.separator {
             Some(separator) if separator.shown.load(Ordering::Relaxed) => {
-                Cow::Owned(format!("{}\n", self.look.separator(terminal_width())))
+                // `reedline` hides the label if it does not fit next to the last line of this and
+                // the input. The reset, which has no width, makes that an empty line instead of
+                // the separator.
+                let line = self.look.separator(terminal_width());
+                Cow::Owned(format!("{line}\n{RESET}"))
             }
             _ => Cow::Borrowed(""),
         }
@@ -663,10 +772,23 @@ impl Prompt for IndentedPrompt {
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
-        Cow::Borrowed("")
+        self.label.as_ref().map_or(Cow::Borrowed(""), |control| {
+            let label = control.label.lock();
+            Cow::Owned(label.unwrap_or_else(PoisonError::into_inner).clone())
+        })
+    }
+
+    /// Next to the marker, not on the line with the separator.
+    fn right_prompt_on_last_line(&self) -> bool {
+        true
+    }
+
+    fn get_prompt_right_color(&self) -> Color {
+        Color::Reset
     }
 
     fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
+        self.set_searching(false);
         Cow::Borrowed(&self.marker)
     }
 
@@ -675,6 +797,7 @@ impl Prompt for IndentedPrompt {
     }
 
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
+        self.set_searching(true);
         Cow::Owned(format!("{}(history: {}) ", self.marker, search.term))
     }
 }
@@ -806,6 +929,52 @@ fn save_normal_mode() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The terminal in raw mode, with bracketed paste, until this is dropped. [`save_normal_mode`]
+/// comes first.
+///
+/// `reedline` could do both, but it undoes them whenever it returns, also when it was only woken to
+/// draw the prompt again. In between, the terminal would act on keys itself: `Ctrl-D` would be
+/// lost, and `Enter` would not send the message. It puts back the mode it finds, which is now the
+/// raw one.
+struct RawMode;
+
+impl RawMode {
+    fn enter() -> std::io::Result<Self> {
+        // SAFETY: as in `save_normal_mode`.
+        let Some(normal) = (unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }) else {
+            return Err(std::io::Error::other("the terminal settings are not known"));
+        };
+        let mut raw = *normal;
+        // SAFETY: `raw` is a valid termios.
+        let set = unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(0, libc::TCSANOW, &raw)
+        };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        write_stdout(b"\x1b[?2004h");
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        write_stdout(b"\x1b[?2004l");
+        // SAFETY: as in `save_normal_mode`.
+        if let Some(normal) = unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() } {
+            // SAFETY: `normal` is a valid termios.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, normal) };
+        }
+    }
+}
+
+/// A terminal that is gone is noticed elsewhere.
+fn write_stdout(sequence: &[u8]) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(sequence).and_then(|()| out.flush());
+}
+
 /// Signals that end the process at once by default, which would leave the terminal raw.
 /// `SIGINT` and `SIGTERM` have handlers of their own.
 const FATAL: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGQUIT];
@@ -917,11 +1086,12 @@ mod tests {
             marker: STYLED.marker(),
             look: STYLED,
             separator: separator.clone(),
+            label: None,
         };
         let bold = BoldText { separator };
         assert_eq!(prompt.render_prompt_left(), "");
         prompt.show_separator();
-        assert!(prompt.render_prompt_left().ends_with("─\x1b[0m\n"));
+        assert!(prompt.render_prompt_left().ends_with("─\x1b[0m\n\x1b[0m"));
         let text = "a\tb\ncé\u{9b}\x1b[2J";
         // The cursor can be after any character.
         for (cursor, _) in text.char_indices() {

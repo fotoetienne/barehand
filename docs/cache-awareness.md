@@ -1,6 +1,6 @@
 # Cache timing: savepoint before expiry, resume fresh when cold
 
-Status: accepted, 2026-12-20. The cache clock, the `cache_expired` event, decision 2 (without `transcript digest` and `trace body`), and the interactive 1h TTL are built and described in [design-spec.md](design-spec.md#cold-sessions); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md).
+Status: accepted, 2026-12-20. The cache clock, the `cache_expired` event, both decisions (without `trace body`), `transcript digest`, the idle countdown, and the interactive 1h TTL are built and described in [design-spec.md](design-spec.md#cold-sessions); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md).
 
 **Summary.** Barehand tracks when each session's prompt cache expires and makes two decisions with it. Shortly before an idle session's cache expires, it decides whether to ask the model for a savepoint. When the user prompts into a session whose cache has expired, it decides whether to resend the session as usual or continue in a fresh session that reads the old transcript with `bash`. Both decisions are plain code over numbers barehand already records. The only model call they add is the savepoint turn itself.
 
@@ -42,10 +42,10 @@ While an interactive session is idle, barehand schedules a check at `expiry - sa
 3. There has been activity since the last savepoint attempt. Barehand records `savepoint_attempt_turn` in `meta.json`, the value of the monotonic `meta.turn` counter right after each attempt (whether the model wrote a savepoint, declined, or returned a truncated, empty, or rejected reply), and the condition is `meta.turn > savepoint_attempt_turn`. Transcript length would not work: the model can shrink its own transcript, so new work can leave it shorter than at the last attempt. Recording the counter after the attempt excludes the attempt's own turn, so a decline does not qualify the session again at the next expiry. Without this, a declined savepoint would refresh the cache and the next check would fire again, turning declines into repeated paid refreshes.
 4. No user input is queued.
 
-When they hold, barehand appends a harness note as a user message and runs a dedicated single-request savepoint path (not the normal `run_turn` loop):
+When they hold, barehand sends a harness note as a user message (kept in the transcript only with a usable reply, so that a note without an answer does not confuse the next turn) and runs a dedicated single-request savepoint path (not the normal `run_turn` loop):
 
 ```text
-[harness] the prompt cache for this session expires in about 3 minutes. If this work could be picked up later, reply with a savepoint and no tool calls. Start with the line <!-- savepoint -->, then: goal, current state, decisions and why, what was ruled out, next step, open questions, key paths. If there is nothing worth saving, reply "no savepoint".
+[harness] the prompt cache for this session expires in about 3 min. If this work could be picked up later, reply with a savepoint and no tool calls. Start with the line <!-- savepoint -->, then: goal, current state, decisions and why, what was ruled out, next step, open questions, key paths. If there is nothing worth saving, reply "no savepoint".
 ```
 
 The harness decides whether asking is worth the cost. The model decides whether there is anything to save, since it knows whether the work is finished. The savepoint path keeps `tools` and thinking configuration unchanged on the wire so the prefix hits the cache, never dispatches tool calls (discarding any response that emits tool calls instead of appending unpaired calls), and disables `incomplete` and empty-reply continuations so the check makes at most one request. Each attempt still updates `savepoint_attempt_turn`, so a rejected, empty, or truncated reply does not re-fire at the next expiry. The request reads about `0.1 * C` plus a few thousand output tokens, against `w * C` for a cold return. For a 300k session on the 1h TTL that is roughly 45k equivalents against 600k.
