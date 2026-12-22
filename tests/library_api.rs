@@ -264,12 +264,12 @@ async fn images_reach_every_provider_from_every_kind_of_message() {
         };
 
         let first = attach(&agent, "the first", 1);
-        agent.submit_user_message(first).unwrap();
+        agent.submit_message(first).unwrap();
         agent.run_turn(true).await.unwrap();
         sent(0, 1);
         // An image needs no text.
         let later = attach(&agent, "", 2);
-        agent.submit_user_message(later).unwrap();
+        agent.submit_message(later).unwrap();
         agent.run_turn(true).await.unwrap();
         sent(1, 2);
         // The next request of a running turn has a queued one.
@@ -323,7 +323,10 @@ async fn a_queued_image_that_cannot_be_stored_is_reported() {
     std::fs::remove_dir(&images_dir).unwrap();
     std::fs::write(&images_dir, "").unwrap();
     // A message that is submitted is refused instead.
-    let e = agent.submit_user_message(message.clone()).unwrap_err();
+    let e = agent.submit_message(message.clone()).unwrap_err();
+    assert!(e.to_string().contains("cannot attach shot.png"), "{e}");
+    // So is one that is stored before it is queued.
+    let e = agent.image_reader().store(&message).unwrap_err();
     assert!(e.to_string().contains("cannot attach shot.png"), "{e}");
     agent.message_queue().push(message);
     agent.run_turn(true).await.unwrap();
@@ -373,7 +376,7 @@ async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
             ),
             ("large.png", "byte limit"),
             (".", "not a regular file"),
-            ("cut.png", "cut.png is damaged"),
+            ("cut.png", "cut.png: the image is damaged"),
         ] {
             let e = agent.image_reader().message("look", ["ok.png", path]);
             let e = e.unwrap_err().to_string();
@@ -390,6 +393,61 @@ async fn an_image_that_cannot_be_sent_is_refused_before_anything_happens() {
         std::fs::write(root.path().join("large.png"), &large).unwrap();
         assert!(agent.image_reader().read("large.png").is_ok(), "{provider}");
     }
+}
+
+/// An image can be read before the session gets a provider that takes less.
+#[tokio::test]
+async fn an_image_read_for_another_provider_is_checked_again() {
+    let root = TempDir::new().unwrap();
+    let server = MockServer::start(vec![
+        Reply::sse("anthropic_text.sse"),
+        Reply::sse("anthropic_text.sse"),
+    ])
+    .await;
+    let mut large = png(0);
+    large.resize(6 * 1024 * 1024, 0);
+    std::fs::write(root.path().join("large.png"), &large).unwrap();
+    let agent = |provider: &str| {
+        let cfg = config(provider, &server.root(), root.path());
+        let sessions = root.path().join("sessions");
+        build(Agent::create(sessions, cfg), &root.path().join("home")).0
+    };
+    let reader = agent("openai-responses").image_reader();
+    let message = reader.message("look", ["large.png"]).unwrap();
+    let mut agent = agent("anthropic");
+    let e = agent.submit_message(message.clone()).unwrap_err();
+    assert!(e.to_string().contains("byte limit"), "{e}");
+    assert!(agent.items().is_empty());
+    say(&mut agent, "hello").await;
+    // The queue cannot refuse it. The count says that it was left out.
+    agent.message_queue().push(message);
+    agent.run_turn(true).await.unwrap();
+    assert_eq!(journaled_images(agent.session()), [0, 0]);
+}
+
+/// Every kind of text that these calls took before messages could have images.
+#[test]
+fn text_only_calls_take_what_they_took() {
+    fn queue_both(agent: &mut Agent, text: impl Into<String> + Clone) {
+        agent.queue_user_message(text.clone());
+        agent.message_queue().push(text);
+    }
+    let root = TempDir::new().unwrap();
+    let cfg = config("openai-responses", "http://127.0.0.1:9", root.path());
+    let sessions = root.path().join("sessions");
+    let (mut agent, _) = build(Agent::create(sessions, cfg), &root.path().join("home"));
+    let owned = String::from("a");
+    queue_both(&mut agent, "a");
+    queue_both(&mut agent, &owned);
+    queue_both(&mut agent, std::borrow::Cow::Borrowed("a"));
+    queue_both(&mut agent, Box::<str>::from("a"));
+    queue_both(&mut agent, 'a');
+    assert_eq!(agent.message_queue().len(), 10);
+    let borrowed: &&str = &"a";
+    agent.submit_user_message(borrowed).unwrap();
+    agent.submit_user_message(&owned).unwrap();
+    let _: fn(&mut Agent, &str) -> Result<(), barehand::agent::AgentError> =
+        Agent::submit_user_message;
 }
 
 #[tokio::test]

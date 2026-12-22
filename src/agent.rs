@@ -38,7 +38,7 @@ use crate::events::{
 };
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
-use crate::images::{attachment_block, default_max_bytes, max_side, store_attachment};
+use crate::images::{attachment_block, default_max_bytes, max_side};
 use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::message::{ImageReader, UserMessage};
 use crate::meter;
@@ -892,6 +892,8 @@ impl MessageQueue {
 
     /// Adds a message. The running turn sends it with its next model call. If the turn ends
     /// without another call, the message stays here for the next one.
+    ///
+    /// Images should have been through [`ImageReader::store`] first.
     pub fn push(&self, message: impl Into<UserMessage>) {
         self.lock().push_back(message.into());
     }
@@ -1266,6 +1268,7 @@ impl Agent {
     pub fn image_reader(&self) -> ImageReader {
         ImageReader {
             workdir: self.cfg.workdir.clone(),
+            images_dir: self.store.images_dir.clone(),
             max_bytes: self.max_image_bytes(),
             max_side: max_side(self.cfg.provider),
         }
@@ -1313,21 +1316,20 @@ impl Agent {
     /// Adds a user message for the next [`Agent::run_turn`]. The first message of a session
     /// carries the `<context>` block; later ones are queued like any message sent mid-turn.
     /// After an error the message is not part of the session.
-    pub fn submit_user_message(
-        &mut self,
-        message: impl Into<UserMessage>,
-    ) -> Result<(), AgentError> {
-        let message = message.into();
+    pub fn submit_user_message(&mut self, text: &str) -> Result<(), AgentError> {
+        self.submit_message(text.into())
+    }
+
+    /// [`Agent::submit_user_message`] for a message that can have images.
+    pub fn submit_message(&mut self, message: UserMessage) -> Result<(), AgentError> {
         if message.is_empty() {
             return Err(AgentError::Usage("the message is empty".to_string()));
         }
         self.start()?;
         self.sync_transcript("between turns")?;
         // Now, while the caller can still be told.
-        for image in &message.images {
-            store_attachment(image, &self.store.images_dir)
-                .map_err(|e| AgentError::Other(format!("cannot attach {}: {e}", image.path())))?;
-        }
+        let stored = self.image_reader().store(&message);
+        stored.map_err(|e| AgentError::Other(e.to_string()))?;
         if self.store.items.is_empty() {
             let context = self.context_block()?;
             let (item, _) = self.message_item(Some(&context), &message);
@@ -1367,12 +1369,16 @@ impl Agent {
         let parts: Vec<&str> = context.into_iter().chain(text).collect();
         let mut images = Vec::new();
         let mut lost = Vec::new();
+        let reader = self.image_reader();
         for image in &message.images {
-            let (block, error) = attachment_block(image, &self.store.images_dir);
-            images.push(block);
-            lost.extend(
-                error.map(|e| format!("{} is not sent with the message: {e}", image.path())),
-            );
+            let stored = reader.store_image(image);
+            if let Err(e) = &stored {
+                lost.push(format!(
+                    "{} is not sent with the message: {e}",
+                    image.path()
+                ));
+            }
+            images.push(attachment_block(image.path(), stored));
         }
         (self.provider.user_message_with_images(&parts, images), lost)
     }

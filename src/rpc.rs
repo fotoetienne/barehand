@@ -389,7 +389,7 @@ async fn run_session(opts: Options, mut client: Client, signals: &mut Signals) -
                             *agent = fresh;
                             client.out.write(&AgentEvent::session_start(&agent));
                         }
-                        agent.submit_user_message(message)
+                        agent.submit_message(message)
                     });
                 if let Err(e) = submitted {
                     client.respond(id, Err(e.to_string()));
@@ -474,6 +474,10 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
                                 client.respond(id, Err("the message is empty".to_string()));
                             }
                             Ok(message) => {
+                                if let Err(e) = reader.store(&message) {
+                                    client.respond(id, Err(e.to_string()));
+                                    continue;
+                                }
                                 queue.push(message);
                                 submitted_after_cancel |= cancel.is_cancelled();
                                 client.confirm(id, json!({"queued": true}));

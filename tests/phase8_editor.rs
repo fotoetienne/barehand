@@ -2647,7 +2647,8 @@ fn fake_clipboard(env: &Env, png: Option<&[u8]>) {
     let (mac, linux) = match png {
         Some(_) => (
             format!("echo '«data PNGf{hex}»'"),
-            r#"cat "$OUT/image""#.to_string(),
+            r#"case "$*" in --list-types) echo image/png;; *image/png) cat "$OUT/image";; *) exit 1; esac"#
+                .to_string(),
         ),
         None => ("exit 1".to_string(), "exit 1".to_string()),
     };
@@ -2752,5 +2753,46 @@ async fn a_clipboard_that_fails_as_the_turn_ends_does_not_block_the_prompt() {
     term.shows_prompt(&["> /paste look"]).await;
     assert_eq!(env.server.request_count(), 2);
     term.keys(&format!("\x01\x0b{CTRL_D}"));
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_message_is_printed_without_the_editor() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn_as(r#"export TERM=dumb; run "$@"; code=$?"#);
+    term.shows("> ").await;
+    term.keys("@typo.png look\r");
+    term.shows("not sent, enter it again: @typo.png look").await;
+    term.keys("/exit\r");
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 0);
+}
+
+/// An image whose copy cannot be stored is refused before its message is queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_a_turn_comes_back_if_its_image_cannot_be_stored() {
+    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    std::fs::write(env.path("work/a.png"), png("a")).unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.turn_prompt_after("$ while").await;
+    let images_dir = session_dir(&env).join(".state/images");
+    std::fs::remove_dir(&images_dir).unwrap();
+    std::fs::write(&images_dir, "").unwrap();
+    term.keys("@a.png look\r");
+    term.shows("the message was not sent: cannot attach a.png")
+        .await;
+    let line = "─".repeat(79);
+    term.ends_with(&[&line, &working("> @a.png look", "working")])
+        .await;
+    std::fs::remove_file(&images_dir).unwrap();
+    std::fs::create_dir(&images_dir).unwrap();
+    term.keys("\r");
+    term.shows("working | 1 queued").await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+    assert_eq!(images(&env, 1), 1);
+    term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }

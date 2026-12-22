@@ -4,7 +4,7 @@
 //! Input comes from `input.rs`: a multiline editor on a terminal, plain lines from a pipe.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -911,7 +911,7 @@ async fn run_async(opts: Options) -> i32 {
                     Err(e) => {
                         try_eprintln!("barehand: {}", sanitize(&e));
                         if !text.is_empty() {
-                            input.draft(line);
+                            input.give_back(line);
                         }
                     }
                 },
@@ -928,7 +928,7 @@ async fn run_async(opts: Options) -> i32 {
                     let prompts = undo.take().map(|u| u.prompts).unwrap_or_default();
                     let mut submitted = false;
                     for prompt in prompts {
-                        match agent.submit_user_message(prompt) {
+                        match agent.submit_message(prompt) {
                             Ok(()) => submitted = true,
                             Err(e) => try_eprintln!("barehand: {e}"),
                         }
@@ -968,7 +968,7 @@ async fn run_async(opts: Options) -> i32 {
             Ok(message) => message,
             Err(e) => {
                 try_eprintln!("{}", not_attached(&e));
-                input.draft(line);
+                input.give_back(line);
                 continue;
             }
         };
@@ -997,19 +997,23 @@ async fn run_async(opts: Options) -> i32 {
             }
             Err(e) => {
                 try_eprintln!("barehand: {}", sanitize(&e.to_string()));
-                input.draft(line);
+                input.give_back(line);
                 continue;
             }
         }
-        if let Err(e) = agent.submit_user_message(message.clone()) {
+        if let Err(e) = agent.submit_message(message.clone()) {
             try_eprintln!("barehand: {}", sanitize(&e.to_string()));
-            input.draft(line);
+            input.give_back(line);
             continue;
         }
-        if let Some(undo) = &mut undo {
-            undo.prompts.push(message);
+        // They hold their images, so they are only kept while `/reopen` is possible.
+        let mut sent = undo
+            .as_mut()
+            .filter(|_| can_reopen(&agent))
+            .map(|u| &mut u.prompts);
+        if let Some(sent) = &mut sent {
+            sent.push(message);
         }
-        let sent = undo.as_mut().map(|u| &mut u.prompts);
         match run_turns(&ui, &mut agent, &mut input, &mut signals, sent).await {
             TurnEnd::Finished => watch.turn_ended(&agent),
             TurnEnd::Terminated(sig) => return sig.exit_code(),
@@ -1413,6 +1417,11 @@ pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
 }
 
 /// Opens the session that `fresh` was started for, and moves the cost of `fresh` to it.
+/// Whether no command has run in the `fresh` session yet, after which [`reopen`] fails.
+fn can_reopen(fresh: &Agent) -> bool {
+    fresh.meta().tool_calls == 0
+}
+
 /// Fails once a command has run in `fresh`: the old history does not have it, so the model could
 /// run it again.
 fn reopen(ui: &Ui, fresh: &mut Agent, undo: Option<&Undo>) -> Result<Agent, String> {
@@ -1423,7 +1432,7 @@ fn reopen(ui: &Ui, fresh: &mut Agent, undo: Option<&Undo>) -> Result<Agent, Stri
         );
     };
     let id = undo.old.file_name().unwrap_or_default().to_string_lossy();
-    if fresh.meta().tool_calls > 0 {
+    if !can_reopen(fresh) {
         return Err(format!(
             "cannot go back: this session has run a tool call, which the old one knows nothing \
              about; to open that one anyway, use: barehand --resume {id} --full"
@@ -1604,8 +1613,9 @@ async fn run_turns(
     agent: &mut Agent,
     input: &mut Input,
     signals: &mut Signals,
-    mut sent: Option<&mut Vec<UserMessage>>,
+    sent: Option<&mut Vec<UserMessage>>,
 ) -> TurnEnd {
+    let sent = RefCell::new(sent);
     let queue = agent.message_queue();
     let reader = agent.image_reader();
     let look = input.look();
@@ -1614,12 +1624,12 @@ async fn run_turns(
     let waiting = || queue.len().min(typed.get());
     // Returns whether a message was queued that was sent after the turn was cancelled. The error is
     // what to print about one that was not sent, and its text.
-    let mut typed_ahead = |entered: Typed, late: bool| {
+    let typed_ahead = |entered: Typed, late: bool| {
         let after = matches!(&entered, Typed::Text { after_cancel, .. } if *after_cancel);
         let message = ui.typed_ahead(entered, late, &queue, &reader, &look)?;
         let queued = message.is_some();
         typed.set(typed.get() + usize::from(queued));
-        if let (Some(sent), Some(message)) = (&mut sent, message) {
+        if let (Some(sent), Some(message)) = (&mut *sent.borrow_mut(), message) {
             sent.push(message);
         }
         Ok::<_, (String, String)>(queued && after)
@@ -1663,6 +1673,11 @@ async fn run_turns(
             })
             .await;
             ui.printer.end_turn();
+            if !can_reopen(agent)
+                && let Some(sent) = sent.take()
+            {
+                *sent = Vec::new();
+            }
             let status = match &result {
                 Ok(outcome) => {
                     ui.report(outcome);
@@ -1692,7 +1707,7 @@ async fn run_turns(
                     Ok(after) => after_cancel |= after,
                     Err((note, text)) => {
                         ui.printer.note(&note);
-                        input.draft(&text);
+                        input.give_back(&text);
                     }
                 }
             }
@@ -1762,8 +1777,9 @@ impl Ui {
             }
             return Ok(None);
         }
-        let message =
-            attach::message(text, reader).map_err(|e| (not_attached(&e), text.to_string()))?;
+        let message = attach::message(text, reader)
+            .and_then(|message| reader.store(&message).map(|()| message))
+            .map_err(|e| (not_attached(&e), text.to_string()))?;
         self.printer.queued(&look(text));
         if let Some(note) = attached(&message) {
             self.printer.note(&note);

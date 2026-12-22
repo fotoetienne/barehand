@@ -13,7 +13,6 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use crate::config::ProviderKind;
-use crate::message::ImageAttachment;
 use crate::session::{sha256_hex, write_bytes_atomic};
 
 /// Counts reported to the transcript store after a snapshot pass.
@@ -47,7 +46,7 @@ pub(crate) fn max_side(provider: ProviderKind) -> Option<u32> {
     }
 }
 
-struct Snapshot {
+pub(crate) struct Snapshot {
     sha256: String,
     ext: &'static str,
 }
@@ -167,25 +166,10 @@ fn snapshot_field(path: &str, taken: Result<Snapshot, String>) -> Value {
     }
 }
 
-/// Stores the snapshot of an attached image, if it is not there yet.
-pub(crate) fn store_attachment(image: &ImageAttachment, images_dir: &Path) -> Result<(), String> {
-    store_snapshot(image.bytes(), image.mime(), images_dir).map(|_| ())
-}
-
 /// The `path` block of an attached image, pinned to its snapshot, or to the reason why there is
-/// none, which is also returned.
-pub(crate) fn attachment_block(
-    image: &ImageAttachment,
-    images_dir: &Path,
-) -> (Value, Option<String>) {
-    let stored = store_snapshot(image.bytes(), image.mime(), images_dir);
-    let error = stored.as_ref().err().cloned();
-    let block = json!({
-        "type": "image",
-        "path": image.path(),
-        "snapshot": snapshot_field(image.path(), stored),
-    });
-    (block, error)
+/// none.
+pub(crate) fn attachment_block(path: &str, stored: Result<Snapshot, String>) -> Value {
+    json!({"type": "image", "path": path, "snapshot": snapshot_field(path, stored)})
 }
 
 fn take_snapshot(
@@ -198,7 +182,11 @@ fn take_snapshot(
     store_snapshot(&bytes, mime, images_dir)
 }
 
-fn store_snapshot(bytes: &[u8], mime: ImageMime, images_dir: &Path) -> Result<Snapshot, String> {
+pub(crate) fn store_snapshot(
+    bytes: &[u8],
+    mime: ImageMime,
+    images_dir: &Path,
+) -> Result<Snapshot, String> {
     let sha256 = sha256_hex(bytes);
     let ext = mime.ext();
     let target = images_dir.join(format!("{sha256}.{ext}"));
@@ -251,7 +239,7 @@ fn resolve(path: &str, workdir: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
+pub(crate) fn check_size(len: usize, max_bytes: usize) -> Result<(), String> {
     if len > max_bytes {
         Err(format!(
             "image is {len} bytes, over the {max_bytes} byte limit"

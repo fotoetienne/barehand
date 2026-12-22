@@ -353,6 +353,14 @@ impl Input {
         true
     }
 
+    /// Returns the text of a message that was not sent: to the next prompt, or by printing it if
+    /// there is no editor.
+    pub(crate) fn give_back(&mut self, text: &str) {
+        if !self.draft(text) {
+            try_eprintln!("barehand: not sent, enter it again: {}", sanitize(text));
+        }
+    }
+
     /// Adds a message that [`Input::message`] did not read to the history.
     pub(crate) async fn remember(&mut self, text: &str) {
         let Source::Editor(e) = &mut self.source else {

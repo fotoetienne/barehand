@@ -11,7 +11,7 @@ use barehand_core::images::sniff_image_mime;
 
 use crate::message::{ImageError, ImageReader, UserMessage};
 
-/// How long the clipboard tool may take. The editor waits for it, and an editor that is to stop
+/// How long the clipboard tools may take together. The editor waits for it, and an editor that is to stop
 /// has to do so within 5 s.
 const CLIPBOARD_LIMIT: Duration = Duration::from_secs(3);
 
@@ -35,8 +35,8 @@ const CLOSING: &[char] = &[
 
 /// Extensions that mark a path as that of an image. Those after the first five are not supported,
 /// which the user should hear about.
-const EXTENSIONS: [&str; 11] = [
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif",
+const EXTENSIONS: [&str; 13] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "ico", "svg",
 ];
 
 /// `text` as a message with the images it names. The text stays as it is.
@@ -52,57 +52,118 @@ pub(crate) fn starts_with_image(text: &str, workdir: &Path) -> bool {
 }
 
 /// The images named in `text`, each once: `@path`, and absolute paths of files that exist, which
-/// is what terminals insert for a dropped file. Both can be quoted or escaped as in a shell. Code in
-/// backquotes is left out.
+/// is what terminals insert for a dropped file. Both can be quoted or escaped as in a shell. Markdown
+/// code is left out.
 fn image_paths(text: &str, workdir: &Path) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut add = |path: String| {
+        if !found.contains(&path) {
+            found.push(path);
+        }
+    };
     let mut at_start = true;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if let Some(len) = code_len(rest) {
-            rest = &rest[len..];
-            at_start = false;
+    let mut line_start = 0;
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        if c == '`' {
+            let indent = &text[line_start..at];
+            let fence = (indent.len() <= 3 && indent.bytes().all(|b| b == b' '))
+                .then(|| fence_len(rest))
+                .flatten();
+            let len = fence.unwrap_or_else(|| span_len(rest));
+            if let Some(newline) = rest[..len].rfind('\n') {
+                line_start = at + newline + 1;
+            }
+            at += len;
+            // A block ends with its line.
+            at_start = fence.is_some();
             continue;
         }
         let name = rest.strip_prefix('@');
         if at_start && (name.is_some() || is_absolute(rest.trim_start_matches(['\'', '"']))) {
             let (word, len) = read_word(name.unwrap_or(rest));
             if let Some(path) = image_path(&word, name.is_some(), workdir) {
-                if !found.contains(&path) {
-                    found.push(path);
-                }
-                rest = &rest[len + usize::from(name.is_some())..];
+                add(path);
+                at += len + usize::from(name.is_some());
                 at_start = false;
                 continue;
             }
         }
+        if at_start
+            && matches!(c, '\'' | '"')
+            && let Some(path) = quoted_mention(&rest[1..], c, workdir)
+        {
+            add(path);
+        }
+        if c == '\n' {
+            line_start = at + 1;
+        }
         // Not any Unicode space: the names of macOS screenshots have a narrow one.
         at_start = c.is_ascii_whitespace() || OPENING.contains(&c);
-        rest = &rest[c.len_utf8()..];
+        at += c.len_utf8();
     }
     found
 }
 
-/// The length of the Markdown code at the start of `text`: up to as many backquotes as it starts
-/// with, on the same line if they are fewer than three.
-fn code_len(text: &str) -> Option<usize> {
-    let ticks = |text: &str| text.len() - text.trim_start_matches('`').len();
+/// The image in `"@my shot.png"` or `"@shot.png is wrong"`; `text` follows the opening `quote`. Only
+/// if there is such a file: code has strings like `"@/assets/logo.png"`.
+fn quoted_mention(text: &str, quote: char, workdir: &Path) -> Option<String> {
+    let name = text.strip_prefix('@')?;
+    let quoted = read_quoted(within_limit(name), quote).map(|(quoted, _)| quoted);
+    [quoted, Some(read_word(name).0)]
+        .into_iter()
+        .flatten()
+        .filter_map(|word| image_path(&word, true, workdir))
+        .find(|path| workdir.join(path).is_file())
+}
+
+/// How many backquotes `text` starts with.
+fn ticks(text: &str) -> usize {
+    text.len() - text.trim_start_matches('`').len()
+}
+
+/// The length of the fenced code block that starts a line with `text`, if there is one. It ends with
+/// a line of at least as many backquotes and nothing else, or with the text.
+fn fence_len(text: &str) -> Option<usize> {
     let fence = ticks(text);
-    if fence == 0 {
+    let (info, _) = text[fence..]
+        .split_once('\n')
+        .unwrap_or((&text[fence..], ""));
+    if fence < 3 || info.contains('`') {
         return None;
     }
-    let mut at = fence;
-    while let Some(next) = text[at..].find(['`', '\n']) {
-        at += next;
-        match ticks(&text[at..]) {
-            0 if fence < 3 => break,
-            0 => at += 1,
-            n if n == fence => return Some(at + n),
-            n => at += n,
+    let mut len = 0;
+    for (number, line) in text.split_inclusive('\n').enumerate() {
+        len += line.len();
+        let code = line.trim_start_matches(' ');
+        let closing = ticks(code);
+        if number > 0
+            && line.len() - code.len() <= 3
+            && closing >= fence
+            && code[closing..].trim().is_empty()
+        {
+            break;
         }
     }
-    // What was not closed is ordinary text.
-    Some(fence)
+    Some(len)
+}
+
+/// The length of the inline code at the start of `text`, up to exactly as many backquotes on the same
+/// line. Without them, the first ones are ordinary text.
+fn span_len(text: &str) -> usize {
+    let opening = ticks(text);
+    let line = text.split('\n').next().unwrap_or(text);
+    let mut at = opening;
+    while let Some(next) = line[at..].find('`') {
+        at += next;
+        let closing = ticks(&line[at..]);
+        at += closing;
+        if closing == opening {
+            return at;
+        }
+    }
+    opening
 }
 
 /// Whether `word` starts like the path of a dropped file.
@@ -110,14 +171,19 @@ fn is_absolute(word: &str) -> bool {
     ["/", "~/", "file://"].iter().any(|p| word.starts_with(p))
 }
 
+/// The start of `text`, up to [`LONGEST_WORD`].
+fn within_limit(text: &str) -> &str {
+    let end = (0..=LONGEST_WORD.min(text.len()))
+        .rfind(|end| text.is_char_boundary(*end))
+        .unwrap_or(0);
+    &text[..end]
+}
+
 /// The shell word at the start of `text`, without its quotes and backslashes, and its length in
 /// `text`. A quote without its counterpart on the line, or within a word, is an ordinary
 /// character.
 fn read_word(text: &str) -> (String, usize) {
-    let end = (0..=LONGEST_WORD.min(text.len()))
-        .rfind(|end| text.is_char_boundary(*end))
-        .unwrap_or(0);
-    let text = &text[..end];
+    let text = within_limit(text);
     let mut word = String::new();
     let mut at = 0;
     let mut may_quote = true;
@@ -173,6 +239,8 @@ fn image_path(word: &str, named: bool, workdir: &Path) -> Option<String> {
     if !is_absolute(word) && (!named || word.is_empty() || word.contains("://")) {
         return None;
     }
+    // An SVG file is also a text that one may talk about, so its bare path attaches nothing.
+    let is_meant = |path: &str| has_image_extension(path) && (named || !path.ends_with(".svg"));
     let trimmed = word.trim_end_matches(CLOSING);
     let trimmed = ["'s", "’s"]
         .iter()
@@ -181,12 +249,12 @@ fn image_path(word: &str, named: bool, workdir: &Path) -> Option<String> {
     for candidate in [word, trimmed] {
         let path = expand(candidate)?;
         let file = workdir.join(&path);
-        if file.is_file() && (has_image_extension(&path) || (named && is_image(&file))) {
+        if file.is_file() && (is_meant(&path) || (named && is_image(&file))) {
             return Some(path);
         }
     }
     let path = expand(trimmed)?;
-    (named && has_image_extension(&path)).then_some(path)
+    (named && is_meant(&path)).then_some(path)
 }
 
 /// Resolves `~/` and `file://`.
@@ -251,21 +319,29 @@ fn mention(path: &str) -> String {
 
 // ----- clipboard -----
 
-/// Prints the path of a copied file, or else the image as `«data PNGf<hex>»`. For a copied file,
+/// Prints the path of a copied file, or else the image as `«data PNGf<hex>»` or
+/// `«data JPEG<hex>»`. For a copied file,
 /// the image would be its icon.
 const OSASCRIPT: &str = "\
 if (clipboard info for «class furl») is not {} then
     return POSIX path of (the clipboard as «class furl»)
 end if
-return the clipboard as «class PNGf»";
+try
+    return the clipboard as «class PNGf»
+end try
+return the clipboard as JPEG picture";
 
 /// Reads the image on the clipboard and returns the text that attaches it. The image goes to a
 /// file only the user can read, which is left to the system to clean up: a draft or the history
 /// may name it.
 pub(crate) fn paste() -> Result<String, String> {
     let path = if cfg!(target_os = "macos") {
-        let output = run_tool("osascript", &["-e", OSASCRIPT])
-            .map_err(|e| e.unwrap_or_else(|| "osascript was not found".to_string()))?;
+        let output = run_tool(
+            "osascript",
+            &["-e", OSASCRIPT],
+            Instant::now() + CLIPBOARD_LIMIT,
+        )
+        .map_err(|e| e.unwrap_or_else(|| "osascript was not found".to_string()))?;
         from_osascript(&output)?
     } else {
         save(&read_with_linux_tools(|name| {
@@ -292,40 +368,52 @@ fn from_osascript(output: &[u8]) -> Result<PathBuf, String> {
     }
     let data = text
         .strip_prefix("«data PNGf")
+        .or_else(|| text.strip_prefix("«data JPEG"))
         .and_then(|t| t.strip_suffix('»'))
         .and_then(|t| hex::decode(t).ok());
     save(&data.ok_or(NO_IMAGE)?)
 }
 
 fn read_with_linux_tools(is_set: impl Fn(&str) -> bool) -> Result<Vec<u8>, String> {
-    let tools: Vec<(&str, &str, &[&str])> = [
+    // How to list the formats on the clipboard, and what comes before and after the wanted one.
+    type Tool = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let all: [Tool; 2] = [
         (
             "WAYLAND_DISPLAY",
             "wl-paste",
-            &["--no-newline", "--type", "image/png"][..],
+            &["--list-types"],
+            &["--no-newline", "--type"],
         ),
         (
             "DISPLAY",
             "xclip",
-            &["-selection", "clipboard", "-t", "image/png", "-o"][..],
+            &["-selection", "clipboard", "-o", "-t", "TARGETS"],
+            &["-selection", "clipboard", "-o", "-t"],
         ),
-    ]
-    .into_iter()
-    .filter(|(display, ..)| is_set(display))
-    .collect();
+    ];
+    let tools: Vec<Tool> = all.into_iter().filter(|(d, ..)| is_set(d)).collect();
     if tools.is_empty() {
         return Err(
             "there is no clipboard here: neither WAYLAND_DISPLAY nor DISPLAY is set".to_string(),
         );
     }
-    for (_, program, args) in &tools {
-        match run_tool(program, args) {
-            Ok(image) => return Ok(image),
+    let deadline = Instant::now() + CLIPBOARD_LIMIT;
+    for (_, program, list, get) in &tools {
+        let formats = match run_tool(program, list, deadline) {
+            Ok(formats) => formats,
             Err(Some(e)) => return Err(e),
-            Err(None) => {}
-        }
+            Err(None) => continue,
+        };
+        let format = best_format(&String::from_utf8_lossy(&formats)).ok_or(NO_IMAGE)?;
+        let image = run_tool(program, &[get, &[format][..]].concat(), deadline);
+        return image.map_err(|e| e.unwrap_or_else(|| format!("{program} is gone")));
     }
-    let names: Vec<&str> = tools.iter().map(|(_, program, _)| *program).collect();
+    let names: Vec<&str> = tools.iter().map(|(_, program, ..)| *program).collect();
     Err(format!(
         "reading the clipboard needs {}, which is not installed{}",
         names.join(" or "),
@@ -337,8 +425,15 @@ fn read_with_linux_tools(is_set: impl Fn(&str) -> bool) -> Result<Vec<u8>, Strin
     ))
 }
 
-/// The output of `program`. The error is `None` if there is no such program.
-fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>, Option<String>> {
+/// The supported format in a list with one on each line. PNG first: it loses nothing.
+fn best_format(formats: &str) -> Option<&'static str> {
+    ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        .into_iter()
+        .find(|known| formats.lines().any(|line| line.trim() == *known))
+}
+
+/// The output of `program`, which has to end before `deadline`. The error is `None` if there is no such program.
+fn run_tool(program: &str, args: &[&str], deadline: Instant) -> Result<Vec<u8>, Option<String>> {
     let failed = |e: std::io::Error| Some(format!("{program} failed: {e}"));
     let mut child = Command::new(program)
         .args(args)
@@ -360,8 +455,7 @@ fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>, Option<String>> {
         let _ = stderr.take(4096).read_to_end(&mut errors);
         let _ = tx.send(read.map(|_| (output, errors)));
     });
-    let deadline = Instant::now() + CLIPBOARD_LIMIT;
-    let output = rx.recv_timeout(CLIPBOARD_LIMIT);
+    let output = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = loop {
         match child.try_wait().map_err(failed)? {
             Some(status) => break Some(status),
@@ -445,7 +539,16 @@ mod tests {
             ("me@a.png `@a.png` @https://x.org/a.png", &[]),
             ("@don't @\"open", &[]),
             ("`cat @a.png | wc` @photo", &["photo"]),
-            ("```\n@a.png\n`x\n``` (@photo)", &["photo"]),
+            ("```\n@a.png\n`x\n```\n(@photo)", &["photo"]),
+            // A fence is closed by a line of its own, which can be longer.
+            ("  ```sh\n@a.png ``` @a.png\n````\n@photo", &["photo"]),
+            ("````\n```\n@a.png", &[]),
+            ("```@a.png``` @photo", &["photo"]),
+            ("x ```@a.png```` @a.png``` @photo", &["photo"]),
+            // A quote around it all.
+            ("\"@b c.png\" '@a.png is wrong'", &["b c.png", "a.png"]),
+            ("import x from \"@/assets/logo.png\"", &[]),
+            ("@logo.svg @x.ico", &["logo.svg", "x.ico"]),
             // Not closed on the line.
             ("a ` b @a.png\n`", &["a.png"]),
             // Without the `@`, only an absolute path counts.
@@ -480,7 +583,7 @@ mod tests {
     #[test]
     fn a_long_text_without_spaces_takes_no_time() {
         let started = Instant::now();
-        for part in [r#"{"a":[1,2]},"#, "`", "é", "@"] {
+        for part in [r#"{"a":[1,2]},"#, "`", "é", "@", "```a\n", " ``a", "\"@"] {
             assert!(image_paths(&part.repeat(100_000), Path::new("/")).is_empty());
         }
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -495,10 +598,13 @@ mod tests {
 
     #[test]
     fn reads_what_osascript_prints() {
-        let printed = format!("«data PNGf{}»\n", hex::encode_upper(PNG));
-        let path = from_osascript(printed.as_bytes()).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), PNG);
-        std::fs::remove_file(path).unwrap();
+        for (kind, ext, image) in [("PNGf", "png", PNG), ("JPEG", "jpg", b"\xff\xd8\xff\xe0")] {
+            let printed = format!("«data {kind}{}»\n", hex::encode_upper(image));
+            let path = from_osascript(printed.as_bytes()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), image);
+            assert_eq!(path.extension().unwrap(), ext);
+            std::fs::remove_file(path).unwrap();
+        }
         let dir = dir_with(&["a b.png"]);
         let file = dir.path().join("a b.png");
         let printed = format!("{}\n", file.display());
@@ -509,7 +615,18 @@ mod tests {
     }
 
     #[test]
+    fn picks_a_supported_format() {
+        let formats = "text/html\nimage/jpeg\nimage/png\n";
+        assert_eq!(best_format(formats), Some("image/png"));
+        assert_eq!(best_format("TARGETS\nimage/jpeg\n"), Some("image/jpeg"));
+        assert_eq!(best_format("image/tiff\ntext/plain"), None);
+    }
+
+    #[test]
     fn says_what_the_clipboard_needs() {
+        let run_tool = |program: &str, args: &[&str]| {
+            run_tool(program, args, Instant::now() + Duration::from_secs(1))
+        };
         let e = read_with_linux_tools(|_| false).unwrap_err();
         assert!(e.contains("neither WAYLAND_DISPLAY nor DISPLAY"), "{e}");
         assert_eq!(run_tool("barehand-no-such-tool", &[]), Err(None));
