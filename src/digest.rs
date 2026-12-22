@@ -21,10 +21,18 @@ pub fn digest(items: &[Value], from: usize) -> String {
             out.push_str(&format!("[{index}] {label}{}\n", text.trim_end()));
         };
         let role = item["role"].as_str().unwrap_or_default();
-        for text in texts(item) {
+        let texts = texts(item);
+        for text in &texts {
             match role {
                 "assistant" => add("assistant: ", &shorten(text)),
-                "user" if !written_by_harness(text, index == 0) => add("user: ", text),
+                "user" if index == 0 => {
+                    if let Some(text) = without_context(text, texts.len() == 1)
+                        && !text.starts_with("[harness] ")
+                    {
+                        add("user: ", text);
+                    }
+                }
+                "user" if !text.starts_with("[harness] ") => add("user: ", text),
                 _ => {}
             }
         }
@@ -73,9 +81,22 @@ fn parts(content: &Value) -> Vec<&str> {
     }
 }
 
-fn written_by_harness(text: &str, first: bool) -> bool {
-    text.starts_with("[harness] ")
-        || (first && (text.starts_with("<context>\n") || text.starts_with("<environment>\n")))
+/// A text part of the first message without the block the harness puts in front of the prompt.
+/// `None` if nothing is left. The block is a part of its own, but converting a session to Chat
+/// makes one text of both, which is then the `only` part.
+fn without_context(text: &str, only: bool) -> Option<&str> {
+    for (start, end) in [
+        ("<context>\n", "\n</context>\n"),
+        ("<environment>\n", "\n</environment>\n"),
+    ] {
+        if text.starts_with(start) {
+            // A file quoted in the block could hold the end tag too. Then too much is shown
+            // rather than too little.
+            let (_, prompt) = text.split_once(end).filter(|_| only)?;
+            return (!prompt.trim().is_empty()).then_some(prompt);
+        }
+    }
+    Some(text)
 }
 
 /// The tool results an item holds: a Responses `function_call_output`, a Chat `tool` message, or
@@ -174,6 +195,28 @@ mod tests {
         );
         assert_eq!(digest(chat.as_array().unwrap(), 2).lines().count(), 2);
         assert_eq!(digest(chat.as_array().unwrap(), 9), "");
+    }
+
+    /// Chat has the context block and the prompt in one text.
+    #[test]
+    fn a_session_converted_to_chat_keeps_its_first_prompt() {
+        use crate::config::ProviderKind::{OpenaiChat, OpenaiResponses};
+        use crate::providers::convert::convert;
+        let context = "<context>\n<environment>\n</environment>\n</context>";
+        let environment = "<environment>\ncwd: /\n</environment>";
+        for block in [context, environment] {
+            let items = [json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": block},
+                {"type": "input_text", "text": "fix it\nnow"}]})];
+            let chat = convert(&items, OpenaiResponses, OpenaiChat);
+            assert!(chat[0]["content"].is_string(), "{chat:?}");
+            assert_eq!(digest(&chat, 0), "[0] user: fix it\nnow\n");
+            assert_eq!(digest(&chat, 0), digest(&items, 0));
+        }
+        assert_eq!(
+            digest(&[json!({"role": "user", "content": context})], 0),
+            ""
+        );
     }
 
     #[test]

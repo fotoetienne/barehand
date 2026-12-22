@@ -13,6 +13,12 @@ pub struct SavepointFacts {
     pub cache: CacheState,
     /// The next request does not start with what the last one sent, so it cannot read the cache.
     pub prefix_changed: bool,
+    /// Tools, thinking, or other settings are not those of the last request, or that is not
+    /// known. Some of them are part of what the cache matches.
+    pub settings_changed: bool,
+    /// The configuration adds fields to requests that replace the history, or that can have the
+    /// API run tools itself.
+    pub request_overridden: bool,
     /// A prompt after the expiry would continue in a fresh session, which starts from the
     /// savepoint. Otherwise nobody reads it.
     pub resumes_fresh: bool,
@@ -32,6 +38,8 @@ pub struct SavepointFacts {
 pub enum SavepointStop {
     CacheNotWarm,
     PrefixChanged,
+    SettingsChanged,
+    RequestExtra,
     WouldReopen,
     NotIdle,
     CostCap,
@@ -45,6 +53,8 @@ impl SavepointStop {
         match self {
             Self::CacheNotWarm => "cache_not_warm",
             Self::PrefixChanged => "prefix_changed",
+            Self::SettingsChanged => "settings_changed",
+            Self::RequestExtra => "request_extra",
             Self::WouldReopen => "would_reopen",
             Self::NotIdle => "not_idle",
             Self::CostCap => "cost_cap",
@@ -65,7 +75,9 @@ pub fn savepoint_stop(facts: &SavepointFacts) -> Option<SavepointStop> {
         (facts.at_cost_cap, SavepointStop::CostCap),
         (facts.turn <= facts.attempt_turn, SavepointStop::NoActivity),
         (!facts.resumes_fresh, SavepointStop::WouldReopen),
+        (facts.request_overridden, SavepointStop::RequestExtra),
         (facts.prefix_changed, SavepointStop::PrefixChanged),
+        (facts.settings_changed, SavepointStop::SettingsChanged),
         (facts.input_queued, SavepointStop::InputQueued),
     ]
     .into_iter()
@@ -81,6 +93,8 @@ mod tests {
         let go = SavepointFacts {
             cache: CacheState::Warm { secs_left: 15.0 },
             prefix_changed: false,
+            settings_changed: false,
+            request_overridden: false,
             resumes_fresh: true,
             idle: true,
             at_cost_cap: false,
@@ -119,6 +133,20 @@ mod tests {
                     ..go
                 },
                 "prefix_changed",
+            ),
+            (
+                SavepointFacts {
+                    settings_changed: true,
+                    ..go
+                },
+                "settings_changed",
+            ),
+            (
+                SavepointFacts {
+                    request_overridden: true,
+                    ..go
+                },
+                "request_extra",
             ),
             (
                 SavepointFacts {

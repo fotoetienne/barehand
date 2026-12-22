@@ -109,14 +109,24 @@ impl Agent {
             attempt_turn: meta.savepoint_attempt_turn,
             input_queued: self.has_queued_messages(),
             prefix_changed: self.next_request_changes_prefix(),
+            settings_changed: self.next_request_changes_settings(),
+            request_overridden: self.config().extra_rules_out_savepoints(),
         };
-        let stop = savepoint_stop(&facts);
-        let result = match (stop, cache) {
-            (None, CacheState::Warm { secs_left }) => {
-                Some(self.request_savepoint(&request_note(secs_left)).await)
-            }
-            _ => None,
-        };
+        let mut stop = savepoint_stop(&facts);
+        let mut result = None;
+        if stop.is_none()
+            && let CacheState::Warm { secs_left } = cache
+        {
+            // Another session of the chain may have spent what was left meanwhile.
+            result = match self.leave_chain() {
+                Err(e) => Some(Err(e)),
+                Ok(()) if self.cost_stop().is_some() => {
+                    stop = Some(SavepointStop::CostCap);
+                    None
+                }
+                Ok(()) => Some(self.request_savepoint(&request_note(secs_left)).await),
+            };
+        }
         let outcome = match &result {
             Some(Ok(attempt)) => Some(attempt.outcome.name()),
             Some(Err(_)) => Some("error"),

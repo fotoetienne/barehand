@@ -67,8 +67,21 @@ impl ChatProvider {
         }
     }
 
+    pub(crate) fn rejects_stream_options(&self) -> bool {
+        self.no_stream_options.load(Ordering::SeqCst)
+    }
+
     /// Send one request through the unified retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> Retried<NormalizedResponse> {
+        self.send_with(ctx, false).await
+    }
+
+    /// [`Self::send`], or with `single` one HTTP request at most.
+    pub(crate) async fn send_with(
+        &self,
+        ctx: &mut SendContext<'_>,
+        single: bool,
+    ) -> Retried<NormalizedResponse> {
         let failed = |err: ModelError| Retried {
             result: Err(err),
             retry_sleep: Duration::ZERO,
@@ -86,6 +99,10 @@ impl ChatProvider {
                 }));
             }
         };
+        // Found out by an earlier process that used the session.
+        if ctx.meta.stream_options_rejected_by.as_ref() == Some(&ctx.cfg.cache_backend()) {
+            self.no_stream_options.store(true, Ordering::SeqCst);
+        }
         let mut body = build_body(ctx, self.no_stream_options.load(Ordering::SeqCst));
         let mut bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,
@@ -95,8 +112,7 @@ impl ChatProvider {
                 }));
             }
         };
-        let retry_cfg = ctx.retry_config();
-        let single_request = ctx.single_request;
+        let retry_cfg = ctx.retry_config(single);
         let mut trace = ctx.trace.as_deref_mut();
         if let Some(trace) = trace.as_deref_mut() {
             // A trace failure must never fail the model call.
@@ -129,7 +145,7 @@ impl ChatProvider {
                     Err(err) => err,
                 };
                 // Only the generated field can be dropped: one from `request_extra` stays.
-                if single_request
+                if single
                     || !rejects_stream_options(&err)
                     || body.get("stream_options").is_none()
                     || cfg.request_extra.contains_key("stream_options")

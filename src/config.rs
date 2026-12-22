@@ -32,6 +32,18 @@ const TOOL_REQUEST_KEYS: &[&str] = &[
     "mcp_servers",
 ];
 
+/// `request_extra` keys, besides those in [`TOOL_REQUEST_KEYS`], that rule out asking for a
+/// savepoint: they replace the history, so the model would not see the question, or can make the
+/// API run something or keep the question.
+const NO_SAVEPOINT_KEYS: &[&str] = &[
+    "input",
+    "messages",
+    "prompt",
+    "conversation",
+    "web_search_options",
+    "plugins",
+];
+
 const INTERACTIVE_NOTE: &str = "In an interactive session, replying without a tool call ends the current turn and hands control back to the user.";
 
 const PROMPT_CACHE_HINT_TEMPLATE: &str = "Prompt caching matches from the start of {transcript_path}: unchanged prefixes stay cached, while edits invalidate caching for everything after the earliest changed item.";
@@ -240,6 +252,10 @@ pub(crate) fn cache_ttl_secs(ttl: CacheTtl) -> u64 {
     }
 }
 
+fn default_savepoint_lead() -> u64 {
+    180
+}
+
 fn default_true() -> bool {
     true
 }
@@ -313,6 +329,14 @@ pub struct Meta {
     /// made before this field existed.
     #[serde(default)]
     pub last_request: Option<CachedRequest>,
+    /// Hash of everything else the last accepted call sent besides the history: tools, thinking,
+    /// and other settings, some of which a cache entry depends on. Kept like `last_request`.
+    #[serde(default)]
+    pub last_request_settings: Option<String>,
+    /// The `last_call_backend` that rejected `stream_options`, if one did, so that the next
+    /// process does not send them again.
+    #[serde(default)]
+    pub stream_options_rejected_by: Option<String>,
     /// The `last_call_ts` whose lost cache was already logged as `cache_expired`, so that a
     /// retry of a cold request, here or after a reopen, does not log it again. A fork starts
     /// with `None`, because it has its own journal.
@@ -412,6 +436,8 @@ impl Meta {
             last_call_backend: None,
             prefix_changed: false,
             last_request: None,
+            last_request_settings: None,
+            stream_options_rejected_by: None,
             cache_expiry_logged: None,
             savepoint_attempt_turn: 0,
             model_latency_s: 0.0,
@@ -719,8 +745,10 @@ pub struct Config {
     pub resume_fresh_tokens_with_savepoint: u64,
     /// In interactive mode, ask the model for a savepoint shortly before the prompt cache of an
     /// idle session expires. This is a paid model call that the user did not type.
+    #[serde(default)]
     pub auto_savepoint: bool,
     /// How many seconds before the expiry it is asked for.
+    #[serde(default = "default_savepoint_lead")]
     pub savepoint_lead: u64,
     pub min_cache_tokens: Option<u64>,
     pub prompt_cache_retention: Option<String>,
@@ -794,7 +822,7 @@ impl Config {
             resume_fresh_tokens: 150_000,
             resume_fresh_tokens_with_savepoint: 100_000,
             auto_savepoint: false,
-            savepoint_lead: 180,
+            savepoint_lead: default_savepoint_lead(),
             min_cache_tokens: None,
             prompt_cache_retention: None,
             prompt_cache_hint: interactive,
@@ -1089,6 +1117,17 @@ impl Config {
             .copied()
             .filter(|key| self.request_extra.contains_key(*key))
             .collect()
+    }
+
+    /// Whether `request_extra` replaces the history or can have the API run tools itself, which
+    /// happens before the reply is there to be discarded.
+    pub(crate) fn extra_rules_out_savepoints(&self) -> bool {
+        TOOL_REQUEST_KEYS
+            .iter()
+            .chain(NO_SAVEPOINT_KEYS)
+            // It only limits the tools there are.
+            .filter(|key| **key != "parallel_tool_calls")
+            .any(|key| self.request_extra.contains_key(*key))
     }
 
     /// Drops [`Self::ignored_tool_keys`] from the configuration requests are built with.

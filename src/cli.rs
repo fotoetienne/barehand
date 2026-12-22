@@ -764,8 +764,9 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 /// expires, and has the session ask for a savepoint before that.
 #[derive(Default)]
 struct ExpiryWatch {
-    /// The `last_call_ts` whose expiry was handled, so that this happens once.
-    checked: Option<f64>,
+    /// The session and its `last_call_ts` whose expiry was handled, so that this happens once.
+    /// A fork has the `last_call_ts` of its parent.
+    checked: Option<(PathBuf, f64)>,
 }
 
 impl ExpiryWatch {
@@ -850,15 +851,21 @@ impl ExpiryWatch {
     ) {
         let mut limit = resume_limit(agent);
         let mut was_warm = false;
+        let mut was_waiting = false;
         // Wall-clock time, checked often: timers stand still while the computer sleeps.
         let mut tick = tokio::time::interval(IDLE_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             set_label(control, &cache_label(agent, limit));
+            // What was typed before the prompt was there goes first. The editor needs a moment to
+            // read it, so nothing is sent until the prompt was idle at two looks in a row.
+            let waiting = control.is_none_or(Control::is_waiting);
+            let settled = std::mem::replace(&mut was_waiting, waiting) && waiting;
             let cfg = agent.config();
             let last_call = agent.meta().last_call_ts;
-            if !cfg.auto_savepoint || self.checked == Some(last_call) {
+            let checked = (agent.session().dir.clone(), last_call);
+            if !cfg.auto_savepoint || self.checked.as_ref() == Some(&checked) {
                 continue;
             }
             let due = match agent.cache_state(now_ts()) {
@@ -869,7 +876,7 @@ impl ExpiryWatch {
                 // It expired while the computer slept.
                 CacheState::Cold { .. } | CacheState::Unknown => was_warm,
             };
-            if !due {
+            if !due || !settled {
                 continue;
             }
             // An error comes up again in the check, which reports it.
@@ -881,7 +888,7 @@ impl ExpiryWatch {
                     continue;
                 }
             }
-            self.checked = Some(last_call);
+            self.checked = Some(checked);
             let context = format_tokens(agent.context_tokens());
             let result = {
                 let check = agent.check_savepoint(may_resume_fresh);

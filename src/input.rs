@@ -172,8 +172,8 @@ fn stdin_cannot_be_polled() -> bool {
     ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() as libc::dev_t == stdin.st_rdev)
 }
 
-/// Whether the terminal on stdin is gone. The editor would never notice.
-fn hung_up() -> bool {
+/// `POLLIN` if there is something to read on stdin, and `POLLHUP` if its other end is gone.
+fn stdin_events() -> libc::c_short {
     let mut fd = libc::pollfd {
         fd: 0,
         // macOS reports a hangup only along with an event that was asked for.
@@ -181,7 +181,16 @@ fn hung_up() -> bool {
         revents: 0,
     };
     // SAFETY: one valid pollfd, and no waiting.
-    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLHUP != 0 }
+    if unsafe { libc::poll(&mut fd, 1, 0) } > 0 {
+        fd.revents
+    } else {
+        0
+    }
+}
+
+/// Whether the terminal on stdin is gone. The editor would never notice.
+fn hung_up() -> bool {
+    stdin_events() & libc::POLLHUP != 0
 }
 
 /// Whether this process may change the terminal. From the background, that would stop it.
@@ -250,6 +259,8 @@ pub(crate) struct Control {
     label: Mutex<String>,
     /// The user searches the history. Waking `reedline` would end that.
     searching: AtomicBool,
+    /// The prompt for a message is on the screen, and no message was entered yet.
+    waiting: AtomicBool,
 }
 
 impl Control {
@@ -266,7 +277,13 @@ impl Control {
     fn reset(&self) {
         self.stopping.store(false, Ordering::SeqCst);
         self.searching.store(false, Ordering::SeqCst);
+        self.waiting.store(false, Ordering::SeqCst);
         self.wake.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the editor waits for the user, with no keys left that it did not read yet.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) && stdin_events() & libc::POLLIN == 0
     }
 
     /// Changes the label, also while the user types. During a history search it shows with the
@@ -414,6 +431,7 @@ fn read_with(
     loop {
         return Ok(match editor.read_line(prompt)? {
             Signal::Success(text) => {
+                control.waiting.store(false, Ordering::SeqCst);
                 // Now rather than on drop: the process may end without unwinding.
                 sync_history(editor, history);
                 Read::Text(text)
@@ -475,6 +493,9 @@ impl PlainPrompt {
 // `reedline` renders one of the two indicators whenever it draws the prompt.
 impl Prompt for PlainPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
+        if let Some(control) = &self.label {
+            control.waiting.store(true, Ordering::SeqCst);
+        }
         Cow::Borrowed(&self.text)
     }
 

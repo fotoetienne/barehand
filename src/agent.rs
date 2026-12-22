@@ -2327,9 +2327,39 @@ impl Agent {
             || self.session.meta.transcript_edit_pending
     }
 
+    /// Whether tools, thinking, or other settings differ from those of the last accepted request,
+    /// or it went elsewhere, or neither is known.
+    pub(crate) fn next_request_changes_settings(&self) -> bool {
+        let meta = &self.session.meta;
+        meta.last_call_backend != Some(self.cfg.cache_backend())
+            || meta.last_request_settings != Some(self.request_settings())
+    }
+
+    /// Hash of what requests send besides the history and what [`CachedRequest`] covers.
+    fn request_settings(&self) -> String {
+        let body = self.provider.body_without_history(&SendContext {
+            cfg: &self.cfg,
+            meta: &self.session.meta,
+            system_prompt: &self.system_prompt,
+            tools: &self.tools,
+            items: &[],
+            workdir: &self.cfg.workdir,
+            images_dir: &self.store.images_dir,
+            trace: None,
+            observer: None,
+            on_abandoned: None,
+            cancel: self.cancel.clone(),
+        });
+        // These change how the history is sent.
+        let history = (self.cfg.send_reasoning, self.cfg.image_max_bytes);
+        sha256_hex(json!([body, history]).to_string().as_bytes())
+    }
+
     /// Asks the model for a savepoint with `note`, in one request that differs from the one of a
     /// normal turn only by this message, so that it reads the prompt cache. Nothing is sent again,
     /// and no tool call is run.
+    ///
+    /// The caller has settled the cost of the chain ([`Agent::leave_chain`]).
     ///
     /// The note and the reply join the transcript only if the reply is usable. A note without an
     /// answer would make the model write a savepoint in reply to the user's next message.
@@ -2337,8 +2367,6 @@ impl Agent {
         &mut self,
         note: &str,
     ) -> Result<SavepointAttempt, AgentError> {
-        // This spends too.
-        self.leave_chain()?;
         self.repair_and_save()?;
         let before = self.store.items.len();
         self.store.items.push(self.provider.user_message(&[note]));
@@ -2775,9 +2803,12 @@ impl Agent {
             observer: observer.as_ref().map(|f| f as _),
             on_abandoned: Some(&on_abandoned),
             cancel: self.cancel.clone(),
-            single_request,
         };
-        let retried = self.provider.send(&mut ctx).await;
+        let retried = if single_request {
+            self.provider.send_once(&mut ctx).await
+        } else {
+            self.provider.send(&mut ctx).await
+        };
         // The cache may have expired before the attempt that succeeded. The mark is saved while
         // the call is still pending, since its usage is not counted yet. A failed save only
         // leaves out the event: the response is paid for and must not be lost.
@@ -2810,6 +2841,7 @@ impl Agent {
         let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed)
             || self.session.meta.transcript_edit_pending;
         let prev = meter::PrevCall::of(&self.session.meta);
+        let context_before = self.context_tokens();
         let backend = Some(self.cfg.cache_backend());
         let same_backend = self.session.meta.last_call_backend == backend;
         self.session.meta.last_call_backend = backend;
@@ -2828,6 +2860,17 @@ impl Agent {
             now_ts(),
         );
         self.session.meta.last_request = Some(CachedRequest::new(&self.cfg, &self.system_prompt));
+        self.session.meta.last_request_settings = Some(self.request_settings());
+        if self.provider.rejects_stream_options() {
+            self.session.meta.stream_options_rejected_by =
+                self.session.meta.last_call_backend.clone();
+        }
+        let context_tokens = match resp.usage.input_tokens {
+            // Not reported. An unknown size must not pass for a small one.
+            0 => context_before.max(self.store.estimate_tokens()),
+            tokens => tokens,
+        };
+        self.session.meta.last_context_tokens = context_tokens;
         let request = self
             .trace
             .as_ref()
@@ -2849,7 +2892,7 @@ impl Agent {
         {
             trace.set_baseline();
         }
-        self.store.context_est = Some(resp.usage.input_tokens);
+        self.store.context_est = Some(context_tokens);
         // The call is paid for once the response arrived: persist its counters
         // before the fallible acceptance writes and before any tool side effect, so
         // neither a failed save nor a crash can lose them.

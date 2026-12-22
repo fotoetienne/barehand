@@ -409,7 +409,6 @@ mod anthropic {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
-            single_request: false,
         };
         build_body(&ctx)
     }
@@ -457,7 +456,6 @@ mod anthropic {
                 observer: Some(&observer),
                 on_abandoned: None,
                 cancel: CancellationToken::new(),
-                single_request: false,
             };
             provider.send(&mut ctx).await
         }
@@ -742,7 +740,6 @@ mod anthropic {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
-            single_request: false,
         };
         let b = build_body(&ctx);
         let m = &b["messages"];
@@ -1625,7 +1622,6 @@ mod anthropic {
                 observer: None,
                 on_abandoned: None,
                 cancel: CancellationToken::new(),
-                single_request: false,
             };
             let retried = provider.send(&mut ctx).await;
             let resp = retried.result.expect("stream parsed");
@@ -1704,7 +1700,6 @@ mod chat {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
-            single_request: false,
         };
         build_body(&ctx, false)
     }
@@ -1771,7 +1766,6 @@ mod chat {
                 observer: Some(&observer),
                 on_abandoned: None,
                 cancel: CancellationToken::new(),
-                single_request: false,
             };
             self.provider.send(&mut ctx).await
         }
@@ -2825,7 +2819,6 @@ mod abandoned {
             observer: Some(&observer),
             on_abandoned: Some(&on_abandoned),
             cancel: cancel.clone(),
-            single_request: false,
         };
         let stopper = async {
             match stop {
@@ -3010,22 +3003,25 @@ mod abandoned {
                     let provider = provider(kind, &base);
                     let dir = TempDir::new().unwrap();
                     let meta = Meta::new("sid".into(), "0".repeat(32), 0.0, None);
-                    let sent = provider
-                        .send(&mut SendContext {
-                            cfg: &cfg,
-                            meta: &meta,
-                            system_prompt: "be brief",
-                            tools: &[],
-                            items: &[provider.user_message(&["hi"])],
-                            workdir: dir.path(),
-                            images_dir: dir.path(),
-                            trace: None,
-                            observer: None,
-                            on_abandoned: None,
-                            cancel: CancellationToken::new(),
-                            single_request,
-                        })
-                        .await;
+                    let items = [provider.user_message(&["hi"])];
+                    let mut ctx = SendContext {
+                        cfg: &cfg,
+                        meta: &meta,
+                        system_prompt: "be brief",
+                        tools: &[],
+                        items: &items,
+                        workdir: dir.path(),
+                        images_dir: dir.path(),
+                        trace: None,
+                        observer: None,
+                        on_abandoned: None,
+                        cancel: CancellationToken::new(),
+                    };
+                    let sent = if single_request {
+                        provider.send_once(&mut ctx).await
+                    } else {
+                        provider.send(&mut ctx).await
+                    };
                     let case = format!("{kind:?} {failure:?} {single_request}");
                     assert_eq!(sent.result.is_err(), single_request, "{case}");
                     let count = if single_request { 1 } else { 2 };

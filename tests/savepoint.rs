@@ -448,7 +448,7 @@ async fn a_savepoint_counts_towards_the_cost_cap() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_condition_stops_it() {
-    let cases: [(&[&str], Value, &str); 5] = [
+    let cases: [(&[&str], Value, &str); 8] = [
         (&["--full"], json!({}), "would_reopen"),
         (&["--no-tools"], json!({}), "would_reopen"),
         (
@@ -459,6 +459,24 @@ async fn each_condition_stops_it() {
         // Without a known expiry the session is never continued in a fresh one.
         (&[], json!({"prompt_cache_retention": null}), "would_reopen"),
         (&["--max-cost", "500"], json!({}), "cost_cap"),
+        // The API could run such a tool before the reply can be thrown away.
+        (
+            &[],
+            json!({"request_extra": {"tools": [{"type": "mcp", "server_url": "https://m"}]}}),
+            "request_extra",
+        ),
+        // The model would not see the question.
+        (
+            &[],
+            json!({"request_extra": {"input": "always this"}}),
+            "request_extra",
+        ),
+        // This one is harmless, and the reply does not matter here.
+        (
+            &["--max-cost", "500"],
+            json!({"request_extra": {"parallel_tool_calls": false}}),
+            "cost_cap",
+        ),
     ];
     for (args, extra, stop) in cases {
         let env = Env::new(vec![say("one")], extra).await;
@@ -527,6 +545,49 @@ async fn a_reply_that_cannot_be_saved_is_reported_with_its_cost() {
     assert!(env.request(2).to_string().contains("goal: ship it"));
     assert_eq!(p.finish().await, Some(0));
     assert!(env.read("transcript.json").contains("goal: ship it"));
+}
+
+/// A fork starts with the clock of its parent, but its check is not that of the parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_of_a_fork_does_not_replace_that_of_its_parent() {
+    // The default prompt and this hint name the session, so a fork would not share the cache.
+    let extra = json!({"prompt_cache_hint": false});
+    let env = Env::new(vec![say("one"), say("no savepoint")], extra).await;
+    let mut p = env.spawn(&["--system-prompt", "be brief"]);
+    // Both are read without a pause, so the parent is not checked before the fork is open.
+    p.send("hello\n/fork");
+    wait_until(|| env.sessions().len() == 2, || p.text()).await;
+    let checks = |dir: &PathBuf| {
+        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap_or_default();
+        let events = journal
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        events
+            .filter(|e| e["kind"] == "savepoint_check")
+            .map(|e| e["stopped_by"].as_str().unwrap_or("ran").to_string())
+            .collect::<Vec<_>>()
+    };
+    let checked = || {
+        env.sessions()
+            .iter()
+            .filter(|d| !checks(d).is_empty())
+            .count()
+    };
+    wait_until(|| checked() == 1, || p.text()).await;
+    let sessions = env.sessions();
+    let (fork, parent): (Vec<_>, Vec<_>) = sessions.iter().partition(|d| !checks(d).is_empty());
+    assert_eq!(checks(fork[0]), ["would_reopen"]);
+    assert_eq!(env.server.request_count(), 1);
+
+    let id = parent[0].file_name().unwrap().to_str().unwrap();
+    p.send(&format!("/resume {id}"));
+    env.wait_for_requests(2).await;
+    wait_until(
+        || checks(parent[0]).first().is_some_and(|c| c == "ran"),
+        || p.text(),
+    )
+    .await;
+    assert_eq!(p.finish().await, Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

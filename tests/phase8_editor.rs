@@ -756,8 +756,9 @@ async fn a_draft_survives_the_savepoint_and_the_countdown() {
     })
     .await;
     term.keys("ft\r");
+    // Another check is due after that turn, so there may be a fourth.
     wait_until("the third request", &term, || {
-        env.server.request_count() == 3
+        env.server.request_count() >= 3
     })
     .await;
     assert_eq!(env.user_text(2), "a draft");
@@ -922,4 +923,53 @@ async fn an_edit_set_aside_during_the_check_is_reported_after_the_draft() {
     assert_eq!(term.output().matches(warning).count(), 1);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+/// What was typed before the prompt was there goes out first, even if a savepoint is due at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_typed_ahead_goes_before_a_savepoint() {
+    let env = Env::new(
+        vec![say("first"), say("no savepoint"), say("second")],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    wait_until("the savepoint", &term, || env.server.request_count() == 2).await;
+    term.shows("cache warm").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    // As if there had been another turn since that attempt.
+    let session = std::fs::read_dir(env.path("home/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let path = session.path().join(".state/meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    meta["savepoint_attempt_turn"] = json!(0);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    // The terminal is ready, but the editor has read nothing yet.
+    term.prompt(1).await;
+    term.keys("typed ahead\r");
+    wait_until("the third request", &term, || {
+        env.server.request_count() >= 3
+    })
+    .await;
+    assert_eq!(env.user_text(2), "typed ahead");
+    // The check still comes after the turn.
+    wait_until("the fourth request", &term, || {
+        env.server.request_count() >= 4
+    })
+    .await;
+    assert!(env.user_text(3).starts_with("[harness] the prompt cache"));
 }

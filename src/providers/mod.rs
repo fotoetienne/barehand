@@ -42,14 +42,12 @@ pub struct SendContext<'a> {
     /// dropped while waiting for them (even if it was still connecting: that is not known).
     pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
-    /// Send one HTTP request at most: no retry of any kind.
-    pub single_request: bool,
 }
 
 impl<'a> SendContext<'a> {
-    /// The configuration for the retry loop.
-    pub(crate) fn retry_config(&self) -> Cow<'a, Config> {
-        if !self.single_request {
+    /// The configuration for the retry loop. `single` allows one HTTP request at most.
+    pub(crate) fn retry_config(&self, single: bool) -> Cow<'a, Config> {
+        if !single {
             return Cow::Borrowed(self.cfg);
         }
         let mut cfg = self.cfg.clone();
@@ -181,11 +179,53 @@ impl AnyProvider {
 
     /// Send one request through the retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
+        self.send_with(ctx, false).await
+    }
+
+    /// Like [`Self::send`], but sends one HTTP request at most: no retry of any kind.
+    pub async fn send_once(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
+        self.send_with(ctx, true).await
+    }
+
+    async fn send_with(
+        &self,
+        ctx: &mut SendContext<'_>,
+        single: bool,
+    ) -> retry::Retried<NormalizedResponse> {
         match self {
-            Self::Responses(p) => p.send(ctx).await,
-            Self::Anthropic(p) => p.send(ctx).await,
-            Self::Chat(p) => p.send(ctx).await,
+            Self::Responses(p) => p.send_with(ctx, single).await,
+            Self::Anthropic(p) => p.send_with(ctx, single).await,
+            Self::Chat(p) => p.send_with(ctx, single).await,
         }
+    }
+
+    /// The body of a request without the history, and without the cache marker that the
+    /// harness places depending on it.
+    pub(crate) fn body_without_history(&self, ctx: &SendContext<'_>) -> Value {
+        let ctx = SendContext {
+            items: &[],
+            trace: None,
+            cancel: ctx.cancel.clone(),
+            ..*ctx
+        };
+        let mut body = match self {
+            Self::Responses(_) => responses::build_body(&ctx),
+            Self::Anthropic(_) => anthropic::build_body(&ctx),
+            Self::Chat(_) => chat::build_body(&ctx, false),
+        };
+        if let Some(body) = body.as_object_mut() {
+            body.shift_remove("input");
+            body.shift_remove("messages");
+            if !ctx.cfg.request_extra.contains_key("cache_control") {
+                body.shift_remove("cache_control");
+            }
+        }
+        body
+    }
+
+    /// Whether the endpoint was found to reject `stream_options`.
+    pub(crate) fn rejects_stream_options(&self) -> bool {
+        matches!(self, Self::Chat(p) if p.rejects_stream_options())
     }
 
     pub fn digest(&self, resp: &NormalizedResponse, keep_reasoning_items: bool) -> Digest {
