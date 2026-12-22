@@ -1859,10 +1859,12 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
             let crash_at = *at;
             env.store
                 .set_crash_hook(move |_| counter.fetch_add(1, Ordering::SeqCst) == crash_at);
+            let mut edit_written = false;
             let crashed = (|| -> Result<(), SessionError> {
                 env.store.write_inflight(&[assistant("call")])?;
                 env.store.items.extend(tail_v.clone());
                 write_external(env, &mutated, false);
+                edit_written = true;
                 env.store
                     .load_if_edited(&mut env.meta, env.dir.path(), MAX, "mid-turn")?;
                 env.commit(true)
@@ -1881,9 +1883,11 @@ fn step(env: &mut Env, model: &mut Model, op: &Op, label: &str) {
                     .ok()
                     .and_then(|d| d["items"].as_array().cloned());
                 // The pending save marks meta.json pending before it writes the edited
-                // transcript.
+                // transcript. A crash before the edit proves nothing: the file from the last
+                // save may already hold the same items.
                 let edited = [mutated.clone(), tail_v.clone()].concat();
-                if (mutated != base || model.pending)
+                if edit_written
+                    && (mutated != base || model.pending)
                     && disk.as_ref() == Some(&edited)
                     && edited != last_good
                 {
@@ -2011,6 +2015,18 @@ fn state_machine_smoke_sequences() {
         },
         Rollback,
     ]);
+    // The edit drops the recovered item and the tail adds an equal one, so the transcript the
+    // edit would save is already on disk. Crash before the edit and at each write of its save.
+    for at in 0..4 {
+        run_ops(&[
+            Recovered(0),
+            CrashEdit {
+                m: DropLast(1),
+                tail: vec![0],
+                at,
+            },
+        ]);
+    }
     // Reformatting an emptied transcript leaves its canonical digest unchanged: Consistent.
     run_ops(&[
         Edit {
