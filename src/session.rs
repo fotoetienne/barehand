@@ -1171,12 +1171,13 @@ pub struct SkippedContext {
 
 impl std::fmt::Display for SkippedContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let paths: Vec<_> = self.paths.iter().map(|p| p.to_string_lossy()).collect();
-        let folder = serde_json::Value::from(self.folder.to_string_lossy());
+        // Quoted with control characters escaped: a repository chooses its directory names.
+        let paths: Vec<_> = self.paths.iter().map(|p| format!("{p:?}")).collect();
+        let folder = &self.folder;
         write!(
             f,
             "not loaded, because the folder has no trust decision: {}. To load them in new \
-             sessions, answer the trust question of an interactive run in {folder}, or set that \
+             sessions, answer the trust question of an interactive run in {folder:?}, or set that \
              folder to true under \"projects\" in $BAREHAND_HOME/config.json",
             paths.join(", ")
         )
@@ -1184,7 +1185,8 @@ impl std::fmt::Display for SkippedContext {
 }
 
 /// What [`build_context_block_in`] would load in `workdir` if the folder were trusted. `None`
-/// if there is nothing.
+/// if there is nothing. When the whole repository has to be trusted, skills in a `workdir`
+/// below its root are not listed, because that decision would not load them.
 pub(crate) fn skipped_context(
     workdir: &Path,
     barehand_home: &Path,
@@ -2044,6 +2046,18 @@ disable-model-invocation: false
         cfg.no_tools = true;
         let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
         assert_eq!(skipped.paths, files);
+    }
+
+    #[test]
+    fn a_skipped_path_cannot_forge_output() {
+        let skipped = SkippedContext {
+            folder: PathBuf::from("/r"),
+            paths: vec![PathBuf::from(
+                "/r/a\nbarehand: session /x\u{1b}[2J\u{9b}/AGENTS.md",
+            )],
+        };
+        let text = skipped.to_string();
+        assert!(!text.contains(char::is_control), "{text:?}");
     }
 
     #[test]

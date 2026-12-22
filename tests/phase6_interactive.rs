@@ -1066,7 +1066,7 @@ const SKIPPED: &str = "barehand: warning: not loaded, because the folder has no 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder() {
-    let env = Env::new((0..6).map(|_| say("ok")).collect()).await;
+    let env = Env::new((0..7).map(|_| say("ok")).collect()).await;
     env.write_home_config(false);
     let work = std::fs::canonicalize(env.work()).unwrap();
 
@@ -1079,9 +1079,9 @@ async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder(
     std::fs::write(&rules, "FOLDER RULES").unwrap();
     let (code, out, err) = env.run_to_exit(&env.work(), &["-p", "go"]).await;
     assert_eq!((code, out.as_str()), (Some(0), "ok\n"), "{err}");
-    let warning = format!("{SKIPPED}{}. ", rules.display());
+    let warning = format!("{SKIPPED}{rules:?}. ");
     assert_eq!(err.matches(&warning).count(), 1, "{err}");
-    let entry = format!("interactive run in {}, or", json!(work.to_string_lossy()));
+    let entry = format!("interactive run in {work:?}, or");
     assert!(err.contains(&entry), "{err}");
     let id = id_on_stderr(&err).unwrap();
 
@@ -1093,6 +1093,16 @@ async fn a_headless_run_warns_about_skipped_instructions_of_an_undecided_folder(
     // The first message is written already, so there is nothing to load any more.
     let (code, _, err) = env
         .run_to_exit(&env.work(), &["--resume", &id, "-p", "more"])
+        .await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(SKIPPED), "{err}");
+
+    // A container run never loads them from `task.md`, so trust would change nothing.
+    let session = env.root.path().join("container");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("task.md"), "go").unwrap();
+    let (code, _, err) = env
+        .run_to_exit(&env.work(), &["--session", session.to_str().unwrap()])
         .await;
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains(SKIPPED), "{err}");
