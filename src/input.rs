@@ -368,10 +368,11 @@ impl Input {
         }
         // The signal of a `Ctrl-C` in the last moment belongs to the turn too. At the prompt it
         // would clear the draft.
-        if control.late_interrupt.swap(false, Ordering::SeqCst)
-            && let Ok(sig) = tokio::time::timeout(LATE_SIGNAL, signals.next()).await
-        {
-            caught(&mut stopped, sig);
+        if control.late_interrupt.swap(false, Ordering::SeqCst) {
+            let end = tokio::time::Instant::now() + LATE_SIGNAL;
+            while let Ok(sig) = tokio::time::timeout_at(end, signals.next()).await {
+                caught(&mut stopped, sig);
+            }
         }
         printer.print_directly();
         if let Source::Editor(e) = &mut self.source {

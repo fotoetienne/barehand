@@ -1022,6 +1022,32 @@ pub fn run(opts: Options) -> i32 {
     rt.block_on(run_async(opts))
 }
 
+/// Two `SIGINT`s or two `SIGTERM`s closer together than this are one request. `timeout`, for
+/// example, sends its signal to the process and then to its group. Nobody presses `Ctrl-C` twice
+/// that fast.
+#[cfg(unix)]
+const SAME_REQUEST: Duration = Duration::from_millis(50);
+
+/// Whether a signal that arrived at `now` is a new request, and not a copy of the one at `last`,
+/// which it replaces. Both are in nanoseconds; 0 is for none. Async-signal-safe.
+#[cfg(unix)]
+fn is_new_request(last: &AtomicU64, now: u64) -> bool {
+    let last = last.swap(now, Ordering::SeqCst);
+    last == 0 || u128::from(now.saturating_sub(last)) >= SAME_REQUEST.as_nanos()
+}
+
+/// The monotonic clock in nanoseconds. Async-signal-safe.
+#[cfg(unix)]
+fn monotonic_ns() -> u64 {
+    // SAFETY: clock_gettime fills a zeroed timespec.
+    let now = unsafe {
+        let mut now: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        now
+    };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
 /// Every `SIGINT` and `SIGTERM` in the order they arrived. Tokio only tells that at least one came
 /// since it was last asked, so a second `Ctrl-C` would be lost while the main loop is blocked, for
 /// example by a slow disk at the end of a turn.
@@ -1043,13 +1069,19 @@ impl Requests {
             arrived: tokio::net::UnixStream::from_std(arrived)?,
             handlers: Vec::new(),
         };
+        // SAFETY: no preconditions.
+        let pid = unsafe { libc::getpid() };
         for (sig, byte) in [(libc::SIGINT, b'I'), (libc::SIGTERM, b'T')] {
             let out = handler_end.try_clone()?;
-            // SAFETY: the action only calls `write`, which is async-signal-safe and does not
-            // wait. The registry puts `errno` back.
+            let last = AtomicU64::new(0);
+            // SAFETY: the action only makes async-signal-safe calls, and none of them waits. The
+            // registry puts `errno` back.
             let id = unsafe {
                 signal_hook_registry::register(sig, move || {
-                    let _ = (&out).write(&[byte]);
+                    // A forked child has this handler and the socket until it calls exec.
+                    if libc::getpid() == pid && is_new_request(&last, monotonic_ns()) {
+                        let _ = (&out).write(&[byte]);
+                    }
                 })
             }?;
             requests.handlers.push(id);
@@ -1117,11 +1149,11 @@ impl Signals {
         self.ended
     }
 
-    /// Cancel-safe. Returns each `SIGINT` and `SIGTERM`, also if several came since the last call;
-    /// a `SIGHUP` that came more than once counts as one. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
-    /// handling of an earlier one, but the others do. That order is not enough when only the
-    /// `SIGHUP` has arrived, so the others are dropped for a short time after it
-    /// ([`HANGUP_WINDOW`]).
+    /// Cancel-safe. Returns each `SIGINT` and `SIGTERM`, also if several came since the last call,
+    /// except for copies ([`SAME_REQUEST`]). Several waiting `SIGHUP`s are one, and it comes after
+    /// the others: it never cuts short the handling of an earlier one, but the others do. That
+    /// order is not enough when only the `SIGHUP` has arrived, so the others are dropped for a
+    /// short time after it ([`HANGUP_WINDOW`]).
     pub async fn next(&mut self) -> Sig {
         let sig = loop {
             let sig = tokio::select! {
@@ -1242,6 +1274,7 @@ mod signal_tests {
         for raw in [libc::SIGINT, libc::SIGINT, libc::SIGTERM, libc::SIGINT] {
             // SAFETY: the handler is installed.
             unsafe { libc::raise(raw) };
+            std::thread::sleep(SAME_REQUEST);
         }
         for sig in [Sig::Int, Sig::Int, Sig::Term, Sig::Int] {
             let next = tokio::time::timeout(Duration::from_secs(10), signals.next()).await;
@@ -1249,6 +1282,17 @@ mod signal_tests {
         }
         let next = tokio::time::timeout(Duration::from_millis(50), signals.next()).await;
         assert!(next.is_err(), "{next:?}");
+    }
+
+    #[test]
+    fn a_copy_of_a_signal_is_no_new_request() {
+        let limit = SAME_REQUEST.as_nanos() as u64;
+        let last = AtomicU64::new(0);
+        assert!(is_new_request(&last, 5));
+        assert!(!is_new_request(&last, 5 + limit - 1));
+        assert!(is_new_request(&last, 5 + 2 * limit));
+        // Two threads can take signals at the same time, and store the times in the other order.
+        assert!(!is_new_request(&last, 5 + 2 * limit - 1));
     }
 
     /// The order that cut the cleanup short: the `SIGHUP` is taken before the other arrives.
