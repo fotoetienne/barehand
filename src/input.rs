@@ -21,7 +21,8 @@ use reedline::{
 use tokio::sync::mpsc::UnboundedReceiver;
 use unicode_width::UnicodeWidthStr;
 
-use crate::cli::Signals;
+use crate::cli::{Sig, Signals};
+use crate::events::{try_eprint, try_eprintln};
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{styled_stdout, terminal_size, terminal_width};
 
@@ -55,8 +56,8 @@ pub(crate) enum Read {
     Eof,
     /// `Ctrl-C` or `SIGINT`: what was typed is gone.
     Interrupted,
-    /// `SIGTERM`.
-    Terminate,
+    /// `SIGTERM` or `SIGHUP`.
+    Terminate(Sig),
 }
 
 /// How prompts look, so that they are easy to find in the scrollback.
@@ -234,12 +235,12 @@ impl Input {
             if self.separate {
                 self.look.print_separator();
             }
-            eprintln!("{}", self.look.message(text));
+            try_eprintln!("{}", self.look.message(text));
             self.separate = true;
         } else {
-            eprint!("{MARKER}");
+            try_eprint!("{MARKER}");
             if initial {
-                eprintln!("{text}");
+                try_eprintln!("{text}");
             }
         }
     }
@@ -279,7 +280,9 @@ impl Input {
                     return read;
                 }
                 Err(err) => {
-                    eprintln!("barehand: the prompt editor failed ({err}); reading plain lines");
+                    try_eprintln!(
+                        "barehand: the prompt editor failed ({err}); reading plain lines"
+                    );
                     self.source = Source::Lines(spawn_text_reader());
                     separate = message;
                 }
@@ -291,15 +294,17 @@ impl Input {
         if separate {
             self.look.print_separator();
         }
-        eprint!("{prompt}");
+        try_eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let read = tokio::select! {
             line = lines.recv() => line.map_or(Read::Eof, Read::Text),
-            _ = signals.int.recv() => Read::Interrupted,
-            _ = signals.term.recv() => return Read::Terminate,
+            sig = signals.next() => match sig {
+                Sig::Int => Read::Interrupted,
+                Sig::Term | Sig::Hup => return Read::Terminate(sig),
+            },
         };
         if !matches!(read, Read::Text(_)) {
-            eprintln!();
+            try_eprintln!();
         }
         read
     }
@@ -511,17 +516,15 @@ impl Editor {
             let _ = tx.send((editor, read));
         });
 
-        // The signal that ends the wait, `true` for `SIGTERM`. The thread still has to give
-        // the terminal back.
-        let mut caught: Option<bool> = None;
+        // The signal that ends the wait. The thread still has to give the terminal back.
+        let mut caught: Option<Sig> = None;
         let deadline = tokio::time::sleep(Duration::MAX);
         tokio::pin!(deadline);
         let mut hangup_check = tokio::time::interval(HANGUP_CHECK);
         let done = loop {
-            let term = tokio::select! {
+            let sig = tokio::select! {
                 done = &mut rx => break Some(done),
-                _ = signals.int.recv() => false,
-                _ = signals.term.recv() => true,
+                sig = signals.next() => sig,
                 () = &mut deadline => break None,
                 _ = hangup_check.tick() => {
                     if caught.is_none() && hung_up() {
@@ -535,7 +538,9 @@ impl Editor {
                     .as_mut()
                     .reset(tokio::time::Instant::now() + EDITOR_STOP);
             }
-            caught = Some(term || caught == Some(true));
+            if !caught.is_some_and(Sig::ends_session) {
+                caught = Some(sig);
+            }
             self.control.stop();
         };
         let result = match done {
@@ -551,8 +556,8 @@ impl Editor {
             }
         };
         match caught {
-            Some(true) => Ok(Read::Terminate),
-            Some(false) => result.map(|_| Read::Interrupted),
+            Some(Sig::Int) => result.map(|_| Read::Interrupted),
+            Some(sig) => Ok(Read::Terminate(sig)),
             None => result,
         }
     }
@@ -627,7 +632,7 @@ fn read_with(
             }
             Signal::CtrlD => Read::Eof,
             Signal::HostCommand(_) => {
-                println!();
+                write_stdout(b"\n");
                 suspend(control);
                 if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
@@ -645,7 +650,7 @@ fn read_with(
                     separator.lost.store(true, Ordering::Relaxed);
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
-                println!();
+                write_stdout(b"\n");
                 Read::Interrupted
             }
             // `CtrlC`; the enum is open. During a history search the draft is still there.
@@ -899,7 +904,7 @@ fn sync_history(editor: &mut Reedline, path: Option<&Path>) {
 fn warn_history(path: &Path, e: &std::io::Error) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        try_eprintln!(
             "barehand: warning: cannot use the prompt history {}: {e}",
             path.display()
         );
@@ -976,8 +981,8 @@ fn write_stdout(sequence: &[u8]) {
 }
 
 /// Signals that end the process at once by default, which would leave the terminal raw.
-/// `SIGINT` and `SIGTERM` have handlers of their own.
-const FATAL: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGQUIT];
+/// [`Signals`] handles the others.
+const FATAL: [libc::c_int; 1] = [libc::SIGQUIT];
 
 /// While it lives, [`FATAL`] signals restore the terminal before they end the process.
 struct TerminalGuard([libc::sighandler_t; FATAL.len()]);

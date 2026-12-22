@@ -517,7 +517,16 @@ async fn killed_at_the_prompt(sig: i32, config: Value) -> i32 {
     term.keys("draft");
     term.shows("draft").await;
     env.kill(sig);
-    env.finish(&term).await
+    let code = env.finish(&term).await;
+    // Without a trust decision there is no session yet. `SIGQUIT` ends the process at once.
+    if sig != libc::SIGQUIT && !env.read("home/config.json").contains(r#""projects":{}"#) {
+        let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+        for dir in sessions.map(|e| e.unwrap().path()) {
+            let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+            assert!(result.starts_with("# interrupted"), "{result}");
+        }
+    }
+    code
 }
 
 #[tokio::test(flavor = "multi_thread")]

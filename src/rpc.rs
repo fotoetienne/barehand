@@ -13,8 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::{Agent, AgentError, ModelSwitch, trust_decision};
 use crate::cli::{
-    Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on_signals,
-    record_trust, terminate,
+    Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on, record_trust,
+    terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -215,8 +215,10 @@ pub fn run(opts: Options) -> i32 {
         }
     };
     let end = rt.block_on(run_async(opts, out.clone()));
-    // Everything is saved, and only a slow reader can keep the process from ending.
-    exit_on_signals();
+    // Everything is saved, and only a slow reader can keep the process from ending, for `STALL`
+    // at most. A `SIGHUP` waits for that: it can be the repeated one of a closed terminal, which
+    // must not cut off `session_end`.
+    exit_on(&[libc::SIGINT, libc::SIGTERM]);
     let last = AgentEvent::session_end(
         end.agent.as_deref(),
         end.status,
@@ -272,7 +274,9 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
             let input = tokio::select! {
                 sig = signals.next() => match sig {
                     Sig::Int => continue,
-                    Sig::Term => return End::early(SessionStatus::Interrupted, 143),
+                    Sig::Term | Sig::Hup => {
+                        return End::early(SessionStatus::Interrupted, sig.exit_code());
+                    }
                 },
                 input = client.next() => input,
             };
@@ -328,8 +332,8 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
             sig = signals.next() => match sig {
                 // No turn to cancel.
                 Sig::Int => continue,
-                Sig::Term => {
-                    let exit_code = terminate(&mut agent);
+                Sig::Term | Sig::Hup => {
+                    let exit_code = terminate(&mut agent, sig);
                     return End::saved(&client, agent, exit_code);
                 }
             },
@@ -365,8 +369,8 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                     continue;
                 }
                 client.confirm(id, json!({"queued": false}));
-                if run_turns(&mut agent, &mut signals, &mut client).await == Next::Exit {
-                    return End::saved(&client, agent, 143);
+                if let Next::Exit(sig) = run_turns(&mut agent, &mut signals, &mut client).await {
+                    return End::saved(&client, agent, sig.exit_code());
                 }
             }
             Command::Model {
@@ -411,11 +415,10 @@ fn unsaved(e: &AgentError) -> String {
 
 const TRUST_SETTLED: &str = "no trust_required is waiting for an answer";
 
-#[derive(PartialEq)]
 enum Next {
     Commands,
-    /// `shutdown` or `SIGTERM`: the turn is saved, exit `143`.
-    Exit,
+    /// `SIGTERM` (also for `shutdown`) or `SIGHUP`: the turn is saved, exit with its code.
+    Exit(Sig),
 }
 
 /// Runs a turn for the message just submitted, and more while queued messages wait for an
@@ -470,7 +473,7 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
             Ok(outcome) => (outcome.status, outcome.text),
             Err(e) => (SessionStatus::Error, e.to_string()),
         };
-        let exiting = stopped == Some(Sig::Term);
+        let exiting = stopped.filter(|sig| sig.ends_session());
         // A message sent after a cancellation is meant to be answered; one that was already
         // waiting is part of what was cancelled, also when the turn ended just before.
         let answer = match stopped {
@@ -480,12 +483,12 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
                     && matches!(status, SessionStatus::Replied | SessionStatus::Interrupted)
             }
         };
-        if answer && !exiting && !queue.is_empty() {
+        if answer && exiting.is_none() && !queue.is_empty() {
             continue;
         }
         // `End::saved` saves what is still queued.
-        if exiting {
-            return Next::Exit;
+        if let Some(sig) = exiting {
+            return Next::Exit(sig);
         }
         if !client.gone {
             // Not answered here, but the next turn sees them. If this fails they stay in memory,

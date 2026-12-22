@@ -10,8 +10,10 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthChar;
 
-use crate::cli::Signals;
-use crate::events::{AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, WriteWarning};
+use crate::cli::{Sig, Signals};
+use crate::events::{
+    AgentEvent, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, WriteWarning, try_eprintln,
+};
 use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize, sanitize_part};
 
 /// Output of up to this many lines is shown whole.
@@ -114,7 +116,7 @@ pub(crate) enum Shown {
     /// Also after `Ctrl-C`.
     Done,
     /// `SIGTERM` arrived.
-    Terminate,
+    Terminate(Sig),
 }
 
 impl Printer {
@@ -252,7 +254,7 @@ impl Printer {
         let (command, result) = match self.find(arg) {
             Ok(found) => found,
             Err(e) => {
-                eprintln!("barehand: {e}");
+                try_eprintln!("barehand: {e}");
                 return Shown::Done;
             }
         };
@@ -264,7 +266,7 @@ impl Printer {
                 match File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) {
                     Ok((len, file)) => Box::new(file.take(len)),
                     Err(e) => {
-                        eprintln!("barehand: cannot read {path}: {e}");
+                        try_eprintln!("barehand: cannot read {path}: {e}");
                         return Shown::Done;
                     }
                 }
@@ -280,7 +282,7 @@ impl Printer {
             let start = raw.len();
             let mut limited = (&mut body).take(SHOW_CHUNK as u64);
             if let Err(e) = limited.read_to_end(&mut raw) {
-                eprintln!("barehand: cannot read the output: {e}");
+                try_eprintln!("barehand: cannot read the output: {e}");
                 more = false;
             }
             more &= raw.len() > start;
@@ -301,8 +303,10 @@ impl Printer {
             let mut written = self.start_print(chunk, (!line_ended).then(|| stop.clone()));
             let stopped = tokio::select! {
                 biased;
-                _ = signals.int.recv() => Shown::Done,
-                _ = signals.term.recv() => Shown::Terminate,
+                sig = signals.next() => match sig {
+                    Sig::Int => Shown::Done,
+                    Sig::Term | Sig::Hup => Shown::Terminate(sig),
+                },
                 ok = &mut written => {
                     if ok.is_ok_and(|w| w.ok) {
                         continue;

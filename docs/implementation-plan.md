@@ -506,7 +506,7 @@ Execute phases strictly in order. Do not advance until every test listed under t
   - Tier 1 deterministic microbenchmarks (`bench/overhead.sh`, `bench/prompt_tokens.py`, `bench/cache_replay.py`) and thin Harbor adapter (`contrib/harbor/barehand_agent.py`) per [docs/benchmark-plan.md](benchmark-plan.md).
 - **Exit tests (`tests/phase6_interactive.rs`, `tests/library_api.rs`, `tests/live_smoke.rs`):**
   - `cargo test --test library_api --no-default-features` passes without `clap` or `src/main.rs`.
-  - `Ctrl-C` (`SIGINT`) calls `interrupted()`, closes open tool calls, returns to the interactive prompt, and leaves the session resumable; `SIGTERM` in interactive mode calls `interrupted()`, sets `status = "interrupted"`, saves state, and exits `143`.
+  - `Ctrl-C` (`SIGINT`) calls `interrupted()`, closes open tool calls, returns to the interactive prompt, and leaves the session resumable; `SIGTERM` in interactive mode calls `interrupted()`, sets `status = "interrupted"`, saves state, and exits `143`; `SIGHUP` does the same with `129`.
   - Cross-process `sync(&mut self, &SessionLock)` reloads cleanly without logging a false edit.
   - Credential non-leakage check across `config.json`, `transcript.json`, `journal.jsonl`, `harness.log`, and external `trace/`.
   - Container TLS test passes without `ca-certificates`; Tier 1 overhead and wire-replay cache checks pass; `BAREHAND_LIVE_TESTS=1 cargo test -- --ignored` and Tier 2 Harbor dev slice (20 to 30 tasks vs FreeHand) pass before cutting v1.

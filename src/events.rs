@@ -320,6 +320,28 @@ pub fn print_diagnostic(message: &str) {
     let _ = write_diagnostic(message);
 }
 
+/// `std::eprint!` without the panic when stderr cannot be written. The terminal of an
+/// interactive session may be gone, and the session must still be saved.
+#[cfg(feature = "cli")]
+macro_rules! try_eprint {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// `std::eprintln!` without the panic, see [`try_eprint`].
+#[cfg(feature = "cli")]
+macro_rules! try_eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+#[cfg(feature = "cli")]
+pub(crate) use {try_eprint, try_eprintln};
+
 /// [`print_diagnostic`], which ignores the result.
 fn write_diagnostic(message: &str) -> std::io::Result<()> {
     let line = format!("barehand: {message}\n");

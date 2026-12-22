@@ -7,6 +7,7 @@
 mod mock_server;
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -116,19 +117,7 @@ impl Env {
     }
 
     fn spawn_unread_with_home(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Interactive {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
-            .args(["--api-base", &self.server.api_base()])
-            .args(["--api-key-env", "BH_TEST_API_KEY"])
-            .args(extra)
-            .current_dir(cwd)
-            .env("BAREHAND_HOME", home)
-            .env("BH_TEST_API_KEY", API_KEY)
-            .env_remove("BAREHAND_SESSION")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = self.command(cwd, home, extra).spawn().unwrap();
         let out = Arc::new(Mutex::new(String::new()));
         let err = Arc::new(Mutex::new(String::new()));
         pump(child.stderr.take().unwrap(), err.clone());
@@ -139,6 +128,29 @@ impl Env {
             out,
             err,
         }
+    }
+
+    fn command(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.args(["--api-base", &self.server.api_base()])
+            .args(["--api-key-env", "BH_TEST_API_KEY"])
+            .args(extra)
+            .current_dir(cwd)
+            .env("BAREHAND_HOME", home)
+            .env("BH_TEST_API_KEY", API_KEY)
+            .env_remove("BAREHAND_SESSION")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The test runner may have inherited it as ignored (`nohup`).
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        cmd
     }
 
     /// Session directories, oldest id first.
@@ -359,38 +371,81 @@ async fn sigint_closes_open_calls_returns_to_the_prompt_and_stays_resumable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sigterm_interrupts_persists_and_exits_143() {
-    let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
-    env.write_home_config(true);
-    let mut p = env.spawn(&[]);
-    p.wait_for("> ", 1).await;
-    p.send("wait for the signal");
-    env.wait_for_request(1).await;
-    let dir = env.session_dirs().remove(0);
+async fn sigterm_and_sighup_interrupt_persist_and_exit() {
+    // A closed terminal can send `SIGHUP` twice.
+    for (signals, code) in [
+        (&[libc::SIGTERM][..], 143),
+        (&[libc::SIGHUP], 129),
+        (&[libc::SIGHUP, libc::SIGHUP], 129),
+    ] {
+        let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
+        env.write_home_config(true);
+        let mut p = env.spawn(&[]);
+        p.wait_for("> ", 1).await;
+        p.send("wait for the signal");
+        env.wait_for_request(1).await;
+        let dir = env.session_dirs().remove(0);
 
-    p.signal(libc::SIGTERM);
-    assert_eq!(p.exit_code().await, Some(143), "stderr: {}", p.stderr());
+        for sig in signals {
+            p.signal(*sig);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(p.exit_code().await, Some(code), "stderr: {}", p.stderr());
+        assert_eq!(meta(&dir)["status"], "interrupted");
+        let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+        assert!(result.starts_with("# interrupted"), "{result}");
+        assert!(transcript_text(&dir).contains("the user interrupted your previous turn"));
+    }
+}
+
+/// When the terminal is gone, the prompt cannot be written. That must not end the process with
+/// a panic before the session is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn sighup_saves_the_session_when_stderr_is_gone() {
+    let slow = say("a reply").delay(Duration::from_millis(500));
+    let env = Env::new(vec![slow]).await;
+    env.write_home_config(true);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut cmd = env.command(&env.work(), &env.home(), &["--", "hello"]);
+    cmd.stderr(writer);
+    let mut child = cmd.spawn().unwrap();
+    // It holds the writing end.
+    drop(cmd);
+    let mut p = Interactive {
+        stdin: child.stdin.take(),
+        child,
+        out: Arc::default(),
+        err: Arc::default(),
+    };
+    p.read_stdout();
+    env.wait_for_request(1).await;
+    drop(reader);
+    p.wait_for("a reply", 1).await;
+    // Long enough to get to the prompt.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    p.signal(libc::SIGHUP);
+    assert_eq!(p.exit_code().await, Some(129));
+    let dir = env.session_dirs().remove(0);
     assert_eq!(meta(&dir)["status"], "interrupted");
-    let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
-    assert!(result.starts_with("# interrupted"), "{result}");
-    assert!(transcript_text(&dir).contains("the user interrupted your previous turn"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sigterm_at_an_idle_prompt_also_saves_and_exits_143() {
-    let env = Env::new(vec![say("hello back")]).await;
-    env.write_home_config(true);
-    let mut p = env.spawn(&[]);
-    p.wait_for("> ", 1).await;
-    p.send("hi");
-    p.wait_for("hello back", 1).await;
-    p.wait_for("> ", 2).await;
-    let dir = env.session_dirs().remove(0);
+async fn sigterm_and_sighup_at_an_idle_prompt_also_save_and_exit() {
+    for (sig, code) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {
+        let env = Env::new(vec![say("hello back")]).await;
+        env.write_home_config(true);
+        let mut p = env.spawn(&[]);
+        p.wait_for("> ", 1).await;
+        p.send("hi");
+        p.wait_for("hello back", 1).await;
+        p.wait_for("> ", 2).await;
+        let dir = env.session_dirs().remove(0);
 
-    p.signal(libc::SIGTERM);
-    assert_eq!(p.exit_code().await, Some(143));
-    assert_eq!(meta(&dir)["status"], "interrupted");
-    assert!(dir.join("log/result.md").exists());
+        p.signal(sig);
+        assert_eq!(p.exit_code().await, Some(code));
+        assert_eq!(meta(&dir)["status"], "interrupted");
+        assert!(dir.join("log/result.md").exists());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1615,7 +1670,7 @@ async fn headless_output_shows_no_tool_lines_and_keeps_the_reply_verbatim() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signals_stop_output_that_nobody_reads() {
-    for sig in [libc::SIGINT, libc::SIGTERM] {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // One line, far longer than a pipe holds.
         let env = Env::new(vec![
             call("c1", "seq 100000 | tr '\\n' ' '"),
@@ -1632,8 +1687,8 @@ async fn signals_stop_output_that_nobody_reads() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(p.stderr().matches("> ").count(), 2, "it is blocked");
         p.signal(sig);
-        if sig == libc::SIGTERM {
-            assert_eq!(p.exit_code().await, Some(143));
+        if sig != libc::SIGINT {
+            assert_eq!(p.exit_code().await, Some(128 + sig));
             continue;
         }
         p.wait_for("> ", 3).await;
