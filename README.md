@@ -49,7 +49,7 @@ Add `--json` to stream events (text, tool calls, usage, errors, and the final st
 
 To call `barehand` from a script or another agent, see [Headless delegation](docs/design-spec.md#headless-delegation): exit codes, what goes to stdout and stderr, folder trust, parallel runs, and how to find a session again. A headless run never asks for folder trust: in a folder you have not trusted, it leaves out `AGENTS.md`, `CLAUDE.md`, and project skills.
 
-To teach another agent to delegate to `barehand`, answer questions about it, and file issues, run `barehand skill install`. It copies the [skill](contrib/skills/barehand/SKILL.md) built into the binary to `~/.agents/skills/barehand/`. Pass `--project` to install into the current directory's `.agents/skills/`, or `--dir <path>` for the skills directory of another agent, such as `~/.claude/skills`. After you update `barehand`, run it again with `--force` to replace the old copy, including any edits you made to it. `barehand` itself reads skills from `$BAREHAND_HOME/skills/`, and from `.agents/skills/` in trusted folders.
+To teach another agent to delegate to `barehand`, answer questions about it, and file issues, run `barehand skill install`. It copies the [skill](contrib/skills/barehand/SKILL.md) built into the binary to `~/.agents/skills/barehand/`. Pass `--project` to install into the current directory's `.agents/skills/`, or `--dir <path>` for the skills directory of another agent, such as `~/.claude/skills`. After you update `barehand`, run it again with `--force` to replace the old copy, including any edits you made to it. `barehand` itself tells the model about skills in `$BAREHAND_HOME/skills/`, and in `.agents/skills/` of trusted folders. As a command (`/<skill>`), you can also use those in `~/.agents/skills/`.
 
 To drive a session from another program, such as an editor or a UI, run `barehand --rpc`: it reads commands from stdin and writes the same events to stdout. The protocol is in [docs/design-spec.md](docs/design-spec.md#rpc-mode---rpc).
 
@@ -65,7 +65,7 @@ In interactive mode, use these slash commands:
 - `/resume`: choose a session from a list. Type to filter it by title, directory, or ID (letters may be left out), `Enter` opens the selected one, and `Esc` or `Ctrl-C` goes back. Without a terminal, it prints the latest sessions.
 - `/resume <prefix>`: open the session whose ID starts with `prefix`.
 - `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
-- `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported, and the session goes on with the old history.
+- `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported and stays in the file for you to repair. Until then, the conversation is not saved and the model cannot run commands.
 - `/<skill> [arguments]`: have the model use one of your skills, or one of the project if you trust the folder. Built-in commands win over a skill with the same name.
 - `/exit`: save the session as idle and quit.
 

@@ -111,8 +111,11 @@ impl Env {
     }
 
     fn spawn(&self, args: &[&str]) -> Process {
-        let mut child = self
-            .command(args)
+        self.spawn_command(self.command(args))
+    }
+
+    fn spawn_command(&self, mut cmd: Command) -> Process {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1020,4 +1023,24 @@ async fn a_provider_switch_continues_in_a_fresh_session_with_the_new_provider() 
     assert_eq!(sent["model"], "gpt-back");
     assert!(sent["input"].is_array(), "{sent}");
     assert!(!p.text().contains("SECRET"));
+}
+
+/// A fresh session would not have the edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_after_an_edit_stays_in_the_cold_session() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    let old = env.cold_session().await;
+    let mut cmd = env.command(&["-c"]);
+    cmd.env_remove("VISUAL")
+        .env("EDITOR", "sed -i.bak 's/old prompt/edited prompt/'");
+    let mut p = env.spawn_command(cmd);
+    p.wait_for("> ").await;
+    p.send("/edit");
+    p.wait_for("your next message goes out with it").await;
+    p.send("new prompt");
+    p.wait_for("two").await;
+    p.finish().await;
+    let sent = env.last_request();
+    assert!(sent.contains("edited prompt") && sent.contains("new prompt"));
+    assert_eq!(env.sessions(), [old]);
 }

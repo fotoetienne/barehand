@@ -30,9 +30,13 @@ pub(crate) struct UserCommand<'a> {
 }
 
 impl<'a> UserCommand<'a> {
-    /// `text` is what the user entered. It can have several lines.
+    /// `text` is what the user entered. It can have several lines. A Markdown image is not a
+    /// command.
     pub(crate) fn parse(text: &'a str) -> Option<Self> {
         let rest = text.strip_prefix('!')?;
+        if rest.starts_with('[') && rest.lines().next().is_some_and(|l| l.contains("](")) {
+            return None;
+        }
         let attached = rest.strip_prefix('!');
         Some(Self {
             command: attached.unwrap_or(rest).trim(),
@@ -133,6 +137,8 @@ pub(crate) async fn run(
         return Ok(Ran::Finished(None));
     }
     let body = read_and_truncate_output(&output, header.len() as u64, cfg.tool_output_max_chars)?;
+    // Nothing in the output may look like a word of the user after it.
+    let body = body.replace("</command_run_by_user", "<\\/command_run_by_user");
     let trailer = format!("[exit {}, {seconds:.1}s]", status.code().unwrap_or(-1));
     Ok(Ran::Finished(Some(format!(
         "<command_run_by_user>\n{header}{}\n</command_run_by_user>",
@@ -226,6 +232,8 @@ mod tests {
         assert_eq!(parse("!cat <<E\na\nE"), Some(("cat <<E\na\nE", false)));
         assert_eq!(parse("!"), Some(("", false)));
         assert_eq!(parse("!!"), Some(("", true)));
+        assert_eq!(parse("![ -f a ] && ls"), Some(("[ -f a ] && ls", false)));
+        assert_eq!(parse("![a shot](a.png) is wrong"), None);
         assert_eq!(parse("ls!"), None);
     }
 

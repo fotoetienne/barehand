@@ -2905,3 +2905,49 @@ async fn ctrl_c_in_an_editor_does_not_end_the_session() {
     term.keys("/exit\r");
     assert_eq!(env.finish(&term).await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_that_ends_the_session_ends_the_editor() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    std::fs::write(
+        env.path("editor.sh"),
+        "stty raw -echo; echo $$ > \"$OUT/editor.pid\"; echo open; exec sleep 60",
+    )
+    .unwrap();
+    let term =
+        env.spawn_as(r#"unset VISUAL; export EDITOR="sh $OUT/editor.sh"; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    term.keys("first\r");
+    term.prompt(2).await;
+    term.keys("/edit\r");
+    term.shows("open").await;
+    env.kill(libc::SIGTERM);
+    assert_eq!(env.finish(&term).await, 143);
+    let editor: i32 = env.read("editor.pid").trim().parse().unwrap();
+    wait_until("the editor to end", &term, || {
+        // SAFETY: signal 0 only looks whether the process is there.
+        unsafe { libc::kill(editor, 0) != 0 }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_lines_after_a_mark_are_neither_run_nor_sent() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.paste("!!! note\rtouch ran");
+    term.keys("\r");
+    term.shows("a ! command has to be on one line").await;
+    term.prompt(2).await;
+    // The text is back in the prompt.
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys("![a shot](a.png)\r");
+    term.prompt(4).await;
+    assert!(env.user_text(0).ends_with("![a shot](a.png)"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert!(!env.path("work/ran").exists());
+    assert_eq!(env.server.request_count(), 1);
+}

@@ -927,6 +927,9 @@ impl MessageQueue {
     }
 }
 
+/// The end of the note about an edit of `transcript.json` that is still in the file.
+const PREVIOUS_STAYS: &str = "; the previous transcript stays in effect.";
+
 /// What [`Agent::load_edit`] found in `transcript.json`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EditSeen {
@@ -938,6 +941,9 @@ pub(crate) enum EditSeen {
     },
     /// This is why. The file stays as it is, and the previous history stays in effect.
     Unusable(String),
+    /// The file was gone, and [`Agent::adopt_user_edit`] wrote it again.
+    #[cfg(feature = "cli")]
+    Restored,
     /// It was in the format of an earlier provider and is in a file of its own now, which an event
     /// reports.
     SetAside,
@@ -3364,15 +3370,29 @@ impl Agent {
     #[cfg(feature = "cli")]
     pub(crate) fn adopt_user_edit(&mut self) -> Result<EditSeen, AgentError> {
         let seen = self.load_edit("between turns")?;
-        match seen {
-            EditSeen::Adopted { .. } => self.commit(false)?,
-            // It was reported before.
-            EditSeen::Unchanged if self.holding_unreadable_edit() => {
-                return Ok(EditSeen::Unusable("it was not repaired".to_string()));
-            }
-            _ => {}
+        if !self.store.path.exists() {
+            self.drop_unusable_edit_notes();
+            self.commit(false)?;
+            return Ok(EditSeen::Restored);
+        }
+        if self.holding_unreadable_edit() {
+            return Ok(match seen {
+                // It was reported before.
+                EditSeen::Unchanged => EditSeen::Unusable("it was not repaired".to_string()),
+                seen => seen,
+            });
+        }
+        // The user has repaired it, so there is nothing to tell the model.
+        self.drop_unusable_edit_notes();
+        if matches!(seen, EditSeen::Adopted { .. }) {
+            self.commit(false)?;
         }
         Ok(seen)
+    }
+
+    #[cfg(feature = "cli")]
+    fn drop_unusable_edit_notes(&mut self) {
+        self.notes.retain(|note| !note.ends_with(PREVIOUS_STAYS));
     }
 
     /// The `SKILL.md` of the skill the user calls `name`, if the session can use it: without
@@ -3408,7 +3428,7 @@ impl Agent {
                     .ok()
                     .map(|raw| sha256_hex(&raw));
                 self.notes.push(format!(
-                    "[harness] transcript.json was edited but cannot be used ({error}); the previous transcript stays in effect."
+                    "[harness] transcript.json was edited but cannot be used ({error}){PREVIOUS_STAYS}"
                 ));
                 EditSeen::Unusable(error)
             }

@@ -900,6 +900,12 @@ async fn run_async(opts: Options) -> i32 {
             continue;
         }
         if let Some(user) = UserCommand::parse(line).filter(|_| !is_initial) {
+            if user.command.contains('\n') {
+                // Pasted text that only happens to start like a command must not run.
+                try_eprintln!("barehand: not run: a ! command has to be on one line");
+                input.give_back(line);
+                continue;
+            }
             if let Some(sig) = shell_command(&ui, &agent, &user, &mut outputs, &mut signals).await {
                 save_left_over(&mut agent);
                 return terminate(&mut agent, sig);
@@ -918,6 +924,8 @@ async fn run_async(opts: Options) -> i32 {
                 }
                 Command::Exit => return leave(&mut agent),
                 Command::Skill(prompt) => skill = Some(prompt),
+                // A fresh session would not have the edit.
+                Command::Edited => resuming.keep_whole(&agent),
                 Command::Paste(text) => match attach::paste() {
                     Ok(image) if !text.is_empty() => pending = Some(format!("{image} {text}")),
                     Ok(image) => {
@@ -1914,6 +1922,8 @@ enum Command {
     Reopen,
     /// Attach the image on the clipboard to this message, or to the next one if it is empty.
     Paste(String),
+    /// The user has edited the transcript for the next request.
+    Edited,
     /// Send this, which tells the model to use a skill.
     Skill(String),
 }
@@ -2115,16 +2125,25 @@ async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signal
         Ok(EditSeen::Adopted {
             items_before,
             items_after,
-        }) => try_eprintln!(
-            "barehand: the transcript was edited ({items_before} items before, {items_after} \
-             after); your next message goes out with it"
-        ),
+        }) => {
+            try_eprintln!(
+                "barehand: the transcript was edited ({items_before} items before, {items_after} \
+                 after); your next message goes out with it"
+            );
+            return Command::Edited;
+        }
         Ok(EditSeen::Unusable(why)) => try_eprintln!(
-            "barehand: the edited transcript cannot be used: {}; the session goes on with the \
-             previous one, and {} stays as it is, so /edit can repair it",
+            "barehand: the edited transcript cannot be used: {}. {} stays as you left it; repair \
+             it with /edit. Until then the model gets the previous history, but nothing new in \
+             the conversation is saved and the model cannot run commands",
             sanitize(&why),
             path.display()
         ),
+        Ok(EditSeen::Restored) => {
+            try_eprintln!(
+                "barehand: transcript.json was gone; the history was written to it again"
+            );
+        }
         // Reported as an event.
         Ok(EditSeen::SetAside) => {}
         Err(e) => try_eprintln!("barehand: cannot load the edited transcript: {e}"),
