@@ -1012,6 +1012,8 @@ pub struct Agent {
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
     signal_task: std::sync::Mutex<Option<SignalWatcher>>,
+    /// Last, because fields are dropped in order: whoever gets this lock next must find the lock
+    /// of `trace` free, or it runs without a trace.
     _lock: SessionLock,
 }
 
