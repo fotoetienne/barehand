@@ -39,9 +39,10 @@
 //!   The record and `prompt.md` have no [`CrashPoint`], and nor has the undo.
 //!
 //! The pending edit's tail (the turn's output and queued input that Stage 1 restores after
-//! `last_good`) lives only in memory. Before any edit it already collects every item saved
-//! since the last accepted transcript, so an edit adopted later rolls back to those items
-//! too. A restart loses it, so a rejected edit after a restart
+//! `last_good`) lives only in memory. Before any edit it already collects every item this
+//! process saved since the last accepted transcript, so an edit adopted later rolls back to
+//! those items too. Adopting another process's turn ([`TranscriptStore::adopt_disk_transcript`])
+//! empties it, and so does a restart, so a rejected edit after a restart
 //! rolls back to `last_good` plus only what that restart's own recovery added (through
 //! [`TranscriptStore::append_pending_tail`]). The store does not merge `inflight.json`: recovery
 //! returns the calls it records so the caller can tell the model they may have run, and
@@ -167,8 +168,8 @@ pub struct TranscriptStore {
     pub saved_bytes: usize,
     pub context_est: Option<u64>,
     /// The pending edit's tail: what Stage 1 appends to `last_good`. Memory only. Without a
-    /// pending edit it holds what was saved (or added by crash recovery) since the last
-    /// accepted transcript, for an edit adopted before the next acceptance.
+    /// pending edit it holds what this process saved (or added by crash recovery) since the
+    /// last accepted transcript, for an edit adopted before the next acceptance.
     tail: Vec<Value>,
     /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`, or in
     /// `last_good` when an acceptance left an edit made during the request on disk.
@@ -364,6 +365,9 @@ impl TranscriptStore {
     /// Replaces the in-memory history with `transcript.json` after another process saved a
     /// turn there. The caller has verified that `meta.json` describes these bytes.
     ///
+    /// The tail is emptied, as on a restart: what the other process saved and no request
+    /// accepted is in neither `last_good` nor the tail, so a later rollback drops it.
+    ///
     /// Fails while a provider switch is still to be undone, since `meta.json` then describes
     /// files that are about to be restored.
     pub fn adopt_disk_transcript(&mut self) -> Result<(), SessionError> {
@@ -423,9 +427,9 @@ impl TranscriptStore {
         read_item_file(&self.inflight_path)
     }
 
-    /// The pending edit's tail. A restart empties it. Without a pending edit it holds what
-    /// was saved, or added by [`Self::append_pending_tail`], since the last accepted
-    /// transcript.
+    /// The pending edit's tail. A restart or [`Self::adopt_disk_transcript`] empties it.
+    /// Without a pending edit it holds what this process saved, or added by
+    /// [`Self::append_pending_tail`], since the last accepted transcript.
     pub fn pending_tail(&self) -> &[Value] {
         &self.tail
     }

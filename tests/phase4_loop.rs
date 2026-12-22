@@ -2821,6 +2821,100 @@ async fn a_rejected_edit_keeps_a_user_message_whose_request_failed() {
     }
 }
 
+/// An interrupted turn saves its calls, their results and the interrupt note without an
+/// acceptance. A rejected edit made before the next one keeps each of them once in Stage 1.
+#[tokio::test]
+async fn a_rejected_edit_keeps_the_output_of_an_interrupted_turn_once() {
+    use barehand::config::ProviderKind;
+    for provider in [ProviderKind::OpenaiResponses, ProviderKind::Anthropic] {
+        let anthropic = provider == ProviderKind::Anthropic;
+        let (calls, task, bad, done) = if anthropic {
+            let raw = String::from_utf8(mock_server::fixture("anthropic_tool_use.sse")).unwrap();
+            let slow = raw.replace(
+                r#"{\"command\": \"pwd\"}"#,
+                r#"{\"command\": \"touch started; sleep 30\"}"#,
+            );
+            assert_ne!(slow, raw);
+            (
+                Reply::sse_bytes(slow.as_bytes()),
+                json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+                json!({"role": "user", "content": [{"type": "text", "text": "BADEDIT"}]}),
+                Reply::sse("anthropic_text.sse"),
+            )
+        } else {
+            (
+                completed(json!([
+                    bash_item("toolu_01", "ls -la", "completed"),
+                    bash_item("toolu_02", "touch started; sleep 30", "completed"),
+                ])),
+                user_text("task"),
+                bad_item(),
+                say("ok"),
+            )
+        };
+        let env = Env::new(vec![calls, http_error(400, BAD_HISTORY), done]).await;
+        let mut cfg = env.cfg();
+        if anthropic {
+            cfg.api_base = Some(env.server.root());
+            cfg.model = Some("claude-sonnet-4-6".into());
+        }
+        cfg.provider = provider;
+        let dir = saved_session(&env, &[task]);
+        let mut agent = env.reopen(&dir, cfg);
+        let (token, started) = (agent.cancel_token(), env.work().join("started"));
+        tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            token.cancel();
+        });
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(out.status, SessionStatus::Interrupted, "{provider:?}");
+        assert!(!agent.meta().transcript_edit_pending);
+
+        let path = dir.join("transcript.json");
+        let mut items = disk_items(&path);
+        items.push(bad);
+        write_bytes_atomic(&path, &TranscriptStore::serialize_items(&items).unwrap()).unwrap();
+        agent.rearm();
+        let out = agent.run_turn(false).await.unwrap();
+        assert_eq!(
+            out.status,
+            SessionStatus::Done,
+            "{provider:?}: {}",
+            out.text
+        );
+        assert!(body_json(&env, 1).contains("BADEDIT"));
+        let stage1 = body_json(&env, 2);
+        assert!(!stage1.contains("BADEDIT"), "{stage1}");
+        let note = "the user interrupted your previous turn";
+        assert_eq!(stage1.matches(note).count(), 1, "{stage1}");
+        for id in ["toolu_01", "toolu_02"] {
+            let (call, result) = if anthropic {
+                (
+                    format!(r#""id":"{id}""#),
+                    format!(r#""tool_use_id":"{id}""#),
+                )
+            } else {
+                (
+                    format!(r#""call_id":"{id}","name""#),
+                    format!(r#""call_id":"{id}","output""#),
+                )
+            };
+            assert_eq!(
+                stage1.matches(&call).count(),
+                1,
+                "{provider:?} {id}: {stage1}"
+            );
+            assert_eq!(
+                stage1.matches(&result).count(),
+                1,
+                "{provider:?} {id}: {stage1}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_user_message_leaves_the_tail_once_a_request_with_it_is_accepted() {
     let env = Env::new(vec![say("ok"), http_error(400, BAD_HISTORY), say("ok")]).await;

@@ -2632,7 +2632,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Appends `item`, also to the pending tail while an edit is pending.
+    /// Appends `item`, also to the pending tail while an edit is pending. Without one, the
+    /// next save adds it to the tail, where it stays until a request is accepted.
     fn push_item(&mut self, item: Value) {
         if self.session.meta.transcript_edit_pending {
             self.store.append_pending_tail(&item);
