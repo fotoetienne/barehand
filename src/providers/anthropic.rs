@@ -99,6 +99,7 @@ impl AnthropicProvider {
         let api_base = cfg.effective_api_base().trim_end_matches('/').to_string();
         let url = format!("{api_base}/v1/messages");
         let loopback = is_loopback_api_base(&api_base);
+        let retry_cfg = ctx.retry_config();
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
         let on_abandoned = ctx.on_abandoned;
@@ -112,7 +113,7 @@ impl AnthropicProvider {
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
         let user_agent = format!("barehand/{}", env!("CARGO_PKG_VERSION"));
 
-        run_with_retry(cfg, observer, &cancel, async |started| {
+        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let mut req = self
                 .client
                 .post(&url)

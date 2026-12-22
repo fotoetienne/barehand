@@ -533,6 +533,7 @@ Keep all Phase 8 crates and modules behind `#[cfg(feature = "cli")]` so library 
 5. **Model aliases and presets:** Support user-defined presets in `$BAREHAND_HOME/config.json` (for example `barehand -m sonnet` or `/model opus` expanding to `provider`, `model`, and `reasoning_effort`).
 6. **Session picker and isolated background titles:** Add an interactive `/resume` picker with fuzzy search showing session title, `cwd`, timestamp, and cost, plus optional non-polluting background session titling (isolated from `transcript.json` per Section 1 rule 4 of [docs/design-spec.md](design-spec.md)).
 7. **Workflow shortcuts, completion, and notifications:** Support human-invoked `/skill-name` commands (resolving user skills from `~/.agents/skills/*/SKILL.md` and `$BAREHAND_HOME/skills/*/SKILL.md`, plus trusted project skills), `@file` and `/command` tab completion, `!cmd` local shell passthrough (without spending a model turn, with an optional attach-to-context mode), `/edit` to open `transcript.json` in `$EDITOR`, on-demand `/compact` (delegating to Phase 7 compaction), and terminal bell or OSC 9 notifications when long turns finish.
+8. **Savepoints before the cache expires (done):** `src/savepoint.rs` decides and asks, `ExpiryWatch` in `src/cli.rs` runs it while the prompt waits and shows the countdown, and `src/digest.rs` prints `barehand transcript digest`. The design is in [cache-awareness.md](cache-awareness.md) ("Decision 1").
 
 ## 6. Audit findings traceability matrix
 

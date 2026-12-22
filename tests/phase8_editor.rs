@@ -722,3 +722,76 @@ async fn ctrl_c_stops_a_long_output() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+/// The countdown and the savepoint leave what is being typed alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_survives_the_savepoint_and_the_countdown() {
+    let savepoint = "<!-- savepoint -->\ngoal: ship it";
+    let env = Env::new(
+        vec![
+            say("first"),
+            say(savepoint).delay(Duration::from_secs(2)),
+            say("second"),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint | context 1").await;
+    term.keys("a dra");
+    // Drawn anew when the savepoint is there.
+    term.shows("cache warm 23h | context 1").await;
+    wait_until("the savepoint", &term, || {
+        let out = term.output();
+        out.rfind("cache warm") > out.rfind("writing a savepoint")
+    })
+    .await;
+    term.keys("ft\r");
+    wait_until("the third request", &term, || {
+        env.server.request_count() == 3
+    })
+    .await;
+    assert_eq!(env.user_text(2), "a draft");
+    term.shows("wrote a savepoint").await;
+    term.shows("second").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_entered_during_the_savepoint_is_sent_after_it() {
+    let env = Env::new(
+        vec![
+            say("first"),
+            say("no savepoint").delay(Duration::from_secs(2)),
+            say("second"),
+        ],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 0,
+            "resume_fresh_tokens_with_savepoint": 0,
+            "auto_savepoint": true,
+            "savepoint_lead": 90_000,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows("writing a savepoint").await;
+    term.keys("go on\r");
+    term.shows("your message goes out after it").await;
+    assert_eq!(env.server.request_count(), 2);
+    term.shows("second").await;
+    assert_eq!(env.user_text(2), "go on");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}

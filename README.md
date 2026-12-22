@@ -70,6 +70,8 @@ Pass `-c` to continue the most recent session in the current directory, or `--re
 
 When you return to a large session after its prompt cache has expired, resending it all is expensive. In interactive mode, `barehand` then continues in a fresh session that can read the old one, tells you so, and keeps counting towards the same `--max-cost`. `/reopen` undoes that until the fresh session has run a command, `--full` always resends, and `--fresh` starts fresh right away. Headless runs resend unless you pass `--on-cold fresh` or `--on-cold fail`. The limits and details are in [docs/design-spec.md](docs/design-spec.md#cold-sessions).
 
+For such a session, the prompt shows how long the cache will last (`cache warm 12 min | context 310k`). To have the model write a savepoint shortly before it expires, from which a fresh session then starts, set `"auto_savepoint": true` in `$BAREHAND_HOME/config.json`. It is off by default because it costs one model call that you did not type. It never happens in headless runs. `barehand transcript digest <session>` prints a short version of any session. See [Savepoints before the expiry](docs/design-spec.md#savepoints-before-the-expiry).
+
 Each command the model runs is shown as one numbered line with its exit code and duration, and a short preview of its output. On a terminal, replies are formatted as Markdown, one block at a time as they arrive. When stdout is not a terminal, or `NO_COLOR` is set, everything is plain text.
 
 To give a session a role, pass `--append-system-prompt <text>` (adds to the built-in system prompt) or `--system-prompt <text>` (replaces it). Both work in interactive and headless runs, and resumed sessions keep them. Text after `--` is sent as the first message of an interactive session:

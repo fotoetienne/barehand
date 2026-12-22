@@ -2,6 +2,7 @@
 //! unified retry loop, the types every provider shares, and static dispatch
 //! over the concrete providers.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,6 +42,22 @@ pub struct SendContext<'a> {
     /// dropped while waiting for them (even if it was still connecting: that is not known).
     pub on_abandoned: Abandoned<'a>,
     pub cancel: CancellationToken,
+    /// Send one HTTP request at most: no retry of any kind.
+    pub single_request: bool,
+}
+
+impl<'a> SendContext<'a> {
+    /// The configuration for the retry loop.
+    pub(crate) fn retry_config(&self) -> Cow<'a, Config> {
+        if !self.single_request {
+            return Cow::Borrowed(self.cfg);
+        }
+        let mut cfg = self.cfg.clone();
+        // Every retry waits first, so this rules out all of them. The limits on their number do
+        // not cover each kind.
+        cfg.retry_budget_s = Some(0.0);
+        Cow::Owned(cfg)
+    }
 }
 
 pub type Abandoned<'a> = Option<&'a (dyn Fn() + Send + Sync)>;

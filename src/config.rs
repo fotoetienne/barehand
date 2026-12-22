@@ -314,6 +314,10 @@ pub struct Meta {
     /// with `None`, because it has its own journal.
     #[serde(default)]
     pub cache_expiry_logged: Option<f64>,
+    /// `turn` right after the last time the model was asked for a savepoint, whatever came of
+    /// it, or 0. It is not asked again before there was another turn.
+    #[serde(default)]
+    pub savepoint_attempt_turn: u64,
     pub model_latency_s: f64,
     pub throttle_waits: u64,
     pub throttle_wait_s: f64,
@@ -405,6 +409,7 @@ impl Meta {
             prefix_changed: false,
             last_request: None,
             cache_expiry_logged: None,
+            savepoint_attempt_turn: 0,
             model_latency_s: 0.0,
             throttle_waits: 0,
             throttle_wait_s: 0.0,
@@ -708,6 +713,11 @@ pub struct Config {
     pub resume_fresh_tokens: u64,
     /// The same for a session with a savepoint, which a fresh one can start from.
     pub resume_fresh_tokens_with_savepoint: u64,
+    /// In the terminal, ask the model for a savepoint shortly before the prompt cache of an idle
+    /// session expires. This is a paid model call that the user did not type.
+    pub auto_savepoint: bool,
+    /// How many seconds before the expiry it is asked for.
+    pub savepoint_lead: u64,
     pub min_cache_tokens: Option<u64>,
     pub prompt_cache_retention: Option<String>,
     pub prompt_cache_hint: bool,
@@ -779,6 +789,8 @@ impl Config {
             cache_stride: 20,
             resume_fresh_tokens: 150_000,
             resume_fresh_tokens_with_savepoint: 100_000,
+            auto_savepoint: false,
+            savepoint_lead: 180,
             min_cache_tokens: None,
             prompt_cache_retention: None,
             prompt_cache_hint: interactive,

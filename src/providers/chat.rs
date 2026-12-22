@@ -95,6 +95,8 @@ impl ChatProvider {
                 }));
             }
         };
+        let retry_cfg = ctx.retry_config();
+        let single_request = ctx.single_request;
         let mut trace = ctx.trace.as_deref_mut();
         if let Some(trace) = trace.as_deref_mut() {
             // A trace failure must never fail the model call.
@@ -120,32 +122,34 @@ impl ChatProvider {
             on_abandoned: ctx.on_abandoned,
         };
 
-        let mut retried = run_with_retry(cfg, call.observer, &call.cancel, async |started| {
-            let err = match self.attempt(&call, &bytes, &started).await {
-                Ok(resp) => return Ok(resp),
-                Err(err) => err,
-            };
-            // Only the generated field can be dropped: one from `request_extra` stays.
-            if !rejects_stream_options(&err)
-                || body.get("stream_options").is_none()
-                || cfg.request_extra.contains_key("stream_options")
-            {
-                return Err(err);
-            }
-            self.no_stream_options.store(true, Ordering::SeqCst);
-            if let Some(obj) = body.as_object_mut() {
-                obj.shift_remove("stream_options");
-            }
-            let Ok(retry_bytes) = serde_json::to_vec(&body) else {
-                return Err(err);
-            };
-            bytes = retry_bytes;
-            if let Some(trace) = trace.as_deref_mut() {
-                let _ = trace.record_value(&body, &bytes);
-            }
-            self.attempt(&call, &bytes, &started).await
-        })
-        .await;
+        let mut retried =
+            run_with_retry(&retry_cfg, call.observer, &call.cancel, async |started| {
+                let err = match self.attempt(&call, &bytes, &started).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(err) => err,
+                };
+                // Only the generated field can be dropped: one from `request_extra` stays.
+                if single_request
+                    || !rejects_stream_options(&err)
+                    || body.get("stream_options").is_none()
+                    || cfg.request_extra.contains_key("stream_options")
+                {
+                    return Err(err);
+                }
+                self.no_stream_options.store(true, Ordering::SeqCst);
+                if let Some(obj) = body.as_object_mut() {
+                    obj.shift_remove("stream_options");
+                }
+                let Ok(retry_bytes) = serde_json::to_vec(&body) else {
+                    return Err(err);
+                };
+                bytes = retry_bytes;
+                if let Some(trace) = trace.as_deref_mut() {
+                    let _ = trace.record_value(&body, &bytes);
+                }
+                self.attempt(&call, &bytes, &started).await
+            })
+            .await;
         if let Ok(resp) = &mut retried.result
             && let Some(Value::Array(new)) = resp.output.get_mut("tool_calls")
         {

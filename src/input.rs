@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reedline::{
@@ -69,7 +69,7 @@ impl Input {
             unsaved: Vec::new(),
             message: None,
             answer: None,
-            stop: Arc::default(),
+            control: Arc::default(),
         }))
     }
 
@@ -80,6 +80,14 @@ impl Input {
         {
             e.history_on = on;
             e.message = None;
+        }
+    }
+
+    /// What sets the label at the right end of the prompt, which only the editor has.
+    pub(crate) fn control(&self) -> Option<Arc<Control>> {
+        match self {
+            Self::Lines(_) => None,
+            Self::Editor(e) => Some(e.control.clone()),
         }
     }
 
@@ -228,8 +236,44 @@ pub(crate) struct Editor {
     message: Option<Reedline>,
     /// A second editor for questions, so answers never mix with messages.
     answer: Option<Reedline>,
-    /// Makes the reading thread return.
-    stop: Arc<AtomicBool>,
+    control: Arc<Control>,
+}
+
+/// Shared with the thread that reads with the editor.
+#[derive(Default)]
+pub(crate) struct Control {
+    /// Makes `reedline` return, which clears it.
+    wake: Arc<AtomicBool>,
+    /// The thread is to end. Otherwise it only draws the prompt again after a wake-up.
+    stopping: AtomicBool,
+    /// Shown at the right end of the line with the prompt for a message.
+    label: Mutex<String>,
+}
+
+impl Control {
+    fn stop(&self) {
+        // In this order, so that the thread knows why it was woken.
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+        self.wake.store(false, Ordering::SeqCst);
+    }
+
+    /// Changes the label, also while the user types.
+    pub(crate) fn set_label(&self, text: &str) {
+        let mut label = self.label.lock().unwrap_or_else(PoisonError::into_inner);
+        if *label != text {
+            *label = text.to_string();
+            self.wake.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Editor {
@@ -251,22 +295,26 @@ impl Editor {
         } else {
             Vec::new()
         };
-        let stop = self.stop.clone();
-        stop.store(false, Ordering::Relaxed);
-        let prompt = PlainPrompt(prompt.to_string());
+        let control = self.control.clone();
+        control.reset();
+        let prompt = PlainPrompt {
+            text: prompt.to_string(),
+            label: message.then(|| control.clone()),
+        };
         let _guard = TerminalGuard::new()?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         // Not `spawn_blocking`: the runtime would wait for a thread that is stuck at exit.
         std::thread::spawn(move || {
             let history = history.as_deref();
             let limit = if message { HISTORY_LIMIT } else { 0 };
-            let mut editor = editor.unwrap_or_else(|| build_editor(history, limit, stop.clone()));
+            let mut editor =
+                editor.unwrap_or_else(|| build_editor(history, limit, control.wake.clone()));
             for text in unsaved {
                 let _ = editor
                     .history_mut()
                     .save(HistoryItem::from_command_line(text));
             }
-            let read = read_with(&mut editor, history, &prompt, &stop);
+            let read = read_with(&mut editor, history, &prompt, &control);
             let _ = tx.send((editor, read));
         });
 
@@ -295,7 +343,7 @@ impl Editor {
                     .reset(tokio::time::Instant::now() + EDITOR_STOP);
             }
             caught = Some(term || caught == Some(true));
-            self.stop.store(true, Ordering::Relaxed);
+            self.control.stop();
         };
         let result = match done {
             Some(Ok((editor, read))) => {
@@ -317,7 +365,7 @@ impl Editor {
     }
 }
 
-fn build_editor(history: Option<&Path>, limit: usize, stop: Arc<AtomicBool>) -> Reedline {
+fn build_editor(history: Option<&Path>, limit: usize, wake: Arc<AtomicBool>) -> Reedline {
     let mut keys = default_emacs_keybindings();
     // `Shift+Enter` and `Alt+Enter` are bound to this by default.
     keys.add_binding(
@@ -341,7 +389,7 @@ fn build_editor(history: Option<&Path>, limit: usize, stop: Arc<AtomicBool>) -> 
     Reedline::create()
         .with_history(Box::new(history))
         .with_edit_mode(Box::new(Emacs::new(keys)))
-        .with_break_signal(stop)
+        .with_break_signal(wake)
         .with_ansi_colors(false)
         .use_bracketed_paste(true)
         // Lets terminals that support it report `Shift+Enter`.
@@ -353,7 +401,7 @@ fn read_with(
     editor: &mut Reedline,
     history: Option<&Path>,
     prompt: &PlainPrompt,
-    stop: &AtomicBool,
+    control: &Control,
 ) -> std::io::Result<Read> {
     // Picks up what other sessions added.
     sync_history(editor, history);
@@ -367,8 +415,8 @@ fn read_with(
             Signal::CtrlD => Read::Eof,
             Signal::HostCommand(_) => {
                 println!();
-                suspend(stop);
-                if !stop.load(Ordering::Relaxed) {
+                suspend(control);
+                if !control.is_stopping() {
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
                     continue;
@@ -376,6 +424,8 @@ fn read_with(
                 editor.run_edit_commands(&[EditCommand::Clear]);
                 Read::Interrupted
             }
+            // The draft is still there, and the prompt is drawn over the old one.
+            Signal::ExternalBreak(_) if !control.is_stopping() => continue,
             Signal::ExternalBreak(_) => {
                 editor.run_edit_commands(&[EditCommand::Clear]);
                 println!();
@@ -391,27 +441,33 @@ fn read_with(
 }
 
 /// Stops the process group as `Ctrl-Z` does. Returns once it is back in the foreground, or
-/// `stop` is set: a signal sent to a stopped job arrives when it is continued.
-fn suspend(stop: &AtomicBool) {
+/// the thread is to end: a signal sent to a stopped job arrives when it is continued.
+fn suspend(control: &Control) {
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
     // Another thread may take the signal, so the stop can come a moment after `kill` returns.
     std::thread::sleep(Duration::from_millis(50));
-    while !in_foreground() && !stop.load(Ordering::Relaxed) {
+    while !in_foreground() && !control.is_stopping() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 /// `> ` in front of the first line and an indent of the same width in front of the others.
-struct PlainPrompt(String);
+struct PlainPrompt {
+    text: String,
+    label: Option<Arc<Control>>,
+}
 
 impl Prompt for PlainPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.0)
+        Cow::Borrowed(&self.text)
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
-        Cow::Borrowed("")
+        self.label.as_ref().map_or(Cow::Borrowed(""), |control| {
+            let label = control.label.lock();
+            Cow::Owned(label.unwrap_or_else(PoisonError::into_inner).clone())
+        })
     }
 
     fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {

@@ -898,6 +898,7 @@ mod responses {
                 observer: Some(&observer),
                 on_abandoned: None,
                 cancel,
+                single_request: false,
             };
             provider.send(&mut ctx).await
         }
@@ -1193,6 +1194,7 @@ mod responses {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
+            single_request: false,
         }
     }
 

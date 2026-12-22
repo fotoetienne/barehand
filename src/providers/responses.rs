@@ -89,6 +89,7 @@ impl ResponsesProvider {
         let session_id = cfg
             .prompt_cache_key
             .then(|| hyphenate_uuid(&ctx.meta.cache_key));
+        let retry_cfg = ctx.retry_config();
         let cancel = ctx.cancel.clone();
         let observer = ctx.observer;
         let on_abandoned = ctx.on_abandoned;
@@ -103,7 +104,7 @@ impl ResponsesProvider {
         // (the user can still cancel).
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
 
-        run_with_retry(cfg, observer, &cancel, async |started| {
+        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let mut req = self
                 .client
                 .post(&url)

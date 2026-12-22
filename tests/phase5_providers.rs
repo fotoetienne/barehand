@@ -409,6 +409,7 @@ mod anthropic {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
+            single_request: false,
         };
         build_body(&ctx)
     }
@@ -456,6 +457,7 @@ mod anthropic {
                 observer: Some(&observer),
                 on_abandoned: None,
                 cancel: CancellationToken::new(),
+                single_request: false,
             };
             provider.send(&mut ctx).await
         }
@@ -740,6 +742,7 @@ mod anthropic {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
+            single_request: false,
         };
         let b = build_body(&ctx);
         let m = &b["messages"];
@@ -1622,6 +1625,7 @@ mod anthropic {
                 observer: None,
                 on_abandoned: None,
                 cancel: CancellationToken::new(),
+                single_request: false,
             };
             let retried = provider.send(&mut ctx).await;
             let resp = retried.result.expect("stream parsed");
@@ -1700,6 +1704,7 @@ mod chat {
             observer: None,
             on_abandoned: None,
             cancel: CancellationToken::new(),
+            single_request: false,
         };
         build_body(&ctx, false)
     }
@@ -1766,6 +1771,7 @@ mod chat {
                 observer: Some(&observer),
                 on_abandoned: None,
                 cancel: CancellationToken::new(),
+                single_request: false,
             };
             self.provider.send(&mut ctx).await
         }
@@ -2815,6 +2821,7 @@ mod abandoned {
             observer: Some(&observer),
             on_abandoned: Some(&on_abandoned),
             cancel: cancel.clone(),
+            single_request: false,
         };
         let stopper = async {
             match stop {
