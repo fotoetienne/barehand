@@ -46,7 +46,8 @@ const HISTORY_SAVE: Duration = Duration::from_secs(2);
 /// 2 s each.
 const EDITOR_STOP: Duration = Duration::from_secs(5);
 
-/// How often to look whether the terminal is gone. Only matters when `SIGHUP` is ignored.
+/// How often to look whether the terminal is gone. The editor does not notice it, and `SIGHUP`
+/// may be ignored or come late.
 const HANGUP_CHECK: Duration = Duration::from_secs(1);
 
 /// How waiting for input ended.
@@ -144,6 +145,8 @@ fn editor_rows(text: &str, columns: usize) -> usize {
 
 pub(crate) struct Input {
     source: Source,
+    /// Stdin is a terminal, or was one at the start.
+    from_terminal: bool,
     look: Look,
     /// Something was printed since the last separator, other than empty or abandoned prompts.
     separate: bool,
@@ -161,7 +164,8 @@ impl Input {
     pub(crate) fn new(home: &Path) -> Self {
         let look = Look::detect();
         let dumb = std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb");
-        let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let from_terminal = std::io::stdin().is_terminal();
+        let terminal = from_terminal && std::io::stdout().is_terminal();
         let source = if dumb || !terminal || stdin_cannot_be_polled() {
             Source::Lines(spawn_text_reader())
         } else {
@@ -178,6 +182,7 @@ impl Input {
         };
         Self {
             source,
+            from_terminal,
             look,
             separate: true,
         }
@@ -297,7 +302,12 @@ impl Input {
         try_eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let read = tokio::select! {
-            line = lines.recv() => line.map_or(Read::Eof, Read::Text),
+            line = lines.recv() => match line {
+                Some(line) => Read::Text(line),
+                // A pipe whose writer is done looks the same.
+                None if self.from_terminal && hung_up() => return read_hung_up(signals),
+                None => Read::Eof,
+            },
             sig = signals.next() => match sig {
                 Sig::Int => Read::Interrupted,
                 Sig::Term | Sig::Hup => return Read::Terminate(sig),
@@ -323,7 +333,8 @@ fn stdin_cannot_be_polled() -> bool {
     ok && std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() as libc::dev_t == stdin.st_rdev)
 }
 
-/// `POLLIN` if there is something to read on stdin, and `POLLHUP` if its other end is gone.
+/// `POLLIN` if there is something to read on stdin, and `POLLHUP` or `POLLNVAL` if
+/// its other end is gone.
 fn stdin_events() -> libc::c_short {
     let mut fd = libc::pollfd {
         fd: 0,
@@ -341,7 +352,18 @@ fn stdin_events() -> libc::c_short {
 
 /// Whether the terminal on stdin is gone. The editor would never notice.
 fn hung_up() -> bool {
-    stdin_events() & libc::POLLHUP != 0
+    // macOS revokes the terminal when the shell that owned it exits, and then reports `POLLNVAL`.
+    stdin_events() & (libc::POLLHUP | libc::POLLNVAL) != 0
+}
+
+/// What reading from a terminal that is gone comes to. The kernel sends `SIGHUP` to the shell,
+/// and this process may get it a moment later, or never, so it is not waited for.
+fn read_hung_up(signals: &Signals) -> Read {
+    if signals.handles_hangup() {
+        Read::Terminate(Sig::Hup)
+    } else {
+        Read::Eof
+    }
 }
 
 /// Whether this process may change the terminal. From the background, that would stop it.
@@ -527,10 +549,13 @@ impl Editor {
                 sig = signals.next() => sig,
                 () = &mut deadline => break None,
                 _ = hangup_check.tick() => {
-                    if caught.is_none() && hung_up() {
-                        return Ok(Read::Eof);
+                    if !hung_up() {
+                        continue;
                     }
-                    continue;
+                    if caught.is_none() {
+                        return Ok(read_hung_up(signals));
+                    }
+                    break None;
                 }
             };
             if caught.is_none() {
@@ -542,6 +567,10 @@ impl Editor {
                 caught = Some(sig);
             }
             self.control.stop();
+            if hung_up() {
+                // The editor never stops then, and there is no terminal to give back.
+                break None;
+            }
         };
         let result = match done {
             Some(Ok((editor, read))) => {

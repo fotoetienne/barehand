@@ -560,6 +560,11 @@ impl Signals {
         })
     }
 
+    /// `false` when `SIGHUP` was ignored at the start (`nohup`).
+    pub fn handles_hangup(&self) -> bool {
+        self.hup.is_some()
+    }
+
     /// Cancel-safe. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
     /// handling of an earlier one, but the others do.
     pub async fn next(&mut self) -> Sig {

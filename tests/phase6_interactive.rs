@@ -117,17 +117,7 @@ impl Env {
     }
 
     fn spawn_unread_with_home(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Interactive {
-        let mut child = self.command(cwd, home, extra).spawn().unwrap();
-        let out = Arc::new(Mutex::new(String::new()));
-        let err = Arc::new(Mutex::new(String::new()));
-        pump(child.stderr.take().unwrap(), err.clone());
-        let stdin = child.stdin.take();
-        Interactive {
-            child,
-            stdin,
-            out,
-            err,
-        }
+        Interactive::start(self.command(cwd, home, extra))
     }
 
     fn command(&self, cwd: &Path, home: &Path, extra: &[&str]) -> Command {
@@ -195,6 +185,20 @@ struct Interactive {
 }
 
 impl Interactive {
+    fn start(mut cmd: Command) -> Self {
+        let mut child = cmd.spawn().unwrap();
+        let err = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            pump(stderr, err.clone());
+        }
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            out: Arc::default(),
+            err,
+        }
+    }
+
     fn read_stdout(&mut self) {
         pump(self.child.stdout.take().unwrap(), self.out.clone());
     }
@@ -398,6 +402,29 @@ async fn sigterm_and_sighup_interrupt_persist_and_exit() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ignored_sighup_stays_ignored() {
+    let env = Env::new(vec![say("a reply").delay(Duration::from_secs(1))]).await;
+    env.write_home_config(true);
+    let mut cmd = env.command(&env.work(), &env.home(), &["--", "hello"]);
+    // SAFETY: `signal` is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut p = Interactive::start(cmd);
+    p.read_stdout();
+    env.wait_for_request(1).await;
+    p.signal(libc::SIGHUP);
+    p.wait_for("a reply", 1).await;
+    p.wait_for("> ", 2).await;
+    p.signal(libc::SIGHUP);
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
 /// When the terminal is gone, the prompt cannot be written. That must not end the process with
 /// a panic before the session is saved.
 #[tokio::test(flavor = "multi_thread")]
@@ -408,15 +435,7 @@ async fn sighup_saves_the_session_when_stderr_is_gone() {
     let (reader, writer) = std::io::pipe().unwrap();
     let mut cmd = env.command(&env.work(), &env.home(), &["--", "hello"]);
     cmd.stderr(writer);
-    let mut child = cmd.spawn().unwrap();
-    // It holds the writing end.
-    drop(cmd);
-    let mut p = Interactive {
-        stdin: child.stdin.take(),
-        child,
-        out: Arc::default(),
-        err: Arc::default(),
-    };
+    let mut p = Interactive::start(cmd);
     p.read_stdout();
     env.wait_for_request(1).await;
     drop(reader);

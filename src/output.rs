@@ -115,7 +115,7 @@ enum Source {
 pub(crate) enum Shown {
     /// Also after `Ctrl-C`.
     Done,
-    /// `SIGTERM` arrived.
+    /// `SIGTERM` or `SIGHUP` arrived.
     Terminate(Sig),
 }
 

@@ -3517,6 +3517,8 @@ fn watch_signals(
     let task = tokio::spawn(async move {
         loop {
             let got = tokio::select! {
+                // `SIGHUP` last: after it, the others would end the process at once.
+                biased;
                 _ = sigint.recv() => libc::SIGINT,
                 _ = sigterm.recv() => libc::SIGTERM,
                 Some(_) = async {

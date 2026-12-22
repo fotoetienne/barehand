@@ -714,6 +714,25 @@ async fn a_repeated_sighup_still_saves_the_session() {
     }
 }
 
+/// Also when only `session_end` is left, and a slow client holds it up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_sighup_does_not_cut_off_unread_output() {
+    // More than a pipe holds.
+    let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+    let mut p = env.spawn_unread(&[]);
+    p.submit("hi");
+    env.requests(1).await;
+    let dir = env.session();
+    until("the reply", || status(&dir) == "replied").await;
+    p.signal(libc::SIGHUP);
+    until("the save", || status(&dir) == "interrupted").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.signal(libc::SIGHUP);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    p.read();
+    p.ended(129).await;
+}
+
 /// `SIGINT` alone only cancels the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn sighup_right_after_sigint_ends_the_session() {
