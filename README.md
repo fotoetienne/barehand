@@ -122,6 +122,12 @@ Reasoning effort with `openai-chat`:
 - From GPT-5.4 on, OpenAI's Chat Completions accepts tools only without reasoning, so `barehand` sends `reasoning_effort: "none"` whatever effort is configured. Use `openai-responses` to keep reasoning.
 - On compatible hosts it does not recognize, `barehand` sends an effort only for OpenAI and `gpt-oss` models, because some servers reject the field for models that cannot reason. Set it for other models with `"request_extra": {"reasoning_effort": "high"}`.
 
+## Reporting a bug
+
+`barehand bug-report` prints a block to paste into an issue: the version and commit, OS and architecture, the configured provider, model, and API base, where `BAREHAND_HOME` is, whether an API key was found, the latest session in the configured `workdir` (the current directory by default) and its status, and terminal details. Add `--session <id>` to include that session's provider, model, and counters (turns, tokens, cost, crashes).
+
+It never prints API keys, `auth.json`, extra headers, prompts, or transcripts. The API base is cut to its scheme, host, and port, and a broken config file is reported by the kind and position of the error, without its values. The report does show paths, such as your home directory.
+
 ## Development
 
 Run the workspace checks:

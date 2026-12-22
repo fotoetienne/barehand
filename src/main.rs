@@ -1,3 +1,4 @@
+mod bug_report;
 mod docs;
 
 use std::borrow::Cow;
@@ -234,6 +235,13 @@ enum Cmd {
     Docs {
         /// Document name, or the start of one.
         name: Option<String>,
+    },
+    /// Print version, platform, configuration, and session status for an issue report.
+    /// Never prints API keys, auth.json, headers, prompts, or transcripts.
+    BugReport {
+        /// Also include this session's configuration and counters: an id or the start of one.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
     },
 }
 
@@ -928,6 +936,9 @@ fn main() {
     match &cli.command {
         Some(Cmd::Login { service }) => std::process::exit(login(service)),
         Some(Cmd::Docs { name }) => std::process::exit(docs::run(name.as_deref())),
+        Some(Cmd::BugReport { session }) => {
+            std::process::exit(bug_report::run(&barehand_home(), session.as_deref()))
+        }
         None => {}
     }
     if cli.rpc && std::io::stdin().is_terminal() {

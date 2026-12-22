@@ -1180,7 +1180,7 @@ fn redact_values(value: &mut Value, secret: bool) {
 }
 
 /// The scheme, host, and port of `url`. Everything else can hold a credential, the path too.
-pub(crate) fn redact_url(url: &str) -> String {
+pub fn redact_url(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
         return REDACTED.to_string();
     };
