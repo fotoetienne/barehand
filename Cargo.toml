@@ -61,7 +61,7 @@ rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
-tempfile = "3.14"
+tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "time", "signal", "fs", "io-util", "sync", "net"] }
 tokio-util = "0.7"

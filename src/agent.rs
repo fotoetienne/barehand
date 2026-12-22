@@ -941,6 +941,9 @@ pub(crate) enum EditSeen {
     },
     /// This is why. The file stays as it is, and the previous history stays in effect.
     Unusable(String),
+    /// An unusable edit was undone, and [`Agent::adopt_user_edit`] saved what came after it.
+    #[cfg(feature = "cli")]
+    Repaired,
     /// The file was gone, and [`Agent::adopt_user_edit`] wrote it again.
     #[cfg(feature = "cli")]
     Restored,
@@ -3369,6 +3372,7 @@ impl Agent {
     /// also lasts if no message follows.
     #[cfg(feature = "cli")]
     pub(crate) fn adopt_user_edit(&mut self) -> Result<EditSeen, AgentError> {
+        let was_unusable = self.unreadable_sha.is_some();
         let seen = self.load_edit("between turns")?;
         if !self.store.path.exists() {
             self.drop_unusable_edit_notes();
@@ -3384,8 +3388,14 @@ impl Agent {
         }
         // The user has repaired it, so there is nothing to tell the model.
         self.drop_unusable_edit_notes();
-        if matches!(seen, EditSeen::Adopted { .. }) {
-            self.commit(false)?;
+        match seen {
+            EditSeen::Adopted { .. } => self.commit(false)?,
+            // Nothing could be saved until now, so the file lacks what was said meanwhile.
+            EditSeen::Unchanged if was_unusable => {
+                self.commit(false)?;
+                return Ok(EditSeen::Repaired);
+            }
+            _ => {}
         }
         Ok(seen)
     }

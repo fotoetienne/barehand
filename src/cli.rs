@@ -34,7 +34,7 @@ use crate::resume::{
 };
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{Session, write_json_atomic};
-use crate::shell::{Ran, UserCommand};
+use crate::shell::{Attached, Ran, UserCommand};
 use crate::transcript::parse_items;
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
@@ -867,7 +867,7 @@ async fn run_async(opts: Options) -> i32 {
     let mut undo: Option<Undo> = None;
     let mut watch = ExpiryWatch::default();
     // What `!!` ran since the last message.
-    let mut outputs: Vec<String> = Vec::new();
+    let mut outputs: Vec<Attached> = Vec::new();
     loop {
         let is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
@@ -1002,7 +1002,7 @@ async fn run_async(opts: Options) -> i32 {
         // After the text, which is what the list of sessions shows, and not searched for images.
         for output in &outputs {
             message.text.push_str("\n\n");
-            message.text.push_str(output);
+            message.text.push_str(&output.text);
         }
         if let Some(note) = attached(&message) {
             try_eprintln!("{note}");
@@ -1038,7 +1038,7 @@ async fn run_async(opts: Options) -> i32 {
             input.give_back(line);
             continue;
         }
-        outputs.clear();
+        outputs.drain(..).for_each(Attached::sent);
         // They hold their images, so they are only kept while `/reopen` is possible.
         let mut sent = undo
             .as_mut()
@@ -1098,7 +1098,7 @@ async fn shell_command(
     ui: &Ui,
     agent: &Agent,
     user: &UserCommand<'_>,
-    outputs: &mut Vec<String>,
+    outputs: &mut Vec<Attached>,
     signals: &mut Signals,
 ) -> Option<Sig> {
     if agent.config().no_tools {
@@ -2138,6 +2138,9 @@ async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signal
              the conversation is saved and the model cannot run commands",
             sanitize(&why),
             path.display()
+        ),
+        Ok(EditSeen::Repaired) => try_eprintln!(
+            "barehand: the transcript was repaired, and what was said meanwhile is saved"
         ),
         Ok(EditSeen::Restored) => {
             try_eprintln!(

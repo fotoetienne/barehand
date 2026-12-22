@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use tempfile::TempPath;
+
 use crate::agent::Agent;
 use crate::bash::{ProcessGroupGuard, read_and_truncate_output, shell_command, with_trailer};
 use crate::cli::{Sig, Signals};
@@ -45,10 +47,24 @@ impl<'a> UserCommand<'a> {
     }
 }
 
+/// The command and its output, for the next message.
+pub(crate) struct Attached {
+    pub text: String,
+    /// Has the whole output. Deleted if this is dropped, because the model could find it.
+    file: TempPath,
+}
+
+impl Attached {
+    /// Called when a message with `text`, which can name the file, was sent.
+    pub(crate) fn sent(self) {
+        let _ = self.file.keep();
+    }
+}
+
 /// How [`run`] ended.
 pub(crate) enum Ran {
     /// With what to add to the next message.
-    Finished(Option<String>),
+    Finished(Option<Attached>),
     /// A signal stopped it. If that was `Ctrl-C`, the session goes on.
     Stopped(Sig),
     /// Nobody reads the output any more.
@@ -66,16 +82,12 @@ pub(crate) async fn run(
     std::fs::create_dir_all(&cfg.workdir)?;
     let header = format!("$ {}\n", user.command);
     // The model may read all of an output it got a part of. It does not learn of any other.
-    let (mut out, output, _temporary) = if user.attach {
+    let (mut out, output) = if user.attach {
         let (path, file) = create_output(&session_dir.join("log").join("outputs"))?;
-        (file, path, None)
+        (file, TempPath::try_from_path(path)?)
     } else {
         let file = tempfile::NamedTempFile::new()?;
-        (
-            file.reopen()?,
-            file.path().to_path_buf(),
-            Some(file.into_temp_path()),
-        )
+        (file.reopen()?, file.into_temp_path())
     };
     out.write_all(header.as_bytes())?;
     let mut command = shell_command(user.command, cfg, session_dir);
@@ -140,10 +152,11 @@ pub(crate) async fn run(
     // Nothing in the output may look like a word of the user after it.
     let body = body.replace("</command_run_by_user", "<\\/command_run_by_user");
     let trailer = format!("[exit {}, {seconds:.1}s]", status.code().unwrap_or(-1));
-    Ok(Ran::Finished(Some(format!(
+    let text = format!(
         "<command_run_by_user>\n{header}{}\n</command_run_by_user>",
         with_trailer(&body, &trailer)
-    ))))
+    );
+    Ok(Ran::Finished(Some(Attached { text, file: output })))
 }
 
 /// A new file for the output of a command, which only its owner can read.

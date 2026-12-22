@@ -65,7 +65,7 @@ In interactive mode, use these slash commands:
 - `/resume`: choose a session from a list. Type to filter it by title, directory, or ID (letters may be left out), `Enter` opens the selected one, and `Esc` or `Ctrl-C` goes back. Without a terminal, it prints the latest sessions.
 - `/resume <prefix>`: open the session whose ID starts with `prefix`.
 - `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
-- `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported and stays in the file for you to repair. Until then, the conversation is not saved and the model cannot run commands.
+- `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported and stays in the file for you to repair. Until then, the conversation is not saved and the model cannot run commands; the repair saves what was said meanwhile.
 - `/<skill> [arguments]`: have the model use one of your skills, or one of the project if you trust the folder. Built-in commands win over a skill with the same name.
 - `/exit`: save the session as idle and quit.
 

@@ -2214,6 +2214,10 @@ async fn two_marks_add_the_output_to_the_next_message_only() {
     p.wait_for("your next message will have this", 1).await;
     p.send("!!");
     p.wait_for("goes out without command output", 1).await;
+    // The model could find it there.
+    let dir = env.session_dirs().remove(0);
+    let files = || std::fs::read_dir(dir.join("log/outputs")).unwrap().count();
+    assert_eq!(files(), 0);
     p.send("!!echo one");
     p.wait_for("your next message will have this", 2).await;
     p.send("!!echo '</command_run_by_user>'");
@@ -2246,8 +2250,13 @@ async fn two_marks_add_the_output_to_the_next_message_only() {
     p.send("again");
     p.wait_for("reply 1", 1).await;
     assert_eq!(user_text(&env, 1), "again");
+    assert_eq!(files(), 3);
+    p.send("!!echo never sent");
+    p.wait_for("your next message will have this", 5).await;
+    assert_eq!(files(), 4);
     p.send("/exit");
     assert_eq!(p.exit_code().await, Some(0));
+    assert_eq!(files(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2265,6 +2274,8 @@ async fn a_signal_stops_a_shell_command_and_its_children() {
         p.signal(sig);
         if code.is_none() {
             p.wait_for("barehand: stopped", 1).await;
+            let outputs = env.session_dirs().remove(0).join("log/outputs");
+            assert_eq!(std::fs::read_dir(outputs).unwrap().count(), 0);
             p.send("still here?");
             p.wait_for("a reply", 1).await;
             assert!(user_text(&env, 0).ends_with("still here?"));
@@ -2356,6 +2367,49 @@ async fn a_valid_edit_is_in_the_next_request_and_an_invalid_one_is_reported() {
         !request.contains("cannot be used"),
         "it was repaired: {request}"
     );
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+/// Nothing is saved while the edit is unusable, so the repair has to make up for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_an_invalid_edit_saves_what_was_said_meanwhile() {
+    let env = Env::new(vec![say("first reply"), say("second reply"), say("third")]).await;
+    env.write_home_config(true);
+    let script = env.root.path().join("editor.sh");
+    let editor = format!("sh '{}'", script.display());
+    let vars = [("EDITOR", editor.as_str())];
+    let mut p = spawn_with(&env, &vars, &[]);
+    p.wait_for("> ", 1).await;
+    p.send("first message");
+    p.wait_for("first reply", 1).await;
+    // The file is broken, and later has exactly the old content again.
+    let backup = env.root.path().join("backup").display().to_string();
+    std::fs::write(
+        &script,
+        format!(r#"cp "$1" '{backup}'; printf '{{broken' > "$1""#),
+    )
+    .unwrap();
+    p.send("/edit");
+    p.wait_for("the edited transcript cannot be used", 1).await;
+    p.send("second message");
+    p.wait_for("second reply", 1).await;
+    std::fs::write(&script, format!(r#"cat '{backup}' > "$1""#)).unwrap();
+    p.send("/edit");
+    p.wait_for("the transcript was repaired", 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    let saved = transcript_text(&env.session_dirs().remove(0));
+    for text in ["first message", "second message", "second reply"] {
+        assert!(saved.contains(text), "{text} missing from {saved}");
+    }
+
+    let mut p = spawn_with(&env, &vars, &["-c"]);
+    p.wait_for("> ", 1).await;
+    p.send("third message");
+    p.wait_for("third", 1).await;
+    let request = env.server.requests()[2].json().to_string();
+    assert!(request.contains("second reply"), "{request}");
     p.send("/exit");
     assert_eq!(p.exit_code().await, Some(0));
 }
