@@ -39,6 +39,21 @@ fn skills_dir(project: bool, dir: Option<PathBuf>) -> Result<PathBuf, String> {
     }
 }
 
+/// Puts a new file with the contents `text` at `path`. If there is a symbolic or hard link, the
+/// file it shares its contents with stays as it is.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".barehand.").suffix(".tmp");
+    // Temporary files are private by default; the umask applies to this mode.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let mut file = builder.tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 /// Writes the skill's files to `target` and returns the paths of those that were not up to date.
 /// Unless `force`, writes nothing if a file exists with other contents.
 fn install_to(target: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
@@ -55,6 +70,12 @@ fn install_to(target: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
                 ));
             }
             Ok(_) => outdated.push((path, text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_symlink() && !force => {
+                return Err(format!(
+                    "{} is a broken link; pass --force to replace it",
+                    path.display()
+                ));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => outdated.push((path, text)),
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         }
@@ -66,7 +87,7 @@ fn install_to(target: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
             std::fs::create_dir_all(folder)
                 .map_err(|e| format!("cannot create the folder {}: {e}", folder.display()))?;
         }
-        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        replace(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         written.push(path);
     }
     Ok(written)

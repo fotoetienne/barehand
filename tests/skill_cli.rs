@@ -176,3 +176,41 @@ fn a_tilde_the_shell_left_in_dir_is_rejected() {
     stdout(&install(cwd.path(), cwd.path(), &["--dir", "./~"]));
     assert!(files(&cwd.path().join("~/barehand")) == files(&source()));
 }
+
+#[cfg(unix)]
+#[test]
+fn force_leaves_a_file_that_the_skill_links_to_alone() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| install(home.path(), home.path(), args);
+    let target = home.path().join(".agents/skills/barehand");
+    std::fs::create_dir_all(&target).unwrap();
+    let (skill, notes) = (target.join("SKILL.md"), target.join("notes.md"));
+    std::fs::write(&notes, "mine").unwrap();
+    let link_symbolically = || symlink("notes.md", &skill).unwrap();
+    let link_hard = || std::fs::hard_link(&notes, &skill).unwrap();
+
+    for link in [&link_symbolically as &dyn Fn(), &link_hard] {
+        link();
+        assert_eq!(run(&[]).status.code(), Some(1));
+        stdout(&run(&["--force"]));
+        assert_eq!(std::fs::read(&notes).unwrap(), b"mine");
+        assert!(!skill.is_symlink());
+        assert!(
+            std::fs::read(&skill).unwrap() == std::fs::read(source().join("SKILL.md")).unwrap()
+        );
+        // As readable as any other new file, not private like a temporary one.
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&skill), mode(&notes));
+        // Nothing temporary is left.
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
+        std::fs::remove_file(&skill).unwrap();
+    }
+
+    symlink("gone.md", &skill).unwrap();
+    let refused = run(&[]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("broken link"));
+    stdout(&run(&["--force"]));
+    assert!(!skill.is_symlink() && !target.join("gone.md").exists());
+}
