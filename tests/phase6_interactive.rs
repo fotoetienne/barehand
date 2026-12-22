@@ -474,6 +474,40 @@ async fn sighup_saves_the_session_when_stderr_is_gone() {
     assert_eq!(meta(&dir)["status"], "interrupted");
 }
 
+/// `/model` warns when the new model cannot turn thinking off as `reasoning_effort` asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_effort_warning_of_model_does_not_end_a_session_whose_stderr_is_gone() {
+    for gone in [false, true] {
+        let env = Env::new(vec![]).await;
+        env.write_home_config(true);
+        let path = env.home().join("config.json");
+        let mut cfg = read_json(&path);
+        cfg["reasoning_effort"] = json!("none");
+        std::fs::write(&path, cfg.to_string()).unwrap();
+
+        let mut cmd = env.command(&env.work(), &env.home(), &[]);
+        if gone {
+            let (_, writer) = std::io::pipe().unwrap();
+            cmd.stderr(writer);
+        }
+        let mut p = Interactive::start(cmd);
+        p.read_stdout();
+        p.send(&format!(
+            "/model anthropic claude-opus-5-5 --api-base {} --api-key-env BH_TEST_API_KEY",
+            env.server.api_base()
+        ));
+        if !gone {
+            p.wait_for("cannot turn thinking off", 1).await;
+        }
+        // The session goes on.
+        p.send("/model");
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0), "stderr: {}", p.stderr());
+        p.wait_for("claude-opus-5-5 (anthropic)", 2).await;
+        assert_eq!(meta(&env.session_dirs().remove(0))["status"], "idle");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_and_sighup_at_an_idle_prompt_also_save_and_exit() {
     for (sig, code) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {

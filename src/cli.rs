@@ -1657,7 +1657,7 @@ fn cache_points(home: &Path, dir: &Path) -> Result<String, String> {
         std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let accepted = accepted_calls(&journal, |model| min_cache_tokens(&cfg, model));
     let Some(last) = accepted.last() else {
-        eprintln!(
+        try_eprintln!(
             "barehand: no live cache entries known: the API has not accepted a request of this \
              session yet (those of the session it was forked from are not listed)"
         );
@@ -1668,7 +1668,7 @@ fn cache_points(home: &Path, dir: &Path) -> Result<String, String> {
         .as_ref()
         .is_some_and(|sent| sent.provider != cfg.provider)
     {
-        eprintln!(
+        try_eprintln!(
             "barehand: no live cache entries: the provider was switched since the last request"
         );
         return Ok(String::new());
@@ -1682,7 +1682,7 @@ fn cache_points(home: &Path, dir: &Path) -> Result<String, String> {
         .record(last.request)
         .map_err(|e| trace_error(&path, &e))?;
     if sent.cache_points.is_empty() {
-        eprintln!(
+        try_eprintln!(
             "barehand: the last request set no cache breakpoints, so its provider does not say \
              which prefixes it caches"
         );
@@ -1715,7 +1715,7 @@ fn cache_points(home: &Path, dir: &Path) -> Result<String, String> {
         ));
     }
     if out.is_empty() {
-        eprintln!("barehand: no live cache entries");
+        try_eprintln!("barehand: no live cache entries");
         return Ok(out);
     }
     Ok(format!("  item  prefix_tokens  secs_left\n{out}"))
@@ -2542,7 +2542,7 @@ fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str
                 saved.as_deref(),
             ));
             if let Some(w) = agent.config().effort_warning() {
-                eprintln!("barehand: warning: {w}");
+                try_eprintln!("barehand: warning: {w}");
             }
         }
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {

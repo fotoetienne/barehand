@@ -642,6 +642,22 @@ impl Env {
         self.command(args).output().unwrap()
     }
 
+    /// `barehand cache points`, which has nothing to list and says why with `text`. When nobody
+    /// reads stderr, it succeeds as well.
+    fn assert_no_points(&self, text: &str) {
+        let args = ["cache", "points", self.id()];
+        let out = self.run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(out.stdout.is_empty());
+        assert!(stderr.contains(text), "{stderr}");
+
+        let (_, writer) = std::io::pipe().unwrap();
+        let out = self.command(&args).stderr(writer).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(out.stdout.is_empty());
+    }
+
     fn id(&self) -> &str {
         self.dir.file_name().unwrap().to_str().unwrap()
     }
@@ -760,16 +776,9 @@ fn cache_points_counts_items_not_chat_messages() {
 #[test]
 fn without_entries_cache_points_says_why() {
     let (env, _open) = Env::new(ProviderKind::OpenaiResponses, &texts(0..1));
-    let says = |text: &str| {
-        let out = env.run(&["cache", "points", env.id()]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        assert!(out.stdout.is_empty());
-        assert!(stderr.contains(text), "{stderr}");
-    };
-    says("has not accepted a request");
+    env.assert_no_points("has not accepted a request");
     env.send(&json!({"model": "gpt-5.4", "input": texts(0..1)}), 2000);
-    says("no cache breakpoints");
+    env.assert_no_points("no cache breakpoints");
 }
 
 #[test]
@@ -779,15 +788,30 @@ fn after_a_provider_switch_cache_points_lists_nothing() {
     env.send(&request(&texts(0..1), &[], Some(FIVE_MIN)), 2000);
     let path = env.dir.join(".state/meta.json");
     let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let mut points = |provider: &str| {
+    let mut sent_to = |provider: &str| {
         meta["last_request"] = json!({"provider": provider, "model": "m", "prompt_sha": ""});
         std::fs::write(&path, meta.to_string()).unwrap();
-        env.run(&["cache", "points", env.id()])
     };
-    assert_eq!(rows(&points("anthropic")).len(), 1);
-    let out = points("openai-chat");
-    assert!(out.status.success() && out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("provider was switched"));
+    sent_to("anthropic");
+    assert_eq!(rows(&env.run(&["cache", "points", env.id()])).len(), 1);
+    sent_to("openai-chat");
+    env.assert_no_points("provider was switched");
+}
+
+#[test]
+fn cache_points_lists_no_expired_entries() {
+    let (env, _open) = Env::new(ProviderKind::Anthropic, &texts(0..1));
+    env.send(&request(&texts(0..1), &[], Some(FIVE_MIN)), 2000);
+    let path = env.dir.join("log/journal.jsonl");
+    let journal = std::fs::read_to_string(&path).unwrap();
+    let mut journal: Vec<Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    journal.last_mut().unwrap()["ts"] = json!(now_ts() - 600.0);
+    let journal: String = journal.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(&path, journal).unwrap();
+    env.assert_no_points("no live cache entries\n");
 }
 
 #[test]
