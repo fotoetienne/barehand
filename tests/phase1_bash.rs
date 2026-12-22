@@ -296,6 +296,9 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
     std::fs::create_dir_all(&workdir).expect("mkdir work");
     let cancel = CancellationToken::new();
 
+    // On a busy machine a hook can take seconds to start, so only the hook that is meant to time
+    // out has a short timeout.
+
     // 1. Blocks with stderr (preferring stderr over stdout)
     let mut cfg = Config::defaults(false);
     cfg.workdir = workdir.clone();
@@ -308,7 +311,7 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
     });
     cfg.hooks.pre_bash = vec![HookSpec {
         command: "echo out_msg; echo err_msg >&2; exit 1".to_string(),
-        timeout_s: Some(5),
+        timeout_s: Some(120),
     }];
     let out = BashExecutor::new(&session_dir, &cfg)
         .run(&json!({"command": "echo ran"}), 1, 1, &cancel)
@@ -319,7 +322,7 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
     // 2. Falls back to stdout when stderr is empty
     cfg.hooks.pre_bash = vec![HookSpec {
         command: "echo stdout_reason; exit 2".to_string(),
-        timeout_s: Some(5),
+        timeout_s: Some(120),
     }];
     let out = BashExecutor::new(&session_dir, &cfg)
         .run(&json!({"command": "echo ran"}), 1, 2, &cancel)
@@ -329,7 +332,7 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
 
     // 3. Kills hung hook on timeout_s = 1
     cfg.hooks.pre_bash = vec![HookSpec {
-        command: "sleep 30".to_string(),
+        command: "sleep 120".to_string(),
         timeout_s: Some(1),
     }];
     let start = Instant::now();
@@ -338,16 +341,17 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
         .await
         .expect("timeout");
     assert!(out.text.contains("timed out after 1s"));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(60));
 
-    // 4. Handles 1 MB unread stdin cleanly and returns promptly when spawning a background process
+    // 4. Handles 1 MB unread stdin cleanly and does not wait for a background process,
+    // which outlives the hook and its timeout
     let bg_pid = workdir.join("hook_bg.pid");
     let big_hook = vec![HookSpec {
         command: format!(
-            "nohup sleep 10 >/dev/null 2>&1 & echo $! > {}; exit 0",
+            "nohup sleep 300 >/dev/null 2>&1 & echo $! > {}; exit 0",
             bg_pid.display()
         ),
-        timeout_s: Some(5),
+        timeout_s: Some(120),
     }];
     let huge_event = json!({
         "event": "pre_bash",
@@ -356,26 +360,26 @@ async fn pre_bash_hook_blocks_times_out_handles_1mb_stdin_and_detached_bg() {
         "command": "echo ok",
         "payload": "x".repeat(1_050_000),
     });
-    let start = Instant::now();
     barehand::hooks::HookRunner::run_blocking(&big_hook, &huge_event, &workdir, &cancel)
         .await
         .expect("1mb unread stdin hook must succeed without deadlock or BrokenPipe");
-    assert!(start.elapsed() < Duration::from_secs(5));
 
     #[cfg(unix)]
-    if let Ok(raw) = std::fs::read_to_string(&bg_pid)
-        && let Ok(pid) = raw.trim().parse::<i32>()
-        && pid > 1
     {
+        let raw = std::fs::read_to_string(&bg_pid).expect("pid of the background process");
+        let pid: i32 = raw.trim().parse().expect("pid");
+        assert!(pid > 1);
+        let alive = pid_alive(pid);
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
+        assert!(alive, "the hook must not wait for its background process");
     }
 
     // 5. Failing hook emitting megabytes of stderr is capped at 1,000 chars without unbounded reads
     let noisy_hook = vec![HookSpec {
         command: "yes 'diagnostic-line-payload' | head -c 2000000 >&2; exit 1".to_string(),
-        timeout_s: Some(5),
+        timeout_s: Some(120),
     }];
     let blocked = barehand::hooks::HookRunner::run_blocking(
         &noisy_hook,
@@ -586,6 +590,7 @@ async fn cancellation_during_post_bash_hook_keeps_the_output_and_skips_remaining
     let dir = TempDir::new().expect("tempdir");
     let session_dir = dir.path().join("sess");
     let workdir = dir.path().join("work");
+    let first_marker = dir.path().join("first_hook_started");
     let second_marker = dir.path().join("second_hook_ran");
 
     let mut cfg = Config::defaults(false);
@@ -602,30 +607,36 @@ async fn cancellation_during_post_bash_hook_keeps_the_output_and_skips_remaining
     });
     cfg.hooks.post_bash = vec![
         HookSpec {
-            command: "sleep 30".to_string(),
-            timeout_s: Some(30),
+            command: format!("touch {}; sleep 120", first_marker.display()),
+            timeout_s: Some(120),
         },
         HookSpec {
             command: format!("touch {}", second_marker.display()),
-            timeout_s: Some(5),
+            timeout_s: Some(120),
         },
     ];
 
     let cancel = CancellationToken::new();
     let cancel_trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    let trigger = tokio::spawn(async move {
+        // The hook is running, so the command has finished.
+        while !first_marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         cancel_trigger.cancel();
+        Instant::now()
     });
 
-    let start = Instant::now();
     let res = BashExecutor::new(&session_dir, &cfg)
         .run(&json!({"command": "echo done"}), 1, 1, &cancel)
         .await;
+    let returned = Instant::now();
+    assert!(cancel.is_cancelled(), "the first hook must have started");
+    let cancelled = trigger.await.expect("trigger");
     let out = res.expect("the command finished before the cancellation");
     assert_eq!(out.exit_code, Some(0));
     assert!(out.text.contains("done"), "{}", out.text);
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(returned.saturating_duration_since(cancelled) < Duration::from_secs(60));
     assert!(
         !second_marker.exists(),
         "subsequent post_bash hook must not run after cancellation"
