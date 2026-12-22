@@ -884,7 +884,15 @@ mod tests {
     fn a_prompt_may_start_with_a_hyphen_unless_it_is_a_flag() {
         let prompt =
             |args: &[&str]| Cli::try_parse_from([&["barehand"], args].concat()).map(|c| c.prompt);
-        for text in ["- fix the bug", "-", "-x", "--jsonl", "--=x"] {
+        for text in [
+            "- fix the bug",
+            "-",
+            "-x",
+            "--jsonl",
+            "--=x",
+            "-cH",
+            "-Hfoo",
+        ] {
             assert_eq!(prompt(&["-p", text]).unwrap().as_deref(), Some(text));
         }
         assert_eq!(
