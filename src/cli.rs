@@ -673,6 +673,22 @@ mod signal_tests {
             assert_eq!(signals.ended(), Some(Sig::Hup));
         }
     }
+
+    /// A blocked task must not turn a signal that came with the hangup into a later one.
+    #[tokio::test]
+    async fn a_signal_with_a_hangup_is_dropped_also_when_polled_late() {
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
+        let mut signals = Signals::with_pending_hangup().await;
+        assert_eq!(signals.next().await, Sig::Hup);
+        // SAFETY: the handler is installed.
+        unsafe { libc::raise(libc::SIGINT) };
+        std::thread::sleep(HANGUP_WINDOW * 2);
+        let next = tokio::time::timeout(HANGUP_WINDOW, signals.next()).await;
+        assert!(next.is_err(), "{next:?}");
+        // SAFETY: as above.
+        unsafe { libc::raise(libc::SIGINT) };
+        assert_eq!(signals.next().await, Sig::Int);
+    }
 }
 
 /// Which signal arrived, or which one a command stands for.

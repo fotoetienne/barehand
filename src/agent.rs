@@ -1811,12 +1811,24 @@ impl Agent {
         }
     }
 
+    /// The signal that [`Agent::handle_signals`] caught and that decides the exit code, also
+    /// when the run then failed instead of ending as `interrupted`.
+    pub fn caught_signal(&self) -> Option<InterruptSignal> {
+        match self.signal.load(Ordering::SeqCst) {
+            libc::SIGTERM => Some(InterruptSignal::Term),
+            libc::SIGINT => Some(InterruptSignal::Int),
+            // Windows has no `SIGHUP`.
+            #[cfg(unix)]
+            libc::SIGHUP => Some(InterruptSignal::Hup),
+            _ => None,
+        }
+    }
+
     /// Runs the whole session to a final status, as `barehand -p` does: resume, run the
     /// task, write `log/result.md`, and map the status to an exit code. After
     /// [`Agent::handle_signals`], `SIGINT`, `SIGTERM`, and `SIGHUP` cancel the turn, close
     /// open tool calls, and end the run as `interrupted`.
     pub async fn run_headless(&mut self) -> Result<HeadlessOutcome, AgentError> {
-        let signal = self.signal.clone();
         self.failure_recorded = false;
         self.result_error = None;
         let result = self.run_headless_inner().await;
@@ -1824,15 +1836,7 @@ impl Agent {
             Ok(o) => o,
             Err(e) => self.record_crash(&e),
         };
-        let sig = match signal.load(Ordering::SeqCst) {
-            libc::SIGTERM => Some(InterruptSignal::Term),
-            libc::SIGINT => Some(InterruptSignal::Int),
-            // Windows has no `SIGHUP`.
-            #[cfg(unix)]
-            libc::SIGHUP => Some(InterruptSignal::Hup),
-            _ => None,
-        };
-        let exit_code = outcome.status.headless_exit_code(sig);
+        let exit_code = outcome.status.headless_exit_code(self.caught_signal());
         Ok(HeadlessOutcome {
             status: outcome.status,
             summary: outcome.text,
@@ -3521,7 +3525,9 @@ impl HangupWindow {
 
     /// Closes the window when its time is over; never resolves without an open one. Poll it
     /// after the signals: one that arrived in time then still counts as such if the task was
-    /// blocked for longer.
+    /// blocked for longer. One that arrived late during such a block looks the same, since Tokio
+    /// does not tell when, and is dropped too: the user can send it again, but a cleanup that
+    /// was cut off is lost.
     pub async fn close(&mut self) {
         match self.0 {
             Some(end) => tokio::time::sleep_until(end).await,

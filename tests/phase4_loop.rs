@@ -1192,6 +1192,19 @@ mod binary {
         spawn_with_sighup(env, dir, libc::SIG_DFL)
     }
 
+    /// Stops the process and waits until it is stopped: `SIGCONT` would undo a `SIGSTOP` that is
+    /// still pending.
+    fn stop(pid: i32) {
+        let mut status = 0;
+        // SAFETY: `pid` is our own child, not reaped yet, and `status` outlives the call. A stopped
+        // child is reported but not reaped.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+            assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        }
+        assert!(libc::WIFSTOPPED(status), "{status}");
+    }
+
     /// `SIGHUP` as by default, whatever the test runner inherited (`nohup`).
     fn default_sighup(cmd: &mut Command) {
         use std::os::unix::process::CommandExt;
@@ -1858,52 +1871,72 @@ mod binary {
         assert_eq!(events.last().unwrap()["status"], "interrupted");
     }
 
-    /// The second `SIGHUP` of a closed terminal can arrive when the session is saved already.
+    /// Moves to the process group of `barehand`, so the end of the run waits for it.
+    const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) } open(F, ">ended")'"#;
+
+    /// Signals can still arrive when a run ended by `SIGHUP` is over: the second one of a closed
+    /// terminal, or one that was sent together with it. `session_end` must come out in any case.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_repeated_sighup_does_not_cut_off_session_end() {
+    async fn a_signal_after_a_hung_up_run_does_not_cut_off_session_end() {
         use std::io::{BufRead, BufReader, Read};
-        // The message overfills the pipe, so `session_end` waits for the reader.
-        let env = Env::new(vec![completed(json!([
-            message(&"x".repeat(1 << 20)),
-            bash_item("c1", "touch started; sleep 100", "completed"),
-        ]))])
-        .await;
-        let dir = container(&env, "say a lot, then sleep");
-        let mut cmd = json_command(&env, &dir);
-        default_sighup(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        let pid = child.id() as i32;
-        let started = env.work().join("started");
-        let run = tokio::task::spawn_blocking(move || {
-            while !started.exists() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            // SAFETY: `pid` is our own child, not reaped yet.
-            let hang_up = || assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-            hang_up();
-            let mut stderr = BufReader::new(child.stderr.take().unwrap());
-            let mut line = String::new();
-            while line != "barehand: interrupted\n" {
-                line.clear();
-                assert!(stderr.read_line(&mut line).unwrap() > 0, "early EOF");
-            }
-            hang_up();
-            std::thread::sleep(Duration::from_millis(300));
-            let mut out = Vec::new();
-            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
-            (out, child.wait().unwrap().code())
-        });
-        let (out, code) = or_kill(pid, run).await;
-        assert_eq!(code, Some(129));
-        let events = parse_events(&out);
-        assert_eq!(events.last().unwrap()["type"], "session_end");
-        assert_eq!(disk_meta(&dir)["status"], "interrupted");
+        /// Sends `signal` once the run has ended with `status`. Before that, the cleanup takes
+        /// longer than the time in which signals count as sent together.
+        async fn round(command: &str, status: &'static str, code: i32, signal: i32) {
+            // The message overfills the pipe, so `session_end` waits for the reader.
+            let env = Env::new(vec![completed(json!([
+                message(&"x".repeat(1 << 20)),
+                bash_item("c1", command, "completed"),
+            ]))])
+            .await;
+            let dir = container(&env, "say a lot, then wait");
+            let mut cmd = json_command(&env, &dir);
+            default_sighup(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id() as i32;
+            let work = env.work();
+            let run = tokio::task::spawn_blocking(move || {
+                while !work.join("started").exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // SAFETY: `pid` is our own child, not reaped yet.
+                let send = |sig| assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+                send(libc::SIGHUP);
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::write(work.join("go"), "").unwrap();
+                let mut stderr = BufReader::new(child.stderr.take().unwrap());
+                let mut line = String::new();
+                while line != format!("barehand: {status}\n") {
+                    line.clear();
+                    assert!(stderr.read_line(&mut line).unwrap() > 0, "early EOF");
+                }
+                send(signal);
+                std::thread::sleep(Duration::from_millis(300));
+                let mut out = Vec::new();
+                child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+                (out, child.wait().unwrap().code())
+            });
+            let (out, exit) = or_kill(pid, run).await;
+            assert_eq!(exit, Some(code), "{status}, {signal}");
+            let events = parse_events(&out);
+            let end = events.last().unwrap();
+            assert_eq!(end["type"], "session_end", "{status}, {signal}");
+            assert_eq!(end["status"], status, "{signal}");
+        }
+        // The interrupted run cannot be saved.
+        let unsaved = format!(
+            "t=\"$BAREHAND_SESSION/transcript.json\"; rm \"$t\" && mkdir \"$t\" && {HARD_TO_KILL}"
+        );
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            tokio::join!(
+                round(HARD_TO_KILL, "interrupted", 129, signal),
+                round(&unsaved, "error", 1, signal),
+            );
+        }
     }
 
     /// The end of the run waits for a command that left its process group.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_later_signal_after_sighup_still_ends_the_process_at_once() {
-        const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { exit if -e "go"; select(undef, undef, undef, 0.05) }'"#;
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let env = Env::new(vec![call("c1", HARD_TO_KILL)]).await;
             let dir = container(&env, "run it");
@@ -1931,6 +1964,15 @@ mod binary {
                 .await
                 .expect("the signal ends the process");
             std::fs::write(env.work().join("go"), "").unwrap();
+            // Nobody else ends the command now, and it needs the directory to see `go`.
+            let ended = env.work().join("ended");
+            for _ in 0..600 {
+                if ended.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ended.exists(), "the command did not end");
             assert_eq!(code, Some(128 + signal));
             assert_eq!(disk_meta(&dir)["status"], "running", "nothing was awaited");
         }
@@ -2190,7 +2232,7 @@ mod binary {
     /// `Ctrl-C` while the terminal closes: the kernel may deliver the two in any order.
     #[tokio::test(flavor = "multi_thread")]
     async fn sigint_and_sighup_together_save_the_session_and_exit_129() {
-        async fn round(signals: &[i32]) {
+        async fn round(stopped: bool, signals: [i32; 2]) {
             let env = Env::new(vec![say("never arrives").delay(Duration::from_secs(120))]).await;
             let dir = container(&env, "wait for the signal");
             let child = spawn(&env, &dir);
@@ -2202,9 +2244,16 @@ mod binary {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert!(env.server.request_count() > 0, "no request arrived");
-            for &sig in signals {
-                // SAFETY: `pid` is our own child, not reaped yet.
-                assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+            // SAFETY: `pid` is our own child, not reaped yet.
+            let send = |sig| assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+            if stopped {
+                stop(pid);
+            }
+            for sig in signals {
+                send(sig);
+            }
+            if stopped {
+                send(libc::SIGCONT);
             }
             let out = tokio::time::timeout(Duration::from_secs(30), wait(child))
                 .await
@@ -2219,11 +2268,11 @@ mod binary {
         }
         for _ in 0..5 {
             tokio::join!(
-                round(&[libc::SIGHUP, libc::SIGINT]),
-                round(&[libc::SIGHUP, libc::SIGTERM]),
+                round(false, [libc::SIGHUP, libc::SIGINT]),
+                round(false, [libc::SIGHUP, libc::SIGTERM]),
                 // Both are pending before either is delivered.
-                round(&[libc::SIGSTOP, libc::SIGINT, libc::SIGHUP, libc::SIGCONT]),
-                round(&[libc::SIGSTOP, libc::SIGHUP, libc::SIGINT, libc::SIGCONT]),
+                round(true, [libc::SIGINT, libc::SIGHUP]),
+                round(true, [libc::SIGHUP, libc::SIGINT]),
             );
         }
     }
