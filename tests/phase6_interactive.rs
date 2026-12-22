@@ -974,6 +974,32 @@ async fn a_blank_headless_prompt_leaves_the_session_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_may_start_with_a_hyphen_but_not_be_a_flag() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    for args in [
+        &["-p", "--json"][..],
+        &["-p", "-c"],
+        &["--prompt", "--help"],
+        &["-p", "--"],
+    ] {
+        let (code, out, err) = env.run_to_exit(&env.work(), args).await;
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("is a barehand flag, not a prompt"),
+            "{args:?}: {err}"
+        );
+        assert!(out.is_empty(), "{args:?}: {out}");
+    }
+    assert!(env.session_dirs().is_empty());
+    assert_eq!(env.server.request_count(), 0);
+
+    let dir = env.new_headless(&env.work(), "- fix the bug").await;
+    assert!(first_request_text(&env).contains("- fix the bug"));
+    assert!(transcript_text(&dir).contains("- fix the bug"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn headless_resume_of_an_interactive_session_has_a_turn_cap() {
     // The last reply repeats, so without a cap this run would not end.
     let env = Env::new(vec![say("one"), call("c1", "true")]).await;
