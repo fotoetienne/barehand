@@ -25,12 +25,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthError, resolve_api_key};
 use crate::bash::{BashError, BashExecutor, bash_tool_schema};
-use crate::calltrace::{CallTrace, default_trace_dir};
+use crate::cache_entries::{self, MissCause, explain_edit_miss};
+use crate::calltrace::{CallTrace, TraceReader, default_trace_dir};
 use crate::config::{
     CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
     ProviderKind, ProviderSettings, SessionStatus, append_to_prompt, is_generated_prompt,
-    read_optional_file, redact_url, render_overridden_prompt, rerender_for_tool_mode,
-    strip_appended,
+    min_cache_tokens, read_optional_file, redact_url, render_overridden_prompt,
+    rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{
     AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals,
@@ -141,6 +142,8 @@ struct CallTimes {
     /// Wall time of the whole call, and the backoff sleep in it.
     latency_s: f64,
     retry_sleep: Duration,
+    /// How long after the start of the call the answered attempt was sent.
+    last_attempt_after: Duration,
 }
 
 /// How one `run_turn` ended.
@@ -2143,6 +2146,7 @@ impl Agent {
                     trace_before,
                     latency_s: started.elapsed().as_secs_f64(),
                     retry_sleep: retried.retry_sleep,
+                    last_attempt_after: retried.last_attempt_after,
                 };
                 let resp = match retried.result {
                     Ok(resp) => resp,
@@ -2563,6 +2567,7 @@ impl Agent {
             trace_before,
             latency_s: started.elapsed().as_secs_f64(),
             retry_sleep: retried.retry_sleep,
+            last_attempt_after: retried.last_attempt_after,
         };
         let resp = match retried.result {
             Ok(resp) => resp,
@@ -3056,8 +3061,8 @@ impl Agent {
         call: &CallTimes,
     ) -> Result<Option<f64>, AgentError> {
         // All are about the previous call, so they are read before `account`.
-        let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed)
-            || self.session.meta.transcript_edit_pending;
+        let edited = self.session.meta.transcript_edit_pending;
+        let prefix_changed = std::mem::take(&mut self.session.meta.prefix_changed) || edited;
         let prev = meter::PrevCall::of(&self.session.meta);
         let context_before = self.context_tokens();
         let backend = Some(self.cfg.cache_backend());
@@ -3098,11 +3103,10 @@ impl Agent {
         self.journal_model_call(resp, &model, request, &account);
         // A trace that lost its end, or was deleted, numbers its requests anew: then
         // the index of the previous call may name an attempt of this one.
-        if !prefix_changed
-            && same_backend
-            && let Some(request) = request
-            && let Some(prev_request) = prev.request.filter(|&n| n < call.trace_before)
-        {
+        let compared = request
+            .zip(prev.request.filter(|&n| n < call.trace_before))
+            .filter(|_| same_backend);
+        if !prefix_changed && let Some((request, prev_request)) = compared {
             self.journal_cache_miss(&prev, prev_request, &resp.usage, request);
         }
         if let Some(trace) = &mut self.trace
@@ -3115,6 +3119,12 @@ impl Agent {
         // before the fallible acceptance writes and before any tool side effect, so
         // neither a failed save nor a crash can lose them.
         self.store.persist_meta(&self.session.meta, &meta_path)?;
+        // After the save, because it reads the whole trace.
+        if edited && let Some((request, _)) = compared {
+            // Earlier attempts may have failed long before.
+            let since_sent = call.latency_s - call.last_attempt_after.as_secs_f64();
+            self.journal_edit_miss(&prev, &resp.usage, request, since_sent);
+        }
         self.event(AgentEvent::Usage {
             turn: self.session.meta.turn,
             model: model.clone(),
@@ -3516,6 +3526,54 @@ impl Agent {
                 "wire_prefix_identical": diff.wire_prefix_identical,
                 "first_diff_index": diff.first_diff_index,
                 "first_diff_byte": diff.first_diff_byte,
+            }),
+        );
+    }
+
+    /// Logs `edit_cache_miss` when the first call after an edit of the transcript read little from
+    /// the cache: whether that was to be expected from the entries that were alive, and why.
+    /// Only a diagnostic, like [`Agent::journal_cache_miss`].
+    fn journal_edit_miss(
+        &mut self,
+        prev: &meter::PrevCall,
+        usage: &Usage,
+        request: usize,
+        since_sent_s: f64,
+    ) {
+        // Reading the whole trace takes time, so only for a call that lost most of the cache.
+        if !prev.is_mostly_unread_by(&self.cfg, usage) {
+            return;
+        }
+        let Some(trace_dir) = self.trace.as_ref().map(|t| t.dir().to_path_buf()) else {
+            return;
+        };
+        let Ok(journal) = std::fs::read(self.journal.path()) else {
+            return;
+        };
+        let accepted =
+            cache_entries::accepted_calls(&journal, |model| min_cache_tokens(&self.cfg, model));
+        let sent_at = self.session.meta.last_call_ts - since_sent_s.max(0.0);
+        let miss = TraceReader::open(trace_dir).and_then(|trace| {
+            explain_edit_miss(&trace, &accepted, request, sent_at, usage.cached_tokens)
+        });
+        let Ok(Some(miss)) = miss else {
+            return;
+        };
+        self.journal.emit(
+            self.session.meta.turn,
+            "edit_cache_miss",
+            json!({
+                "request": request,
+                "expected": miss.cause != MissCause::Unexpected,
+                "cause": match miss.cause {
+                    MissCause::Expired => Some("expired"),
+                    MissCause::OutOfLookback => Some("out_of_lookback"),
+                    MissCause::NoEntry => Some("no_entry"),
+                    MissCause::Unexpected => None,
+                },
+                "nearest_entry_tokens": miss.nearest_tokens,
+                "live_entry_tokens": miss.live_tokens,
+                "actual_cached_tokens": usage.cached_tokens,
             }),
         );
     }

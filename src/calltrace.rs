@@ -989,8 +989,25 @@ impl TraceReader {
     /// Reconstructs request `n` and verifies that both its byte length and SHA-256
     /// match the recorded metadata.
     pub fn check(&self, n: usize) -> Result<(), CallTraceError> {
+        self.checked_body(n).map(|_| ())
+    }
+
+    /// [`Self::body`], but an error unless [`Self::check`] passes.
+    pub fn checked_body(&self, n: usize) -> Result<Vec<u8>, CallTraceError> {
         let bytes = self.body(n)?;
-        verify_bytes(n, self.record(n)?, &bytes)
+        verify_bytes(n, self.record(n)?, &bytes)?;
+        Ok(bytes)
+    }
+
+    /// The value stored as `sha`, which request `index` refers to.
+    pub(crate) fn blob_value(&self, index: usize, sha: &str) -> Result<Value, CallTraceError> {
+        self.blobs
+            .get(sha)
+            .ok_or_else(|| CallTraceError::MissingBlob {
+                index,
+                sha: sha.to_string(),
+            })?
+            .as_value()
     }
 
     /// Verifies byte-exact reconstruction for every valid request in the trace.

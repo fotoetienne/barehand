@@ -211,9 +211,13 @@ impl PrevCall {
     /// Whether a call with `usage`, answered at `now_ts`, missed a cache entry that this call
     /// should have left. Whether the prefix was changed on purpose is for the caller to check.
     pub fn is_missed_by(&self, cfg: &Config, usage: &Usage, now_ts: f64) -> bool {
+        now_ts - self.ts <= cache_ttl_s(cfg) && self.is_mostly_unread_by(cfg, usage)
+    }
+
+    /// [`Self::is_missed_by`] whatever the time: the entry may have expired.
+    pub fn is_mostly_unread_by(&self, cfg: &Config, usage: &Usage) -> bool {
         self.ts > 0.0
             && usage.reported
-            && now_ts - self.ts <= cache_ttl_s(cfg)
             && self.context_tokens >= min_cache_tokens(cfg, cfg.request_model())
             && (usage.cached_tokens == 0 || usage.cached_tokens < self.expected_prefix_tokens() / 2)
     }

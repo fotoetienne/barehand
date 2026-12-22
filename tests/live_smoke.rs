@@ -28,6 +28,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use barehand::cache_entries::{accepted_calls, live_entries};
 use barehand::calltrace::{TraceReader, default_trace_dir};
 use barehand::config::{ProviderKind, ShellEnvironmentPolicy};
 use barehand::{Agent, AgentEvent, Config, SessionStatus};
@@ -339,6 +340,100 @@ async fn live_anthropic() {
 #[ignore = "calls a real Chat Completions API; needs BAREHAND_LIVE_TESTS=1"]
 async fn live_openai_chat() {
     smoke(ProviderKind::OpenaiChat).await;
+}
+
+/// Whether reading a longer prefix refreshes the shorter cache entries inside it, which Anthropic
+/// does not document and `barehand::cache_entries` assumes it does not. Takes about 8 minutes.
+///
+/// Request `k` has `2k - 1` messages. The entry behind message 22 is made by request 12 and read
+/// for the last time by request 13. The one behind message 20 is the stride milestone of all
+/// requests from 12 to 21. After more than 5 minutes of activity, the history is cut back to its
+/// first 24 items, so that it goes on after a complete turn as before. The next request has
+/// breakpoints at both, and tells which one was alive.
+#[tokio::test]
+#[ignore = "calls the real Anthropic Messages API for 8 minutes; needs BAREHAND_LIVE_TESTS=1"]
+async fn live_anthropic_reading_a_longer_prefix_does_not_refresh_shorter_entries() {
+    const TTL_S: f64 = 300.0;
+    let Some(mut cfg) = live_config(ProviderKind::Anthropic) else {
+        return;
+    };
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    cfg.workdir = root.path().to_path_buf();
+    cfg.cache_ttl = barehand::config::CacheTtl::FiveMin;
+    cfg.cache_stride = 20;
+    cfg.max_turns = None;
+    cfg.no_tools = true;
+    cfg.status_line = false;
+    cfg.reasoning_effort = "off".into();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let agent = Agent::create(root.path().join("sessions"), cfg)
+        .barehand_home(&home)
+        .interactive(true)
+        .on_event(move |event| sink.lock().unwrap().push(event))
+        .build()
+        .unwrap();
+    let mut live = Live { agent, events };
+
+    // Long enough to tell the entries apart by their size.
+    let prompt = |n: usize| {
+        let filler = format!("Note {n} is only background. ").repeat(60);
+        format!("{filler}\nReply with the single word ok.")
+    };
+    let mut inputs = vec![0];
+    let mut last_read_of_22 = 0.0;
+    for request in 1..=17 {
+        if request > 13 {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+        }
+        let text = match request {
+            1 => format!("{}\n{}", padding(), prompt(1)),
+            n => prompt(n),
+        };
+        let (_, seen) = live.say(&text).await;
+        let turn = live.agent.meta().turn;
+        inputs.push(usage_of(&seen, turn).0);
+        assert_eq!(
+            live.agent.items().len(),
+            2 * request,
+            "one item per message"
+        );
+        if request == 13 {
+            last_read_of_22 = live.agent.meta().last_call_ts;
+        }
+    }
+
+    let session = live.agent.session();
+    let transcript = session.transcript_path();
+    let journal = std::fs::read(session.dir.join("log/journal.jsonl")).unwrap();
+    let trace = TraceReader::open(default_trace_dir(&home, session.session_id.as_str())).unwrap();
+    let accepted = accepted_calls(&journal, |_| 0);
+    let now = barehand::journal::now_ts();
+    assert!(now - last_read_of_22 > TTL_S + 30.0, "waited too short");
+    let alive: Vec<_> = live_entries(&trace, &accepted, now)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.message)
+        .collect();
+    assert!(alive.contains(&20) && !alive.contains(&22), "{alive:?}");
+
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&transcript).unwrap()).unwrap();
+    doc["items"].as_array_mut().unwrap().truncate(24);
+    std::fs::write(&transcript, doc.to_string()).unwrap();
+    let (_, seen) = live.say(&prompt(18)).await;
+    let (_, cached) = usage_of(&seen, live.agent.meta().turn);
+    // Requests 11 and 12 ended with the messages 20 and 22.
+    let (to_20, to_22) = (inputs[11], inputs[12]);
+    eprintln!("read {cached} tokens; message 20 ends at {to_20}, message 22 at {to_22}");
+    assert!(
+        cached < to_22.midpoint(to_20),
+        "the entry at message 22 was alive: longer reads refresh it, or it outlives its TTL"
+    );
+    assert!(
+        cached > to_20.midpoint(inputs[10]),
+        "the entry at message 20 was not read either, so this run shows nothing"
+    );
 }
 
 #[test]

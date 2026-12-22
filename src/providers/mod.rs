@@ -58,6 +58,35 @@ impl<'a> SendContext<'a> {
     }
 }
 
+/// Where each of `items` is among the messages of a request with cache breakpoints, or `None` for
+/// one that is not sent. Only reads.
+#[cfg(feature = "cli")]
+pub(crate) fn wire_indices(
+    cfg: &Config,
+    meta: &Meta,
+    items: &[Value],
+    images_dir: &Path,
+) -> Vec<Option<usize>> {
+    let ctx = SendContext {
+        cfg,
+        meta,
+        system_prompt: "",
+        tools: &[],
+        items,
+        workdir: &cfg.workdir,
+        images_dir,
+        trace: None,
+        observer: None,
+        on_abandoned: None,
+        cancel: CancellationToken::new(),
+    };
+    match cfg.provider {
+        ProviderKind::Anthropic => anthropic::wire_indices(&ctx),
+        ProviderKind::OpenaiChat => chat::wire_indices(&ctx),
+        ProviderKind::OpenaiResponses => (0..items.len()).map(Some).collect(),
+    }
+}
+
 pub type Abandoned<'a> = Option<&'a (dyn Fn() + Send + Sync)>;
 
 /// A request that may be billed. Calls `on_abandoned` when dropped before

@@ -6242,6 +6242,101 @@ async fn an_expected_cache_miss_is_not_logged() {
     assert!(cache_misses(&agent).is_empty(), "expired");
 }
 
+/// Runs three turns on Anthropic, moves the calls in the journal `aged` seconds back, replaces the
+/// history by its first `keep` items, and runs a turn that reads `cached` tokens from the cache.
+/// Returns the `edit_cache_miss` events without `ts`, `turn`, and `kind`.
+async fn edit_misses(aged: f64, keep: usize, cached: u64) -> Vec<Value> {
+    let reply = |read: u64, write: u64| {
+        Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 0, "output_tokens": 5,
+                      "cache_read_input_tokens": read, "cache_creation_input_tokens": write},
+        }))
+    };
+    let env = Env::new(vec![
+        reply(0, 3000),
+        reply(3000, 1000),
+        reply(4000, 1000),
+        reply(cached, 4500 - cached),
+        reply(0, 5000),
+    ])
+    .await;
+    let mut cfg = env.cfg();
+    cfg.provider = barehand::config::ProviderKind::Anthropic;
+    cfg.model = Some("claude-sonnet-4-6".into());
+    cfg.stream = false;
+    cfg.status_line = false;
+    cfg.api_base = Some(env.server.root());
+    let (_, mut agent) = run(&env, cfg.clone()).await;
+    next_turn(&mut agent).await;
+    next_turn(&mut agent).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+
+    let path = dir.join("log/journal.jsonl");
+    let aged_journal: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            event["ts"] = json!(event["ts"].as_f64().unwrap() - aged);
+            format!("{event}\n")
+        })
+        .collect();
+    std::fs::write(&path, aged_journal).unwrap();
+    let path = dir.join("transcript.json");
+    let mut transcript: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    transcript["items"].as_array_mut().unwrap().truncate(keep);
+    std::fs::write(&path, transcript.to_string()).unwrap();
+
+    let mut agent = env.reopen(&dir, cfg);
+    next_turn(&mut agent).await;
+    assert!(cache_misses(&agent).is_empty(), "an edit");
+    // The call after that has no edit, and is judged as ever.
+    next_turn(&mut agent).await;
+    assert_eq!(cache_misses(&agent).len(), 1, "no edit");
+    journal(&agent)
+        .into_iter()
+        .filter(|e| e["kind"] == "edit_cache_miss")
+        .map(|mut e| {
+            let fields = e.as_object_mut().unwrap();
+            for key in ["ts", "turn", "kind"] {
+                fields.shift_remove(key);
+            }
+            e
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_cache_miss_after_an_edit_is_logged_as_expected_or_not() {
+    // The first request ended at item 0 with 3000 tokens, which the edit keeps.
+    assert_eq!(
+        edit_misses(0.0, 1, 0).await,
+        [json!({
+            "request": 3, "expected": false, "cause": null, "nearest_entry_tokens": 3000,
+            "live_entry_tokens": 3000, "actual_cached_tokens": 0,
+        })]
+    );
+    assert_eq!(
+        edit_misses(400.0, 1, 0).await,
+        [json!({
+            "request": 3, "expected": true, "cause": "expired", "nearest_entry_tokens": 3000,
+            "live_entry_tokens": null, "actual_cached_tokens": 0,
+        })]
+    );
+    assert_eq!(
+        edit_misses(0.0, 0, 0).await,
+        [json!({
+            "request": 3, "expected": true, "cause": "no_entry", "nearest_entry_tokens": null,
+            "live_entry_tokens": null, "actual_cached_tokens": 0,
+        })]
+    );
+    // It read the entry before the edit.
+    assert!(edit_misses(0.0, 1, 2000).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_cache_miss_after_resuming_on_another_provider_or_endpoint_is_not_logged() {
     let env = Env::new(vec![say_cached(4000), say_cached(0)]).await;

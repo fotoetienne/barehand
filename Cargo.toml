@@ -98,6 +98,10 @@ name = "phase6_rpc"
 required-features = ["cli"]
 
 [[test]]
+name = "phase8_cache_entries"
+required-features = ["cli"]
+
+[[test]]
 name = "phase8_editor"
 required-features = ["cli"]
 

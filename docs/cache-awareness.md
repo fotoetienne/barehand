@@ -1,6 +1,6 @@
 # Cache timing: savepoint before expiry, resume fresh when cold
 
-Status: accepted, 2026-12-20. The cache clock, the `cache_expired` event, both decisions (without `trace body`), `transcript digest`, the idle countdown, and the interactive 1h TTL are built and described in [design-spec.md](design-spec.md#cold-sessions); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md).
+Status: accepted, 2026-12-20. The cache clock, the `cache_expired` event, both decisions, `transcript digest`, `trace body`, the idle countdown, the interactive 1h TTL, and the live cache entries are built and described in [design-spec.md](design-spec.md#cold-sessions); the rest is not yet built (keep-alive is deferred) and not yet reflected there or in [implementation-plan.md](implementation-plan.md). The assumption behind the live entries is still **unverified**, see [Live cache entries for edits](#live-cache-entries-for-edits-optional).
 
 **Summary.** Barehand tracks when each session's prompt cache expires and makes two decisions with it. Shortly before an idle session's cache expires, it decides whether to ask the model for a savepoint. When the user prompts into a session whose cache has expired, it decides whether to resend the session as usual or continue in a fresh session that reads the old transcript with `bash`. Both decisions are plain code over numbers barehand already records. The only model call they add is the savepoint turn itself.
 
@@ -95,14 +95,14 @@ Decision 1 uses decision 2's limit for sessions with a savepoint, so a savepoint
 
 The model can edit its own transcript, and what an edit costs depends on the nearest live cache entry before the first changed item: the provider reads up to that entry and writes everything after it. Knowing which entries are live tells the model which edit points are cheap, such as collapsing back to the 20-message milestone instead of item 23.
 
-This needs no new state. The call trace already records each request's `cache_points` and timestamp, and `model_call` journal entries record which requests the provider accepted. Because the trace writes each request before transmission, it also contains rejected calls that never refreshed the provider's cache. A pure function, `live_entries(trace, accepted, now)`, considers only confirmed successful calls (ignoring rejected requests), takes for each prefix the last time an accepted request placed a breakpoint there, adds that request's TTL, and returns the entries still within it, with item index, prefix tokens, and seconds left. Deriving it on demand avoids a second copy in `meta.json` that could drift from the trace.
+This needs no new state. The call trace already records each request's `cache_points`, and `model_call` journal entries record which requests the provider accepted, and when. Because the trace writes each request before transmission, it also contains rejected calls that never refreshed the provider's cache. A pure function, `live_entries(trace, accepted, now)`, considers only confirmed successful calls (ignoring rejected requests), takes for each prefix the last time an accepted request placed a breakpoint there, adds the TTL the entry was made with, and returns the entries still within it, with item index, prefix tokens, and seconds left. Deriving it on demand avoids a second copy in `meta.json` that could drift from the trace.
 
 Two uses:
 
 - **For the model:** a read-only `barehand cache points` subcommand prints the live entries, so the model can check before an edit which boundary will hit the cache.
 - **For diagnostics:** an edit turn is excluded from `unexpected_cache_miss` today. With `live_entries`, the harness can log whether the miss was expected (the entry before the edit had expired, or none existed within the 20-block lookback) or a real surprise.
 
-The result is an estimate, like the clock: early eviction and the lookback window both blur it. It rests on one assumption to verify first: that reading a longer prefix does not refresh the shorter entries inside it, so each entry's timer resets only when a request places a breakpoint at that exact prefix. Anthropic documents per-entry refresh on read and the lookback, but not this case.
+The result is an estimate, like the clock: early eviction and the lookback window both blur it. It rests on one assumption that is **not verified yet**: that reading a longer prefix does not refresh the shorter entries inside it, so each entry's timer resets only when a request places a breakpoint at that exact prefix. Anthropic documents per-entry refresh on read and the lookback, but not this case. If the assumption is wrong, `live_entries` reports too few live entries, not too many. A person has to run the live test for it (see [Verification](#verification)), because it costs API credit and takes about 8 minutes.
 
 ## Supporting changes
 
@@ -125,7 +125,12 @@ The result is an estimate, like the clock: early eviction and the lookback windo
 
 - `cache_state`: proptests that `Warm` becomes `Cold` exactly at `last_call_ts + ttl_s`, that `secs_left` never increases as `now` advances, and that a version mismatch is always `Cold`. Tests for another model, provider, or prompt, for switching back, and for forks.
 - Decision functions as pure code in `barehand-core`, with table tests over `(C, S, w, cache_state, status, turns since the last savepoint attempt)`.
-- `live_entries`: unit tests over recorded traces, and one live staged rollback on Anthropic to confirm the assumption above: run 30 turns on the 5m TTL, wait past the TTL of the early turn-level entries while staying active, roll back to item 23, and check that the request hits the stride milestone at 20 and misses the turn-level entry at 23.
+- `live_entries`: unit tests over recorded traces, and one live staged rollback on Anthropic to confirm the assumption above, **which has not been run yet**: 13 quick turns on the 5m TTL, then 4 turns 100 seconds apart, which keep the stride milestone at message 20 warm while the turn-level entry at message 22 passes its TTL. It then rolls back to the first 24 items (a complete turn, so that the new user message is not merged with message 22) and checks that the request reads the entry at 20 and not the one at 22. (With more turns, the milestone would move on to 40.) To run it:
+
+  ```sh
+  BAREHAND_LIVE_TESTS=1 cargo test --test live_smoke \
+    live_anthropic_reading_a_longer_prefix -- --ignored --nocapture
+  ```
 - Savepoint turn: one request, `cached_tokens` near `C`, and no tool calls.
 - Cross-process prefix stability: record a turn's wire body, restart the process, and assert the next request's prefix (with `cache_control` stripped) is byte-identical.
 - Tier 3 benchmark: add a 70-minute gap to the scripted session and compare total spend and pass rate for reopen, fresh without a savepoint, and fresh with an automatic savepoint.
