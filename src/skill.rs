@@ -2,7 +2,7 @@
 //! the binary so it matches the installed version.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Every file in `contrib/skills/barehand/` needs a line here; `tests/skill_cli.rs` fails if one
 /// is missing.
@@ -20,6 +20,14 @@ const SKILLS_DIR: &str = ".agents/skills";
 /// The skills directory the flags select.
 fn skills_dir(project: bool, dir: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(dir) = dir {
+        // Shells leave the `~` of `--dir=~/skills` as it is.
+        if dir.components().next() == Some(Component::Normal("~".as_ref())) {
+            return Err(format!(
+                "the shell did not expand ~ in --dir={0}; write --dir {0} with a space and no \
+                 quotes, or ./{0} for a folder named ~",
+                dir.display()
+            ));
+        }
         return Ok(dir);
     }
     if project {
@@ -64,6 +72,17 @@ fn install_to(target: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
     Ok(written)
 }
 
+/// The line that reports `path` as written. Adds where the file really is if a link leads there,
+/// since that may be in a checkout.
+fn wrote(path: &Path) -> String {
+    match (std::fs::canonicalize(path), std::path::absolute(path)) {
+        (Ok(real), Ok(plain)) if real != plain => {
+            format!("wrote {} (really {})\n", path.display(), real.display())
+        }
+        _ => format!("wrote {}\n", path.display()),
+    }
+}
+
 /// Installs the skill and prints what was written. Returns the exit code.
 pub fn install(project: bool, dir: Option<PathBuf>, force: bool) -> i32 {
     let result = skills_dir(project, dir).and_then(|dir| {
@@ -78,10 +97,7 @@ pub fn install(project: bool, dir: Option<PathBuf>, force: bool) -> i32 {
             return 1;
         }
     };
-    let mut report: String = written
-        .iter()
-        .map(|path| format!("wrote {}\n", path.display()))
-        .collect();
+    let mut report: String = written.iter().map(|path| wrote(path)).collect();
     if written.is_empty() {
         report = format!("{} is already up to date\n", target.display());
     }

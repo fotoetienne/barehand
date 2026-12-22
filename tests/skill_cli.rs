@@ -46,9 +46,11 @@ fn stdout(out: &Output) -> String {
 #[test]
 fn installs_every_file_of_the_skill_into_the_home_directory() {
     let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let report = stdout(&install(home.path(), cwd.path(), &[]));
+    // The temporary directory can be behind a link, which the report would mention.
+    let home = home.path().canonicalize().unwrap();
+    let report = stdout(&install(&home, cwd.path(), &[]));
 
-    let target = home.path().join(".agents/skills/barehand");
+    let target = home.join(".agents/skills/barehand");
     let installed = files(&target);
     assert!(
         installed == files(&source()),
@@ -136,4 +138,41 @@ fn a_broken_link_in_place_of_the_folder_is_named() {
     let err = String::from_utf8_lossy(&out.stderr);
     let expected = format!("cannot create the folder {}:", link.display());
     assert!(err.contains(&expected), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_written_through_a_link_is_reported_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::write(checkout.join("SKILL.md"), "newer").unwrap();
+    let link = root.join("barehand");
+    std::os::unix::fs::symlink(&checkout, &link).unwrap();
+
+    let args = ["--force", "--dir", root.to_str().unwrap()];
+    let report = stdout(&install(&root, &root, &args));
+    let expected = format!(
+        "wrote {} (really {})\n",
+        link.join("SKILL.md").display(),
+        checkout.join("SKILL.md").display()
+    );
+    assert_eq!(report, expected);
+    assert!(link.is_symlink());
+    assert!(files(&checkout) == files(&source()));
+}
+
+#[test]
+fn a_tilde_the_shell_left_in_dir_is_rejected() {
+    let cwd = tempfile::tempdir().unwrap();
+    let out = install(cwd.path(), cwd.path(), &["--dir=~/.claude/skills"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--dir ~/.claude/skills"), "{err}");
+    assert!(!cwd.path().join("~").exists());
+
+    // A folder that really has that name can still be used.
+    stdout(&install(cwd.path(), cwd.path(), &["--dir", "./~"]));
+    assert!(files(&cwd.path().join("~/barehand")) == files(&source()));
 }
