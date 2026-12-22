@@ -91,7 +91,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
     /// Run headless: do this task, print the final reply on stdout. `-` reads the task from stdin.
-    #[arg(short = 'p', long = "prompt")]
+    #[arg(short = 'p', long = "prompt", allow_hyphen_values = true, value_parser = not_a_flag)]
     prompt: Option<String>,
     /// Container mode: read task.md, config.json, and prompt.md from this directory.
     #[arg(long, conflicts_with_all = ["continue_session", "resume"])]
@@ -181,6 +181,33 @@ enum OnCold {
 fn non_blank(raw: &str) -> Result<String, String> {
     if raw.trim().is_empty() {
         return Err("the text is empty".into());
+    }
+    Ok(raw.to_string())
+}
+
+/// A `-p` text may start with `-`, but one of barehand's own flags, alone or as `--flag=value`,
+/// is a forgotten prompt.
+fn not_a_flag(raw: &str) -> Result<String, String> {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    // Adds `--help` and `--version`.
+    cmd.build();
+    // `--` starts the interactive PROMPT, which `-p` excludes.
+    if raw == "--" {
+        return Err("`--` is not a prompt; `-p -` reads a prompt like that from stdin".into());
+    }
+    let long = raw
+        .strip_prefix("--")
+        .map(|l| l.split_once('=').map_or(l, |(name, _)| name));
+    let is_flag = cmd.get_arguments().any(|a| {
+        let longs = a.get_long_and_visible_aliases().unwrap_or_default();
+        let shorts = a.get_short_and_visible_aliases().unwrap_or_default();
+        longs.iter().any(|l| long == Some(l)) || shorts.iter().any(|c| raw == format!("-{c}"))
+    });
+    if is_flag {
+        return Err(format!(
+            "`{raw}` is a barehand flag, not a prompt; `-p -` reads a prompt like that from stdin"
+        ));
     }
     Ok(raw.to_string())
 }
@@ -934,6 +961,49 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_may_start_with_a_hyphen_unless_it_is_a_flag() {
+        let prompt =
+            |args: &[&str]| Cli::try_parse_from([&["barehand"], args].concat()).map(|c| c.prompt);
+        for text in [
+            "- fix the bug",
+            "-",
+            "-x",
+            "--jsonl",
+            "--=x",
+            "-cH",
+            "-Hfoo",
+        ] {
+            assert_eq!(prompt(&["-p", text]).unwrap().as_deref(), Some(text));
+        }
+        assert_eq!(
+            prompt(&["--prompt=- a list"]).unwrap().as_deref(),
+            Some("- a list")
+        );
+        for flag in [
+            "--json",
+            "-c",
+            "--continue",
+            "--help",
+            "-h",
+            "--version",
+            "-p",
+            "--json=1",
+            "--max-cost=1",
+        ] {
+            let err = prompt(&["-p", flag]).unwrap_err();
+            assert!(err.use_stderr(), "{flag}");
+            assert!(
+                err.to_string().contains("is a barehand flag"),
+                "{flag}: {err}"
+            );
+        }
+        for args in [&["-p", "--"][..], &["--prompt=--json"]] {
+            let err = prompt(args).unwrap_err();
+            assert!(err.to_string().contains("not a prompt"), "{args:?}: {err}");
+        }
+    }
 
     #[test]
     fn only_a_run_nobody_cancelled_waits_forever() {
