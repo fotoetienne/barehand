@@ -111,6 +111,22 @@ cargo test --workspace --locked
 
 If you have `just`, `cargo-nextest`, `cargo-deny`, `kani`, and `cargo-mutants` installed, run `just check` for the fast loop or `just verify` for the full verification suite.
 
+### Versions and releases
+
+`barehand --version` names the commit the binary was built from, and marks a build with uncommitted changes:
+
+```text
+barehand 0.1.0 (d68f734 2026-12-20)
+barehand 0.1.0 (d68f734-dirty 2026-12-20)
+```
+
+A build from source without git metadata, such as a crates.io package, prints `barehand 0.1.0`. Its source is the tag `v0.1.0`, so tag every release. With the release commit checked out:
+
+```sh
+git tag -a v0.1.0 -m "barehand 0.1.0"
+git push origin v0.1.0
+```
+
 ## Documentation
 
 These files are built into the binary: `barehand docs` lists them, and `barehand docs <name>` prints one (a prefix such as `design` is enough).

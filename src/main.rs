@@ -83,7 +83,7 @@ fn tls_check(url: &str) -> i32 {
 #[derive(Parser)]
 #[command(
     name = "barehand",
-    version,
+    version = env!("BAREHAND_VERSION"),
     about = "A minimal, Rust-based coding agent harness"
 )]
 struct Cli {
