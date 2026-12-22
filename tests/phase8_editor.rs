@@ -2729,7 +2729,8 @@ async fn a_clipboard_that_fails_as_the_turn_ends_does_not_block_the_prompt() {
     let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
     fake_clipboard(&env, None);
     for name in ["osascript", "wl-paste"] {
-        let script = "#!/bin/sh\ntouch \"$OUT/asked\"; sleep 2; exit 1\n";
+        // Longer than `barehand` waits.
+        let script = "#!/bin/sh\ntouch \"$OUT/asked\"; exec sleep 20\n";
         std::fs::write(env.path("bin").join(name), script).unwrap();
     }
     let term = env.spawn_as(r#"export PATH="$OUT/bin:$PATH" WAYLAND_DISPLAY=w; run "$@"; code=$?"#);
@@ -2741,7 +2742,8 @@ async fn a_clipboard_that_fails_as_the_turn_ends_does_not_block_the_prompt() {
     std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(2).await;
     term.shows_prompt(&["> dra"]).await;
-    assert!(term.output().contains("there is no image on the clipboard"));
+    let out = term.output();
+    assert!(out.contains("does not answer"), "{out:?}");
     // A message for `/paste` is not lost either.
     fake_clipboard(&env, None);
     term.keys("\x01\x0b/paste look\r");
