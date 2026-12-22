@@ -1429,12 +1429,17 @@ fn model_command(printer: &Printer, agent: &mut Agent, args: &[&str]) {
     // Only a preset names one.
     let effort = to.effort.clone();
     match agent.switch(to) {
-        Ok(()) => printer.line(&switched_report(
-            &old,
-            agent.config(),
-            &known,
-            effort.as_deref(),
-        )),
+        Ok(()) => {
+            printer.line(&switched_report(
+                &old,
+                agent.config(),
+                &known,
+                effort.as_deref(),
+            ));
+            if let Some(w) = agent.config().effort_warning() {
+                eprintln!("barehand: warning: {w}");
+            }
+        }
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
             eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }

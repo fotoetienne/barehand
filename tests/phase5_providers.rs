@@ -651,6 +651,22 @@ mod anthropic {
         c.reasoning_effort = "off".into();
         let b = body_for(&c, &items, &[], &[]);
         assert!(b.get("thinking").is_none() && b.get("output_config").is_none());
+        assert_eq!(c.effort_warning(), None);
+
+        // These models always think, so "off" is the lowest effort instead, and says so.
+        for model in [None, Some("claude-opus-5-6"), Some("claude-fable-5-2")] {
+            for effort in ["off", "none"] {
+                c.model = model.map(String::from);
+                c.reasoning_effort = effort.into();
+                let b = body_for(&c, &items, &[], &[]);
+                assert_eq!(b["thinking"], json!({"type": "adaptive"}), "{model:?}");
+                assert_eq!(b["output_config"]["effort"], "low", "{model:?}");
+                let warning = c.effort_warning().expect("a warning");
+                assert!(warning.contains("cannot turn thinking off"), "{warning}");
+            }
+        }
+        c.reasoning_effort = "low".into();
+        assert_eq!(c.effort_warning(), None);
     }
 
     #[test]

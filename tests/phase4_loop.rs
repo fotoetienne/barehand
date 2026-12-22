@@ -3787,6 +3787,97 @@ async fn a_content_schema_422_or_an_unpaired_stream_failure_rolls_back_the_edit(
     }
 }
 
+/// Claude 5.6 refuses thinking whose earlier history was edited. The edit must survive.
+#[tokio::test]
+async fn an_edit_before_a_thinking_block_is_kept_and_the_thinking_removed() {
+    let reasoning =
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    let bound = json!({"error": {"message": "messages.1.content.0: Invalid `signature` in \
+        `thinking` block. The block is bound to a different conversation. Remove the block, or \
+        set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}});
+    let (env, out, agent) = edited_run(
+        &[user_text("task"), reasoning.clone()],
+        &[user_text("EDITED"), reasoning],
+        vec![http_error(400, &bound.to_string()), say("recovered")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 3);
+    let retry = body_json(&env, 2);
+    assert!(retry.contains("EDITED"), "the edit stays: {retry}");
+    assert!(!retry.contains("encrypted_content\":\"abc"), "{retry}");
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+/// The same on the Anthropic wire with the default model and signed thinking blocks.
+#[tokio::test]
+async fn an_anthropic_edit_before_signed_thinking_is_kept_and_the_thinking_removed() {
+    use barehand::config::ProviderKind;
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let bound = json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is \
+            bound to a different conversation. Remove the block, or set \
+            `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}});
+    let env = Env::new(vec![
+        http_error(400, &bound.to_string()),
+        Reply::sse("anthropic_text.sse"),
+    ])
+    .await;
+    let mut items = vec![
+        user("ORIGINAL"),
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": "SIG_ONE"},
+            {"type": "redacted_thinking", "data": "REDACTED"},
+            {"type": "text", "text": "VISIBLE-REPLY"},
+        ]}),
+        user("next"),
+        user("a second message of the same role"),
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "more", "signature": "SIG_TWO"},
+            {"type": "redacted_thinking", "data": "HIDDEN_TWO"},
+            {"type": "text", "text": "SECOND-REPLY"},
+            {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "echo hi"}},
+        ]}),
+        // The tool turn is still active: its thinking goes too, but the pair stays.
+        json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "TOOL-OUTPUT"},
+        ]}),
+    ];
+    let dir = saved_session(&env, &items);
+    let mut cfg = env.cfg();
+    cfg.provider = ProviderKind::Anthropic;
+    cfg.api_base = Some(env.server.root());
+    let mut agent = env.reopen(&dir, cfg);
+    items[0] = user("EDITED");
+    let edited = TranscriptStore::serialize_items(&items).unwrap();
+    write_bytes_atomic(&dir.join("transcript.json"), &edited).unwrap();
+
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert_eq!(env.server.request_count(), 2);
+    let sent = |i: usize| env.server.requests()[i].json();
+    assert_eq!(sent(0)["model"], ProviderKind::Anthropic.default_model());
+    let (first, retry) = (
+        sent(0)["messages"].to_string(),
+        sent(1)["messages"].to_string(),
+    );
+    for thinking in ["SIG_ONE", "REDACTED", "SIG_TWO", "HIDDEN_TWO"] {
+        assert!(first.contains(thinking), "{thinking}: {first}");
+        assert!(!retry.contains(thinking), "{thinking}: {retry}");
+    }
+    for kept in ["EDITED", "VISIBLE-REPLY", "SECOND-REPLY", "TOOL-OUTPUT"] {
+        assert!(retry.contains(kept), "{kept}: {retry}");
+    }
+    for half in [r#""id":"tu_1""#, r#""tool_use_id":"tu_1""#] {
+        assert_eq!(retry.matches(half).count(), 1, "{half}: {retry}");
+    }
+    assert!(!retry.contains("ORIGINAL"), "{retry}");
+    assert!(!agent.meta().transcript_edit_pending);
+    let good = flat(&disk_items(&dir.join(".state/transcript.last_good.json")));
+    assert!(good.contains("EDITED"), "{good}");
+}
+
 #[tokio::test]
 async fn a_pending_edit_without_a_usable_last_good_is_repaired_in_place() {
     let reasoning =

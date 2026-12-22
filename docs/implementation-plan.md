@@ -212,7 +212,7 @@ Overlay `config.json` onto `Config::defaults()` field by field using `serde_json
 
 Anthropic's minimum prefix length varies by model family. Encode a table with `config.min_cache_tokens` override:
 
-- `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-fable-5*`, `claude-mythos*`: `512` tokens.
+- `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-fable-5*`, `claude-mythos*`: `512` tokens.
 - `claude-sonnet-5`, `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-sonnet-4-5`, `claude-3-7-sonnet`: `1024` tokens.
 - `claude-opus-4-7`: `2048` tokens.
 - `claude-opus-4-6`, `claude-opus-4-5`, `claude-haiku-4-5`: `4096` tokens.
@@ -420,7 +420,7 @@ Execute phases strictly in order. Do not advance until every test listed under t
   - Second `SessionLock::acquire` on same session returns `SessionBusy`; dropping `SessionLock` leaves `.state/session.lock` in place.
   - `/fork` creates a new `session_id`, inherits `cache_key`, and copies `.state/images/`.
   - Untrusted folder omits `AGENTS.md` and project skills; trusted folder includes them outermost-first.
-  - `base_model()`, per-model `min_cache_tokens` (including Opus 4.6 = 4096, Sonnet 5 = 1024, Opus 4.7 = 2048, Opus 4.8 = 1024, and Opus 5.5, Fable, and Mythos = 512), per-model Anthropic pricing and `long_above` tiers (including Claude Haiku 5.5 `100_000` and flat Opus 4.8), unrounded `f64` cost accumulation with separate 5m and 1h write counts, `prompt_cache_hint` toggle, exact per-provider `{image_part}` rendering (including single-pass substitution when `transcript_path` contains literal `{image_part}`), and `cache_stride` default (`20`).
+  - `base_model()`, per-model `min_cache_tokens` (including Opus 4.6 = 4096, Sonnet 5 = 1024, Opus 4.7 = 2048, Opus 4.8 = 1024, and Opus 5.6, Sonnet 5.6, Opus 5.5, Fable, and Mythos = 512), per-model Anthropic pricing and `long_above` tiers (including Claude Haiku 5.5 `100_000` and flat Opus 4.8), unrounded `f64` cost accumulation with separate 5m and 1h write counts, `prompt_cache_hint` toggle, exact per-provider `{image_part}` rendering (including single-pass substitution when `transcript_path` contains literal `{image_part}`), and `cache_stride` default (`20`).
 
 ### Phase 1: Bash execution engine, truncation, shellenv, and hooks
 

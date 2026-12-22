@@ -35,14 +35,14 @@ With a custom `api_key_env`, the key comes from that variable, or from `barehand
 Start an interactive session with Anthropic or OpenAI Responses:
 
 ```sh
-./target/release/barehand --provider anthropic --model claude-sonnet-5-5
+./target/release/barehand --provider anthropic --model claude-sonnet-5-6
 ./target/release/barehand --provider openai-responses --model gpt-5.4
 ```
 
 To run a single task headless and print the final reply to stdout, pass `-p`:
 
 ```sh
-./target/release/barehand --provider anthropic --model claude-sonnet-5-5 -p "Summarize this repository."
+./target/release/barehand --provider anthropic --model claude-sonnet-5-6 -p "Summarize this repository."
 ```
 
 Add `--json` to stream events (text, tool calls, usage, errors, and the final status) to stdout as JSON lines while the task runs. The schema is in [docs/design-spec.md](docs/design-spec.md#headless-jsonl-events---json).
@@ -106,7 +106,7 @@ User-level defaults live in `$BAREHAND_HOME/config.json` (default `~/.barehand/c
 ```json
 {
   "provider": "anthropic",
-  "model": "claude-sonnet-5-5",
+  "model": "claude-sonnet-5-6",
   "api_base": "http://127.0.0.1:11434",
   "auth": "none",
   "cache_ttl": "1h",
@@ -125,7 +125,7 @@ A preset is a name for a provider, a model, and a reasoning effort. There are no
   "presets": {
     "sonnet": {
       "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "reasoning_effort": "medium"
     },
     "gpt": {
