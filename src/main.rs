@@ -249,7 +249,7 @@ enum Cmd {
     Skill(SkillCmd),
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum SkillCmd {
     /// Copy the skill built into this binary to ~/.agents/skills/barehand/.
     Install {
