@@ -313,6 +313,10 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert!(!cfg.prompt_cache_hint);
     assert!(Config::defaults(true).prompt_cache_hint);
 
+    // The default Anthropic model must also have known pricing.
+    assert_eq!(ProviderKind::Anthropic.default_model(), "claude-sonnet-5-6");
+    assert!(builtin_pricing(ProviderKind::Anthropic.default_model()).is_some());
+
     // Per-model min_cache_tokens table
     assert_eq!(min_cache_tokens(&cfg, "claude-opus-4-6"), 4096);
     assert_eq!(min_cache_tokens(&cfg, "claude-opus-4-5"), 4096);
@@ -321,7 +325,15 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert_eq!(min_cache_tokens(&cfg, "claude-sonnet-5"), 1024);
     assert_eq!(min_cache_tokens(&cfg, "claude-opus-4-8"), 1024);
     assert_eq!(min_cache_tokens(&cfg, "claude-sonnet-4-6"), 1024);
+    assert_eq!(min_cache_tokens(&cfg, "claude-opus-5-6"), 512);
+    assert_eq!(min_cache_tokens(&cfg, "claude-sonnet-5-6"), 512);
+    assert_eq!(
+        min_cache_tokens(&cfg, "us.anthropic.claude-sonnet-5-6"),
+        512
+    );
+    assert_eq!(min_cache_tokens(&cfg, "Claude-Opus-5-6-latest"), 512);
     assert_eq!(min_cache_tokens(&cfg, "claude-opus-5-5"), 512);
+    assert_eq!(min_cache_tokens(&cfg, "claude-sonnet-5-5"), 512);
     assert_eq!(min_cache_tokens(&cfg, "claude-fable"), 512);
     assert_eq!(min_cache_tokens(&cfg, "claude-mythos"), 512);
 
@@ -471,6 +483,7 @@ fn anthropic_pricing_modifiers_apply_fast_geo_and_regional_premiums() {
     for (model, input, output, read) in [
         ("claude-fable-5-2", 16.0, 80.0, 0.40),
         ("claude-mythos-5-2", 16.0, 80.0, 0.40),
+        ("claude-opus-5-6", 8.0, 40.0, 0.40),
         ("claude-opus-5-5", 8.0, 40.0, 0.40),
         ("claude-opus-5", 10.0, 50.0, 1.0),
     ] {
@@ -495,10 +508,9 @@ fn anthropic_pricing_modifiers_apply_fast_geo_and_regional_premiums() {
         PricingModifiers::default()
     );
     // Models without fast rates ignore the flag.
-    assert_eq!(
-        builtin_pricing_with("claude-sonnet-4-6", fast),
-        builtin_pricing("claude-sonnet-4-6")
-    );
+    for m in ["claude-sonnet-4-6", "claude-sonnet-5-6"] {
+        assert_eq!(builtin_pricing_with(m, fast), builtin_pricing(m), "{m}");
+    }
 
     // inference_geo=us: 1.1x for 4.6+, including Haiku 5.5's long tier; not for 4.5.
     let base = builtin_pricing("claude-haiku-5-5").unwrap();
@@ -507,10 +519,13 @@ fn anthropic_pricing_modifiers_apply_fast_geo_and_regional_premiums() {
         builtin_pricing_with("claude-haiku-5-5", geo),
         Some(scaled(&base, 1.1))
     );
-    assert_eq!(
-        builtin_pricing_with("claude-opus-4-6", geo),
-        Some(scaled(&builtin_pricing("claude-opus-4-6").unwrap(), 1.1))
-    );
+    for m in ["claude-opus-4-6", "claude-opus-5-6", "claude-sonnet-5-6"] {
+        assert_eq!(
+            builtin_pricing_with(m, geo),
+            Some(scaled(&builtin_pricing(m).unwrap(), 1.1)),
+            "{m}"
+        );
+    }
     for m in [
         "claude-opus-4-5",
         "claude-sonnet-4-5",
@@ -579,6 +594,7 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
         ("claude-mythos-5-1", (10.0, 12.50, 20.0, 0.25, 50.0), None),
         ("claude-fable-5", (10.0, 12.50, 20.0, 1.0, 50.0), None),
         ("claude-mythos-5", (10.0, 12.50, 20.0, 1.0, 50.0), None),
+        ("claude-opus-5-6", (4.0, 5.0, 8.0, 0.20, 20.0), None),
         ("claude-opus-5-5", (4.0, 5.0, 8.0, 0.20, 20.0), None),
         ("claude-opus-5", (5.0, 6.25, 10.0, 0.50, 25.0), None),
         ("claude-opus-4-8", (5.0, 6.25, 10.0, 0.50, 25.0), None),
@@ -587,6 +603,7 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
         ("claude-opus-4-5", (5.0, 6.25, 10.0, 0.50, 25.0), None),
         ("claude-opus-4-1", (15.0, 18.75, 30.0, 1.50, 75.0), None),
         ("claude-opus-4", (15.0, 18.75, 30.0, 1.50, 75.0), None),
+        ("claude-sonnet-5-6", (2.0, 2.50, 4.0, 0.10, 10.0), None),
         ("claude-sonnet-5-5", (2.0, 2.50, 4.0, 0.10, 10.0), None),
         ("claude-sonnet-5", (2.0, 2.50, 4.0, 0.20, 10.0), None),
         ("claude-sonnet-4-6", (3.0, 3.75, 6.0, 0.30, 15.0), None),
@@ -694,6 +711,20 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
         ("claude-opus-4-20250514", "claude-opus-4"),
         ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
         ("US.Anthropic.Claude-Opus-5-5", "claude-opus-5-5"),
+        ("us.anthropic.claude-opus-5-6", "claude-opus-5-6"),
+        ("eu.anthropic.claude-opus-5-6", "claude-opus-5-6"),
+        ("apac.anthropic.claude-opus-5-6", "claude-opus-5-6"),
+        ("global.anthropic.claude-opus-5-6", "claude-opus-5-6"),
+        ("claude-opus-5-6-latest", "claude-opus-5-6"),
+        ("claude-opus-5-6-20261221", "claude-opus-5-6"),
+        ("US.Anthropic.Claude-Opus-5-6", "claude-opus-5-6"),
+        ("us.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("eu.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("apac.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("global.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("claude-sonnet-5-6-latest", "claude-sonnet-5-6"),
+        ("claude-sonnet-5-6-20261221", "claude-sonnet-5-6"),
+        ("US.Anthropic.Claude-Sonnet-5-6", "claude-sonnet-5-6"),
     ];
     for (prefixed, canonical) in gateway_equivalents {
         // Regional and multi-region profiles carry a 10% premium over global rates.
@@ -715,9 +746,9 @@ fn anthropic_builtin_pricing_table_matches_listed_rates() {
     // Unknown minor versions, unlisted models, and unrecognized suffixes must report
     // unknown cost (None) instead of falling back to another model's prefix.
     for unknown in [
-        "claude-opus-5-6",
+        "claude-opus-5-7",
         "claude-opus-4-9",
-        "claude-sonnet-5-6",
+        "claude-sonnet-5-7",
         "claude-haiku-5",
         "claude-mythos-preview",
         "claude-3-7-sonnet",
