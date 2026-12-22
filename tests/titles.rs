@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mock_server::{MockServer, Reply};
+use regex::Regex;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -135,7 +136,12 @@ impl Env {
         ] {
             text = text.replace(part, name);
         }
-        text
+        // The end of the meter line, see `meter::status_line`.
+        let elapsed = Regex::new(r#"(\[harness\] turn [^"\\]* \| )\d+\.\d min elapsed"#).unwrap();
+        assert!(elapsed.is_match(&text), "no elapsed time in {text}");
+        elapsed
+            .replace_all(&text, "${1}ELAPSED min elapsed")
+            .into_owned()
     }
 }
 
