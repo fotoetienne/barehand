@@ -6,6 +6,7 @@
 mod mock_server;
 
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -20,10 +21,12 @@ use tempfile::TempDir;
 
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
+const CTRL_L: &str = "\x0c";
 const UP: &str = "\x1b[A";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
 const COLUMNS: u16 = 80;
+const ROWS: u16 = 24;
 
 fn completed(output: Value) -> Reply {
     let data = json!({"type": "response.completed", "response": {
@@ -102,7 +105,7 @@ impl Env {
         }
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
-            ws_row: 24,
+            ws_row: ROWS,
             ws_col: COLUMNS,
             ws_xpixel: 0,
             ws_ypixel: 0,
@@ -165,8 +168,18 @@ impl Env {
         let child = cmd.spawn().unwrap();
         let writer = Arc::new(Mutex::new(std::fs::File::from(master)));
         let out = Arc::new(Mutex::new(String::new()));
-        answer_queries(writer.clone(), out.clone());
-        Term { child, writer, out }
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            nonzero(ROWS),
+            nonzero(COLUMNS),
+            10_000,
+        )));
+        answer_queries(writer.clone(), out.clone(), screen.clone());
+        Term {
+            child,
+            writer,
+            out,
+            screen,
+        }
     }
 
     /// Text of the last user message in request `n`.
@@ -202,13 +215,18 @@ impl Env {
     }
 }
 
-/// Collects the terminal output and answers what a terminal answers: the cursor position, and
-/// the device attributes without the kitty keyboard protocol.
-fn answer_queries(tty: Arc<Mutex<std::fs::File>>, out: Arc<Mutex<String>>) {
+/// Collects the terminal output, draws it on `screen`, and answers what a terminal answers: the
+/// cursor position, and the device attributes without the kitty keyboard protocol.
+fn answer_queries(
+    tty: Arc<Mutex<std::fs::File>>,
+    out: Arc<Mutex<String>>,
+    screen: Arc<Mutex<vt100::Parser>>,
+) {
     let mut reader = tty.lock().unwrap().try_clone().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut answered = 0;
+        let mut drawn = 0;
         // The start of a character that a read cut off.
         let mut cut: Vec<u8> = Vec::new();
         while let Ok(n) = reader.read(&mut buf) {
@@ -223,22 +241,38 @@ fn answer_queries(tty: Arc<Mutex<std::fs::File>>, out: Arc<Mutex<String>>) {
             };
             text.push_str(&String::from_utf8_lossy(&cut[..whole]));
             cut.drain(..whole);
-            while let Some((at, query, reply)) = [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?62c")]
+            while let Some((at, query)) = ["\x1b[6n", "\x1b[c"]
                 .iter()
-                .filter_map(|(q, r)| text[answered..].find(q).map(|at| (at, *q, *r)))
+                .filter_map(|q| text[answered..].find(q).map(|at| (at, *q)))
                 .min()
             {
                 answered += at + query.len();
+                let mut screen = screen.lock().unwrap();
+                screen.process(&text.as_bytes()[drawn..answered]);
+                drawn = answered;
+                let (row, column) = screen.screen().cursor_position();
+                let reply = match query {
+                    "\x1b[c" => "\x1b[?62c".to_string(),
+                    _ => format!("\x1b[{};{}R", row + 1, column + 1),
+                };
+                drop(screen);
                 let _ = tty.lock().unwrap().write_all(reply.as_bytes());
             }
+            screen.lock().unwrap().process(&text.as_bytes()[drawn..]);
+            drawn = text.len();
         }
     });
+}
+
+fn nonzero(size: u16) -> NonZeroU16 {
+    NonZeroU16::new(size).unwrap()
 }
 
 struct Term {
     child: Child,
     writer: Arc<Mutex<std::fs::File>>,
     out: Arc<Mutex<String>>,
+    screen: Arc<Mutex<vt100::Parser>>,
 }
 
 impl Term {
@@ -268,28 +302,55 @@ impl Term {
 
     fn resize(&self, columns: u16) {
         let size = libc::winsize {
-            ws_row: 24,
+            ws_row: ROWS,
             ws_col: columns,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        let mut screen = self.screen.lock().unwrap();
+        screen
+            .screen_mut()
+            .set_size(nonzero(ROWS), nonzero(columns));
         let fd = self.writer.lock().unwrap().as_raw_fd();
         // SAFETY: a valid fd and winsize.
         assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
     }
 
-    /// The output without what a new editor asks the terminal, which nobody sees.
-    fn shown(&self) -> String {
-        self.output().replace("\x1b[?u\x1b[c", "")
+    /// Every line in the scrollback and on the screen, without spaces at the end.
+    fn lines(&self) -> Vec<String> {
+        let mut parser = self.screen.lock().unwrap();
+        let screen = parser.screen_mut();
+        let columns = screen.size().1.into();
+        screen.set_scrollback(usize::MAX);
+        let mut lines = Vec::new();
+        for offset in (1..=screen.scrollback()).rev() {
+            screen.set_scrollback(offset);
+            lines.extend(screen.rows(0, columns).next());
+        }
+        screen.set_scrollback(0);
+        lines.extend(screen.rows(0, columns));
+        lines.iter().map(|l| l.trim_end().to_string()).collect()
     }
 
-    /// The width of each separator printed so far, made of `dash`.
+    /// The width of each separator, made of `dash`.
     fn separators(&self, dash: char) -> Vec<usize> {
-        let out = self.shown().replace("\x1b[2m", "").replace("\x1b[0m", "");
-        out.split("\r\n")
+        self.lines()
+            .iter()
             .filter(|l| !l.is_empty() && l.chars().all(|c| c == dash))
             .map(|l| l.chars().count())
             .collect()
+    }
+
+    /// Waits until these lines follow each other, with a separator in front of them.
+    async fn shows_prompt(&self, prompt: &[&str]) {
+        wait_until(&format!("{prompt:?} below a separator"), self, || {
+            self.lines().windows(prompt.len() + 1).any(|lines| {
+                lines[0].chars().count() == usize::from(COLUMNS) - 1
+                    && lines[0].chars().all(|c| c == '─')
+                    && lines[1..] == *prompt
+            })
+        })
+        .await;
     }
 
     async fn shows(&self, text: &str) {
@@ -762,21 +823,24 @@ async fn ctrl_c_stops_a_long_output() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_separator_and_styles_mark_each_prompt() {
-    let env = Env::new(vec![say("first"), say("second")], json!({})).await;
+    let env = Env::new(vec![say("first")], json!({})).await;
     let term = env.spawn();
-    term.prompt(1).await;
-    assert_eq!(term.separators('─'), [79]);
+    term.shows_prompt(&[">"]).await;
     // Neither an empty message nor an abandoned draft is followed by output.
     term.keys("\r");
     term.prompt(2).await;
     term.keys("draft");
     term.keys(CTRL_C);
     term.prompt(3).await;
-    assert_eq!(term.separators('─'), [79]);
     term.paste("one\r\x1b[31mtwo");
     term.keys("\r");
+    term.shows_prompt(&[">"]).await;
+    term.shows("first\r\n").await;
     term.prompt(4).await;
-    assert_eq!(term.separators('─'), [79, 79]);
+    wait_until("the second separator", &term, || {
+        term.separators('─') == [79, 79]
+    })
+    .await;
     let out = term.output();
     assert!(out.contains("\x1b[1;32m> \x1b[0m"), "{out:?}");
     assert!(out.contains("\x1b[1mone\x1b[0m"), "{out:?}");
@@ -784,11 +848,14 @@ async fn a_separator_and_styles_mark_each_prompt() {
         out.contains("\r\n  \x1b[0m\x1b[1m [31mtwo\x1b[0m"),
         "{out:?}"
     );
-    // The next separator has the new width.
+    // The separator follows the width.
     term.resize(20);
     term.keys("/cost\r");
     term.prompt(5).await;
-    assert_eq!(term.separators('─'), [79, 79, 19]);
+    wait_until("a narrow separator", &term, || {
+        term.separators('─').last() == Some(&19)
+    })
+    .await;
     term.resize(COLUMNS);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
@@ -803,9 +870,9 @@ async fn plain_prompts_have_a_separator_without_styles() {
 two"; code=$?"#
         ));
         let line = "-".repeat(79);
-        let start = format!("{line}\r\n> one\r\n  two\r\nok\r\n{line}\r\n");
+        let start = [&line, "> one", "  two", "ok", &line, ">"];
         wait_until("the second separator", &term, || {
-            term.shown().contains(&start)
+            term.lines().windows(start.len()).any(|l| l == start)
         })
         .await;
         term.keys("hello\r");
@@ -836,26 +903,129 @@ async fn a_message_from_the_trust_prompt_is_shown_as_a_prompt() {
     assert!(term.separators('─').is_empty());
     term.paste("fix\rthis");
     term.keys("\r");
+    term.shows_prompt(&["> fix", "  this", "ok"]).await;
     term.prompt(2).await;
-    term.shows(
-        "─\x1b[0m\r\n\x1b[1;32m> \x1b[0m\x1b[1mfix\x1b[0m\r\n  \x1b[1mthis\x1b[0m\r\nok\r\n",
-    )
-    .await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+/// More lines than the screen has.
+fn tall() -> Vec<String> {
+    (1..=30).map(|n| format!("line {n}")).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_taller_than_the_screen_is_shown_whole() {
     let env = Env::new(vec![say("ok")], json!({})).await;
-    let term = env.spawn_as(r#"export NO_COLOR=1; run "$@"; code=$?"#);
+    let term = env.spawn();
     term.prompt(1).await;
-    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
-    term.paste(&lines.join("\r"));
+    term.paste(&tall().join("\r"));
     term.keys("\r");
-    let shown = format!("{}\r\n> {}\r\nok\r\n", "-".repeat(79), lines.join("\r\n  "));
-    term.shows(&shown).await;
+    let mut shown: Vec<String> = tall().iter().map(|l| format!("  {l}")).collect();
+    shown[0] = "> line 1".into();
+    shown.push("ok".into());
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    term.shows_prompt(&shown).await;
     term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_screen_keeps_the_separator() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn();
+    term.shows_prompt(&[">"]).await;
+    term.keys("/co");
+    term.keys(CTRL_L);
+    term.prompt(2).await;
+    term.keys("st\r");
+    term.shows_prompt(&["> /cost"]).await;
+    // Also when the separator was above an earlier, empty prompt.
+    term.prompt(3).await;
+    term.keys("\r");
+    term.prompt(4).await;
+    term.keys(CTRL_L);
+    term.prompt(5).await;
+    term.keys("/context\r");
+    term.shows_prompt(&["> /context"]).await;
+    term.prompt(6).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tall_draft_does_not_cost_a_later_prompt_its_separator() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // The next prompt has no separator of its own.
+    term.keys("\r");
+    term.prompt(2).await;
+    // Shortened.
+    term.paste(&format!("/cost{}", "\r".repeat(30)));
+    wait_until("the end of the draft", &term, || {
+        term.screen.lock().unwrap().screen().cursor_position().0 == ROWS - 1
+    })
+    .await;
+    term.keys(&"\x7f".repeat(30));
+    term.keys("\r");
+    term.shows_prompt(&["> /cost"]).await;
+    term.prompt(3).await;
+    // Abandoned.
+    term.paste(&tall().join("\r"));
+    term.shows("line 30").await;
+    term.keys(CTRL_C);
+    term.prompt(4).await;
+    term.keys("/context\r");
+    term.shows_prompt(&["> /context"]).await;
+    term.prompt(5).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_after_a_signal_or_a_suspension_has_a_separator() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn_as(r#"run "$@"; echo STOPPED; fg %1; code=$?"#);
+    term.prompt(1).await;
+    term.keys("unsent");
+    term.shows("unsent").await;
+    env.kill(libc::SIGINT);
+    term.prompt(2).await;
+    // Fills the screen, so that the next prompt is at the bottom.
+    term.keys("/help\r");
+    term.shows_prompt(&["> /help"]).await;
+    term.prompt(3).await;
+    term.keys("one\ntwo");
+    term.shows_prompt(&["> one", "  two"]).await;
+    term.keys("\x1a");
+    term.shows("STOPPED").await;
+    term.prompt(4).await;
+    term.keys("\nthree");
+    term.shows_prompt(&["> one", "  two", "  three"]).await;
+    term.keys(CTRL_C);
+    term.prompt(5).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separator_starts_a_new_line_after_echoed_keys() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    // Before each prompt, `barehand` waits a second for the lock. It warns only the first time.
+    let history = std::fs::File::create(env.path("home/history")).unwrap();
+    history.lock().unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("go\r");
+    term.shows("ok\r\n").await;
+    // The terminal echoes this, and the editor reads it later.
+    term.keys("typed");
+    term.prompt(2).await;
+    term.shows_prompt(&["> typed"]).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }

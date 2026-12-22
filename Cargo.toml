@@ -75,6 +75,7 @@ barehand = { path = ".", default-features = false, features = ["crash-injection"
 axum = "0.8"
 proptest = "1.6"
 tokio-stream = "0.1"
+vt100 = "0.18"
 
 # Runs the `barehand` binary.
 [[test]]
