@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::agent::{Agent, AgentError, trust_decision};
+use crate::agent::{Agent, AgentError, ModelSwitch, trust_decision};
 use crate::cli::{
     Driven, Options, Resuming, Sessions, Sig, Signals, Target, drive_turn, exit_on_signals,
     record_trust, terminate,
@@ -66,6 +66,12 @@ enum Command {
         model: String,
         provider: Option<ProviderKind>,
         effort: Option<String>,
+        api_base: Option<String>,
+        api_key_env: Option<String>,
+        #[serde(default)]
+        send_headers: bool,
+        #[serde(default)]
+        no_key: bool,
     },
     Trust {
         trusted: bool,
@@ -246,6 +252,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         home: opts.home,
         load_config: opts.load_config,
         prompt_override: opts.prompt_override,
+        first_provider: std::sync::OnceLock::new(),
     };
     // Trust is asked about the folder the session will really work in.
     let target = match sessions.resolve(&opts.start) {
@@ -294,7 +301,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         }
     }
 
-    let forked = matches!(target, Target::Fork(_));
+    let forked = matches!(target, Target::Fork { .. });
     let sink = client.out.clone();
     let mut agent = match sessions.open(target, true, |b| b.on_event(move |e| sink.write(&e))) {
         Ok(a) => Box::new(a),
@@ -366,7 +373,22 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
                 model,
                 provider,
                 effort,
-            } => match switch_model(&mut agent, model, provider, effort) {
+                api_base,
+                api_key_env,
+                send_headers,
+                no_key,
+            } => match switch_model(
+                &mut agent,
+                ModelSwitch {
+                    provider,
+                    model: Some(model),
+                    effort,
+                    api_base,
+                    api_key_env,
+                    send_headers,
+                    no_key,
+                },
+            ) {
                 Ok(result) => client.confirm(id, result),
                 Err(e) => client.respond(id, Err(e)),
             },
@@ -483,18 +505,13 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
     }
 }
 
-fn switch_model(
-    agent: &mut Agent,
-    model: String,
-    provider: Option<ProviderKind>,
-    effort: Option<String>,
-) -> Result<Value, String> {
-    if model.trim().is_empty() {
-        return Err("the model is empty".to_string());
-    }
-    agent
-        .switch_model_and_effort(provider, Some(model), effort)
-        .map_err(|e| e.to_string())?;
+fn switch_model(agent: &mut Agent, to: ModelSwitch) -> Result<Value, String> {
+    agent.switch(to).map_err(|e| match e {
+        AgentError::HeadersNotConfirmed { .. } => {
+            format!("{e}. Set \"send_headers\": true to allow it")
+        }
+        e => e.to_string(),
+    })?;
     let cfg = agent.config();
     Ok(json!({
         "provider": cfg.provider,
@@ -506,9 +523,12 @@ fn switch_model(
 /// Everything a client needs to draw the session, without credentials from the configuration.
 fn state(agent: &Agent) -> Result<Value, String> {
     let config = agent.config().to_redacted_json();
+    let mut meta = agent.meta().clone();
+    // They can hold credentials, and `config` has those in use.
+    meta.provider_settings.clear();
     Ok(json!({
         "items": agent.items(),
-        "meta": agent.meta(),
+        "meta": meta,
         "config": config.map_err(|e| e.to_string())?,
     }))
 }
@@ -555,7 +575,11 @@ mod tests {
             Ok(Command::Model {
                 model: "m".into(),
                 provider: None,
-                effort: None
+                effort: None,
+                api_base: None,
+                api_key_env: None,
+                send_headers: false,
+                no_key: false,
             })
         );
     }

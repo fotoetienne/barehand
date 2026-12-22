@@ -3469,3 +3469,117 @@ fn recovery_never_restores_anchors_past_the_end_of_last_good() {
     assert!(!store.rollback_pending(&mut meta).unwrap(), "stage 2");
     assert_eq!(meta.cache_anchors, vec![1]);
 }
+
+/// A store opened again on `env` after a switch from the Responses API to Anthropic, with
+/// `transcript.json` replaced by what `edit` makes of the old and the converted content.
+fn restart_after_switch(
+    edit: impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> (Env, Vec<Value>, Vec<u8>, StartRecovery) {
+    use barehand::config::ProviderKind::{Anthropic, OpenaiResponses};
+    let mut env = Env::new(
+        vec![
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "q"}]}),
+            json!({"type": "function_call", "call_id": "c", "name": "bash", "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "c", "output": "o"}),
+        ],
+        vec![],
+    );
+    let path = env.store.path.clone();
+    let old = fs::read(&path).unwrap();
+    let meta_path = env.meta_path();
+    env.store
+        .switch_api(OpenaiResponses, Anthropic, &mut env.meta, &meta_path)
+        .unwrap();
+    let converted = env.store.items.clone();
+    let edited = edit(&old, &fs::read(&path).unwrap());
+    fs::write(&path, &edited).unwrap();
+    env.store = TranscriptStore::new(env.dir());
+    let dir = env.dir().to_path_buf();
+    let recovered = env
+        .store
+        .recover_on_start(&mut env.meta, &meta_path, &dir, MAX)
+        .unwrap();
+    (env, converted, edited, recovered.branch)
+}
+
+fn stale_edits(env: &Env) -> Vec<Vec<u8>> {
+    let files = fs::read_dir(env.dir().join(".state")).unwrap();
+    files
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("stale_edit."))
+        .map(|path| fs::read(path).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_restart_sets_an_edit_in_the_old_format_aside() {
+    let (env, converted, edited, branch) = restart_after_switch(|old, _| old.to_vec());
+    assert_eq!(branch, StartRecovery::RestoredLastGood);
+    assert_eq!(env.store.items, converted);
+    assert!(!env.meta.transcript_edit_pending);
+    assert_eq!(stale_edits(&env), [edited]);
+    let live = fs::read(&env.store.path).unwrap();
+    assert_eq!(live, TranscriptStore::serialize_items(&converted).unwrap());
+}
+
+#[test]
+fn a_restart_does_not_question_what_was_saved() {
+    // The store itself saved an item that would be refused as an edit.
+    let (mut env, _, _, branch) = restart_after_switch(|_, converted| converted.to_vec());
+    assert_eq!(branch, StartRecovery::Consistent);
+    env.store
+        .items
+        .push(json!({"role": "tool", "tool_call_id": "x", "content": "o"}));
+    let items = env.store.items.clone();
+    let meta_path = env.meta_path();
+    env.store.commit(false, &mut env.meta, &meta_path).unwrap();
+    let dir = env.dir().to_path_buf();
+    let mut store = TranscriptStore::new(&dir);
+    let recovered = store
+        .recover_on_start(&mut env.meta, &meta_path, &dir, MAX)
+        .unwrap();
+    assert_eq!(recovered.branch, StartRecovery::Consistent);
+    assert_eq!(store.items, items);
+    assert!(stale_edits(&env).is_empty());
+}
+
+#[test]
+fn a_restart_adopts_an_edit_in_the_new_format() {
+    let (env, converted, _, branch) = restart_after_switch(|_, converted| {
+        String::from_utf8(converted.to_vec())
+            .unwrap()
+            .replace("\"q\"", "\"edited\"")
+            .into_bytes()
+    });
+    assert_eq!(branch, StartRecovery::PendingEdit);
+    assert!(env.meta.transcript_edit_pending);
+    assert_ne!(env.store.items, converted);
+    assert_eq!(env.store.items[0]["content"][0]["text"], "edited");
+    assert!(stale_edits(&env).is_empty());
+}
+
+#[test]
+fn an_edit_in_the_old_format_is_set_aside_and_the_history_is_saved_again() {
+    let (mut env, converted, _, _) = restart_after_switch(|_, converted| converted.to_vec());
+    // Not saved yet when the edit comes.
+    env.store
+        .items
+        .push(json!({"role": "user", "content": "new"}));
+    let items = env.store.items.clone();
+    env.store.write_inflight(&[json!({"x": 1})]).unwrap();
+    let stale = br#"{"items": [{"type": "message", "role": "user", "content": "old"}]}"#;
+    fs::write(&env.store.path, stale).unwrap();
+    let EditOutcome::SetAside { error, saved_as } = env.load("mid-turn") else {
+        panic!("not set aside");
+    };
+    assert!(error.contains("openai-responses"), "{error}");
+    assert_eq!(fs::read(saved_as).unwrap(), stale);
+    assert_eq!(env.store.items, items);
+    assert_eq!(items[..converted.len()], converted[..]);
+    let live = fs::read(&env.store.path).unwrap();
+    assert_eq!(live, TranscriptStore::serialize_items(&items).unwrap());
+    // The running batch is still recorded.
+    assert!(env.store.read_inflight().unwrap().is_some());
+    assert_eq!(env.load("mid-turn"), EditOutcome::Unchanged);
+}

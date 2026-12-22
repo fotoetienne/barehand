@@ -360,7 +360,8 @@ async fn a_session_from_ready_to_shutdown() {
     for (id, bad) in [
         (
             "m2",
-            json!({"type": "model", "model": "x", "provider": "anthropic", "effort": "high"}),
+            json!({"type": "model", "model": "x", "provider": "anthropic", "effort": "high",
+                   "api_key_env": "BH_TEST_UNSET_KEY"}),
         ),
         ("m3", json!({"type": "model", "model": " "})),
         ("c1", json!({"type": "cancel"})),
@@ -444,6 +445,48 @@ async fn state_has_the_history_but_no_credentials() {
         state["config"]["extra_headers"],
         json!({"x-from-config": "<redacted>", "x-from-flag": "<redacted>"})
     );
+    assert!(!r.to_string().contains("SECRET"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_changes_the_provider() {
+    let env = Env::new(vec![
+        say("one"),
+        Reply::json(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude",
+            "content": [{"type": "text", "text": "two"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        })),
+    ])
+    .await;
+    env.configure(json!({"request_extra": {"authorization": "BODY-SECRET"}}));
+    let mut p = env.ready(&["-H", "x-gate: HEADER-SECRET"]).await;
+    p.submit("the question");
+    p.idle(1).await;
+
+    let mut command = json!({"type": "model", "model": "claude", "provider": "anthropic",
+        "api_base": env.server.root(), "api_key_env": "BH_TEST_API_KEY"});
+    let r = p.ask("m1", command.clone()).await;
+    assert_eq!(r["ok"], false);
+    let error = r["error"].as_str().unwrap();
+    assert!(
+        error.contains("x-gate") && error.contains("send_headers"),
+        "{error}"
+    );
+    command["send_headers"] = true.into();
+    let r = p.ask("m2", command).await;
+    assert_eq!(
+        (&r["result"]["provider"], &r["result"]["model"]),
+        (&json!("anthropic"), &json!("claude")),
+        "{r}"
+    );
+    p.submit("next");
+    assert_eq!(p.idle(2).await["text"], "two");
+    let body = env.server.requests()[1].json();
+    assert!(body["messages"].to_string().contains("the question"));
+    // The settings that are kept for the way back are not shown.
+    let r = p.ask("s", json!({"type": "state"})).await;
+    assert_eq!(r["result"]["meta"]["transcript_format"], "anthropic");
     assert!(!r.to_string().contains("SECRET"), "{r}");
 }
 

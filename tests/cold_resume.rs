@@ -947,3 +947,77 @@ async fn the_trace_path_is_absolute_with_a_relative_home() {
     let path = path.rsplit("\\n").next().unwrap();
     assert!(path.starts_with('/'), "{path:?} in {sent}");
 }
+
+fn say_anthropic(text: &str) -> Reply {
+    Reply::json(&json!({
+        "id": "m", "type": "message", "role": "assistant", "model": "claude",
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": CONTEXT, "output_tokens": 10},
+    }))
+}
+
+/// `/model` with another provider converts the open session; the next prompt then goes to a fresh
+/// session with that provider and its settings, after the headers were confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_switch_continues_in_a_fresh_session_with_the_new_provider() {
+    let env = Env::new(vec![
+        call("c1", "echo ran-it"),
+        say("one"),
+        say_anthropic("two"),
+        say("three"),
+    ])
+    .await;
+    let mut p = env.spawn(&["-H", "x-gate: HEADER-SECRET", "--", "old prompt"]);
+    p.wait_for("one").await;
+    let old = env.other_session(&[]);
+    let command = format!(
+        "/model anthropic claude-new --api-base {} --no-key",
+        env.server.root()
+    );
+    // Refused before anything changes.
+    p.send(&command);
+    p.wait_for("Add --send-headers").await;
+    assert_eq!(meta(&old)["transcript_format"], Value::Null);
+    p.send(&format!("{command} --send-headers"));
+    p.wait_for("model is now claude-new (anthropic)").await;
+    assert_eq!(meta(&old)["transcript_format"], "anthropic");
+
+    p.send("new prompt");
+    p.wait_for("continued in a fresh session").await;
+    p.wait_for("two").await;
+    let fresh = env.other_session(&[&old]);
+    let sent = &env.server.requests()[2];
+    let body = sent.json();
+    assert_eq!(body["model"], "claude-new");
+    assert!(
+        body["messages"].to_string().contains("prior_session"),
+        "{body}"
+    );
+    assert_eq!(sent.header("x-gate"), Some("HEADER-SECRET"));
+    let config = read_json(&fresh.join("config.json"));
+    assert_eq!(config["provider"], "anthropic");
+    assert_eq!(config["model"], "claude-new");
+    assert_eq!(config["api_base"], env.server.root());
+    assert_eq!(config["auth"], "none");
+    let saved = meta(&fresh);
+    assert_eq!(
+        saved["prior_cost_usd"],
+        2.0 * CALL_USD,
+        "the old session's cost"
+    );
+    assert_eq!(
+        saved["provider_settings"]["openai-responses"]["api_base"],
+        env.server.api_base()
+    );
+
+    // Back without naming the address or confirming the headers again: both are known.
+    p.send("/model openai-responses gpt-back");
+    p.wait_for("model is now gpt-back (openai-responses)").await;
+    p.send("last prompt");
+    p.wait_for("three").await;
+    p.finish().await;
+    let sent = env.server.requests()[3].json();
+    assert_eq!(sent["model"], "gpt-back");
+    assert!(sent["input"].is_array(), "{sent}");
+    assert!(!p.text().contains("SECRET"));
+}

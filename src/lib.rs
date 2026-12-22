@@ -28,7 +28,7 @@ pub mod shellenv;
 mod switch_undo;
 pub mod transcript;
 
-pub use agent::{Agent, AgentBuilder};
+pub use agent::{Agent, AgentBuilder, ModelSwitch};
 pub use barehand_core as core;
 pub use config::{Config, PromptOverride, SessionStatus};
 pub use events::AgentEvent;
