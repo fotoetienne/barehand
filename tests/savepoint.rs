@@ -488,14 +488,16 @@ async fn each_condition_stops_it() {
             "cost_cap",
         ),
     ];
-    for (args, extra, stop) in cases {
+    // Each case mostly waits, so they run at the same time.
+    let runs = cases.map(|(args, extra, stop)| async move {
         let env = Env::new(vec![say("one")], extra).await;
         let mut p = env.spawn(args);
         p.send("hello");
         env.wait_for_checks(&[stop]).await;
         assert_eq!(p.finish().await, Some(0));
         assert_eq!(env.server.request_count(), 1, "{args:?}");
-    }
+    });
+    futures_util::future::join_all(runs).await;
 }
 
 /// What another process saved while this one was idle is noticed before the request.

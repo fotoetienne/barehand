@@ -188,7 +188,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-If you have `just`, `cargo-nextest`, `cargo-deny`, `kani`, and `cargo-mutants` installed, run `just check` for the fast loop or `just verify` for the full verification suite.
+If you have `just`, `cargo-nextest`, `cargo-deny`, `kani`, and `cargo-mutants` installed, run `just check` for the fast loop (it leaves out the slowest crash tests, which `just test-all` includes) or `just verify` for the full verification suite.
 
 ### Versions and releases
 
