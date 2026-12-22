@@ -1416,12 +1416,12 @@ pub fn print_digest(home: &Path, session: &str, from: usize) -> i32 {
     }
 }
 
-/// Opens the session that `fresh` was started for, and moves the cost of `fresh` to it.
 /// Whether no command has run in the `fresh` session yet, after which [`reopen`] fails.
 fn can_reopen(fresh: &Agent) -> bool {
     fresh.meta().tool_calls == 0
 }
 
+/// Opens the session that `fresh` was started for, and moves the cost of `fresh` to it.
 /// Fails once a command has run in `fresh`: the old history does not have it, so the model could
 /// run it again.
 fn reopen(ui: &Ui, fresh: &mut Agent, undo: Option<&Undo>) -> Result<Agent, String> {
