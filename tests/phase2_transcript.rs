@@ -770,6 +770,39 @@ fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
     }
 }
 
+/// Items that no accepted request included, saved without a pending edit (a message whose
+/// request failed) or written by an acceptance that failed before `last_good`, are not in
+/// `last_good`, so the rollback of a later edit restores them from the tail.
+#[test]
+fn items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit() {
+    for accept_fails in [false, true] {
+        let case = format!("accept_fails={accept_fails}");
+        let mut env = Env::standard();
+        let accepted = env.last_good();
+        env.store.items.push(user("PRECIOUS"));
+        if accept_fails {
+            env.store.set_crash_hook(|p| p == CrashPoint::Transcript);
+            env.accept().unwrap_err();
+            env.store.clear_crash_hook();
+            assert_eq!(env.last_good(), accepted, "{case}");
+        } else {
+            env.commit(false).unwrap();
+        }
+        assert_eq!(env.tail(), [user("PRECIOUS")], "{case}");
+        env.external_write(&[user("bad")]);
+        adopted(env.load("between turns"));
+        assert!(env.store.rollback_pending(&mut env.meta).unwrap(), "{case}");
+        assert_eq!(
+            env.store.items,
+            [accepted.clone(), vec![user("PRECIOUS")]].concat()
+        );
+        // Once a request with it is accepted, it is in `last_good` and leaves the tail.
+        env.commit(false).unwrap();
+        env.accept().unwrap();
+        assert!(env.tail().is_empty(), "{case}");
+    }
+}
+
 #[test]
 fn a_repair_without_a_pending_edit_also_repairs_the_tail_and_survives_a_rollback() {
     let mut env = Env::standard();

@@ -2729,7 +2729,7 @@ async fn a_rejected_edit_after_a_clean_recovery_keeps_the_recovered_call_and_its
     // What was kept comes from the previous process, not from this turn.
     assert!(
         text.contains(
-            "the messages, tool calls and results added since the last accepted request were kept"
+            "the messages, tool calls and results this process added since the last accepted request were kept"
         ),
         "{text}"
     );

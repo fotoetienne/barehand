@@ -876,6 +876,9 @@ impl TranscriptStore {
         // writes the clean `meta.json` before `last_good` again.
         let mut accepted = meta.clone();
         accepted.set_edit_state(EditState::Clean);
+        // The request held the unsaved items too. Until `last_good` holds them they belong in
+        // the tail, also if this save fails after it rewrote `transcript.json`.
+        self.record_tail();
         // A file holding exactly `self.items` is this store's own write (an earlier attempt
         // failed after its rename), not an edit; rewriting it refreshes the bookkeeping.
         let edited_in_flight = match std::fs::read(&self.path) {
