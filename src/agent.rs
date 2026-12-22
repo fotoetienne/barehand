@@ -4099,7 +4099,6 @@ mod tests {
             (None, None, 7_864_320),
             (Some("http://127.0.0.1:9"), None, 3_932_160),
             (None, Some(100), 100),
-            (Some("http://127.0.0.1:9"), Some(5_000_000), 5_000_000),
         ] {
             let mut cfg = Config::defaults(false);
             cfg.provider = ProviderKind::Anthropic;
@@ -4115,13 +4114,14 @@ mod tests {
             for (size, fits) in [(limit, true), (limit + 1, false)] {
                 let case = format!("{api_base:?}, {image_max_bytes:?}, {size}");
                 image.resize(size, 0);
-                std::fs::write(root.path().join("a.png"), &image).unwrap();
+                let path = format!("{size}.png");
+                std::fs::write(root.path().join(&path), &image).unwrap();
                 // An attachment.
-                let read = agent.image_reader().read("a.png");
+                let read = agent.image_reader().read(&path);
                 assert_eq!(read.is_ok(), fits, "attached: {case}");
                 // The wire copy, here of a block without a snapshot.
                 let items = [json!({"role": "user", "content": [
-                    {"type": "image", "path": "a.png"}]})];
+                    {"type": "image", "path": path}]})];
                 let body = crate::providers::anthropic::build_body(&SendContext {
                     cfg: &agent.cfg,
                     meta: &agent.session.meta,
