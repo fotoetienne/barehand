@@ -20,6 +20,8 @@ mod markdown;
 pub mod meter;
 #[cfg(feature = "cli")]
 mod output;
+#[cfg(feature = "cli")]
+mod picker;
 pub mod providers;
 pub mod resume;
 #[cfg(feature = "cli")]
@@ -28,6 +30,8 @@ pub mod savepoint;
 pub mod session;
 pub mod shellenv;
 mod switch_undo;
+#[cfg(feature = "cli")]
+mod title;
 pub mod transcript;
 
 pub use agent::{Agent, AgentBuilder, ModelSwitch};

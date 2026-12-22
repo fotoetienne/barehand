@@ -27,7 +27,7 @@ workspace = true
 default = ["cli"]
 # The `barehand` binary, its argument parser, its prompt editor, and its Markdown output. The
 # library builds without it.
-cli = ["dep:clap", "dep:nu-ansi-term", "dep:pulldown-cmark", "dep:reedline", "dep:unicode-segmentation", "dep:unicode-width"]
+cli = ["dep:clap", "dep:crossterm", "dep:nu-ansi-term", "dep:pulldown-cmark", "dep:reedline", "dep:unicode-segmentation", "dep:unicode-width"]
 # Test-only crash injection between atomic renames in `transcript.rs`.
 crash-injection = []
 
@@ -40,6 +40,8 @@ required-features = ["cli"]
 barehand-core = { path = "crates/barehand-core", version = "0.1.0" }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"], optional = true }
+# The version `reedline` uses, so that both read keys from the same buffer.
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events"], optional = true }
 futures-util = "0.3"
 glob-match = "0.2"
 hex = "0.4"
@@ -105,6 +107,10 @@ required-features = ["cli"]
 
 [[test]]
 name = "skill_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "titles"
 required-features = ["cli"]
 
 [[test]]

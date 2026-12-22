@@ -187,15 +187,27 @@ pub(crate) fn update_session_json(
     Ok(())
 }
 
-/// The session that `key` in the `session.json` of `session_dir` names.
-fn linked(session_dir: &Path, key: &str) -> Option<String> {
+/// The text that `key` in the `session.json` of `session_dir` has, if that can be read.
+fn session_text(session_dir: &Path, key: &str) -> Option<String> {
     let raw = read_optional_file(&session_dir.join("session.json")).ok()??;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    let name = value.get(key)?.as_str()?;
+    value.get(key)?.as_str().map(str::to_string)
+}
+
+/// The key of the title in `session.json`.
+pub(crate) const TITLE: &str = "title";
+
+/// The title of the session in `session_dir`, as it is in the file.
+pub(crate) fn title_of(session_dir: &Path) -> Option<String> {
+    session_text(session_dir, TITLE).filter(|t| !t.trim().is_empty())
+}
+
+/// The session that `key` in the `session.json` of `session_dir` names.
+fn linked(session_dir: &Path, key: &str) -> Option<String> {
+    let name = session_text(session_dir, key)?;
     // Data on disk that becomes a path.
-    let mut parts = Path::new(name).components();
-    (matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none())
-        .then(|| name.to_string())
+    let mut parts = Path::new(&name).components();
+    (matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()).then_some(name)
 }
 
 /// The name of the session that continues the one in `session_dir`.

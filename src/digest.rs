@@ -51,6 +51,93 @@ pub fn digest(items: &[Value], from: usize) -> String {
     out
 }
 
+/// The first prompt of the user among `items`, without what the harness wrote.
+#[cfg(feature = "cli")]
+pub(crate) fn first_prompt(items: &[Value]) -> Option<&str> {
+    let mut items = items.iter().enumerate();
+    items.find_map(|(index, item)| prompt_in(index, item))
+}
+
+/// The prompt in `item`, the one with this index, if it is a message of the user.
+#[cfg(feature = "cli")]
+fn prompt_in(index: usize, item: &Value) -> Option<&str> {
+    if item["role"] != "user" {
+        return None;
+    }
+    let texts = texts(item);
+    let only = texts.len() == 1;
+    texts
+        .into_iter()
+        .filter_map(|text| match index {
+            0 => without_context(text, only),
+            _ => Some(text),
+        })
+        .find(|text| !text.starts_with("[harness] "))
+}
+
+/// [`first_prompt`] of a `transcript.json`, which can be large: reads only as far as needed. What
+/// comes after the prompt is not checked.
+#[cfg(feature = "cli")]
+pub(crate) fn read_first_prompt(transcript: impl std::io::Read) -> Option<String> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess};
+    use std::fmt::{Formatter, Result as Written};
+
+    /// Fails when it has found the prompt, which ends the reading.
+    struct Search<'a> {
+        found: &'a mut Option<String>,
+        /// This is the list of items, and not the object around it.
+        items: bool,
+    }
+    impl<'de> DeserializeSeed<'de> for Search<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+            input.deserialize_any(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for Search<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut Formatter<'_>) -> Written {
+            f.write_str("a transcript")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut index = 0;
+            while let Some(item) = seq.next_element::<Value>()? {
+                if let Some(prompt) = prompt_in(index, &item) {
+                    *self.found = Some(prompt.to_string());
+                    return Err(A::Error::custom("found"));
+                }
+                index += 1;
+            }
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            if self.items {
+                return Err(A::Error::custom("the items are not a list"));
+            }
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "items" {
+                    map.next_value_seed(Search {
+                        found: &mut *self.found,
+                        items: true,
+                    })?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = None;
+    let search = Search {
+        found: &mut found,
+        items: false,
+    };
+    let reader = std::io::BufReader::new(transcript);
+    let _ = search.deserialize(&mut serde_json::Deserializer::from_reader(reader));
+    found
+}
+
 fn shorten(text: &str) -> String {
     middle_truncate_utf8(text, MAX_CHARS, "\n…[truncated]…\n")
 }

@@ -149,6 +149,7 @@ dependencies = [
  "barehand-core",
  "base64 0.22.1",
  "clap",
+ "crossterm",
  "futures-util",
  "glob-match",
  "hex",

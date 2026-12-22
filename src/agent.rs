@@ -908,6 +908,16 @@ impl MessageQueue {
     }
 }
 
+/// The answer to [`Agent::request_aside`].
+#[cfg(feature = "cli")]
+pub(crate) struct Aside {
+    pub text: String,
+    pub cut_off: bool,
+    pub refused: bool,
+    /// `None` if it is unknown.
+    pub cost_usd: Option<f64>,
+}
+
 /// One session driven by the agent loop. Holds `SessionLock` for its lifetime.
 pub struct Agent {
     session: Session,
@@ -2488,6 +2498,92 @@ impl Agent {
         } else {
             Ok((digest.items, digest.reply_text))
         })
+    }
+
+    // ----- title -----
+
+    /// Sends `text` with `system_prompt` in one request of its own, with the provider of this
+    /// session and `cfg`. It is neither in the history nor in the call trace, and nothing that is
+    /// known about the context and the prompt cache changes. Only the totals count it, and they are
+    /// saved. Gives up after `limit`.
+    ///
+    /// The inner `Err` is that of the request, which the session does not depend on.
+    #[cfg(feature = "cli")]
+    pub(crate) async fn request_aside(
+        &mut self,
+        cfg: &Config,
+        system_prompt: &str,
+        text: &str,
+        limit: std::time::Duration,
+    ) -> Result<Result<Aside, ModelError>, AgentError> {
+        let meta_path = self.session.meta_path();
+        // As in `call_model`: its usage is never silently missing.
+        self.session.meta.settle_usage(false);
+        self.session.meta.usage_pending = true;
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
+
+        // Not that of the session, which has the cache key and the cache anchors.
+        let mut meta = Meta::new(String::new(), String::new(), now_ts(), None);
+        meta.stream_options_rejected_by = self.session.meta.stream_options_rejected_by.clone();
+        let items = [self.provider.user_message(&[text])];
+        let abandoned = AtomicBool::new(false);
+        let on_abandoned = || abandoned.store(true, Ordering::SeqCst);
+        let cancel = self.cancel.child_token();
+        let started = Instant::now();
+        let retried = {
+            let mut ctx = SendContext {
+                cfg,
+                meta: &meta,
+                system_prompt,
+                tools: &[],
+                items: &items,
+                workdir: &cfg.workdir,
+                images_dir: &self.store.images_dir,
+                trace: None,
+                observer: None,
+                on_abandoned: Some(&on_abandoned),
+                cancel: cancel.clone(),
+            };
+            let send = self.provider.send_once(&mut ctx);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                retried = &mut send => retried,
+                () = tokio::time::sleep(limit) => {
+                    cancel.cancel();
+                    send.await
+                }
+            }
+        };
+        let cancelled = matches!(&retried.result, Err(e) if e.is_cancelled());
+        self.session
+            .meta
+            .settle_usage(!cancelled && !abandoned.load(Ordering::SeqCst));
+        let answer = retried.result.map(|resp| {
+            let model = resp.model.as_deref().unwrap_or(cfg.request_model());
+            let account = meter::account_aside(
+                &mut self.session.meta,
+                cfg,
+                model,
+                &resp.usage,
+                started.elapsed().as_secs_f64(),
+                retried.retry_sleep.as_secs_f64(),
+            );
+            Aside {
+                text: self.provider.digest(&resp, false).reply_text,
+                cut_off: resp.status == ResponseStatus::Incomplete,
+                refused: is_refusal(&resp),
+                cost_usd: account.cost_usd,
+            }
+        });
+        self.store.persist_meta(&self.session.meta, &meta_path)?;
+        Ok(answer)
+    }
+
+    /// Records that the model is asked for a title. [`Agent::request_aside`] saves it.
+    #[cfg(feature = "cli")]
+    pub(crate) fn mark_title_attempt(&mut self) {
+        self.session.meta.title_attempted = true;
     }
 
     /// The single call site for the 8-step recovery cascade (`RecoveryCascade.tla`,

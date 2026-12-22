@@ -2321,3 +2321,252 @@ async fn a_turn_started_in_the_background_runs_without_the_prompt() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
+
+// ----- the list of /resume -----
+
+const DOWN: &str = "\x1b[B";
+const OTHER_SCREEN: &str = "\x1b[?1049h";
+const FIRST_SCREEN: &str = "\x1b[?1049l";
+
+/// Writes the files of a session that `/resume` reads. `age_h` hours have passed since its last use.
+fn add_session(env: &Env, id: &str, title: Option<&str>, message: &str, age_h: u64) {
+    let dir = env.path("home/sessions").join(id);
+    std::fs::create_dir_all(dir.join(".state")).unwrap();
+    let write = |name: &str, value: Value| {
+        std::fs::write(dir.join(name), value.to_string()).unwrap();
+    };
+    let context = "<context>\n<environment>\ncwd: /\n</environment>\n</context>";
+    write(
+        "transcript.json",
+        json!({"items": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": context}, {"type": "input_text", "text": message}]}]}),
+    );
+    write("config.json", json!({"workdir": format!("/projects/{id}")}));
+    if let Some(title) = title {
+        write("session.json", json!({"title": title}));
+    }
+    write(
+        ".state/meta.json",
+        json!({"status": "idle", "turn": 3, "cost_usd": 1.25, "cost_known": true}),
+    );
+    let then = std::time::SystemTime::now() - Duration::from_secs(age_h * 3_600);
+    let meta = std::fs::File::options()
+        .write(true)
+        .open(dir.join(".state/meta.json"))
+        .unwrap();
+    meta.set_modified(then).unwrap();
+}
+
+/// Waits until the screen, without the scrollback, has `text`.
+async fn on_screen(term: &Term, text: &str) {
+    wait_until(&format!("{text:?} on the screen"), term, || {
+        let screen = term.screen.lock().unwrap();
+        screen.screen().contents().contains(text)
+    })
+    .await;
+}
+
+fn screen_text(term: &Term) -> String {
+    term.screen.lock().unwrap().screen().contents()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_of_sessions_is_filtered_and_left() {
+    let env = Env::new(vec![], json!({})).await;
+    add_session(&env, "s-one", Some("Fix\x1b[2J the\nparser"), "x", 2);
+    add_session(
+        &env,
+        "s-two",
+        None,
+        "please\x1b]0;evil\x07 update\nthe docs",
+        72,
+    );
+    // Sessions that cannot be read, or only in part.
+    let sessions = env.path("home/sessions");
+    std::fs::create_dir_all(sessions.join("s-empty")).unwrap();
+    std::fs::write(sessions.join("a-file"), "x").unwrap();
+    for (id, meta) in [
+        ("s-bad", "{"),
+        ("s-odd", r#"{"turn": "x", "cost_usd": []}"#),
+    ] {
+        std::fs::create_dir_all(sessions.join(id).join(".state")).unwrap();
+        std::fs::write(sessions.join(id).join(".state/meta.json"), meta).unwrap();
+        for name in ["transcript.json", "session.json", "config.json"] {
+            std::fs::write(sessions.join(id).join(name), b"\xff[").unwrap();
+        }
+    }
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("/resume\r");
+    on_screen(&term, "Resume a session:").await;
+    on_screen(&term, "4/4").await;
+    let screen = screen_text(&term);
+    let line = |text: &str| {
+        let line = screen.lines().find(|l| l.contains(text));
+        line.unwrap_or_else(|| panic!("{text:?} in {screen}"))
+            .to_string()
+    };
+    let first = line("Fix the parser");
+    for part in ["2h", "$1.25", "/projects/s-one"] {
+        assert!(first.contains(part), "{first}");
+    }
+    assert!(line("please update the docs").contains("3d"));
+    // The new session has no message either.
+    let unknown = |l: &&str| l.contains("?  ") && l.contains("(no message)");
+    assert_eq!(screen.lines().filter(unknown).count(), 1, "{screen}");
+    assert!(!screen.contains("s-bad"));
+
+    // Enter does nothing when no session matches.
+    term.keys("parsr");
+    on_screen(&term, "1/4").await;
+    term.keys("qq\r");
+    on_screen(&term, "no session matches").await;
+    let before = term.output().matches(PASTE_ON).count();
+    term.keys("\x1b");
+    wait_until("the prompt", &term, || {
+        term.output().matches(PASTE_ON).count() > before
+    })
+    .await;
+    term.keys("/resume\r");
+    wait_until("the list again", &term, || {
+        term.output().matches(OTHER_SCREEN).count() == 2
+    })
+    .await;
+    on_screen(&term, "4/4").await;
+    term.keys(CTRL_C);
+    term.prompt_after(FIRST_SCREEN).await;
+    term.keys("/session\r");
+    term.shows("cache    ").await;
+    // The list left nothing behind, and no other session was opened.
+    assert!(!screen_text(&term).contains("Resume a session"));
+    assert_eq!(term.output().matches("barehand: session ").count(), 1);
+    assert!(!term.output().contains("evil"));
+    term.prompt_after("cache    ").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enter_opens_the_selected_session_unless_it_is_busy() {
+    let env = Env::new(vec![say("first"), say("second")], json!({})).await;
+    // Two real sessions, of which another process holds the first.
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("alpha topic\r");
+    term.prompt_after("first").await;
+    term.keys("/new\r");
+    wait_until("the new session", &term, || {
+        term.output().matches("barehand: session ").count() == 2
+    })
+    .await;
+    term.prompt_after("barehand: session ").await;
+    term.keys("beta topic\r");
+    term.prompt_after("second").await;
+    let id_with = |text: &str| {
+        let dirs = std::fs::read_dir(env.path("home/sessions")).unwrap();
+        let has = |d: &PathBuf| {
+            let raw = std::fs::read_to_string(d.join("transcript.json"));
+            raw.unwrap().contains(text)
+        };
+        dirs.map(|d| d.unwrap().path()).find(has).unwrap()
+    };
+    let alpha = id_with("alpha topic");
+    let lock = barehand::SessionLock::acquire(&alpha).unwrap();
+    term.keys("/resume\r");
+    on_screen(&term, "2/2").await;
+    term.keys("alpha\r");
+    term.prompt_after("locked by another barehand process")
+        .await;
+    term.keys("/session\r");
+    let beta = id_with("beta topic");
+    let report = format!("dir      {}", beta.display());
+    wait_until("the same session", &term, || {
+        term.output().replace("\r\n", "").contains(&report)
+            || term.lines().concat().contains(&report)
+    })
+    .await;
+    drop(lock);
+
+    term.prompt_after("cache    ").await;
+    term.keys("/resume\r");
+    wait_until("the list again", &term, || {
+        term.output().matches(OTHER_SCREEN).count() == 2
+    })
+    .await;
+    on_screen(&term, "2/2").await;
+    // The open session is the latest, so the other one is selected already.
+    term.keys(DOWN);
+    term.keys("\r");
+    wait_until("the other session", &term, || {
+        term.output().matches("barehand: session ").count() == 3
+    })
+    .await;
+    term.prompt_after("barehand: session ").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_in_the_list_gives_the_terminal_back() {
+    for (sig, code) in [(libc::SIGTERM, 143), (libc::SIGQUIT, 128 + libc::SIGQUIT)] {
+        let env = Env::new(vec![], json!({})).await;
+        let term = env.spawn();
+        term.prompt(1).await;
+        term.keys("/resume\r");
+        on_screen(&term, "1/1").await;
+        env.kill(sig);
+        assert_eq!(env.finish(&term).await, code);
+        assert!(term.output().contains(FIRST_SCREEN));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_terminal_in_the_list_ends_the_session() {
+    let env = Env::new(vec![], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("/resume\r");
+    on_screen(&term, "1/1").await;
+    let pid: i32 = env.read("pid").trim().parse().unwrap();
+    term.close();
+    wait_until("the process to end", &term, || {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_can_be_suspended() {
+    let env = Env::new(vec![], json!({})).await;
+    add_session(&env, "s-one", Some("Fix the parser"), "x", 2);
+    add_session(&env, "s-two", Some("Update the docs"), "x", 3);
+    let term = env.spawn_as(r#"run "$@"; stty -a > "$OUT/stopped"; echo STOPPED; fg %1; code=$?"#);
+    term.prompt(1).await;
+    term.keys("/resume\r");
+    on_screen(&term, "3/3").await;
+    term.keys("docs");
+    on_screen(&term, "1/3").await;
+    term.keys("\x1a");
+    term.shows("STOPPED").await;
+    assert_eq!(env.read("stopped"), env.read("before"));
+    let out = term.output();
+    assert!(out.find(FIRST_SCREEN).unwrap() < out.find("STOPPED").unwrap());
+    // It is back with the same filter.
+    wait_until("the list again", &term, || {
+        term.output().matches(OTHER_SCREEN).count() == 2
+    })
+    .await;
+    on_screen(&term, "Resume a session: docs  1/3").await;
+    term.keys(CTRL_C);
+    wait_until("the end of the list", &term, || {
+        let out = term.output();
+        out.matches(FIRST_SCREEN).count() == 2
+            && out
+                .rfind(FIRST_SCREEN)
+                .is_some_and(|at| out[at..].contains(PASTE_ON))
+    })
+    .await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}

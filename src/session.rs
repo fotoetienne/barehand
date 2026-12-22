@@ -18,7 +18,7 @@ use crate::config::{
     Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
     render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
 };
-use crate::resume::{PriorSession, SAVED_SETTINGS, dir_name, update_session_json};
+use crate::resume::{PriorSession, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json};
 use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
@@ -486,6 +486,9 @@ impl Session {
             )?;
             update_session_json(&dir, |map| {
                 map.insert("resumed_from".into(), dir_name(&prior.dir).into());
+                if let Some(title) = title_of(&prior.dir) {
+                    map.insert(TITLE.into(), title.into());
+                }
             })?;
         }
         write_json_atomic(&dir.join("config.json"), &session_config)?;
@@ -663,11 +666,19 @@ impl Session {
             }
         }
 
+        if let Some(title) = title_of(parent_dir) {
+            update_session_json(&new_dir, |map| {
+                map.insert(TITLE.into(), title.into());
+            })?;
+        }
+
         meta.session_id = new_session_id.as_str().to_string();
         // The index is into the parent's call trace.
         meta.last_call_request = None;
         // The parent logged it in its own journal; the fork's is empty.
         meta.cache_expiry_logged = None;
+        // If the parent has a title, the fork has it too. If not, the fork may ask for one.
+        meta.title_attempted = false;
         write_meta(&new_dir.join(".state").join("meta.json"), &meta)?;
 
         Ok(Self {
