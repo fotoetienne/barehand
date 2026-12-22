@@ -1880,11 +1880,15 @@ mod binary {
     /// Moves to the process group of `barehand`, so the end of the run waits for it.
     const HARD_TO_KILL: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) } open(F, ">ended")'"#;
 
-    /// Signals can still arrive when a run ended by `SIGHUP` is over: the second one of a closed
-    /// terminal, or one that was sent together with it. `session_end` must come out in any case.
+    /// The second `SIGHUP` of a closed terminal can still arrive when the run that the first one
+    /// ended is over, and must not cut off `session_end`. A `SIGINT` or `SIGTERM` as late as that
+    /// was not sent together with the `SIGHUP`, and ends the process at once.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_signal_after_a_hung_up_run_does_not_cut_off_session_end() {
+    async fn only_a_repeated_sighup_after_a_hung_up_run_waits_for_session_end() {
         use std::io::{BufRead, BufReader, Read};
+        /// Like [`HARD_TO_KILL`], but leaves a child in the group of the command, and creates
+        /// `cancelled` when the run kills that one.
+        const REPORTS_CANCEL: &str = r#"sleep 100 & exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); wait(); open(F, ">cancelled"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) }'"#;
         /// Sends `signal` once the run has ended with `status`. Before that, the cleanup takes
         /// longer than the time in which signals count as sent together.
         async fn round(command: &str, status: &'static str, code: i32, signal: i32) {
@@ -1907,7 +1911,13 @@ mod binary {
                 // SAFETY: `pid` is our own child, not reaped yet.
                 let send = |sig| assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
                 send(libc::SIGHUP);
-                std::thread::sleep(Duration::from_millis(300));
+                // The time counts from the arrival of the `SIGHUP`, not from when it was sent.
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while !work.join("cancelled").exists() {
+                    assert!(std::time::Instant::now() < deadline, "not cancelled");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(200));
                 std::fs::write(work.join("go"), "").unwrap();
                 let mut stderr = BufReader::new(child.stderr.take().unwrap());
                 let mut line = String::new();
@@ -1916,12 +1926,20 @@ mod binary {
                     assert!(stderr.read_line(&mut line).unwrap() > 0, "early EOF");
                 }
                 send(signal);
+                if signal != libc::SIGHUP {
+                    // Nobody reads stdout, so only the signal gives this exit code.
+                    return (Vec::new(), child.wait().unwrap().code());
+                }
                 std::thread::sleep(Duration::from_millis(300));
                 let mut out = Vec::new();
                 child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
                 (out, child.wait().unwrap().code())
             });
             let (out, exit) = or_kill(pid, run).await;
+            if signal != libc::SIGHUP {
+                assert_eq!(exit, Some(128 + signal), "{status}");
+                return;
+            }
             assert_eq!(exit, Some(code), "{status}, {signal}");
             let events = parse_events(&out);
             let end = events.last().unwrap();
@@ -1930,11 +1948,11 @@ mod binary {
         }
         // The interrupted run cannot be saved.
         let unsaved = format!(
-            "t=\"$BAREHAND_SESSION/transcript.json\"; rm \"$t\" && mkdir \"$t\" && {HARD_TO_KILL}"
+            "t=\"$BAREHAND_SESSION/transcript.json\"; rm \"$t\" && mkdir \"$t\"; {REPORTS_CANCEL}"
         );
         for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
             tokio::join!(
-                round(HARD_TO_KILL, "interrupted", 129, signal),
+                round(REPORTS_CANCEL, "interrupted", 129, signal),
                 round(&unsaved, "error", 1, signal),
             );
         }

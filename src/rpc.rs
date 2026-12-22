@@ -13,8 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::{Agent, AgentError, ModelSwitch, trust_decision};
 use crate::cli::{
-    Driven, Options, Resuming, Sessions, Sig, Signals, Target, answers_queued, drive_turn, exit_on,
-    exit_on_after_hangup, exit_on_signals, record_trust, terminate,
+    Driven, LateSignals, Options, Resuming, Sessions, Sig, Signals, Target, answers_queued,
+    drive_turn, exit_on, exit_on_signals, record_trust, terminate,
 };
 use crate::config::{ProviderKind, SessionStatus};
 use crate::events::{AgentEvent, JsonlWriter, print_diagnostic};
@@ -216,15 +216,7 @@ pub fn run(opts: Options) -> i32 {
             return 1;
         }
     };
-    let (end, signal) = rt.block_on(run_async(opts, out.clone()));
-    // Everything is saved, and only a slow reader can keep the process from ending, until it has
-    // read nothing for `STALL`. After the signal that ended the session, a `SIGHUP` waits for that:
-    // it can be the repeated one of a closed terminal, which must not cut off `session_end`.
-    match signal {
-        Some(Sig::Hup) => exit_on_after_hangup(&[libc::SIGINT, libc::SIGTERM]),
-        Some(_) => exit_on(&[libc::SIGINT, libc::SIGTERM]),
-        None => exit_on_signals(),
-    }
+    let end = rt.block_on(run_async(opts, out.clone()));
     let last = AgentEvent::session_end(
         end.agent.as_deref(),
         end.status,
@@ -239,22 +231,31 @@ pub fn run(opts: Options) -> i32 {
     end.exit_code
 }
 
-/// Also returns the signal that ended the session.
-async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> (End, Option<Sig>) {
+/// Runs the session until everything is saved. From then on, signals end the process at once.
+async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
     let client = Client {
         lines: spawn_stdin_reader(Some),
         out,
         gone: false,
     };
-    let mut signals = match Signals::new() {
-        Ok(s) => s,
+    let (mut signals, late) = match LateSignals::watch(Signals::new) {
+        Ok(h) => h,
         Err(e) => {
+            exit_on_signals();
             let message = format!("cannot install signal handlers: {e}");
-            return (End::failed(&client, None, message), None);
+            return End::failed(&client, None, message);
         }
     };
     let end = run_session(opts, client, &mut signals).await;
-    (end, signals.ended())
+    // Only a slow reader can still keep the process from ending, until it has read nothing for
+    // `STALL`. After the signal that ended the session, a `SIGHUP` waits for that: it can be the
+    // repeated one of a closed terminal, which must not cut off `session_end`.
+    match signals.ended() {
+        Some(Sig::Hup) => late.exit_on_late(),
+        Some(_) => exit_on(&[libc::SIGINT, libc::SIGTERM]),
+        None => exit_on_signals(),
+    }
+    end
 }
 
 /// The next command, `None` once the client is gone, or the signal that came first. A pending

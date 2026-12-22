@@ -5,6 +5,7 @@
 mod mock_server;
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -872,14 +873,72 @@ async fn sigint_after_sighup_cuts_off_unread_output_only_later() {
     env.requests(1).await;
     let dir = env.session();
     until("the reply", || status(&dir) == "replied").await;
+    // Both are pending before either is delivered, however long this test is held up.
+    stop(p.child.id() as i32);
     p.signal(libc::SIGHUP);
     p.signal(libc::SIGINT);
+    p.signal(libc::SIGCONT);
     until("the save", || status(&dir) == "interrupted").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The `SIGHUP` arrived before the save, so what comes after this is late.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(p.child.try_wait().unwrap(), None);
     p.signal(libc::SIGINT);
     assert_eq!(p.exit_code().await, Some(130));
     assert_eq!(status(&dir), "interrupted");
+}
+
+/// Nothing takes signals while the session is saved between turns, but a late one must count as
+/// soon as that is done, although nobody reads the output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_during_the_save_after_sighup_ends_the_process_once_saved() {
+    async fn round(signal: i32) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let env = Env::new(vec![say(&"x".repeat(300_000))]).await;
+        let mut p = env.spawn_unread(&[]);
+        p.submit("hi");
+        env.requests(1).await;
+        let dir = env.session();
+        until("the reply", || status(&dir) == "replied").await;
+        // The save first looks for edits, so it waits for what comes out of this pipe.
+        let path = dir.join("transcript.json");
+        let saved = std::fs::read(&path).unwrap();
+        let fifo = dir.join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::rename(&fifo, &path).unwrap();
+        p.signal(libc::SIGHUP);
+        // Opens only once the process reads it, which is after it got the `SIGHUP`.
+        let deadline = Instant::now() + LIMIT;
+        let mut pipe = loop {
+            let mut open = std::fs::OpenOptions::new();
+            match open.write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                Ok(pipe) => break pipe,
+                Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENXIO), "{e}"),
+            }
+            assert!(Instant::now() < deadline, "the save did not start");
+            tokio::time::sleep(TICK).await;
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        p.signal(signal);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(p.child.try_wait().unwrap(), None, "not saved yet");
+        // SAFETY: `pipe` is open.
+        assert_eq!(
+            unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, 0) },
+            0
+        );
+        pipe.write_all(&saved).unwrap();
+        drop(pipe);
+        assert_eq!(p.exit_code().await, Some(128 + signal));
+        assert_eq!(status(&dir), "interrupted");
+        assert!(dir.join("log/result.md").exists());
+    }
+    tokio::join!(round(libc::SIGINT), round(libc::SIGTERM));
 }
 
 #[tokio::test(flavor = "multi_thread")]

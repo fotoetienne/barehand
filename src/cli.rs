@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -245,28 +248,140 @@ pub(crate) fn exit_on(signals: &[libc::c_int]) {
 #[cfg(not(unix))]
 pub fn exit_on_signals() {}
 
-/// [`exit_on_signals`] after a `SIGHUP` ended the run. A signal that was sent together with it,
-/// or the second `SIGHUP` of a closed terminal, may arrive only now and must not cut off the
-/// last output, so signals end the process only after a moment. Until then Tokio's handlers
-/// take them.
+/// Takes the place of [`exit_on_signals`] when a `SIGHUP` ended the run. A `SIGINT` or `SIGTERM`
+/// that was sent together with it must not cut off the last output, but a later one ends the
+/// process as soon as everything is saved. The signal handler itself notes when a signal arrives,
+/// so none gets lost between the handlers of the run and those for the last output, however busy
+/// the machine is.
+pub struct LateSignals(#[cfg(unix)] Arc<Late>);
+
 #[cfg(unix)]
-pub fn exit_on_signals_after_hangup() {
-    exit_on_after_hangup(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
+struct Late {
+    start: Instant,
+    /// When the last `SIGHUP` arrived, in nanoseconds since `start`; 0 before the first. A
+    /// repeated one restarts the window on purpose, as [`HangupWindow::open`] does: a signal can
+    /// have been sent together with that one too.
+    hangup: AtomicU64,
+    /// The first `SIGINT` or `SIGTERM` more than [`HANGUP_WINDOW`] after it, or 0.
+    late: AtomicI32,
+    saved: AtomicBool,
+}
+
+/// Whether a `SIGINT` or `SIGTERM` that arrives at `now` was sent after the `SIGHUP` that arrived
+/// at `hangup` (0: none has), and not together with it. Both as in [`Late::hangup`].
+#[cfg(unix)]
+fn is_late(hangup: u64, now: u64) -> bool {
+    hangup != 0 && now.saturating_sub(hangup) > HANGUP_WINDOW.as_nanos() as u64
+}
+
+#[cfg(unix)]
+impl Late {
+    /// Never 0. Async-signal-safe, as `clock_gettime` is.
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64 + 1
+    }
+
+    /// Runs in the signal handler: it may only use atomics, the clock, and `_exit`.
+    fn arrived(&self, sig: libc::c_int) {
+        if sig == libc::SIGHUP {
+            self.hangup.store(self.now(), Ordering::SeqCst);
+            return;
+        }
+        // `hangup` first, so that `now` is not the earlier one.
+        let hangup = self.hangup.load(Ordering::SeqCst);
+        if !is_late(hangup, self.now()) {
+            return;
+        }
+        let _ = self
+            .late
+            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+        // `saved` is set before `late` is read there, so one of the two sees the signal.
+        if self.saved.load(Ordering::SeqCst) {
+            self.exit_if_late();
+        }
+    }
+
+    fn exit_if_late(&self) {
+        let sig = self.late.load(Ordering::SeqCst);
+        if sig != 0 {
+            // SAFETY: `_exit` is async-signal-safe.
+            unsafe { libc::_exit(128 + sig) }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl LateSignals {
+    /// Runs `install`, which installs the handlers of the run, and watches for the rest of the
+    /// process. A `SIGHUP` is noted before those handlers see it, so the run cannot act on one
+    /// that is not noted yet. One that arrives during this call kills the process, as before it.
+    /// Watches nothing if `SIGHUP` is ignored (`nohup`).
+    pub fn watch<T, E: From<std::io::Error>>(
+        install: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
+        let late = Arc::new(Late {
+            start: Instant::now(),
+            hangup: AtomicU64::new(0),
+            late: AtomicI32::new(0),
+            saved: AtomicBool::new(false),
+        });
+        let note = |sig| {
+            let late = late.clone();
+            // SAFETY: `arrived` is async-signal-safe.
+            unsafe { signal_hook_registry::register(sig, move || late.arrived(sig)) }
+        };
+        let watches = !crate::agent::signal_ignored(libc::SIGHUP);
+        if watches {
+            // Actions run in the order in which they were registered.
+            note(libc::SIGHUP)?;
+        }
+        let installed = install()?;
+        if watches {
+            note(libc::SIGINT)?;
+            note(libc::SIGTERM)?;
+            if late.hangup.load(Ordering::SeqCst) != 0 {
+                // The handlers of the run may have missed it.
+                // SAFETY: plain calls; the default action ends the process.
+                unsafe {
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                    libc::raise(libc::SIGHUP);
+                }
+            }
+        }
+        Ok((installed, Self(late)))
+    }
+
+    /// Call it when a `SIGHUP` ended the run and everything is saved. Ends the process with
+    /// `128 + signal` if a late `SIGINT` or `SIGTERM` has arrived, and from now on at once when
+    /// one does. A repeated `SIGHUP` has no effect.
+    pub(crate) fn exit_on_late(&self) {
+        self.0.saved.store(true, Ordering::SeqCst);
+        self.0.exit_if_late();
+    }
+
+    /// Like that, but a `SIGHUP` ends the process too after a moment. Until then it can be the
+    /// second one of a closed terminal, which must not cut off the last output.
+    pub fn exit_on_signals_after_hangup(&self) {
+        self.exit_on_late();
+        let later = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(HANGUP_WINDOW);
+            exit_on(&[libc::SIGHUP]);
+        });
+        if later.is_err() {
+            exit_on(&[libc::SIGHUP]);
+        }
+    }
 }
 
 #[cfg(not(unix))]
-pub fn exit_on_signals_after_hangup() {}
-
-/// [`exit_on_signals_after_hangup`] for `signals` only.
-#[cfg(unix)]
-pub(crate) fn exit_on_after_hangup(signals: &'static [libc::c_int]) {
-    let later = std::thread::Builder::new().spawn(move || {
-        std::thread::sleep(HANGUP_WINDOW);
-        exit_on(signals);
-    });
-    if later.is_err() {
-        exit_on(signals);
+impl LateSignals {
+    pub fn watch<T, E: From<std::io::Error>>(
+        install: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
+        Ok((install()?, Self()))
     }
+
+    pub fn exit_on_signals_after_hangup(&self) {}
 }
 
 // ----- folder trust -----
@@ -999,6 +1114,70 @@ impl Signals {
 #[cfg(all(test, unix))]
 mod signal_tests {
     use super::*;
+
+    #[test]
+    fn a_signal_is_late_only_after_the_window_of_the_last_hangup() {
+        let window = HANGUP_WINDOW.as_nanos() as u64;
+        assert!(!is_late(0, 1), "no hangup yet");
+        assert!(!is_late(0, 10 * window), "no hangup yet");
+        let first = 5;
+        assert!(!is_late(first, first));
+        assert!(!is_late(first, first + window));
+        assert!(is_late(first, first + window + 1));
+        assert!(!is_late(first, first - 1), "the hangup came meanwhile");
+    }
+
+    /// Runs in a process of its own, which the `SIGHUP` ends.
+    #[test]
+    fn a_hangup_while_the_handlers_are_installed_is_not_lost() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "BH_TEST_HANGUP_DURING_INSTALL";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: plain calls. The test runner may have inherited it as ignored (`nohup`).
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+            let watched = LateSignals::watch(|| {
+                // SAFETY: as above; the handler that notes it is installed.
+                unsafe { libc::raise(libc::SIGHUP) };
+                println!("noted");
+                Ok::<_, std::io::Error>(())
+            });
+            panic!("the process goes on: {}", watched.is_ok());
+        }
+        let name = "cli::signal_tests::a_hangup_while_the_handlers_are_installed_is_not_lost";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGHUP), "{out:?}");
+        // Not killed before that, by the default action.
+        assert!(String::from_utf8_lossy(&out.stdout).contains("noted"));
+    }
+
+    /// Without `saved`, so that nothing ends the test process.
+    #[test]
+    fn a_repeated_hangup_restarts_the_window() {
+        let window = HANGUP_WINDOW.as_nanos() as u64;
+        let late = Late {
+            // Long enough ago for a first `SIGHUP` whose window is over.
+            start: Instant::now() - HANGUP_WINDOW * 100,
+            hangup: AtomicU64::new(1),
+            late: AtomicI32::new(0),
+            saved: AtomicBool::new(false),
+        };
+        assert!(is_late(late.hangup.load(Ordering::SeqCst), late.now()));
+        late.arrived(libc::SIGHUP);
+        let second = late.hangup.load(Ordering::SeqCst);
+        assert!(second > window, "it replaces the first one");
+        assert!(!is_late(second, second + window));
+        assert!(is_late(second, second + window + 1));
+        assert_eq!(late.late.load(Ordering::SeqCst), 0);
+        // The window of the second one is over as well.
+        late.hangup.store(1, Ordering::SeqCst);
+        late.arrived(libc::SIGTERM);
+        late.arrived(libc::SIGINT);
+        assert_eq!(late.late.load(Ordering::SeqCst), libc::SIGTERM, "the first");
+    }
 
     /// The order that cut the cleanup short: the `SIGHUP` is taken before the other arrives.
     #[tokio::test]
