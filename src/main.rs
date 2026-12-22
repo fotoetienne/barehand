@@ -937,12 +937,10 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     // Before `session_start`, whose reader may send a signal right away.
     let handlers = {
         let _runtime = rt.enter();
-        agent
-            .handle_signals()
-            .and_then(|()| Ok(LateSignals::watch()?))
+        LateSignals::watch(|| agent.handle_signals())
     };
     let late = match handlers {
-        Ok(late) => late,
+        Ok(((), late)) => late,
         Err(e) => {
             exit_on_signals();
             return fail_headless(events, Some(&agent), &e.to_string());

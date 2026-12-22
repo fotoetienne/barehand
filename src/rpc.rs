@@ -238,8 +238,7 @@ async fn run_async(opts: Options, out: Arc<JsonlWriter>) -> End {
         out,
         gone: false,
     };
-    let handlers = Signals::new().and_then(|signals| Ok((signals, LateSignals::watch()?)));
-    let (mut signals, late) = match handlers {
+    let (mut signals, late) = match LateSignals::watch(Signals::new) {
         Ok(h) => h,
         Err(e) => {
             exit_on_signals();

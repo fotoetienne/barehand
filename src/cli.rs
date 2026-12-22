@@ -312,35 +312,49 @@ impl Late {
 
 #[cfg(unix)]
 impl LateSignals {
-    /// Starts to watch, for the rest of the process. Call it once the handlers of the run are
-    /// installed: until then a signal would be noted but have no effect. Does nothing if `SIGHUP`
-    /// is ignored (`nohup`).
-    pub fn watch() -> std::io::Result<Self> {
+    /// Runs `install`, which installs the handlers of the run, and watches for the rest of the
+    /// process. A `SIGHUP` is noted before those handlers see it, so the run cannot act on one
+    /// that is not noted yet. One that arrives during this call kills the process, as before it.
+    /// Watches nothing if `SIGHUP` is ignored (`nohup`).
+    pub fn watch<T, E: From<std::io::Error>>(
+        install: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
         let late = Arc::new(Late {
             start: Instant::now(),
             hangup: AtomicU64::new(0),
             late: AtomicI32::new(0),
             saved: AtomicBool::new(false),
         });
-        if !crate::agent::signal_ignored(libc::SIGHUP) {
-            for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-                let late = late.clone();
-                // SAFETY: `arrived` is async-signal-safe.
-                unsafe { signal_hook_registry::register(sig, move || late.arrived(sig)) }?;
+        let note = |sig| {
+            let late = late.clone();
+            // SAFETY: `arrived` is async-signal-safe.
+            unsafe { signal_hook_registry::register(sig, move || late.arrived(sig)) }
+        };
+        let watches = !crate::agent::signal_ignored(libc::SIGHUP);
+        if watches {
+            // Actions run in the order in which they were registered.
+            note(libc::SIGHUP)?;
+        }
+        let installed = install()?;
+        if watches {
+            note(libc::SIGINT)?;
+            note(libc::SIGTERM)?;
+            if late.hangup.load(Ordering::SeqCst) != 0 {
+                // The handlers of the run may have missed it.
+                // SAFETY: plain calls; the default action ends the process.
+                unsafe {
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                    libc::raise(libc::SIGHUP);
+                }
             }
         }
-        Ok(Self(late))
+        Ok((installed, Self(late)))
     }
 
     /// Call it when a `SIGHUP` ended the run and everything is saved. Ends the process with
     /// `128 + signal` if a late `SIGINT` or `SIGTERM` has arrived, and from now on at once when
     /// one does. A repeated `SIGHUP` has no effect.
     pub(crate) fn exit_on_late(&self) {
-        // The `SIGHUP` may have come just before `watch`.
-        let _ = self
-            .0
-            .hangup
-            .compare_exchange(0, self.0.now(), Ordering::SeqCst, Ordering::SeqCst);
         self.0.saved.store(true, Ordering::SeqCst);
         self.0.exit_if_late();
     }
@@ -361,8 +375,10 @@ impl LateSignals {
 
 #[cfg(not(unix))]
 impl LateSignals {
-    pub fn watch() -> std::io::Result<Self> {
-        Ok(Self())
+    pub fn watch<T, E: From<std::io::Error>>(
+        install: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
+        Ok((install()?, Self()))
     }
 
     pub fn exit_on_signals_after_hangup(&self) {}
@@ -1109,6 +1125,33 @@ mod signal_tests {
         assert!(!is_late(first, first + window));
         assert!(is_late(first, first + window + 1));
         assert!(!is_late(first, first - 1), "the hangup came meanwhile");
+    }
+
+    /// Runs in a process of its own, which the `SIGHUP` ends.
+    #[test]
+    fn a_hangup_while_the_handlers_are_installed_is_not_lost() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "BH_TEST_HANGUP_DURING_INSTALL";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: plain calls. The test runner may have inherited it as ignored (`nohup`).
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+            let watched = LateSignals::watch(|| {
+                // SAFETY: as above; the handler that notes it is installed.
+                unsafe { libc::raise(libc::SIGHUP) };
+                println!("noted");
+                Ok::<_, std::io::Error>(())
+            });
+            panic!("the process goes on: {}", watched.is_ok());
+        }
+        let name = "cli::signal_tests::a_hangup_while_the_handlers_are_installed_is_not_lost";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGHUP), "{out:?}");
+        // Not killed before that, by the default action.
+        assert!(String::from_utf8_lossy(&out.stdout).contains("noted"));
     }
 
     /// Without `saved`, so that nothing ends the test process.
