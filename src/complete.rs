@@ -18,8 +18,8 @@ use reedline::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::Agent;
-use crate::attach::{OPENING, escape, expand, read_quoted, read_word};
-use crate::cli::builtin_names;
+use crate::attach::{CLOSING, OPENING, escape, expand, read_quoted, read_word};
+use crate::cli::{builtin_names, is_builtin};
 use crate::input::editor_rows;
 use crate::markdown::{DIM, RESET, sanitize};
 use crate::output::terminal_size;
@@ -96,9 +96,11 @@ impl Completion {
     }
 
     fn command(&self, typed: &str, cursor: usize, after: &str) -> Option<Completed> {
-        // A set, because a skill can have the name of a command, which wins then.
+        // A set, because several skills can have the same name.
         let mut names: BTreeSet<String> = builtin_names().map(str::to_string).collect();
-        names.extend(self.skills.iter().flat_map(SkillPlaces::names));
+        let skills = self.skills.iter().flat_map(SkillPlaces::names);
+        // The command wins, also with a name that is not offered, such as `/quit`.
+        names.extend(skills.filter(|name| !is_builtin(name)));
         // Others cannot be entered, see `command` in `cli.rs`.
         names.retain(|n| n.starts_with(typed) && !n.contains(char::is_whitespace) && is_plain(n));
         let names: Vec<String> = names.into_iter().collect();
@@ -203,18 +205,22 @@ fn mention(before: &str) -> Option<Mention<'_>> {
                     quote: Some(quote),
                 });
             };
-            at += 1 + len;
-        } else {
-            let (_, len) = read_word(rest);
-            if len == rest.len() {
-                return Some(Mention {
-                    start: at,
-                    raw: rest,
-                    quote: None,
-                });
+            // Only a part of the path may be quoted, as in `@"my notes"/a.txt`.
+            if !rest[1 + len..].contains('/') {
+                at += 1 + len;
+                at_start = false;
+                continue;
             }
-            at += len;
         }
+        let (_, len) = read_word(rest);
+        if len == rest.len() {
+            return Some(Mention {
+                start: at,
+                raw: rest,
+                quote: None,
+            });
+        }
+        at += len;
         at_start = false;
     }
     None
@@ -245,9 +251,9 @@ fn is_plain(name: &str) -> bool {
     sanitize(name) == name && !name.contains(char::is_control)
 }
 
-/// The space that ends a completed word, unless there is one.
+/// The space that ends a completed word, unless there is one, or punctuation that closes something.
 fn space_before(after: &str) -> &'static str {
-    if after.starts_with(char::is_whitespace) {
+    if after.starts_with(char::is_whitespace) || after.starts_with(CLOSING) {
         ""
     } else {
         " "
@@ -640,6 +646,30 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_with_any_name_of_a_command_is_not_offered() {
+        let dir = folder(&[]);
+        for name in ["quit", "cost", "quiz"] {
+            let skill = dir.path().join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            let text = format!("---\nname: {name}\ndescription: d\n---\n");
+            std::fs::write(skill.join("SKILL.md"), text).unwrap();
+        }
+        let completion = Completion {
+            skills: Some(SkillPlaces {
+                workdir: dir.path().to_path_buf(),
+                user_home: None,
+                barehand_home: dir.path().to_path_buf(),
+                trust_root: None,
+            }),
+            workdir: dir.path().to_path_buf(),
+        };
+        let done = |text: &str| completion.complete(text, text.len(), Instant::now());
+        assert_eq!(done("/quit"), None);
+        assert_eq!(done("/qui").unwrap().text, "quiz ");
+        assert_eq!(done("/cos").unwrap().text, "cost ");
+    }
+
+    #[test]
     fn paths_are_completed_as_they_have_to_be_written() {
         let dir = folder(&[
             "src/main.rs",
@@ -660,6 +690,8 @@ mod tests {
             ("a\n@sr|", "a\n@src/|"),
             ("@src/mai|", "@src/main.rs |"),
             ("@src/mai| now", "@src/main.rs| now"),
+            ("(@src/mai|)", "(@src/main.rs|)"),
+            ("@src/mai|, then", "@src/main.rs|, then"),
             ("@./src/mai|", "@./src/main.rs |"),
             ("@my|", "@my\\ notes/|"),
             ("@my\\|", "@my\\ notes/|"),
@@ -675,6 +707,10 @@ mod tests {
             ("@gr|", "@größe.txt |"),
             ("@.h|", "@.hidden |"),
             ("@$|", "@\\$HOME.txt |"),
+            ("@\"my notes\"/a|", "@\"my notes\"/a\\ b.txt |"),
+            ("@'my notes'/|", "@'my notes'/a\\ b.txt |"),
+            ("@\"my notes\"|", "@\"my notes\"|"),
+            ("@\"my notes\" a/b @sr|", "@\"my notes\" a/b @src/|"),
             ("@\"my notes\" @sr|", "@\"my notes\" @src/|"),
             // Not a path.
             ("a@sr|", "a@sr|"),

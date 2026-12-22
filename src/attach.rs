@@ -28,7 +28,7 @@ pub(crate) const OPENING: &[char] = &[
 ];
 
 /// What can follow a path without being a part of it.
-const CLOSING: &[char] = &[
+pub(crate) const CLOSING: &[char] = &[
     '.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '”', '’', '“', '»', '›', '…', '，',
     '。', '、', '；', '：', '！', '？', '）', '」', '』', '】',
 ];

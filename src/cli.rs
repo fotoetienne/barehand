@@ -204,6 +204,11 @@ fn builtin(name: &str) -> Option<Builtin> {
     found.map(|b| b.command)
 }
 
+/// Whether `name` is a built-in command, also by one of its other names.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    builtin(name).is_some()
+}
+
 /// The name of each built-in command, without its other names.
 pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
     BUILTINS.iter().map(|b| b.names[0])
