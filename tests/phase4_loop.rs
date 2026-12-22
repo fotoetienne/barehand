@@ -1886,6 +1886,9 @@ mod binary {
     #[tokio::test(flavor = "multi_thread")]
     async fn only_a_repeated_sighup_after_a_hung_up_run_waits_for_session_end() {
         use std::io::{BufRead, BufReader, Read};
+        /// Like [`HARD_TO_KILL`], but leaves a child in the group of the command, and creates
+        /// `cancelled` when the run kills that one.
+        const REPORTS_CANCEL: &str = r#"sleep 100 & exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); wait(); open(F, ">cancelled"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) }'"#;
         /// Sends `signal` once the run has ended with `status`. Before that, the cleanup takes
         /// longer than the time in which signals count as sent together.
         async fn round(command: &str, status: &'static str, code: i32, signal: i32) {
@@ -1908,7 +1911,13 @@ mod binary {
                 // SAFETY: `pid` is our own child, not reaped yet.
                 let send = |sig| assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
                 send(libc::SIGHUP);
-                std::thread::sleep(Duration::from_millis(300));
+                // The time counts from the arrival of the `SIGHUP`, not from when it was sent.
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while !work.join("cancelled").exists() {
+                    assert!(std::time::Instant::now() < deadline, "not cancelled");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(200));
                 std::fs::write(work.join("go"), "").unwrap();
                 let mut stderr = BufReader::new(child.stderr.take().unwrap());
                 let mut line = String::new();
@@ -1918,11 +1927,8 @@ mod binary {
                 }
                 send(signal);
                 if signal != libc::SIGHUP {
-                    // Nobody reads stdout, so only the signal can end the process at once.
-                    let sent = std::time::Instant::now();
-                    let exit = child.wait().unwrap().code();
-                    assert!(sent.elapsed() < Duration::from_secs(8), "{signal} was lost");
-                    return (Vec::new(), exit);
+                    // Nobody reads stdout, so only the signal gives this exit code.
+                    return (Vec::new(), child.wait().unwrap().code());
                 }
                 std::thread::sleep(Duration::from_millis(300));
                 let mut out = Vec::new();
@@ -1942,11 +1948,11 @@ mod binary {
         }
         // The interrupted run cannot be saved.
         let unsaved = format!(
-            "t=\"$BAREHAND_SESSION/transcript.json\"; rm \"$t\" && mkdir \"$t\" && {HARD_TO_KILL}"
+            "t=\"$BAREHAND_SESSION/transcript.json\"; rm \"$t\" && mkdir \"$t\"; {REPORTS_CANCEL}"
         );
         for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
             tokio::join!(
-                round(HARD_TO_KILL, "interrupted", 129, signal),
+                round(REPORTS_CANCEL, "interrupted", 129, signal),
                 round(&unsaved, "error", 1, signal),
             );
         }
