@@ -653,6 +653,7 @@ impl Held {
     }
 
     fn observe(this: Option<&Self>, builder: AgentBuilder) -> AgentBuilder {
+        let builder = builder.on_context_skipped(|skipped| say(&format!("warning: {skipped}")));
         let Some(this) = this else {
             return builder.print_edits_set_aside();
         };

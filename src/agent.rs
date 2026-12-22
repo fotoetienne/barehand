@@ -47,9 +47,9 @@ use crate::providers::{
 use crate::resume::{PriorSession, latest_savepoint};
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{
-    Session, SessionError, SessionLock, build_context_block_in, generate_cache_key,
-    generate_session_id, record_no_tools, sha256_hex, without_tool_hints, write_bytes_atomic,
-    write_meta,
+    Session, SessionError, SessionLock, SkippedContext, build_context_block_in, generate_cache_key,
+    generate_session_id, record_no_tools, sha256_hex, skipped_context, without_tool_hints,
+    write_bytes_atomic, write_meta,
 };
 use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore};
@@ -284,6 +284,7 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
+type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
 
 /// Says where the edits went that were set aside because of a provider switch, except those in
 /// `told`.
@@ -361,6 +362,7 @@ pub struct AgentBuilder {
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
+    context_skipped: Option<ContextSkipped>,
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
 }
@@ -377,6 +379,7 @@ impl AgentBuilder {
             observer: None,
             events: None,
             confirm_events: None,
+            context_skipped: None,
             provider: None,
             prior: None,
         }
@@ -456,6 +459,17 @@ impl AgentBuilder {
         let events = printer.clone();
         self.on_event(move |e| events.event(&e))
             .confirm_events(move || printer.delivered())
+    }
+
+    /// Called by [`Agent::run_headless`] when it writes the first message of a session without
+    /// the project instructions and skills of a folder that has no trust decision. Not called
+    /// for a declined folder, or when there is nothing to load.
+    pub fn on_context_skipped(
+        mut self,
+        f: impl Fn(&SkippedContext) + Send + Sync + 'static,
+    ) -> Self {
+        self.context_skipped = Some(Arc::new(f));
+        self
     }
 
     /// Use this provider instead of building one from the configuration.
@@ -621,6 +635,7 @@ impl AgentBuilder {
             observer: self.observer,
             events: self.events,
             confirm_events: self.confirm_events,
+            context_skipped: self.context_skipped,
             edits_told: Vec::new(),
             hold_edit_reports: false,
             partial_stream: Arc::new(AtomicBool::new(false)),
@@ -940,6 +955,7 @@ pub struct Agent {
     observer: Option<Arc<dyn Fn(StreamEvent) + Send + Sync>>,
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
+    context_skipped: Option<ContextSkipped>,
     /// Set-aside edits that were reported, but not confirmed to be delivered.
     edits_told: Vec<PathBuf>,
     /// See [`Agent::hold_edit_reports`].
@@ -1080,6 +1096,15 @@ impl Agent {
             trusted_root(&self.cfg).as_deref(),
             &self.cfg,
         )
+    }
+
+    fn report_skipped_context(&self) {
+        if let Some(report) = &self.context_skipped
+            && trust_decision(&self.cfg.projects, &self.cfg.workdir).is_none()
+            && let Some(skipped) = skipped_context(&self.cfg.workdir, &self.home, &self.cfg)
+        {
+            report(&skipped);
+        }
     }
 
     /// The `<context>` block of the first message, with the `<prior_session>` section
@@ -1924,6 +1949,10 @@ impl Agent {
         };
         if task.trim().is_empty() {
             return Err(AgentError::Usage("the task is empty".to_string()));
+        }
+        // The context of a `task.md` run never has project instructions.
+        if self.task.is_some() {
+            self.report_skipped_context();
         }
         Ok((context, task))
     }
@@ -3835,6 +3864,32 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn skipped_context_is_not_reported_for_a_blank_task() {
+        let root = tempfile::TempDir::new().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "rules").unwrap();
+        for (task, reports) in [(" \n", 0), ("go", 1)] {
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.api_base = Some("http://127.0.0.1:9/v1".into());
+            cfg.workdir = work.clone();
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = count.clone();
+            let agent = Agent::create(root.path().join("sessions"), cfg)
+                .barehand_home(root.path().join("home"))
+                .task(task)
+                .on_context_skipped(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .build()
+                .unwrap();
+            assert_eq!(agent.first_message().is_ok(), reports == 1);
+            assert_eq!(count.load(Ordering::SeqCst), reports, "{task:?}");
+        }
     }
 
     #[tokio::test]

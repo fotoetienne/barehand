@@ -1103,23 +1103,13 @@ pub fn build_context_block_in(
 
     // <project_instructions> (only if trusted, outermost first from git root to cwd)
     if trusted {
-        let dirs = project_walk_dirs(workdir, walk_root.as_deref());
-        for dir in dirs {
-            let candidate = ["AGENTS.md", "CLAUDE.md"]
-                .into_iter()
-                .map(|name| dir.join(name))
-                .find(|p| p.is_file());
-            if let Some(path) = candidate
-                && let Ok(content) = std::fs::read_to_string(&path)
-                && !content.trim().is_empty()
-            {
-                let body = truncate_instruction(&content, &path);
-                sections.push(format!(
-                    "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-                    path.display(),
-                    body.trim_end()
-                ));
-            }
+        for (path, content) in project_instructions(workdir, walk_root.as_deref()) {
+            let body = truncate_instruction(&content, &path);
+            sections.push(format!(
+                "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+                path.display(),
+                body.trim_end()
+            ));
         }
     }
 
@@ -1130,7 +1120,7 @@ pub fn build_context_block_in(
     }
     if trusted {
         let project_root = walk_root.as_deref().unwrap_or(workdir);
-        for rel in [".agents/skills", ".barehand/skills"] {
+        for rel in PROJECT_SKILL_DIRS {
             for s in scan_skills_dir(&project_root.join(rel)) {
                 skills.insert(collapse_newlines(&s.name), s);
             }
@@ -1160,6 +1150,92 @@ pub fn build_context_block_in(
     }
 
     format!("<context>\n{}\n</context>", sections.join("\n\n"))
+}
+
+/// Where a project keeps its skills, in ascending priority.
+const PROJECT_SKILL_DIRS: [&str; 2] = [".agents/skills", ".barehand/skills"];
+
+/// The instruction files from `walk_root` down to `workdir` with their text, outermost first.
+fn project_instructions(workdir: &Path, walk_root: Option<&Path>) -> Vec<(PathBuf, String)> {
+    project_walk_dirs(workdir, walk_root)
+        .into_iter()
+        .filter_map(|dir| {
+            let path = ["AGENTS.md", "CLAUDE.md"]
+                .into_iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.is_file())?;
+            let content = std::fs::read_to_string(&path).ok()?;
+            (!content.trim().is_empty()).then_some((path, content))
+        })
+        .collect()
+}
+
+/// Project instructions and skills that were left out of the `<context>` block because the
+/// folder has no trust decision. Its `Display` is a warning for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedContext {
+    /// The folder to trust to have them loaded.
+    pub folder: PathBuf,
+    /// The instruction files and skill directories.
+    pub paths: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for SkippedContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Quoted with control characters escaped: a repository chooses its directory names.
+        let paths: Vec<_> = self.paths.iter().map(|p| format!("{p:?}")).collect();
+        let folder = &self.folder;
+        write!(
+            f,
+            "not loaded, because the folder has no trust decision: {}. To load them in new \
+             sessions, answer the trust question of an interactive run in {folder:?}, or set that \
+             folder to true under \"projects\" in $BAREHAND_HOME/config.json. Trust also covers \
+             every folder below it",
+            paths.join(", ")
+        )
+    }
+}
+
+/// What [`build_context_block_in`] would load in `workdir` if the folder were trusted. `None`
+/// if there is nothing. When the whole repository has to be trusted, skills in a `workdir`
+/// below its root are not listed, because that decision would not load them.
+pub(crate) fn skipped_context(
+    workdir: &Path,
+    barehand_home: &Path,
+    cfg: &Config,
+) -> Option<SkippedContext> {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // These are loaded as the user's own, trusted folder or not.
+    let user = ["AGENTS.md", "skills"].map(|name| canonical(&barehand_home.join(name)));
+    let found = |root: &Path| -> Vec<PathBuf> {
+        let instructions = project_instructions(workdir, Some(root))
+            .into_iter()
+            .map(|(path, _)| path);
+        let skills = PROJECT_SKILL_DIRS
+            .iter()
+            .map(|rel| root.join(rel))
+            .filter(|dir| !cfg.no_tools && !scan_skills_dir(dir).is_empty());
+        instructions
+            .chain(skills)
+            .filter(|p| !user.contains(&canonical(p)))
+            .collect()
+    };
+    let workdir = canonical(workdir);
+    let mut skipped = SkippedContext {
+        paths: found(&workdir),
+        folder: workdir.clone(),
+    };
+    // The whole repository only if it has something that trusting `workdir` would not load.
+    if let Some(root) = detect_git_root(&workdir).map(|r| canonical(&r)) {
+        let paths = found(&root);
+        if paths.iter().any(|p| !skipped.paths.contains(p)) {
+            skipped = SkippedContext {
+                folder: root,
+                paths,
+            };
+        }
+    }
+    (!skipped.paths.is_empty()).then_some(skipped)
 }
 
 fn detect_git_root(workdir: &Path) -> Option<PathBuf> {
@@ -1935,6 +2011,78 @@ disable-model-invocation: false
         assert!(!ctx.contains("untrusted rules"), "{ctx}");
         let ctx = build_context_block_in(&other, &home, Some(&other), &cfg);
         assert!(ctx.contains("untrusted rules"), "{ctx}");
+    }
+
+    #[test]
+    fn skipped_context_names_what_trust_would_load() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
+        let (repo, home) = (root.join("repo"), root.join("home"));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let mut cfg = Config::defaults(false);
+        let git = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git");
+        assert!(git.success());
+        assert_eq!(skipped_context(&sub, &home, &cfg), None);
+
+        // Blank files are not loaded either.
+        std::fs::write(sub.join("AGENTS.md"), " \n").expect("write");
+        assert_eq!(skipped_context(&sub, &home, &cfg), None);
+
+        // Trusting the working directory is enough for what is in it.
+        std::fs::write(sub.join("AGENTS.md"), "sub rules").expect("write");
+        let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
+        assert_eq!(skipped.folder, sub);
+        assert_eq!(skipped.paths, [sub.join("AGENTS.md")]);
+
+        let skill = repo.join(".agents/skills/deploy");
+        std::fs::create_dir_all(&skill).expect("mkdir");
+        std::fs::write(skill.join("SKILL.md"), "---\nname: deploy\n---\n").expect("write");
+        std::fs::write(repo.join("CLAUDE.md"), "repo rules").expect("write");
+        let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
+        assert_eq!(skipped.folder, repo);
+        let files = [repo.join("CLAUDE.md"), sub.join("AGENTS.md")];
+        assert_eq!(skipped.paths[..2], files);
+        assert_eq!(skipped.paths[2..], [repo.join(".agents/skills")]);
+        let ctx = build_context_block_in(&sub, &home, Some(&skipped.folder), &cfg);
+        for text in ["repo rules", "sub rules", "- deploy ("] {
+            assert!(ctx.contains(text), "{text}: {ctx}");
+        }
+
+        // Skills are never offered without tools.
+        cfg.no_tools = true;
+        let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
+        assert_eq!(skipped.paths, files);
+    }
+
+    #[test]
+    fn a_skipped_path_cannot_forge_output() {
+        let skipped = SkippedContext {
+            folder: PathBuf::from("/r"),
+            paths: vec![PathBuf::from(
+                "/r/a\nbarehand: session /x\u{1b}[2J\u{9b}/AGENTS.md",
+            )],
+        };
+        let text = skipped.to_string();
+        assert!(!text.contains(char::is_control), "{text:?}");
+    }
+
+    #[test]
+    fn the_users_own_instructions_and_skills_are_not_skipped_context() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let home = dir.path().join(".barehand");
+        let skill = home.join("skills/mine");
+        std::fs::create_dir_all(&skill).expect("mkdir");
+        std::fs::write(skill.join("SKILL.md"), "---\nname: mine\n---\n").expect("write");
+        std::fs::write(home.join("AGENTS.md"), "user rules").expect("write");
+        let cfg = Config::defaults(false);
+        assert_eq!(skipped_context(dir.path(), &home, &cfg), None);
+        assert_eq!(skipped_context(&home, &home, &cfg), None);
     }
 
     #[test]
