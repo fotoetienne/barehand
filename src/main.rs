@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use barehand::agent::default_home as barehand_home;
-use barehand::cli::{Start, Target, exit_on_signals, resolve_start};
+use barehand::cli::{Start, Target, exit_on_signals, exit_on_signals_after_hangup, resolve_start};
 use barehand::config::{Config, ConfirmedHeaders, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::headers::{parse_header, set_header};
@@ -877,7 +877,11 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
     }
     let result = rt.block_on(agent.run_headless());
     // Takes over from the agent's signal watcher, which is still running.
-    exit_on_signals();
+    if matches!(&result, Ok(o) if o.exit_code == 129) {
+        exit_on_signals_after_hangup();
+    } else {
+        exit_on_signals();
+    }
     match result {
         Ok(outcome) => {
             say(&barehand::journal::status_name(outcome.status));

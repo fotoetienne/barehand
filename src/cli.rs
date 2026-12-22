@@ -13,6 +13,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, AgentBuilder, AgentError, ModelSwitch, TurnOutcome, trust_decision};
+#[cfg(unix)]
+use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::config::{CacheState, Config, PromptOverride, ProviderKind, SessionStatus, redact_url};
 use crate::digest::digest;
 use crate::events::{print_diagnostic, try_eprintln};
@@ -112,6 +114,31 @@ pub(crate) fn exit_on(signals: &[libc::c_int]) {
 
 #[cfg(not(unix))]
 pub fn exit_on_signals() {}
+
+/// [`exit_on_signals`] after a `SIGHUP` ended the run. A `SIGINT` or `SIGTERM` that was sent
+/// together with it may arrive only now and must not cut off the last output, so these two end
+/// the process only after a moment. Until then Tokio's handlers take them.
+#[cfg(unix)]
+pub fn exit_on_signals_after_hangup() {
+    exit_on(&[libc::SIGHUP]);
+    exit_on_int_and_term_after_hangup();
+}
+
+#[cfg(not(unix))]
+pub fn exit_on_signals_after_hangup() {}
+
+/// [`exit_on_signals_after_hangup`] without `SIGHUP`.
+#[cfg(unix)]
+pub(crate) fn exit_on_int_and_term_after_hangup() {
+    let arm = || exit_on(&[libc::SIGINT, libc::SIGTERM]);
+    let later = std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(HANGUP_WINDOW);
+        arm();
+    });
+    if later.is_err() {
+        arm();
+    }
+}
 
 // ----- folder trust -----
 
@@ -543,8 +570,9 @@ pub(crate) struct Signals {
     term: tokio::signal::unix::Signal,
     /// `None` when `SIGHUP` was ignored at the start (`nohup`), and stays so.
     hup: Option<tokio::signal::unix::Signal>,
-    /// [`Signals::next`] returned one that ends the session.
-    ended: bool,
+    /// The first one [`Signals::next`] returned that ends the session.
+    ended: Option<Sig>,
+    window: HangupWindow,
 }
 
 #[cfg(unix)]
@@ -561,7 +589,8 @@ impl Signals {
             int: signal(SignalKind::interrupt())?,
             term: signal(SignalKind::terminate())?,
             hup,
-            ended: false,
+            ended: None,
+            window: HangupWindow::default(),
         })
     }
 
@@ -570,26 +599,39 @@ impl Signals {
         self.hup.is_some()
     }
 
-    /// Whether a signal ended the session.
-    pub fn ended(&self) -> bool {
+    /// The signal that ended the session.
+    pub fn ended(&self) -> Option<Sig> {
         self.ended
     }
 
     /// Cancel-safe. Of several that are waiting, `SIGHUP` comes last: it never cuts short the
-    /// handling of an earlier one, but the others do.
+    /// handling of an earlier one, but the others do. That order is not enough when only the
+    /// `SIGHUP` has arrived, so the others are dropped for a short time after it
+    /// ([`HANGUP_WINDOW`]).
     pub async fn next(&mut self) -> Sig {
-        let sig = tokio::select! {
-            biased;
-            _ = self.int.recv() => Sig::Int,
-            _ = self.term.recv() => Sig::Term,
-            _ = async {
-                match &mut self.hup {
-                    Some(hup) => hup.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => Sig::Hup,
+        let sig = loop {
+            let sig = tokio::select! {
+                biased;
+                _ = self.int.recv() => Sig::Int,
+                _ = self.term.recv() => Sig::Term,
+                _ = async {
+                    match &mut self.hup {
+                        Some(hup) => hup.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => Sig::Hup,
+                () = self.window.close() => continue,
+            };
+            if sig == Sig::Hup {
+                self.window.open();
+            } else if self.window.is_open() {
+                continue;
+            }
+            break sig;
         };
-        self.ended |= sig.ends_session();
+        if sig.ends_session() {
+            self.ended.get_or_insert(sig);
+        }
         sig
     }
 }
@@ -608,6 +650,29 @@ impl Signals {
         unsafe { libc::raise(libc::SIGHUP) };
         delivered.recv().await;
         signals
+    }
+}
+
+#[cfg(all(test, unix))]
+mod signal_tests {
+    use super::*;
+
+    /// The order that cut the cleanup short: the `SIGHUP` is taken before the other arrives.
+    #[tokio::test]
+    async fn only_a_signal_well_after_a_hangup_counts() {
+        let _serial = crate::agent::SIGNAL_TESTS.lock().await;
+        for (raw, sig) in [(libc::SIGINT, Sig::Int), (libc::SIGTERM, Sig::Term)] {
+            let mut signals = Signals::with_pending_hangup().await;
+            assert_eq!(signals.next().await, Sig::Hup);
+            // SAFETY: the handler is installed.
+            unsafe { libc::raise(raw) };
+            let next = tokio::time::timeout(HANGUP_WINDOW * 3, signals.next()).await;
+            assert!(next.is_err(), "{sig:?} right after it: {next:?}");
+            // SAFETY: as above.
+            unsafe { libc::raise(raw) };
+            assert_eq!(signals.next().await, sig);
+            assert_eq!(signals.ended(), Some(Sig::Hup));
+        }
     }
 }
 
@@ -1232,7 +1297,8 @@ pub(crate) struct Driven {
 /// agent can run another; `Term` and `Hup` cancel it and save the final record, and the caller
 /// ends the process with [`Sig::exit_code`]. A `SIGINT` or `SIGTERM` while an earlier signal is
 /// still being handled ends the process at once with `128 + signal`. A `SIGHUP` does not: a
-/// closed terminal often sends it twice (from the shell and from the kernel).
+/// closed terminal often sends it twice (from the shell and from the kernel). [`Signals::next`]
+/// drops those that come right after a `SIGHUP`.
 pub(crate) async fn drive_turn(
     agent: &mut Agent,
     signals: &mut Signals,
