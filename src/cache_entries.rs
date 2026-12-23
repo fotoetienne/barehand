@@ -4,9 +4,8 @@
 //!
 //! Only providers with explicit breakpoints (`cache_control`) have entries here. The result is an
 //! estimate: a provider can drop an entry early. Reading a prefix also refreshes the shorter
-//! entries inside it. One live run (2026-12-22, `claude-sonnet-5-6`) supports that, but it had no
-//! control entry that nothing read, and the test with one has not been run yet. If it is wrong,
-//! there are fewer live entries than reported.
+//! entries inside it, which a live test with a control entry that nothing read has confirmed
+//! (2026-12-22, `claude-sonnet-5-6`).
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 
