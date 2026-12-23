@@ -10,9 +10,10 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5's Anthropic Messages provider (wire builder, cache breakpoints, SSE, `pair_calls`), cross-provider conversion (`src/providers/convert.rs`), and provider-switch persistence are active, as is the Chat Completions provider (`src/providers/chat.rs`).
-- **sync_commit:** `69438b9` (the workspace tests pass, the state machine also with `PROPTEST_CASES=2000`, and every scratch break below was rerun at this commit and fails its named tests), except for the Phase 7 section, which was checked at `308d55a`
+- **sync_commit:** `69438b9` (the workspace tests pass, the state machine also with `PROPTEST_CASES=2000`, and every scratch break below was rerun at this commit and fails its named tests), except for the Phase 7 section, which was checked at `308d55a`, and the section about an edit made just before a save, which was checked at `33d9aee`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rewrite_items, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `save_files` and `commit_clean` (the two save orders), `record_tail` (every save, and acceptance), `parse_edit`, `check_edit`, `set_edit_aside` and `EditOutcome::SetAside` (an edit in the format of the provider before a switch), `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
+  - An edit made just before a save: `TranscriptStore::{write_transcript, edit_to_keep, look, read_live, settle_failed_write, loaded, transcript_written}`, `on_disk` and `MAX_REPLACED_EDITS`, with `late_edit_tests` in the same file; `Agent::{commit, confirm_accepted}` and `report_edits` in `src/agent.rs`, with `an_edit_right_before_a_save_is_kept_and_reported`, `a_replaced_edit_is_reported_when_the_save_fails_afterwards` and `only_a_change_of_an_unusable_file_is_kept_by_a_save`
   - Compaction: `TranscriptStore::{compact, replace_items, undo_compaction}` and `before_compaction`, with `compaction_tests` in the same file; `cut_point`, `splits_group`, `result_ids`, `conversation` in `src/extensions/compaction.rs`, with its unit tests; `tests/phase7_extensions.rs`
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
   - `src/providers/sse.rs`: `SseReader::{next_frame, drain_lines, flush_eof, process_line}`
@@ -63,6 +64,21 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
   - In `TranscriptStore::confirm_accepted`, pass `true` instead of `!edited_in_flight` as `write_live`. `acceptance_keeps_an_edit_made_while_the_request_was_in_flight` and `a_crash_while_accepting_never_presents_an_in_flight_edit_as_accepted` fail.
   - In `TranscriptStore::confirm_accepted`, drop the `raw != Self::serialize_items(&self.items)?` clause, so a retry reads the store's own earlier write as an edit. `acceptance_retry_after_its_own_rename_is_not_an_edit` fails.
 
+### Phase 2: an edit made just before a save
+- **Property:** Right before a save replaces `transcript.json`, it reads the file and compares it with what the store last read or wrote. An edit is copied to `.state/replaced_edit.<hash>.json`, the file is compared again, and the save goes on. The user is told where the copy is, also when the save fails after the rename. What the store wrote itself is not taken for an edit: a save that failed after its rename, a reformat (also of an adoption whose snapshots are not saved yet), or an unusable file that was reported. An older version that someone puts back is an edit, also if the store once wrote it or tried to. The save fails and leaves the file if it cannot read it, cannot copy the edit, or finds a sixth edit after five copies.
+- **Harm:** A user's edit disappears without a message, or the user is told about an edit nobody made, or a save never ends.
+- **Bounds and exclusions:** Example tests only: the state machine in `tests/phase2_transcript.rs` has no operation for such an edit. `TranscriptLifecycle.tla` covers the crash states (`LateEditKept`). An edit in the short gap between the comparison and the rename is lost, and the copy of a file that is being written in place can be incomplete. `load_if_edited` still takes what a failed save left for an edit. `an_edit_through_a_memory_mapping_is_found` runs on Unix only. It is there because a check of the size and times of the file misses that edit; it waits three seconds, so that such a check would trust them. `a_file_that_may_not_be_read_is_not_replaced` does nothing as root.
+- **Scratch breaks (each verified to fail, then reverted):**
+  - In `write_transcript`, skip `edit_to_keep`, or skip the copy. `an_edit_right_before_a_save_is_kept_and_reported` and most of `late_edit_tests` fail.
+  - In `write_transcript`, compare only before the first copy. `an_edit_right_before_a_save_is_kept_and_reported` and `a_save_gives_up_on_a_file_that_keeps_changing` fail.
+  - In `write_transcript`, drop the limit. `a_save_gives_up_on_a_file_that_keeps_changing` fails.
+  - In `write_transcript`, do not add the hash to `on_disk` before the rename. `what_a_failed_save_left_is_not_an_edit` fails.
+  - Make `settle_failed_write` do nothing, or let `read_live` keep the hashes of what the file does not hold. `an_older_version_that_is_put_back_is_an_edit` fails.
+  - In `edit_to_keep`, pass `false` instead of `self.pins_unsaved`. `unsaved_adoption_reformat_keeps_pinned_snapshot` fails.
+  - In `look`, read a pipe too. `a_signal_during_the_save_after_sighup_ends_the_process_once_saved` in `tests/phase6_rpc.rs` fails.
+  - In `Agent::commit`, report only after a save that worked. `a_replaced_edit_is_reported_when_the_save_fails_afterwards` fails.
+  - Skip the read if the size, inode and times of the file are those from the last read. `an_edit_through_a_memory_mapping_is_found` fails (seen with the store at `32d333e`, which did that).
+
 ### Phase 3: SSE chunking equivalence
 - **Property:** `chunking_never_changes_frames` generates LF or CRLF SSE byte streams (optional BOM, `data`, `event`, `id`, comment, blank, and `event: ping` lines, multi-byte UTF-8, with or without a trailing newline) and splits them at arbitrary byte offsets, including inside `\r\n`, inside multi-byte characters, and inside the BOM. The `Vec<SseFrame>` must equal single-chunk delivery. Unit tests cover keepalive `ping` not leaking, BOM stripping, byte-by-byte UTF-8, EOF flush, and distinct idle-timeout and cancel errors.
 - **Harm:** A split-sensitive framer corrupts or drops provider events depending on TCP chunking, or tags a frame with a stale event name.
@@ -95,6 +111,10 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 cargo test --test phase2_transcript
 cargo test --test phase3_responses
 cargo test --test phase5_providers
+cargo test --lib late_edit
+cargo test --lib replaced_edit
+cargo test --lib right_before
+cargo test --lib unusable_file
 cargo test --lib compact
 cargo test --lib undo
 cargo test --lib a_cut_never
