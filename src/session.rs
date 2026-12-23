@@ -1309,10 +1309,13 @@ pub(crate) fn skipped_context(
         let instructions = project_instructions(workdir, Some(root))
             .into_iter()
             .map(|(path, _)| path);
+        // Only directories with a skill that would be listed: another one can hide it.
+        let mut listed = find_skills(user_home, barehand_home, Some(root));
+        listed.retain(|_, s| !s.user_only && !cfg.no_tools);
         let skills = PROJECT_SKILL_DIRS
             .iter()
             .map(|rel| root.join(rel))
-            .filter(|dir| !cfg.no_tools && scan_skills_dir(dir).iter().any(|s| !s.user_only));
+            .filter(|dir| listed.values().any(|s| s.path.starts_with(dir)));
         instructions
             .chain(skills)
             .filter(|p| !user.contains(&canonical(p)))
@@ -2315,6 +2318,25 @@ disable-model-invocation: false
         }
         let found = find_skills(None, dir.path(), None);
         assert_eq!(found["same"].path, skills.join("s19/SKILL.md"));
+    }
+
+    #[test]
+    fn a_skill_that_trust_would_not_list_is_not_skipped_context() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
+        let [home, work] = ["home", "work"].map(|name| root.join(name));
+        let [agents, own] = PROJECT_SKILL_DIRS.map(|rel| work.join(rel));
+        let cfg = Config::defaults(false);
+        let skipped = || skipped_context(&work, None, &home, &cfg).map(|s| s.paths);
+        write_skill(&agents, "foo", "");
+        assert_eq!(skipped(), Some(vec![agents.clone()]));
+        // This one goes before the other, and only the user starts it.
+        write_skill(&own, "foo", "disable-model-invocation: true\n");
+        assert_eq!(skipped(), None);
+        let ctx = build_context_block_in(&work, None, &home, Some(&work), &cfg);
+        assert!(!ctx.contains("<skills>"), "{ctx}");
+        write_skill(&agents, "bar", "");
+        assert_eq!(skipped(), Some(vec![agents]));
     }
 
     #[test]
