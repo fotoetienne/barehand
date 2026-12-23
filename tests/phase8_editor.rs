@@ -27,6 +27,9 @@ const CTRL_R: &str = "\x12";
 const UP: &str = "\x1b[A";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
+/// Turn the kitty keyboard protocol on and off.
+const KEYBOARD_ON: &str = "\x1b[>1u";
+const KEYBOARD_OFF: &str = "\x1b[<1u";
 const CURSOR_ON: &str = "\x1b[?25h";
 /// The label of the prompt during a turn.
 const WORKING: &str = "working";
@@ -68,6 +71,8 @@ fn sleep_call() -> Reply {
 struct Env {
     root: TempDir,
     server: MockServer,
+    /// Its terminals support the kitty keyboard protocol.
+    keyboard: bool,
 }
 
 impl Env {
@@ -76,6 +81,7 @@ impl Env {
         let env = Self {
             root: TempDir::new().unwrap(),
             server: MockServer::start(replies).await,
+            keyboard: false,
         };
         std::fs::create_dir_all(env.path("work")).unwrap();
         std::fs::create_dir_all(env.path("home")).unwrap();
@@ -90,6 +96,13 @@ impl Env {
             cfg[k] = v.clone();
         }
         std::fs::write(env.path("home/config.json"), cfg.to_string()).unwrap();
+        env
+    }
+
+    /// Like [`Env::new`], with terminals that support the kitty keyboard protocol.
+    async fn with_keyboard(replies: Vec<Reply>, extra: Value) -> Self {
+        let mut env = Self::new(replies, extra).await;
+        env.keyboard = true;
         env
     }
 
@@ -203,6 +216,7 @@ impl Env {
             closed.clone(),
             stalled.clone(),
             paused.clone(),
+            self.keyboard,
         );
         Term {
             closed,
@@ -238,6 +252,11 @@ impl Env {
             out.rfind(PASTE_OFF) >= out.rfind(PASTE_ON)
         })
         .await;
+        assert_eq!(term.output().contains(KEYBOARD_ON), self.keyboard);
+        wait_until("the keyboard protocol to be off", term, || {
+            !keyboard_on(&term.output())
+        })
+        .await;
         self.read("code").trim().parse().unwrap()
     }
 
@@ -265,7 +284,7 @@ impl Env {
 }
 
 /// Collects the terminal output, draws it on `screen`, and answers what a terminal answers: the
-/// cursor position, and the device attributes without the kitty keyboard protocol.
+/// cursor position, the device attributes, and with `keyboard` the kitty keyboard protocol.
 fn answer_queries(
     tty: Arc<Mutex<std::fs::File>>,
     out: Arc<Mutex<String>>,
@@ -273,6 +292,7 @@ fn answer_queries(
     closed: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    keyboard: bool,
 ) {
     let mut reader = tty.lock().unwrap().try_clone().unwrap();
     std::thread::spawn(move || {
@@ -312,8 +332,9 @@ fn answer_queries(
                 stop_seen = true;
                 paused.store(true, Ordering::SeqCst);
             }
-            while let Some((at, query)) = ["\x1b[6n", "\x1b[c"]
+            while let Some((at, query)) = ["\x1b[6n", "\x1b[c", "\x1b[?u"]
                 .iter()
+                .filter(|q| keyboard || **q != "\x1b[?u")
                 .filter_map(|q| text[answered..].find(q).map(|at| (at, *q)))
                 .min()
             {
@@ -324,6 +345,7 @@ fn answer_queries(
                 let (row, column) = screen.screen().cursor_position();
                 let reply = match query {
                     "\x1b[c" => "\x1b[?62c".to_string(),
+                    "\x1b[?u" => "\x1b[?0u".to_string(),
                     _ => format!("\x1b[{};{}R", row + 1, column + 1),
                 };
                 drop(screen);
@@ -335,6 +357,11 @@ fn answer_queries(
             drawn = text.len();
         }
     });
+}
+
+/// Whether the keyboard protocol is on after `output`.
+fn keyboard_on(output: &str) -> bool {
+    output.rfind(KEYBOARD_ON) > output.rfind(KEYBOARD_OFF)
 }
 
 fn nonzero(size: u16) -> NonZeroU16 {
@@ -381,6 +408,15 @@ impl Term {
         } else {
             self.keys(text);
         }
+    }
+
+    /// Checks that the keyboard protocol was on before the first `text` in the output, and off when
+    /// that was printed.
+    fn keyboard_off_at(&self, text: &str) {
+        let out = self.output();
+        let before = &out[..out.find(text).unwrap()];
+        assert!(before.contains(KEYBOARD_ON), "{before:?}");
+        assert!(!keyboard_on(before), "{before:?}");
     }
 
     fn output(&self) -> String {
@@ -671,7 +707,7 @@ async fn ctrl_c_abandons_the_draft_and_interrupts_a_turn() {
 
 /// Sends `sig` while a draft is being typed, at the trust question or at the prompt.
 async fn killed_at_the_prompt(sig: i32, config: Value) -> i32 {
-    let env = Env::new(vec![], config).await;
+    let env = Env::with_keyboard(vec![], config).await;
     let term = env.spawn();
     term.prompt(1).await;
     term.keys("draft");
@@ -753,7 +789,7 @@ async fn closing_the_terminal_saves_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_ends_a_suspended_job() {
     for (sig, code) in [("TERM", 143), ("HUP", 129)] {
-        let env = Env::new(vec![], json!({})).await;
+        let env = Env::with_keyboard(vec![], json!({})).await;
         // `bg`, not `kill -CONT`: dash would still take the job for stopped, and `wait` would
         // return at once with the status of the stop.
         let term = env.spawn_as(&format!(
@@ -770,13 +806,14 @@ async fn a_signal_ends_a_suspended_job() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_suspended_draft_can_be_continued() {
-    let env = Env::new(vec![say("ok")], json!({})).await;
+    let env = Env::with_keyboard(vec![say("ok")], json!({})).await;
     let term = env.spawn_as(r#"run "$@"; echo STOPPED; fg %1; code=$?"#);
     term.prompt(1).await;
     term.keys("dra");
     term.shows("dra").await;
     term.keys("\x1a");
     term.shows("STOPPED").await;
+    term.keyboard_off_at("STOPPED");
     term.prompt(2).await;
     term.keys("ft\r");
     term.prompt(3).await;
@@ -1342,7 +1379,13 @@ async fn a_prompt_typed_ahead_goes_before_a_savepoint() {
 /// together with raw mode, leaves a trace.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_label_does_not_give_the_terminal_back() {
-    let env = Env::new(
+    tokio::join!(new_label(false), new_label(true));
+}
+
+/// `keyboard`: the terminal supports the keyboard protocol. Without that, a `Shift+Enter` would send
+/// the message.
+async fn new_label(keyboard: bool) {
+    let mut env = Env::new(
         vec![
             say("first"),
             say("no savepoint").delay(Duration::from_secs(1)),
@@ -1356,6 +1399,7 @@ async fn a_new_label_does_not_give_the_terminal_back() {
         }),
     )
     .await;
+    env.keyboard = keyboard;
     let term = env.spawn();
     term.prompt(1).await;
     term.keys("hello\r");
@@ -1368,7 +1412,11 @@ async fn a_new_label_does_not_give_the_terminal_back() {
     })
     .await;
     // Only before the first message, during its turn, and after it.
-    assert_eq!(term.output().matches(PASTE_ON).count(), 3);
+    let out = term.output();
+    assert_eq!(out.matches(PASTE_ON).count(), 3);
+    let expected = if keyboard { (3, 2) } else { (0, 0) };
+    let on = out.matches(KEYBOARD_ON).count();
+    assert_eq!((on, out.matches(KEYBOARD_OFF).count()), expected);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -2107,7 +2155,7 @@ async fn a_history_search_during_a_turn_holds_the_output_back() {
 
 /// Ends the session while a command runs, with a message queued. Returns the exit code.
 async fn ended_during_a_turn(end: impl Fn(&Env, &Term)) -> i32 {
-    let env = Env::new(vec![sleep_call()], json!({})).await;
+    let env = Env::with_keyboard(vec![sleep_call()], json!({})).await;
     let term = env.spawn();
     term.prompt(1).await;
     term.keys("run\r");
@@ -2311,7 +2359,7 @@ async fn end_without_output(signals: &[libc::c_int], code: &str) {
 /// The second `Ctrl-C` ends the process while the editor is on the screen.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_ctrl_c_restores_the_terminal() {
-    let env = Env::new(vec![bash_call(STUBBORN)], json!({})).await;
+    let env = Env::with_keyboard(vec![bash_call(STUBBORN)], json!({})).await;
     let term = env.spawn();
     term.prompt(1).await;
     term.keys("run\r");
@@ -2328,7 +2376,7 @@ async fn a_second_ctrl_c_restores_the_terminal() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_can_be_suspended_and_goes_on() {
-    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    let env = Env::with_keyboard(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
     let term = env.spawn_as(r#"run "$@"; echo STOPPED; fg %1; code=$?"#);
     term.prompt(1).await;
     term.keys("run\r");
@@ -2337,6 +2385,7 @@ async fn a_turn_can_be_suspended_and_goes_on() {
     term.shows("dra").await;
     term.keys("\x1a");
     term.shows("STOPPED").await;
+    term.keyboard_off_at("STOPPED");
     term.turn_prompt_after("STOPPED").await;
     std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(2).await;
@@ -2707,12 +2756,17 @@ async fn ctrl_c_before_the_prompt_opens_drops_what_was_typed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_before_the_prompt_opens_gives_the_terminal_back() {
     for (sig, code) in [(libc::SIGTERM, 143), (libc::SIGQUIT, 128 + libc::SIGQUIT)] {
-        let env = Env::new(vec![], json!({})).await;
+        let env = Env::with_keyboard(vec![], json!({})).await;
         let term = env.spawn();
         term.prompt(1).await;
         let held_up = HeldUp::new(&env);
         term.keys("/new\r");
-        held_up.during(&term, || env.kill(sig)).await;
+        let end = || {
+            // With it, `Ctrl-C` would not send its signal now.
+            assert!(!keyboard_on(&term.output()));
+            env.kill(sig);
+        };
+        held_up.during(&term, end).await;
         assert_eq!(env.finish(&term).await, code);
     }
 }
@@ -2720,7 +2774,7 @@ async fn a_signal_before_the_prompt_opens_gives_the_terminal_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_in_the_list_gives_the_terminal_back() {
     for (sig, code) in [(libc::SIGTERM, 143), (libc::SIGQUIT, 128 + libc::SIGQUIT)] {
-        let env = Env::new(vec![], json!({})).await;
+        let env = Env::with_keyboard(vec![], json!({})).await;
         let term = env.spawn();
         term.prompt(1).await;
         term.keys("/resume\r");
@@ -3012,12 +3066,13 @@ async fn a_message_during_a_turn_comes_back_if_its_image_cannot_be_stored() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_stops_a_shell_command_and_the_prompt_works_again() {
-    let env = Env::new(vec![say("a reply")], json!({})).await;
+    let env = Env::with_keyboard(vec![say("a reply")], json!({})).await;
     let term = env.spawn();
     term.prompt(1).await;
     // It has no terminal, so it cannot wait there for a password.
     term.keys("!(: < /dev/tty) || echo no terminal; sleep 60; echo not reached\r");
     term.shows("\nno terminal").await;
+    term.keyboard_off_at("\nno terminal");
     term.keys(CTRL_C);
     term.shows("barehand: stopped").await;
     term.prompt(2).await;
@@ -3103,7 +3158,7 @@ async fn the_terminal_works_after_an_editor() {
 /// `Ctrl-C` belongs to the editor.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_in_an_editor_does_not_end_the_session() {
-    let env = Env::new(vec![say("one")], json!({})).await;
+    let env = Env::with_keyboard(vec![say("one")], json!({})).await;
     let term =
         env.spawn_as(r#"unset VISUAL; export EDITOR="echo open; sleep 60; :"; run "$@"; code=$?"#);
     term.prompt(1).await;
@@ -3111,6 +3166,7 @@ async fn ctrl_c_in_an_editor_does_not_end_the_session() {
     term.prompt(2).await;
     term.keys("/edit\r");
     term.shows("open").await;
+    term.keyboard_off_at("open");
     term.keys(CTRL_C);
     term.shows("the transcript is unchanged").await;
     term.prompt(3).await;

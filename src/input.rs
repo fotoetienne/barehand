@@ -21,6 +21,7 @@ use reedline::{
     Color, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
     KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
     ReedlineMenu, ReedlineRawEvent, Signal, StyledText, default_emacs_keybindings,
+    kitty_protocol_available,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -1179,7 +1180,7 @@ fn pick_with(picker: &mut Picker, stop: &AtomicBool) -> std::io::Result<Option<u
 
 /// [`pick_with`] until a key ends the list or suspends it.
 fn pick_until_suspended(picker: &mut Picker, stopping: impl Fn() -> bool) -> std::io::Result<Step> {
-    let _raw = RawMode::enter()?;
+    let _raw = RawMode::enter(false)?;
     let _screen = OtherScreen::enter();
     let mut drawn = None;
     while !stopping() {
@@ -1325,6 +1326,7 @@ fn build_editor(
     separator: Option<Arc<Separator>>,
     control: Arc<Control>,
 ) -> Reedline {
+    detect_keyboard_protocol();
     let wake = control.wake.clone();
     let mut keys = default_emacs_keybindings();
     // `Shift+Enter` and `Alt+Enter` are bound to this by default.
@@ -1370,8 +1372,6 @@ fn build_editor(
         .with_ansi_colors(look.styled)
         // The default background can be as light as the text.
         .with_visual_selection_style(Style::new().bold().reverse())
-        // Lets terminals that support it report `Shift+Enter`.
-        .use_kitty_keyboard_enhancement(true)
 }
 
 /// Reads one prompt on the current thread. The terminal is not in raw mode afterwards.
@@ -1383,7 +1383,7 @@ fn read_with(
 ) -> std::io::Result<Read> {
     // Picks up what other sessions added.
     sync_history(editor, history);
-    let mut raw = RawMode::enter()?;
+    let mut raw = RawMode::for_editor()?;
     loop {
         let signal = editor.read_line(prompt)?;
         if matches!(signal, Signal::ExternalBreak(_)) && !control.is_stopping() {
@@ -1403,7 +1403,7 @@ fn read_with(
                 write_stdout(b"\n");
                 try_eprintln!("{notice}");
                 prompt.show_separator();
-                raw = RawMode::enter()?;
+                raw = RawMode::for_editor()?;
                 continue;
             }
             Signal::HostCommand(_) => {
@@ -1413,7 +1413,7 @@ fn read_with(
                     // The shell may have changed them meanwhile.
                     save_normal_mode()?;
                     prompt.show_separator();
-                    raw = RawMode::enter()?;
+                    raw = RawMode::for_editor()?;
                     continue;
                 }
                 editor.run_edit_commands(&[EditCommand::Clear]);
@@ -1452,7 +1452,7 @@ fn read_ahead(
     typed: &UnboundedSender<Typed>,
 ) -> Result<Reedline, Failed> {
     let failed = |e, editor: &Reedline| Failed::new(e, editor.current_buffer_contents());
-    let mut raw = RawMode::enter().map_err(|e| failed(e, &editor))?;
+    let mut raw = RawMode::for_editor().map_err(|e| failed(e, &editor))?;
     prompt.make_room(editor.current_buffer_contents());
     loop {
         if editor.current_buffer_contents().is_empty()
@@ -1507,7 +1507,7 @@ fn read_ahead(
                     return Ok(editor);
                 }
                 raw = save_normal_mode()
-                    .and_then(|()| RawMode::enter())
+                    .and_then(|()| RawMode::for_editor())
                     .map_err(|e| failed(e, &editor))?;
                 prompt.make_room(editor.current_buffer_contents());
             }
@@ -2069,6 +2069,19 @@ fn restore_from_holding() -> bool {
 
 const PASTE_OFF: &[u8] = b"\x1b[?2004l";
 
+/// The terminal supports the kitty keyboard protocol, with which it reports `Shift+Enter`.
+static KEYBOARD_PROTOCOL: AtomicBool = AtomicBool::new(false);
+
+const KEYBOARD_ON: &[u8] = b"\x1b[>1u";
+const KEYBOARD_OFF: &[u8] = b"\x1b[<1u";
+
+/// Asks the terminal, unless it has said yes before. Only call it while no other thread reads.
+fn detect_keyboard_protocol() {
+    if !KEYBOARD_PROTOCOL.load(Ordering::SeqCst) {
+        KEYBOARD_PROTOCOL.store(kitty_protocol_available(), Ordering::SeqCst);
+    }
+}
+
 /// Writes `sequence` to the terminal, unless it does not take any output for a while.
 fn write_if_possible(sequence: &[u8]) {
     let mut fd = libc::pollfd {
@@ -2120,14 +2133,22 @@ fn save_normal_mode() -> std::io::Result<()> {
 /// The terminal in raw mode, with bracketed paste, until this is dropped, which leaves it in its
 /// normal mode or holding the keys. [`save_normal_mode`] comes first.
 ///
-/// `reedline` could do both, but it undoes them whenever it returns, also when it was only woken to
-/// draw the prompt again. In between, the terminal would act on keys itself: `Ctrl-D` would be
-/// lost, and `Enter` would not send the message. It puts back the mode it finds, which is now the
-/// raw one.
-struct RawMode;
+/// `reedline` could do this, and turn on the keyboard protocol, but it undoes it all whenever it
+/// returns, also when it was only woken to draw the prompt again. In between, the terminal would act
+/// on keys itself: `Ctrl-D` would be lost, and `Enter` would not send the message, but `Shift+Enter`
+/// would. It puts back the mode it finds, which is now the raw one.
+struct RawMode {
+    /// The keyboard protocol is on too.
+    keyboard: bool,
+}
 
 impl RawMode {
-    fn enter() -> std::io::Result<Self> {
+    /// With the keyboard protocol if the terminal supports it. [`build_editor`] comes first.
+    fn for_editor() -> std::io::Result<Self> {
+        Self::enter(KEYBOARD_PROTOCOL.load(Ordering::SeqCst))
+    }
+
+    fn enter(keyboard: bool) -> std::io::Result<Self> {
         // SAFETY: as in `save_normal_mode`.
         let Some(normal) = (unsafe { NORMAL_MODE.load(Ordering::Acquire).as_ref() }) else {
             return Err(std::io::Error::other("the terminal settings are not known"));
@@ -2147,12 +2168,21 @@ impl RawMode {
         HOLDING.store(false, Ordering::SeqCst);
         drop(hold);
         write_stdout(b"\x1b[?2004h");
-        Ok(Self)
+        if keyboard {
+            write_stdout(KEYBOARD_ON);
+        }
+        Ok(Self { keyboard })
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        // Also when the terminal is to hold the keys: with the protocol, `Ctrl-C` would not send its
+        // signal. First, so that the terminal never gets such a key in that mode, and before the
+        // lock, because writing can block.
+        if self.keyboard {
+            write_stdout(KEYBOARD_OFF);
+        }
         let hold = lock_hold();
         let holds = *hold;
         // SAFETY: as in `save_normal_mode`.
