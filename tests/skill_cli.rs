@@ -338,6 +338,22 @@ fn list_inside_a_session_shows_the_skills_of_its_folder() {
 }
 
 #[test]
+fn list_shows_the_skills_of_the_configured_workdir() {
+    let env = Skills::new();
+    let here = env.root.join("work");
+    let configured = env.root.join("configured");
+    env.add("work/.agents/skills", "here", "");
+    let path = env.add("configured/.agents/skills", "there", "description: x");
+    let config = serde_json::json!({
+        "workdir": configured,
+        "projects": {here.to_str().unwrap(): true, configured.to_str().unwrap(): true},
+    });
+    std::fs::write(env.root.join("home/config.json"), config.to_string()).unwrap();
+    let out = env.list(&[]).current_dir(&here).output().unwrap();
+    assert_eq!(stdout(&out), format!("- there ({path}): x\n"));
+}
+
+#[test]
 fn list_prints_no_control_sequences() {
     let env = Skills::new();
     let path = env.add("home/skills", "s", "description: a\x1b[2Jb");

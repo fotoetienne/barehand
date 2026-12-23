@@ -325,9 +325,9 @@ enum TraceCmd {
 
 #[derive(Clone, Subcommand)]
 enum SkillCmd {
-    /// Print the name, path, and full description of the skills the model can use in the current
-    /// directory, or inside a barehand session, in that session. Leaves out those of a folder you
-    /// do not trust, and those that only you can start.
+    /// Print the name, path, and full description of the skills the model can use in the configured
+    /// `workdir` (the current directory by default), or inside a barehand session, in that session.
+    /// Leaves out those of a folder you do not trust, and those that only you can start.
     List {
         /// Only these skills.
         #[arg(value_name = "NAME")]

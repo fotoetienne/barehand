@@ -2111,9 +2111,10 @@ fn print_result(result: Result<Vec<u8>, String>) -> i32 {
 }
 
 /// Prints the skills the model may start, with their paths and whole descriptions: those called
-/// `names`, or all if there are none. In a command of a session (`BAREHAND_SESSION`) they are those
-/// of its working directory, wherever the command runs, if the session has the absolute path. Only
-/// reads. Returns the exit code.
+/// `names`, or all if there are none. They are those of a new session, so of the configured
+/// `workdir` (the current directory by default). In a command of a session (`BAREHAND_SESSION`) they
+/// are those of its working directory, wherever the command runs, if the session has the absolute
+/// path. Only reads. Returns the exit code.
 pub fn print_skills(home: &Path, names: &[String]) -> i32 {
     let session = std::env::var_os("BAREHAND_SESSION").map(PathBuf::from);
     let list = Config::load(home, session.as_deref(), true)
