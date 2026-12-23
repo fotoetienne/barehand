@@ -4160,7 +4160,7 @@ pub(crate) fn trust_root_by(
 /// The trusted folder that contains `cfg.workdir`: the deepest registered one, unless that
 /// one is a declined folder. Project instructions and skills are read only from this folder
 /// and below.
-fn trusted_root(cfg: &Config) -> Option<PathBuf> {
+pub(crate) fn trusted_root(cfg: &Config) -> Option<PathBuf> {
     trust_root(&cfg.projects, &cfg.workdir).and_then(|(root, trusted)| trusted.then_some(root))
 }
 

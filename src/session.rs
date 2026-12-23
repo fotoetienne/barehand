@@ -20,8 +20,13 @@ use crate::config::{
 };
 use crate::resume::{PriorSession, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json};
 use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
+use crate::transcript::CHARS_PER_TOKEN;
 
 const MAX_USER_INSTRUCTIONS_CHARS: usize = 40_000;
+/// The longest description in `<skills>`, with the mark of a cut.
+const MAX_SKILL_DESCRIPTION_CHARS: usize = 250;
+/// The longest `<skills>` section, about 2,000 tokens.
+const MAX_SKILLS_CHARS: usize = 2_000 * CHARS_PER_TOKEN as usize;
 const MAX_SESSION_ID_ATTEMPTS: usize = 8;
 /// In `.state/`, see [`Session::prior_session_path`].
 const PRIOR_SESSION_FILE: &str = "prior_session.txt";
@@ -987,6 +992,26 @@ struct SkillSummary {
     path: PathBuf,
     /// `disable-model-invocation`: only the user starts it, so the model is not told about it.
     user_only: bool,
+    /// Whether it is one of the project, not of the user.
+    project: bool,
+}
+
+impl SkillSummary {
+    /// The line that describes the skill to the model, with the description cut to `max` characters.
+    fn line(&self, name: &str, max: usize) -> String {
+        let description = cut(&collapse_newlines(&self.description), max);
+        format!("- {name} ({}): {description}", self.path.display())
+    }
+}
+
+/// `text` in at most `max` characters. If it is longer, it ends with `...`.
+fn cut(text: &str, max: usize) -> String {
+    const MARK: &str = "...";
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max - MARK.len()).collect();
+    format!("{}{MARK}", kept.trim_end())
 }
 
 /// Saves `no_tools: true` in the `config.json` of an existing session, leaving its other keys
@@ -1133,20 +1158,9 @@ pub fn build_context_block_in(
     }
 
     // <skills> (user skills always; project skills only if trusted, project overrides user)
-    let mut skills = find_skills(user_home, barehand_home, walk_root.as_deref());
-    skills.retain(|_, s| !s.user_only);
-    if !skills.is_empty() && !cfg.no_tools {
-        let lines: Vec<String> = skills
-            .iter()
-            .map(|(name, s)| {
-                format!(
-                    "- {name} ({}): {}",
-                    s.path.display(),
-                    collapse_newlines(&s.description)
-                )
-            })
-            .collect();
-        sections.push(format!("<skills>\n{}\n</skills>", lines.join("\n")));
+    let skills = find_skills(user_home, barehand_home, walk_root.as_deref());
+    if !cfg.no_tools {
+        sections.extend(skills_section(&for_model(skills)));
     }
 
     // <mcp_servers> (user-level config only)
@@ -1208,10 +1222,79 @@ fn find_skills(
         .into_iter()
         .flat_map(|root| PROJECT_SKILL_DIRS.map(|rel| root.join(rel)));
     user_skill_dirs(user_home, barehand_home)
-        .chain(project)
-        .flat_map(|dir| scan_skills_dir(&dir))
+        .map(|dir| (dir, false))
+        .chain(project.map(|dir| (dir, true)))
+        .flat_map(|(dir, project)| scan_skills_dir(&dir, project))
         .map(|s| (collapse_newlines(&s.name), s))
         .collect()
+}
+
+/// The skills the model may start, with their names: those of the project first, then by name.
+fn for_model(skills: BTreeMap<String, SkillSummary>) -> Vec<(String, SkillSummary)> {
+    let mut skills: Vec<_> = skills.into_iter().filter(|(_, s)| !s.user_only).collect();
+    skills.sort_by_key(|(_, s)| !s.project);
+    skills
+}
+
+/// The `<skills>` section for the skills from [`for_model`], in at most [`MAX_SKILLS_CHARS`]
+/// characters. `None` without skills.
+///
+/// If they do not all fit with a description, the first ones keep theirs, as far as there is
+/// room next to the names of all others. A name that does not fit either is counted.
+fn skills_section(skills: &[(String, SkillSummary)]) -> Option<String> {
+    const HINT: &str = "For the paths and descriptions of the skills listed by name only, run \
+                        `barehand skill list <name>...`.";
+    let left_out = |n: usize| {
+        format!("Skills left out of this list: {n}. `barehand skill list` shows all of them.")
+    };
+    // With the newline that ends it.
+    let size = |line: &str| line.chars().count() + 1;
+    let section = |lines: &[String]| format!("<skills>\n{}\n</skills>", lines.join("\n"));
+    if skills.is_empty() {
+        return None;
+    }
+    let described: Vec<String> = skills
+        .iter()
+        .map(|(name, s)| s.line(name, MAX_SKILL_DESCRIPTION_CHARS))
+        .collect();
+    let all = section(&described);
+    if all.chars().count() <= MAX_SKILLS_CHARS {
+        return Some(all);
+    }
+
+    let names: Vec<String> = skills.iter().map(|(name, _)| format!("- {name}")).collect();
+    let mut room = MAX_SKILLS_CHARS - section(&[]).len() - size(HINT);
+    if names.iter().map(|line| size(line)).sum::<usize>() > room {
+        room -= size(&left_out(skills.len()));
+    }
+    let mut take = |chars: usize| {
+        let fits = chars <= room;
+        if fits {
+            room -= chars;
+        }
+        fits
+    };
+    let named: Vec<bool> = names.iter().map(|line| take(size(line))).collect();
+    let mut lines = Vec::new();
+    let mut by_name = Vec::new();
+    let mut missing = 0;
+    for ((name, line), named) in names.into_iter().zip(described).zip(named) {
+        if !named {
+            missing += 1;
+        } else if take(size(&line) - size(&name)) {
+            lines.push(line);
+        } else {
+            by_name.push(name);
+        }
+    }
+    if !by_name.is_empty() {
+        lines.append(&mut by_name);
+        lines.push(HINT.into());
+    }
+    if missing > 0 {
+        lines.push(left_out(missing));
+    }
+    Some(section(&lines))
 }
 
 /// Where to look for the skills the user can call: the same places as in
@@ -1247,6 +1330,28 @@ impl SkillPlaces {
     /// The names that [`SkillPlaces::find`] finds.
     pub(crate) fn names(&self) -> Vec<String> {
         self.skills().into_keys().collect()
+    }
+
+    /// The skills `<skills>` is made from, one line for each, with the whole description: those
+    /// called `names`, or all if there are none. An error if one of the names is unknown.
+    pub(crate) fn describe(&self, names: &[String]) -> Result<String, String> {
+        let skills = for_model(self.skills());
+        let unknown: Vec<String> = names
+            .iter()
+            .filter(|name| !skills.iter().any(|(known, _)| known == *name))
+            .map(|name| format!("{name:?}"))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "no skill named {}; `barehand skill list` shows all of them",
+                unknown.join(", ")
+            ));
+        }
+        Ok(skills
+            .iter()
+            .filter(|(name, _)| names.is_empty() || names.contains(name))
+            .map(|(name, s)| s.line(name, usize::MAX) + "\n")
+            .collect())
     }
 }
 
@@ -1388,8 +1493,8 @@ fn truncate_instruction(content: &str, path: &Path) -> String {
     )
 }
 
-/// The skills in `dir`, sorted by the names of their folders.
-fn scan_skills_dir(dir: &Path) -> Vec<SkillSummary> {
+/// The skills in `dir`, sorted by the names of their folders. `project` says whose they are.
+fn scan_skills_dir(dir: &Path, project: bool) -> Vec<SkillSummary> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1405,7 +1510,7 @@ fn scan_skills_dir(dir: &Path) -> Vec<SkillSummary> {
             continue;
         };
         if let Some(summary) = parse_skill_frontmatter(&raw, &skill_md) {
-            out.push(summary);
+            out.push(SkillSummary { project, ..summary });
         }
     }
     out
@@ -1561,6 +1666,7 @@ fn parse_skill_frontmatter(raw: &str, path: &Path) -> Option<SkillSummary> {
         description,
         path: path.to_path_buf(),
         user_only: disabled,
+        project: false,
     })
 }
 
@@ -2423,6 +2529,112 @@ disable-model-invocation: false
         assert_eq!(
             skill_lines[0],
             format!("- foo bar ({}): project version", proj_path.display())
+        );
+    }
+
+    /// `n` skills called `<prefix>000` and so on, with descriptions of `len` characters.
+    fn some_skills(
+        prefix: &str,
+        n: usize,
+        len: usize,
+        project: bool,
+    ) -> Vec<(String, SkillSummary)> {
+        (0..n)
+            .map(|i| {
+                let name = format!("{prefix}{i:03}");
+                let skill = SkillSummary {
+                    path: format!("/skills/{name}/SKILL.md").into(),
+                    name: name.clone(),
+                    description: "d".repeat(len),
+                    user_only: false,
+                    project,
+                };
+                (name, skill)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_long_description_is_cut() {
+        for c in ["x", "é", "🦀"] {
+            let fits = c.repeat(MAX_SKILL_DESCRIPTION_CHARS);
+            let mut skills = some_skills("s", 1, 0, false);
+            skills[0].1.description = fits.clone();
+            let line = format!("- s000 (/skills/s000/SKILL.md): {fits}\n");
+            assert!(skills_section(&skills).unwrap().contains(&line));
+
+            skills[0].1.description = fits.clone() + c;
+            let kept = c.repeat(MAX_SKILL_DESCRIPTION_CHARS - 3);
+            let line = format!("- s000 (/skills/s000/SKILL.md): {kept}...\n");
+            let section = skills_section(&skills).unwrap();
+            assert!(section.contains(&line), "{section}");
+            assert!(!section.contains("barehand skill list"), "{section}");
+        }
+    }
+
+    #[test]
+    fn a_list_up_to_the_limit_has_every_description() {
+        // Lines of 100 characters with the newline, 80 of which are as long as the limit.
+        let len = 99 - "- s000 (/skills/s000/SKILL.md): ".len();
+        let mut skills = some_skills("s", 80, len, false);
+        let frame = "<skills>\n\n</skills>".len() - 1;
+        let last = &mut skills[79].1.description;
+        last.truncate(len - frame);
+        let section = skills_section(&skills).unwrap();
+        assert_eq!(section.len(), MAX_SKILLS_CHARS);
+        assert_eq!(section.matches("/SKILL.md): d").count(), 80);
+        assert!(!section.contains("barehand skill list"), "{section}");
+
+        skills[79].1.description.push('d');
+        let section = skills_section(&skills).unwrap();
+        assert!(section.len() <= MAX_SKILLS_CHARS);
+        assert!(section.contains("barehand skill list <name>..."));
+    }
+
+    #[test]
+    fn over_the_limit_project_skills_keep_their_descriptions_first() {
+        let skills = some_skills("z", 20, 1_000, true)
+            .into_iter()
+            .chain(some_skills("a", 40, 1_000, false))
+            .collect();
+        let section = skills_section(&for_model(skills)).unwrap();
+        assert!(section.chars().count() <= MAX_SKILLS_CHARS);
+        let lines: Vec<&str> = section.lines().collect();
+        let described = lines.iter().filter(|l| l.contains("SKILL.md")).count();
+        // As many as fit.
+        assert!(section.len() + 300 > MAX_SKILLS_CHARS, "{}", section.len());
+        assert!((21..60).contains(&described), "{described}");
+        for i in 0..20 {
+            assert!(lines[1 + i].starts_with(&format!("- z{i:03} (/skills/")));
+        }
+        for i in described - 20..40 {
+            assert_eq!(lines[21 + i], format!("- a{i:03}"));
+        }
+        // Every skill, the frame, and the hint.
+        assert_eq!(lines.len(), 63);
+        assert!(lines[61].contains("`barehand skill list <name>...`"));
+        assert!(!section.contains("left out"));
+    }
+
+    #[test]
+    fn names_that_do_not_fit_are_counted() {
+        let skills = some_skills("a-rather-long-name-of-a-skill-", 900, 10, false);
+        let section = skills_section(&skills).unwrap();
+        assert!(section.chars().count() <= MAX_SKILLS_CHARS);
+        let listed = section.lines().filter(|l| l.starts_with("- ")).count();
+        assert!(listed > 200, "{listed}");
+        let count = format!("Skills left out of this list: {}. ", 900 - listed);
+        assert!(section.contains(&count), "{section}");
+        assert!(section.contains("`barehand skill list` shows all of them"));
+
+        // One that never fits does not take the place of others.
+        let mut skills = some_skills("s", 2, 10, false);
+        skills[0].0 = "x".repeat(MAX_SKILLS_CHARS);
+        let section = skills_section(&skills).unwrap();
+        assert_eq!(
+            section,
+            "<skills>\n- s001 (/skills/s001/SKILL.md): dddddddddd\nSkills left out of this list: \
+             1. `barehand skill list` shows all of them.\n</skills>"
         );
     }
 }

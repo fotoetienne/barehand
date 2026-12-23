@@ -66,7 +66,7 @@ In interactive mode, use these slash commands:
 - `/resume <prefix>`: open the session whose ID starts with `prefix`.
 - `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
 - `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported and stays in the file for you to repair. Until then, the conversation is not saved and the model cannot run commands; the repair saves what was said meanwhile.
-- `/<skill> [arguments]`: have the model use one of your skills, or one of the project if you trust the folder. Built-in commands win over a skill with the same name.
+- `/<skill> [arguments]`: have the model use one of your skills, or one of the project if you trust the folder. Built-in commands win over a skill with the same name. The model gets a list of your skills with short descriptions; `barehand skill list [<name>...]` prints the full ones.
 - `/exit`: save the session as idle and quit.
 
 Start a line with `!` to run a shell command yourself, such as `!git status`. It runs in the session's working directory with the same environment as the model's commands (see `shell_environment_policy`), and the model does not see it. `!!git diff` also adds the command and its output to your next message; `!!` alone drops what is waiting. `Ctrl-C` stops the command. It gets no input, so programs that ask for something, such as a password, do not work. With `--no-tools`, these commands are refused.
