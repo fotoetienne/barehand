@@ -2645,6 +2645,11 @@ impl HeldUp {
             writer.borrow().is_some()
         })
         .await;
+        // With it, `Ctrl-C` would not send its signal now.
+        wait_until("the keyboard protocol to be off", term, || {
+            !keyboard_on(&term.output())
+        })
+        .await;
         meanwhile();
         // For whatever reads it again.
         std::fs::remove_file(&self.path).unwrap();
@@ -2761,12 +2766,7 @@ async fn a_signal_before_the_prompt_opens_gives_the_terminal_back() {
         term.prompt(1).await;
         let held_up = HeldUp::new(&env);
         term.keys("/new\r");
-        let end = || {
-            // With it, `Ctrl-C` would not send its signal now.
-            assert!(!keyboard_on(&term.output()));
-            env.kill(sig);
-        };
-        held_up.during(&term, end).await;
+        held_up.during(&term, || env.kill(sig)).await;
         assert_eq!(env.finish(&term).await, code);
     }
 }
