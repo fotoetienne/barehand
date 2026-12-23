@@ -6,6 +6,7 @@
  * during a model call or between any two file writes of a turn's save or of recovery
  * itself (any number of times),
  * edits left in the format of the provider used before a switch, which are set aside,
+ * edits made between the last look at transcript.json and the save that replaces it,
  * two-stage rollback with an in-memory tail, cache anchor snapshotting/pruning,
  * and lock-guarded cross-process sync.
  *
@@ -57,7 +58,9 @@ VARIABLES
     anchors_dropped,         \* Ghost: a recovery left meta.json without cache anchors
     accepted,                \* Ghost: set of transcript versions accepted by API or harness
     d_aside,                 \* On-disk .state/stale_edit.<hash>.json holds the last stale edit
-    aside_next               \* Where process A goes on once a stale edit is set aside ("none": no such edit)
+    aside_next,              \* Where process A goes on once a stale edit is set aside ("none": no such edit)
+    late,                    \* An edit on disk that this save did not load: "none" | "new" | "copied"
+    saved_result             \* Ghost: the transcript with the call's result that a set-aside saved mid-turn
 
 vars == <<
     lock_holder, phase, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
@@ -66,7 +69,7 @@ vars == <<
     mem_tr, mem_grew, mem_prev_anchor,
     call_started, call_in_doubt,
     side_effects_live, s1_restored_side_fx,
-    procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next
+    procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, late, saved_result
 >>
 
 metaVars   == <<d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
@@ -74,7 +77,7 @@ metaVars   == <<d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
 memVars    == <<mem_tr, mem_grew, mem_prev_anchor>>
 sideFxVars == <<side_effects_live, s1_restored_side_fx>>
 procBVars  == <<procB_sha, procB_false_edit>>
-asideVars  == <<d_aside, aside_next>>
+asideVars  == <<d_aside, aside_next, late, saved_result>>
 
 \* A transcript: where its history comes from, how many copies of the started bash call
 \* it holds (2 means more than one), and which harness note about that call it ends with
@@ -92,7 +95,7 @@ Stale == T("stale", 0, 0)
 BlankSha == T("blank", 0, 0)
 
 Edits       == {"e_shrink", "e_grow", "e_2", "e_crash"}
-Transcripts == [base : {"v0", "v1", "s1", "corrupt", "stale"} \cup Edits, calls : 0..2, note : 0..2]
+Transcripts == [base : {"v0", "v1", "s1", "corrupt", "stale", "late"} \cup Edits, calls : 0..2, note : 0..2]
 
 AddCall(tr)   == [tr EXCEPT !.calls = IF @ = 2 THEN 2 ELSE @ + 1]
 AddNote(tr)   == [tr EXCEPT !.note = IF @ = 1 THEN 2 ELSE 1]
@@ -142,6 +145,8 @@ Init ==
     /\ accepted = {V0, V1}
     /\ d_aside = FALSE
     /\ aside_next = "none"
+    /\ late = "none"
+    /\ saved_result = BlankSha
 
 \* ---------------------------------------------------------------------------
 \* SessionLock acquisition / release (explicit mutual exclusion)
@@ -193,6 +198,44 @@ SyncOtherProcess ==
                    side_effects_live, s1_restored_side_fx, anchors_dropped, accepted, asideVars>>
 
 \* ---------------------------------------------------------------------------
+\* An edit made after the last look at transcript.json and before a save replaces it
+\* (TranscriptStore::write_transcript). The save compares the file right before the rename,
+\* copies an edit to .state/replaced_edit.<hash>.json, compares again, and goes on. The edit
+\* is not adopted. ReplaceTranscript is the comparison and the rename in one step: the short
+\* gap between the two in the code is not modelled.
+\* ---------------------------------------------------------------------------
+
+BeforeTranscriptWrite ==
+    {"saving_good_tr", "saving_pend_meta", "saving_pend_tr", "aside_blank", "aside_tr",
+     "resume_commit_meta", "resume_commit_tr"}
+
+LateEdit ==
+    \* Any program, also again after an earlier one was copied. Like BetweenTurnEdit, it keeps
+    \* what the file says about the call.
+    /\ lock_holder = "procA"
+    /\ phase \in BeforeTranscriptWrite
+    /\ late # "new"
+    /\ d_tr' = EditTo(d_tr, "late")
+    /\ late' = "new"
+    /\ UNCHANGED <<lock_holder, phase, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
+                   accepted, d_aside, aside_next, saved_result>>
+
+CopyLateEdit ==
+    /\ lock_holder = "procA"
+    /\ phase \in {"saving_good_tr", "saving_pend_tr", "aside_tr", "resume_commit_tr"}
+    /\ late = "new"
+    /\ late' = "copied"
+    /\ UNCHANGED <<lock_holder, phase, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
+                   memVars, call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
+                   accepted, d_aside, aside_next, saved_result>>
+
+ReplaceTranscript ==
+    /\ late # "new"
+    /\ d_tr' = mem_tr
+    /\ late' = "none"
+
+\* ---------------------------------------------------------------------------
 \* Step 9: Checkpoint .state/inflight.json atomically BEFORE spawning bash
 \* ---------------------------------------------------------------------------
 
@@ -233,14 +276,14 @@ BashFinishNoEdit ==
 WriteGoodTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "saving_good_tr"
-    /\ d_tr' = mem_tr
+    /\ ReplaceTranscript
     /\ phase' = "saving_good_lg"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, asideVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, saved_result>>
 
 PromoteLastGood ==
     \* Atomic temp-file + sync_all + rename for .state/transcript.last_good.json.
@@ -328,14 +371,14 @@ WritePendingMetaFirst ==
 WritePendingTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "saving_pend_tr"
-    /\ d_tr' = mem_tr
+    /\ ReplaceTranscript
     /\ phase' = "saving_pend_sha"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, asideVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, saved_result>>
 
 WritePendingMetaSha ==
     /\ lock_holder = "procA"
@@ -407,7 +450,7 @@ StaleEdit ==
     /\ phase' = "aside_copy"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, mem_grew,
                    mem_prev_anchor, call_started, call_in_doubt, sideFxVars, procBVars,
-                   anchors_dropped, accepted>>
+                   anchors_dropped, accepted, late, saved_result>>
 
 \* record_tail, with which save_files starts: only after the copy, before the first write.
 TailWithUnsaved == IF aside_next = "saving_good_tr" THEN mem_pt \cup {"call"} ELSE mem_pt
@@ -420,7 +463,7 @@ SaveStaleCopy ==
     /\ phase' = IF d_meta_pending THEN "aside_blank" ELSE "aside_tr"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
                    memVars, call_started, call_in_doubt, sideFxVars, procBVars,
-                   anchors_dropped, accepted, aside_next>>
+                   anchors_dropped, accepted, aside_next, late, saved_result>>
 
 AsideBlankMeta ==
     \* Only while an edit is pending. That edit stays pending, as it was.
@@ -437,12 +480,12 @@ AsideBlankMeta ==
 AsideWriteTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "aside_tr"
-    /\ d_tr' = mem_tr
+    /\ ReplaceTranscript
     /\ mem_pt' = TailWithUnsaved
     /\ phase' = "aside_meta"
     /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all, metaVars, memVars,
                    call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
-                   accepted, asideVars>>
+                   accepted, d_aside, aside_next, saved_result>>
 
 AsideWriteMeta ==
     /\ lock_holder = "procA"
@@ -450,10 +493,11 @@ AsideWriteMeta ==
     /\ d_meta_sha' = d_tr
     /\ phase' = aside_next
     /\ aside_next' = "none"
+    /\ saved_result' = IF aside_next = "saving_good_tr" THEN d_tr ELSE saved_result
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor,
                    d_meta_prev_anchor, memVars, call_started, call_in_doubt, sideFxVars,
-                   procBVars, anchors_dropped, accepted, d_aside>>
+                   procBVars, anchors_dropped, accepted, d_aside, late>>
 
 ResumePhases ==
     {"resume_classify", "resume_restore", "resume_fallback_meta", "resume_sha", "resume_merge",
@@ -470,6 +514,7 @@ LoseProcess(file) ==
     /\ mem_grew' = FALSE
     /\ mem_prev_anchor' = 0
     /\ aside_next' = "none"
+    /\ late' = "none"  \* recovery reads whatever is there
     \* Decided by the crash that ends the turn. It stays until a recovery finishes: a crash
     \* during recovery says nothing new about whether the call ran.
     /\ call_in_doubt' = IF phase \in ResumePhases THEN call_in_doubt
@@ -482,7 +527,7 @@ CorruptTranscriptBeforeCrash ==
     /\ d_tr' = Corrupt
     /\ LoseProcess(Corrupt)
     /\ UNCHANGED <<d_lg, d_inflight, d_report_all, metaVars, call_started,
-                   s1_restored_side_fx, procBVars, anchors_dropped, accepted, d_aside>>
+                   s1_restored_side_fx, procBVars, anchors_dropped, accepted, d_aside, saved_result>>
 
 \* ---------------------------------------------------------------------------
 \* Branch D: Crash during bash, during a model call, or between any two file writes of
@@ -500,7 +545,7 @@ CrashMidTurn ==
                  \cup AsidePhases \cup ResumePhases
     /\ LoseProcess(d_tr)
     /\ UNCHANGED <<d_tr, d_lg, d_inflight, d_report_all, metaVars, call_started,
-                   s1_restored_side_fx, procBVars, anchors_dropped, accepted, d_aside>>
+                   s1_restored_side_fx, procBVars, anchors_dropped, accepted, d_aside, saved_result>>
 
 \* An edit between a crash and the restart: someone, or a job the dead process left behind,
 \* replaces transcript.json. The new file keeps or drops the call and the note, or equals
@@ -518,7 +563,7 @@ EditAfterCrash ==
        IN /\ call_started' = (call_started /\ ~settled)
           /\ call_in_doubt' = (call_in_doubt /\ ~settled)
     /\ UNCHANGED <<lock_holder, phase, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
-                   mem_grew, mem_prev_anchor, sideFxVars, procBVars, anchors_dropped, accepted, aside_next>>
+                   mem_grew, mem_prev_anchor, sideFxVars, procBVars, anchors_dropped, accepted, aside_next, late, saved_result>>
 
 \* ---------------------------------------------------------------------------
 \* Agent::start: recovery, one action per file write. CrashMidTurn can fire between
@@ -540,8 +585,11 @@ StartResume ==
     /\ lock_holder' = "procA"
     /\ d_report_all' = (d_report_all \/ (d_inflight /\ d_tr # d_meta_sha))
     /\ phase' = "resume_classify"
+    \* A late edit made the call doubtful, but the file is again what the set-aside saved, with
+    \* the real result.
+    /\ call_in_doubt' = (call_in_doubt /\ ~(d_tr = saved_result /\ d_tr.calls > 0))
     /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_inflight, metaVars, memVars, call_started,
-                   call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted, asideVars>>
+                   sideFxVars, procBVars, anchors_dropped, accepted, asideVars>>
 
 ResumeSaveStaleCopy ==
     \* recover_on_start: a file in the old provider's format is as unusable as a corrupt one,
@@ -553,7 +601,7 @@ ResumeSaveStaleCopy ==
     /\ phase' = "resume_restore"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
                    memVars, call_started, call_in_doubt, sideFxVars, procBVars,
-                   anchors_dropped, accepted, aside_next>>
+                   anchors_dropped, accepted, aside_next, late, saved_result>>
 
 ResumeClassify ==
     \* recover_on_start: pick the branch and make its first write (its second for a stale file).
@@ -657,10 +705,10 @@ ResumeCommitPendingMeta ==
 ResumeCommitTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "resume_commit_tr"
-    /\ d_tr' = mem_tr
+    /\ ReplaceTranscript
     /\ phase' = "resume_commit_sha"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
-                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted, asideVars>>
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted, d_aside, aside_next, saved_result>>
 
 ResumeCommitMeta ==
     /\ lock_holder = "procA"
@@ -803,6 +851,8 @@ Next ==
     \/ WritePendingMetaSha
     \/ ClearInflight
     \/ BetweenTurnEdit
+    \/ LateEdit
+    \/ CopyLateEdit
     \/ StaleEdit
     \/ SaveStaleCopy
     \/ AsideBlankMeta
@@ -849,6 +899,8 @@ TypeOK ==
     /\ d_inflight \in BOOLEAN
     /\ d_report_all \in BOOLEAN
     /\ d_aside \in BOOLEAN
+    /\ late \in {"none", "new", "copied"}
+    /\ saved_result \in Transcripts \cup {BlankSha}
     /\ aside_next \in {"none", "saving_good_tr", "idle", "committed", "ready_api"}
     /\ call_started \in BOOLEAN
     /\ call_in_doubt \in BOOLEAN
@@ -968,5 +1020,11 @@ SetAsideKeepsHistory ==
               d_meta_sha = BlankSha
        /\ (phase = "aside_meta" /\ phase' = aside_next) =>
               d_tr' = mem_tr /\ d_meta_sha' = mem_tr]_vars
+
+\* 17. A save never replaces an edit that it did not load before a copy of that edit is on disk,
+\*     and never adopts it: what it writes is the history the process holds.
+LateEditKept ==
+    [][/\ (late = "new" /\ phase' # "crashed") => (d_tr' = d_tr /\ late' # "none")
+       /\ (late = "copied" /\ late' = "none" /\ phase' # "crashed") => d_tr' = mem_tr]_vars
 
 =============================================================================
