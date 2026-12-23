@@ -20,7 +20,8 @@ VARIABLES
     interactive,             \* TRUE = interactive (max_turns = null), FALSE = headless (max_turns = 2)
     status,                  \* SessionStatus
     turn,                    \* Outer turn counter (never double-incremented on recovery/empty retries)
-    cost,                    \* Accumulated cost units (0..2; max_cost = 2)
+    cost,                    \* Cost units spent by the chain of sessions this one continues
+                             \* (Meta::chain_cost_usd), not by this session alone (0..2; max_cost = 2)
     tool_turns_left,         \* Bound on productive tool-call turns for liveness checking
     inner_recoveries,        \* Inner recovery loop iterations in current turn (0..6)
     empty_replies,           \* Consecutive empty-reply counter (0..3)
@@ -76,7 +77,7 @@ Init ==
     /\ interactive \in {TRUE, FALSE}
     /\ status = "running"
     /\ turn = 0
-    /\ cost = 0
+    /\ cost \in 0..MaxCost  \* what the earlier sessions of the chain spent (Agent::leave_chain)
     /\ tool_turns_left = 1
     /\ inner_recoveries = 0
     /\ empty_replies = 0
