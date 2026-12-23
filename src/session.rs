@@ -494,7 +494,9 @@ impl Session {
         };
         write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
-        let mut session_config = cfg.to_session_json()?;
+        let mut saved = cfg.clone();
+        saved.record_default_model();
+        let mut session_config = saved.to_session_json()?;
         if let Some(prior) = prior {
             if let Some(config) = session_config.as_object_mut() {
                 for key in SAVED_SETTINGS {
