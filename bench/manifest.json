@@ -1,0 +1,25 @@
+{
+  "status": "draft: the task list is not final until the first paid run",
+  "harbor": "0.31.0",
+  "freehand": {"version": "0.1.6", "commit": "e8dfbed8698628f766c4ee719cbe7df94e4cf20e"},
+  "smoke_task": "terminal-bench/fix-git",
+  "selection": [
+    "terminal-bench: chosen by hand for a spread of categories and difficulties. Left out: agent timeouts over 30 minutes, more than 4 GB of memory, virtual machines inside the container, model training, and downloads of large models. build-cython-ext was replaced because its reference solution fails its own tests here.",
+    "swebench-verified: fixed repository and difficulty groups; in each, the task whose name has the lowest SHA-256."
+  ],
+  "datasets": {
+    "terminal-bench@2.0": [
+      "cobol-modernization", "overfull-hbox", "prove-plus-comm",
+      "sqlite-db-truncate", "custom-memory-heap-crash", "db-wal-recovery", "git-leak-recovery",
+      "kv-store-grpc", "log-summary-date-ranges", "nginx-request-logging", "openssl-selfsigned-cert",
+      "regex-log",
+      "cancel-async-tasks", "configure-git-webserver", "fix-code-vulnerability", "polyglot-rust-c"
+    ],
+    "swebench-verified@1.0": [
+      "django__django-16100", "django__django-13809", "django__django-15957",
+      "sympy__sympy-14711", "sympy__sympy-13798", "sphinx-doc__sphinx-8056",
+      "scikit-learn__scikit-learn-25747", "matplotlib__matplotlib-24570",
+      "pytest-dev__pytest-5631", "pydata__xarray-4356"
+    ]
+  }
+}

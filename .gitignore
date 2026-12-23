@@ -6,3 +6,5 @@
 /mutants.out*
 # Cargo writes this into the checkout that `cargo install --git` builds from.
 /.cargo-ok
+/bench/results/
+__pycache__/
