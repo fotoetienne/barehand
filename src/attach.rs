@@ -153,11 +153,14 @@ fn fence_len(text: &str) -> Option<usize> {
 /// line. Without them, the first ones are ordinary text.
 fn span_len(text: &str) -> usize {
     let opening = ticks(text);
-    let line = text.split('\n').next().unwrap_or(text);
     let mut at = opening;
-    while let Some(next) = line[at..].find('`') {
+    // Looking for the end of the line first would read a long line again for each span in it.
+    while let Some(next) = text[at..].find(['`', '\n']) {
         at += next;
-        let closing = ticks(&line[at..]);
+        let closing = ticks(&text[at..]);
+        if closing == 0 {
+            break;
+        }
         at += closing;
         if closing == opening {
             return at;
@@ -591,7 +594,10 @@ mod tests {
         for part in [r#"{"a":[1,2]},"#, "`", "é", "@", "```a\n", " ``a", "\"@"] {
             assert!(image_paths(&part.repeat(100_000), Path::new("/")).is_empty());
         }
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Long enough that reading the rest of the line for each span takes about a minute.
+        assert!(image_paths(&" ``a".repeat(1_000_000), Path::new("/")).is_empty());
+        // Generous, since the test shares the CPUs with others.
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

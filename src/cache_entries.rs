@@ -3,9 +3,9 @@
 //! entries for edits").
 //!
 //! Only providers with explicit breakpoints (`cache_control`) have entries here. The result is an
-//! estimate: a provider can drop an entry early. It assumes that reading a longer prefix does not
-//! refresh the shorter entries inside it, which is not verified. If that is wrong, there are more
-//! live entries than reported.
+//! estimate: a provider can drop an entry early. Reading a prefix also refreshes the shorter
+//! entries inside it, which a live test with a control entry that nothing read has confirmed
+//! (2026-12-22, `claude-sonnet-5-6`).
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 
@@ -48,6 +48,8 @@ pub struct AcceptedCall {
     pub input_tokens: u64,
     /// The input tokens that were read from the cache or written to it.
     pub cached_tokens: u64,
+    /// Those of them that were read: the length of the prefix it found.
+    pub read_tokens: u64,
     /// The model does not cache a prefix with fewer tokens.
     pub min_cache_tokens: u64,
 }
@@ -96,6 +98,7 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
             sent_at: ts - event["latency_s"].as_f64().unwrap_or(0.0).max(0.0),
             input_tokens: tokens("input_tokens"),
             cached_tokens: tokens("cached_tokens") + tokens("cache_write_tokens"),
+            read_tokens: tokens("cached_tokens"),
             min_cache_tokens: min_tokens(event["request_model"].as_str().unwrap_or_default()),
         });
     }
@@ -105,7 +108,8 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
 /// The cache entries alive at `now`, shortest prefix first. `accepted` lists the requests in
 /// `trace` that the provider accepted, in order; others are ignored. An accepted request with a
 /// breakpoint at a prefix makes an entry with the TTL of the breakpoint, or starts the timer of a
-/// live one again, which keeps the TTL it was made with.
+/// live one again, which keeps the TTL it was made with. So does one that read a longer prefix,
+/// for the live entries that are certainly inside what it read.
 pub fn live_entries(
     trace: &TraceReader,
     accepted: &[AcceptedCall],
@@ -126,7 +130,7 @@ pub fn live_entries(
                 request: entry.call.request,
                 message: entry.mark.message,
                 prefix_tokens: entry.tokens,
-                secs_left: (entry.expires_at - now).min(entry.expires_at - entry.call.sent_at),
+                secs_left: (entry.expires_at - now).min(entry.expires_at - entry.used_at),
                 in_history: on_path
                     .as_ref()
                     .is_some_and(|(sent, path)| prefixes.starts_with(sent, path, &entry)),
@@ -269,8 +273,10 @@ struct Sent {
 struct Entry {
     frame: usize,
     mark: Mark,
-    /// The last one that made or read it.
+    /// The last one with a breakpoint there.
     call: AcceptedCall,
+    /// When the last request was sent that made or read it, also inside a longer prefix.
+    used_at: f64,
     expires_at: f64,
     tokens: u64,
 }
@@ -489,12 +495,26 @@ impl Prefixes {
         struct Timer {
             mark: Mark,
             call: AcceptedCall,
+            used_at: f64,
             ttl_s: f64,
             expires_at: f64,
+        }
+        impl Timer {
+            /// Starts it again for a request sent at `sent_at` that read the entry through a
+            /// breakpoint with the TTL `ttl_s`. Reading an entry does not change its TTL. Whether
+            /// a breakpoint with a shorter TTL starts the longer timer again is not documented, so
+            /// only what is certain counts.
+            fn refresh(&mut self, sent_at: f64, ttl_s: f64) {
+                self.used_at = sent_at;
+                self.expires_at = self.expires_at.max(sent_at + self.ttl_s.min(ttl_s));
+            }
         }
         let mut last: BTreeMap<(usize, usize), Timer> = BTreeMap::new();
         // The exact size of the prefixes that were a whole request.
         let mut sizes: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        // By frame of the request and node: the size of the smallest request that starts with the
+        // prefix, which has no more tokens than that.
+        let mut at_most: BTreeMap<(usize, usize), u64> = BTreeMap::new();
         for call in calls {
             let Some(Some(sent)) = self.sent.get(call.request) else {
                 continue;
@@ -504,28 +524,58 @@ impl Prefixes {
                 continue;
             }
             sizes.insert((self.frame(sent, sent.end), sent.end), call.input_tokens);
+            let mut node = sent.end;
+            loop {
+                let size = at_most.entry((sent.frame, node)).or_insert(u64::MAX);
+                // Then the prefixes of `node` have no larger one either.
+                if *size <= call.input_tokens {
+                    break;
+                }
+                *size = call.input_tokens;
+                if node == ROOT {
+                    break;
+                }
+                node = self.nodes[node].parent;
+            }
+
+            // The shorter entries inside the prefix that it read. How far that goes is only known
+            // in tokens, so an entry counts if it cannot have more. Any breakpoint can be the one
+            // that read.
+            let shortest_ttl = sent.marks.iter().map(|m| m.ttl_s).min_by(f64::total_cmp);
+            if let Some(ttl_s) = shortest_ttl
+                && call.read_tokens > 0
+            {
+                let mut node = sent.end;
+                while node != ROOT {
+                    if let Some(timer) = last.get_mut(&(self.frame(sent, node), node))
+                        && call.sent_at < timer.expires_at
+                        && at_most[&(sent.frame, node)] <= call.read_tokens
+                    {
+                        timer.refresh(call.sent_at, ttl_s);
+                    }
+                    node = self.nodes[node].parent;
+                }
+            }
             for mark in &sent.marks {
                 let key = (self.frame(sent, mark.node), mark.node);
-                let made = (mark.ttl_s, call.sent_at + mark.ttl_s);
-                let (ttl_s, expires_at) = match last.get(&key) {
-                    // Reading an entry does not change its TTL. Whether a breakpoint with a
-                    // shorter TTL starts the longer timer again is not documented, so only what
-                    // is certain counts.
-                    Some(old) if call.sent_at < old.expires_at => (
-                        old.ttl_s,
-                        old.expires_at.max(call.sent_at + old.ttl_s.min(mark.ttl_s)),
-                    ),
-                    _ => made,
-                };
-                last.insert(
-                    key,
-                    Timer {
-                        mark: *mark,
-                        call: *call,
-                        ttl_s,
-                        expires_at,
-                    },
-                );
+                match last.get_mut(&key) {
+                    Some(old) if call.sent_at < old.expires_at => {
+                        old.refresh(call.sent_at, mark.ttl_s);
+                        (old.mark, old.call) = (*mark, *call);
+                    }
+                    _ => {
+                        last.insert(
+                            key,
+                            Timer {
+                                mark: *mark,
+                                call: *call,
+                                used_at: call.sent_at,
+                                ttl_s: mark.ttl_s,
+                                expires_at: call.sent_at + mark.ttl_s,
+                            },
+                        );
+                    }
+                }
             }
         }
         last.into_iter()
@@ -533,6 +583,7 @@ impl Prefixes {
                 let Timer {
                     mark,
                     call,
+                    used_at,
                     expires_at,
                     ..
                 } = timer;
@@ -542,6 +593,7 @@ impl Prefixes {
                     frame,
                     mark,
                     call,
+                    used_at,
                     expires_at,
                     tokens,
                 })
