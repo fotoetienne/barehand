@@ -46,14 +46,29 @@ sys.exit(int(os.environ.get("FAKE_EXIT", 0)))
 """
 
 
-def trial(folder: Path, task: str, reward, status, exception=None) -> None:
+BAREHAND = {"harness": "barehand", "cache_write_tokens": 3, "cache_write_5m_tokens": 3, "cache_write_1h_tokens": 0}
+FREEHAND = {"harness": "freehand", "version": dev_slice.MANIFEST["freehand"]["version"], "cache_write_tokens": 3}
+
+
+def trial(folder: Path, task: str, reward, status, exception=None, model="anthropic/claude-sonnet-5-5", cost=0.1,
+          meta=BAREHAND, **usage) -> None:
     path = folder / task / "result.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({
-        "task_name": f"set/{task}", "exception_info": exception and {"exception_type": exception},
-        "agent_result": {"n_input_tokens": 10, "n_cache_tokens": 5, "n_output_tokens": 1, "cost_usd": 0.1,
-                         "metadata": {"status": status}},
+        "task_name": f"set/{task}", "config": {"agent": {"model_name": model}},
+        "exception_info": exception and {"exception_type": exception},
+        "agent_result": {"n_input_tokens": 10, "n_cache_tokens": 5, "n_output_tokens": 1, "cost_usd": cost,
+                         "metadata": {"status": status, **meta}, **usage},
         "verifier_result": None if reward is None else {"rewards": {"reward": reward}}}))
+    if meta.get("harness") == "freehand":
+        freehand_log(path.parent, "12:00:00 done\n")
+
+
+def freehand_log(folder: Path, text: str, *events: dict) -> None:
+    path = folder / "agent/harness/log/harness.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    (path.parent / "journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
 
 
 class Case(unittest.TestCase):
@@ -172,6 +187,166 @@ class ReportTest(Case):
         _, out, _ = self.main("report", str(self.tmp / "x/job"), str(self.tmp / "y/job"))
         self.assertIn("a | 1 (done) | not run", out)
         self.assertIn("b | not run | 0 (done)", out)
+
+
+class NormalizedCostTest(Case):
+    MILLIONS = {"n_input_tokens": 10_000_000, "n_cache_tokens": 5_000_000, "n_output_tokens": 1_000_000}
+
+    def report(self, *runs: str) -> str:
+        code, out, _ = self.main("report", *(str(self.tmp / run) for run in runs))
+        self.assertEqual(code, 0)
+        return out
+
+    def price(self, meta: dict, model="anthropic/claude-sonnet-5-5", **usage):
+        return dev_slice.normalized(model, {**self.MILLIONS, "metadata": meta, **usage}, self.tmp)
+
+    def test_every_kind_of_token_is_charged_once(self):
+        meta = {"harness": "barehand", "cache_write_tokens": 3_000_000, "cache_write_5m_tokens": 1_000_000,
+                "cache_write_1h_tokens": 2_000_000}
+        # 2M plain, 5M cached, 1M written for 5m, 2M written for 1h, 1M output.
+        self.assertAlmostEqual(self.price(meta)[0], 2 * 2 + 5 * 0.1 + 1 * 2.5 + 2 * 4 + 1 * 10)
+        self.assertAlmostEqual(self.price(meta, "openai/gpt-5.4")[0], 2 * 2.5 + 5 * 0.25 + 3 * 2.5 + 1 * 15)
+
+    def test_the_same_tokens_cost_the_same_in_both_harnesses(self):
+        writes = {"cache_write_tokens": 3_000_000}
+        trial(self.tmp / "b", "a", 1, "done", cost=0.5, **self.MILLIONS,
+              meta={**BAREHAND, **writes, "cache_write_5m_tokens": 3_000_000})
+        trial(self.tmp / "f", "a", 1, "done", cost=0.7, **self.MILLIONS, meta={**FREEHAND, **writes})
+        out = self.report("b", "f")
+        self.assertIn("logged cost: $0.500, $0.500 per solved", out)
+        self.assertIn("logged cost: $0.700, $0.700 per solved", out)
+        self.assertEqual(out.count("normalized cost: $22.000, $22.000 per solved task\n"), 2)
+
+    def test_a_freehand_trial_that_lost_a_call_is_not_priced(self):
+        self.assertIn("log is missing", self.price(FREEHAND)[1])
+        retry = "12:00:00 model call failed ({}); retrying in 1s (stream retry 1)\n"
+        last = "12:00:00 model call failed after retrying for 0s: "
+        wrapped = "the connection failed (ConnectionError: Anthropic API connection failed: Connection error. "
+        for text, whole in (("12:00:00 done\n", True),
+                            (retry.format("HTTP 529"), True),
+                            (retry.format("the connection was refused (is the service running?)"), True),
+                            (retry.format("the service's address could not be found (DNS)"), True),
+                            (retry.format(wrapped + "([Errno 111] Connection refused))"), True),
+                            (retry.format(wrapped + "([Errno -2] Name or service not known))"), True),
+                            (retry.format(wrapped + "([Errno 104] Connection reset by peer))"), False),
+                            (last + 'HTTP 529: {"type": "overloaded_error"}\n', True),
+                            (last + 'HTTP 200: {"type": "overloaded_error"}\n', False),
+                            (last + "the service did not answer in time\n", False),
+                            (retry.format("the service did not answer in time"), False),
+                            (retry.format("HTTP 529") + retry.format("the response could not be read"), False),
+                            ("12:00:00 crash:\nTraceback\n", False)):
+            with self.subTest(text):
+                freehand_log(self.tmp, text)
+                cost, why = self.price({**FREEHAND, "status": "done"})
+                self.assertEqual(cost is not None, whole)
+                self.assertEqual("lost a call" in why, not whole)
+
+    def test_a_freehand_error_is_priced_only_if_its_cause_costs_nothing(self):
+        freehand_log(self.tmp, "12:00:00 finished: error after 3 turns, $0.10\n")
+        for summary, whole in (("api.anthropic.com answered HTTP 400: bad request", True),
+                               ("api.openai.com is failing (HTTP 503), still after retrying for 9s: busy", True),
+                               ("the model returned no assistant text or tool calls in 3 consecutive responses", True),
+                               ("api.anthropic.com sent a reply that could not be read: HTTP 500", False),
+                               ("No answer from api.anthropic.com: the service did not answer in time", False),
+                               (None, False)):
+            with self.subTest(summary):
+                cost, why = self.price({**FREEHAND, "status": "error", "finish_summary": summary})
+                self.assertEqual(cost is not None, whole)
+                self.assertEqual("lost a call" in why, not whole)
+
+    def test_a_failed_cache_refresh_is_a_lost_call(self):
+        text = {"kind": "tool_call", "args": '"cache_keepalive"'}
+        for event, whole in (({"ok": True, "hit": True}, True), ({"ok": False, "status": 529}, True),
+                             ({"ok": False, "status": None}, False)):
+            with self.subTest(event):
+                freehand_log(self.tmp, "12:00:00 done\n", text, {"kind": "cache_keepalive", **event})
+                cost, why = self.price(FREEHAND)
+                self.assertEqual(cost is not None, whole)
+                self.assertEqual("cache refresh" in why, not whole)
+
+    def test_the_report_mentions_refreshes_that_freehand_does_not_record(self):
+        trial(self.tmp / "b", "a", 1, "done")
+        trial(self.tmp / "f", "a", 1, "done", meta=FREEHAND)
+        trial(self.tmp / "o", "a", 1, "done", meta=FREEHAND, model="openai/gpt-5.4")
+        self.assertIn("lack a few cache reads", self.report("f"))
+        self.assertNotIn("cache reads", self.report("b", "o"))
+
+    def test_trials_without_a_result_are_mentioned(self):
+        trial(self.tmp / "b/1-set", "a", 1, "done")
+        (self.tmp / "b/1-set/result.json").write_text('{"n_total_trials": 3}')
+        self.assertIn("not in any cost: 2 trials", self.report("b"))
+        self.assertIn("not in any cost: 2 trials", self.report("b/1-set"))
+        self.assertIn("no trials in", self.main("report", str(self.tmp / "nothing"))[0])
+
+    def test_a_run_whose_trials_all_left_no_result_has_an_unknown_cost(self):
+        (self.tmp / "b/1-set").mkdir(parents=True)
+        (self.tmp / "b/1-set/result.json").write_text('{"n_total_trials": 3}')
+        trial(self.tmp / "f", "a", 1, "done", meta=FREEHAND)
+        out = self.report("b", "f")
+        self.assertIn("logged cost: unknown\n  normalized cost: unknown\n  not in any cost: 3 trials", out)
+        self.assertIn("the 0 of 1 tasks", out)
+        self.assertIn("a | not run | 1 (done)", out)
+
+    def test_what_cannot_be_priced_says_why(self):
+        freehand_log(self.tmp, "12:00:00 done\n")
+        for reason, meta, usage in (
+                ("no usage", BAREHAND, {"n_input_tokens": None}),
+                ("no usage", FREEHAND, {"n_input_tokens": 0, "n_cache_tokens": 0, "n_output_tokens": 0}),
+                ("no usage", BAREHAND, {"n_output_tokens": None}),
+                ("incomplete", {**BAREHAND, "usage_complete": False}, {}),
+                ("incomplete", {**BAREHAND, "usage_pending": True}, {}),
+                ("incomplete", {**FREEHAND, "status": "running"}, {}),
+                ("no split", {"harness": "barehand", "cache_write_tokens": 3}, {}),
+                ("no split", {**BAREHAND, "cache_write_tokens": 4}, {}),
+                ("no split", {**FREEHAND, "version": "9"}, {}),
+                ("no split", {"harness": "freehand", "version": FREEHAND["version"]}, {}),
+                ("no split", {}, {}),
+                ("more cached", BAREHAND, {"n_cache_tokens": 10_000_000}),
+                ("no price for model x/y", BAREHAND, {"model": "x/y"}),
+                ("no price for model None", BAREHAND, {"model": None})):
+            with self.subTest(reason, meta=meta, usage=usage):
+                cost, why = self.price(meta, **usage)
+                self.assertIsNone(cost)
+                self.assertIn(reason, why)
+        # A finished call before the cut is whole in barehand, which marks one that is not.
+        self.assertIsNotNone(self.price({**BAREHAND, "status": "running"})[0])
+
+    def test_a_trial_without_a_price_is_left_out_of_the_comparison(self):
+        trial(self.tmp / "b", "a", 1, "done", **self.MILLIONS)
+        trial(self.tmp / "b", "c", 1, "done", **self.MILLIONS)
+        trial(self.tmp / "f", "a", 0, "done", meta=FREEHAND, **self.MILLIONS)
+        trial(self.tmp / "f", "c", 1, "done", meta={**FREEHAND, "version": "9"}, **self.MILLIONS)
+        trial(self.tmp / "f", "d", 1, "done", meta=FREEHAND, **self.MILLIONS)
+        out = self.report("b", "f")
+        self.assertIn("not priced: c (no split", out)
+        self.assertIn("normalized cost: $41.000, $41.000 per solved task (only the 2 of 3 trials", out)
+        self.assertIn("the 1 of 3 tasks that are priced in every run", out)
+        self.assertIn(f"{self.tmp / 'b'}: $20.500, $20.500 per solved task\n", out)
+        self.assertIn(f"{self.tmp / 'f'}: $20.500, no solved task\n", out)
+        self.assertIn("left out: c, d", out)
+
+    def test_a_run_without_any_price_has_no_cost(self):
+        trial(self.tmp / "b", "a", 1, "done", model="x/y", cost=None)
+        out = self.report("b")
+        self.assertIn("logged cost: unknown\n  normalized cost: unknown\n", out)
+        self.assertNotIn("$", out)
+
+    def test_the_report_names_the_source_and_the_missing_tier(self):
+        trial(self.tmp / "b", "a", 1, "done", model="openai/gpt-5.4")
+        self.assertIn("over 272,000 tokens are left out", self.report("b"))
+        for rate in dev_slice.PRICES.values():
+            self.assertTrue(rate["source"].startswith("https://") and rate["date"])
+
+    def test_freehand_gets_a_price_for_its_limit_only_where_it_has_none(self):
+        args = SimpleNamespace(agent="freehand", effort="high", max_cost=3, concurrent=1)
+        with mock.patch.dict(os.environ, {"FREEHAND_UV": "/uv"}):
+            for model, given in (("openai/gpt-5.4", True), ("anthropic/claude-sonnet-5-5", False)):
+                args.model = model
+                price = [a for a in dev_slice.command(args, "d", [], self.tmp, "n") if a.startswith("pricing")]
+                self.assertEqual(len(price), given)
+                if given:
+                    self.assertEqual(json.loads(price[0].split("=", 1)[1]), {
+                        "input": 2.5e-6, "cached_input": 0.25e-6, "cache_write": 2.5e-6, "output": 15e-6})
 
 
 class KeyTest(unittest.TestCase):
