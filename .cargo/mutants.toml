@@ -1,0 +1,19 @@
+# Mutants that `cargo mutants -p barehand-core` (`just mutants`) leaves out.
+#
+# Any mutant that is missed, or that makes the tests hang, fails `just verify`. Add a unit test for
+# it if one can catch it. Exclude it only if it behaves like the code, or if another check catches
+# it, and name that check here.
+exclude_re = [
+    # Kani harnesses: the unit tests do not compile them.
+    'proofs::',
+
+    # Same behaviour as the code: these join bytes or bit fields that never overlap, so `|` and `^`
+    # give the same number. The pattern matches by function name, so check this again when one of
+    # these functions gets a new `|`.
+    'replace \| with \^ in (be16|le16|be32|le24|parse_webp)$',
+
+    # `jpeg_segment_end_boundaries` fails on it, but `parse_jpeg` then loops forever in other unit
+    # tests, so the run hangs and counts as a timeout instead of caught.
+    # Caught by the Kani proof `verify_image_parse_jpeg_sof_terminates`.
+    'replace jpeg_segment_end -> Option<usize> with Some\(0\)$',
+]

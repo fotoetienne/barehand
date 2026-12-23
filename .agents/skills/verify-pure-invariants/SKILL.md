@@ -10,7 +10,7 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 ## Covered code and sync record
 
 - **Status:** Phase 3 retry and Phase 5 cache breakpoints active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `69438b9` (all 18 harnesses pass with Kani 0.68.0; in the five files with proofs, only unit tests have changed since `3050c0c`)
+- **sync_commit:** `69438b9` (all 18 harnesses pass with Kani 0.68.0; the five files with proofs are unchanged from `3050c0c` to there. Since then only unit tests changed, and the budget calculation in `select_into`, which #244 shortened; all 18 pass with it)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
   - `crates/barehand-core/src/images.rs`: `sniff_image_mime`, `parse_image_dimensions`, `jpeg_step`, `jpeg_segment_end` (`verify_image_sniff_mime_total`, `verify_image_parse_png_gif_webp_total`, `verify_image_parse_jpeg_sof_terminates`, `verify_image_parse_jpeg_walk_small`)
@@ -53,13 +53,14 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 - **Bounds and exclusions:** `verify_anthropic_breakpoint_budget_cap` and `verify_anthropic_breakpoint_indices_valid` use `wire_len <= 3` (`N` in the proof module), `existing_count <= 8`, strides 1 and 3 only, 2 anchors in `0..=255`, and monotonic maps with `None` holes (~35-45 s each). `verify_anthropic_anchor_pruning_and_ttl_order` uses up to 3 anchors in `0..8` and 3 slots with indices in `0..4` (~43 s). Milestone arithmetic with strides above 1 is unreachable at this bound, so it is covered only by unit tests and proptests. Larger sizes are not proved: `wire_len <= 4` took over 100 s, `<= 8` over 10 minutes. Symbolic stride (64-bit `%`), `Vec` output, and `sort` were the cost drivers, so the proofs call the array-based `select_into` and `insertion_sort`; do not go back to `Vec`/`sort_unstable` in that path. `tests/cache_points_props.rs` covers `wire_len <= 200`. Excludes JSON stripping of pre-existing `cache_control` keys.
 - **Scratch breaks:** Removing the `wire_len < 2` guard, or replacing the `nearest_surviving_wire` call with `transcript_to_wire[a - 1]`, makes `verify_anthropic_breakpoint_indices_valid` fail.
 
-## Mutants that the unit tests miss
+## Mutants that `just mutants` leaves out
 
-`just mutants` runs only the unit tests of the crate, so it exits with an error while mutants are missed. With the tests added for #236 it misses 21 of 366 mutants (326 caught, 5 timeouts, 14 that do not build):
+`just mutants` runs only the unit tests of the crate. It exits with an error if a mutant is missed or makes the tests hang, and `just verify` then fails. `.cargo/mutants.toml` excludes the 9 mutants that the unit tests cannot report as caught, with the reason for each:
 
 - **Same behaviour as the code (8):** `|` replaced by `^` in `be16`, `le16`, `be32`, `le24` and `parse_webp`, where the bits never overlap.
-- **Caught by another check (5):** The three in `insertion_sort` (`verify_anthropic_anchor_pruning_and_ttl_order`), the guard on `unbounded_connection` (`verify_retry_independent_bounds`), and `wire_len <= 2` in `select_into` (`short_transcripts_skip_explicit_breakpoints_without_underflow` in `tests/phase5_providers.rs`).
-- **Getters (8):** The four retry counters replaced by `0` or `1`. Not checked against other tests.
+- **Caught by Kani (1):** `jpeg_segment_end` replaced by `Some(0)` fails the unit test `jpeg_segment_end_boundaries`, but it also makes `parse_jpeg` loop forever in other tests, so the run hangs and counts as a timeout. `verify_image_parse_jpeg_sof_terminates` fails on it.
+
+For any other mutant that is missed or hangs, add a unit test, with a limit on its loops. Exclude it only if it behaves like the code or another check catches it. Confirm that with a scratch break, and name the check in the file.
 
 ## How to run
 
