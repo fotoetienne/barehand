@@ -53,6 +53,15 @@ Build a 10-task scripted multi-turn benchmark (`bench/interactive_eval.py`) runn
 - Inject one simulated 6-minute pause between user turns (exercising `cache_ttl: "1h"` vs `"5m"` and OpenAI `prompt_cache_retention: "24h"`), one process restart and `--resume`, and one local screenshot inspection (`screen.png` updated between turns).
 - Compare `barehand`, FreeHand, Pi, and Claude Code on pass rate, effective cache-hit percentage, and total dollar spend across the full multi-turn session.
 
+The script is built; the comparison itself has not been run. `bench/interactive_eval.py run` prints the plan, and needs `--spend` to make paid calls. Its help text has the setup, and `ARMS` in the script the configurations: each harness with a 5m and a 1h cache where it has both, `barehand` with FreeHand's breakpoints, and the 70-minute pause from [cache-awareness.md](cache-awareness.md) with its three ways to go on. The choices that matter when reading its results:
+
+- **One proxy counts for all harnesses.** Each session talks to the API through a local proxy, which reads the usage from the API's answers, applies `bench/prices.json`, and enforces the cost limit of the session. It also sees calls that a harness does not log, such as cache refreshes. It holds the API key, so no agent can read it.
+- **FreeHand's breakpoints are set by the proxy** (`barehand-5m-rolling`), since `barehand` has no such setting. It forgets them on a restart, as FreeHand does.
+- **Harnesses stay open between prompts:** `barehand --rpc`, `freehand acp`, `pi --mode rpc`, and `claude -p` with streamed input. The one restart is therefore the only one.
+- **The ways to go on after 70 minutes are forced** with `--full` and `--fresh`, because these sessions are far below the size at which `barehand` would switch by itself. For the same reason, the arm with the automatic savepoint lowers `resume_fresh_tokens_with_savepoint`. The savepoint call also refreshes the cache, so after 70 minutes a real session could still be reopened warm; the arm measures the fresh session nonetheless.
+- **Anthropic models only.** Claude Code has no others, and the TTL and the breakpoints exist only there.
+- **The tasks** are in `bench/interactive_tasks.py`. A hidden check runs after the last prompt. `interactive_eval.py mock` goes through all steps with the installed harnesses and a mock model that applies a reference solution, without paid calls.
+
 ## 3. Experimental controls and ablations
 
 Uncontrolled agent benchmarks are easy to misread. Enforce these six controls on every Tier 2 and Tier 3 run:

@@ -2,6 +2,8 @@
   "status": "draft: the task list is not final until the first paid run",
   "harbor": "0.31.0",
   "freehand": {"version": "0.1.6", "commit": "e8dfbed8698628f766c4ee719cbe7df94e4cf20e"},
+  "pi": {"version": "0.87.1"},
+  "claude": {"version": "2.1.357"},
   "smoke_task": "terminal-bench/fix-git",
   "selection": [
     "terminal-bench: chosen by hand for a spread of categories and difficulties. Left out: agent timeouts over 30 minutes, more than 4 GB of memory, virtual machines inside the container, model training, and downloads of large models. build-cython-ext was replaced because its reference solution fails its own tests here.",
