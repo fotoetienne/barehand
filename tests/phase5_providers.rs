@@ -654,7 +654,12 @@ mod anthropic {
         assert_eq!(c.effort_warning(), None);
 
         // These models always think, so "off" is the lowest effort instead, and says so.
-        for model in [None, Some("claude-opus-5-6"), Some("claude-fable-5-2")] {
+        for model in [
+            None,
+            Some("claude-opus-5-6"),
+            Some("claude-sonnet-5-5"),
+            Some("claude-fable-5-2"),
+        ] {
             for effort in ["off", "none"] {
                 c.model = model.map(String::from);
                 c.reasoning_effort = effort.into();
@@ -667,6 +672,39 @@ mod anthropic {
         }
         c.reasoning_effort = "low".into();
         assert_eq!(c.effort_warning(), None);
+    }
+
+    #[test]
+    fn effort_off_disables_thinking_only_on_models_that_need_and_accept_it() {
+        let items = [user("hi")];
+        let disabled = json!({"type": "disabled"});
+        for (model, want) in [
+            ("claude-opus-5", Some(&disabled)),
+            ("claude-sonnet-5", Some(&disabled)),
+            ("claude-haiku-5-5", Some(&disabled)),
+            // These do not think without the field.
+            ("claude-opus-4-8", None),
+            ("claude-sonnet-4-6", None),
+            ("claude-haiku-4-5", None),
+            // Not recognized.
+            ("claude-opus-latest", None),
+            ("some-model", None),
+        ] {
+            for effort in ["off", "none"] {
+                let mut c = cfg(model);
+                c.reasoning_effort = effort.into();
+                let b = body_for(&c, &items, &[], &[]);
+                assert_eq!(b.get("thinking"), want, "{model} {effort}");
+                assert!(b.get("output_config").is_none(), "{model} {effort}");
+                assert_eq!(c.effort_warning(), None, "{model} {effort}");
+            }
+        }
+
+        let mut c = cfg("claude-opus-5");
+        c.reasoning_effort = "off".into();
+        let own = json!({"type": "adaptive", "display": "summarized"});
+        c.request_extra.insert("thinking".into(), own.clone());
+        assert_eq!(body_for(&c, &items, &[], &[])["thinking"], own);
     }
 
     #[test]
