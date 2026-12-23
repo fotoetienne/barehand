@@ -278,6 +278,15 @@ class NormalizedCostTest(Case):
         self.assertIn("not in any cost: 2 trials", self.report("b/1-set"))
         self.assertIn("no trials in", self.main("report", str(self.tmp / "nothing"))[0])
 
+    def test_a_run_whose_trials_all_left_no_result_has_an_unknown_cost(self):
+        (self.tmp / "b/1-set").mkdir(parents=True)
+        (self.tmp / "b/1-set/result.json").write_text('{"n_total_trials": 3}')
+        trial(self.tmp / "f", "a", 1, "done", meta=FREEHAND)
+        out = self.report("b", "f")
+        self.assertIn("logged cost: unknown\n  normalized cost: unknown\n  not in any cost: 3 trials", out)
+        self.assertIn("the 0 of 1 tasks", out)
+        self.assertIn("a | not run | 1 (done)", out)
+
     def test_what_cannot_be_priced_says_why(self):
         freehand_log(self.tmp, "12:00:00 done\n")
         for reason, meta, usage in (

@@ -261,7 +261,8 @@ def report(args: argparse.Namespace) -> int:
     # By the path as given: two folders can have the same name.
     jobs = {job: trials(Path(job)) for job in args.jobs}
     for name, rows in jobs.items():
-        if not rows:
+        missing = without_result(Path(name))
+        if not rows and not missing:
             sys.exit(f"dev_slice: no trials in {name}")
         def total(key: str, rows: dict = rows) -> float:
             return sum(r[key] or 0 for r in rows.values())
@@ -270,7 +271,7 @@ def report(args: argparse.Namespace) -> int:
               f"cached {total('cached') / max(total('in'), 1):.0%} of {total('in'):,} input tokens, "
               f"{total('out'):,} output tokens")
         print(f"  logged cost: {costs(rows, 'cost')}\n  normalized cost: {costs(rows, 'normalized')}")
-        if missing := without_result(Path(name)):
+        if missing:
             print(f"  not in any cost: {missing} trials that left no result")
         for task, r in rows.items():
             if r["unpriced"]:
