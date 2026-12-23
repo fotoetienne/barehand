@@ -1316,6 +1316,20 @@ async fn settings_without_an_effect_give_one_warning_each() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_session_does_not_repeat_the_warning_about_a_setting_without_an_effect() {
+    let env = Env::new(vec![]).await;
+    env.write_home_config_with(&json!({"compaction": {"enabled": true}}));
+    let mut p = env.spawn(&[]);
+    p.wait_for("barehand: session ", 1).await;
+    p.send("/new");
+    p.wait_for("barehand: session ", 2).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let err = p.stderr();
+    assert_eq!(err.matches(UNSUPPORTED).count(), 1, "{err}");
+}
+
 /// `-c` first looks at the configuration for new sessions, which has tools.
 #[tokio::test(flavor = "multi_thread")]
 async fn continuing_a_session_without_tools_gives_no_warning_about_mcp_servers() {

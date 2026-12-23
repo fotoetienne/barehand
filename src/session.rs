@@ -1048,8 +1048,9 @@ pub(crate) fn without_tool_hints(items: &[serde_json::Value]) -> Option<Vec<serd
 }
 
 /// Removes the generated `shell` line, `<skills>`, and `<mcp_servers>` from a `<context>`
-/// block. Only sessions created by an earlier version have `<mcp_servers>`. Only their exact generated positions are matched (the first section, and the last
-/// ones), so lookalikes inside user or project instructions stay.
+/// block. Only their exact generated positions are matched (the first section, and the last
+/// ones), so lookalikes inside user or project instructions stay. Only earlier versions wrote
+/// `<mcp_servers>`.
 fn strip_tool_hints(context: &str) -> Option<String> {
     let body = context
         .strip_prefix("<context>\n<environment>\n")?
