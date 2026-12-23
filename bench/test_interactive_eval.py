@@ -180,7 +180,8 @@ class SessionTest(Case):
             return zip(arms, pool.map(self.session, arms))  # noqa: B905 - `strict` needs Python 3.10
 
     def assert_good(self, r):
-        self.assertEqual((r["error"], r["wrong"], r["problems"], r["passed"]), (None, "", [], True))
+        self.assertEqual((r["error"], r["wrong"], r["problems"], r["deviations"], r["passed"]),
+                         (None, "", [], [], True))
         self.assertEqual({c["step"] for c in r["calls"]} - {"pause"}, {"prompt 1", "prompt 2", "prompt 3"})
         self.assertGreater(ie.cost_of(r), 0)
 
@@ -222,12 +223,35 @@ class SessionTest(Case):
                 self.assert_good(r)
                 self.assertEqual(r.get("savepoint"), savepoint)
                 self.assertEqual("pause" in {c["step"] for c in r["calls"]}, savepoint is not None)
-                folders = sorted((self.tmp / "out" / arm / "home/.barehand/sessions").iterdir())
-                self.assertEqual(len(folders), sessions)
-                prior = folders[-1] / ".state/prior_session.txt"
-                self.assertEqual(prior.is_file(), sessions == 2)
-                if sessions == 2:
-                    self.assertEqual("<!-- savepoint -->" in prior.read_text(), savepoint is not None)
+                folder = self.tmp / "out" / arm / "home/.barehand/sessions"
+                self.assertEqual(len(list(folder.iterdir())), sessions)
+                # Not by name: both sessions can be from the same second.
+                prior = list(folder.glob("*/.state/prior_session.txt"))
+                self.assertEqual(len(prior), sessions - 1)
+                if prior:
+                    self.assertEqual("<!-- savepoint -->" in prior[0].read_text(), savepoint is not None)
+
+    def test_a_harness_that_forgets_the_conversation_is_noticed(self):
+        start = ie.Pi.start
+
+        def forgetful(agent, resume):
+            if resume:
+                (agent.home / "stub.json").unlink()
+            start(agent, resume)
+
+        with mock.patch.object(ie.Pi, "start", forgetful):
+            r = self.session("pi-5m")
+        self.assertTrue(r["passed"])  # thanks to the files of the earlier turns
+        self.assertEqual(r["problems"], ["prompt 3 came without prompt 1"])
+
+    def test_every_kind_of_release_note_is_accepted(self):
+        work = self.tmp / "work"
+        ie.prepare(self.task, self.repo, work, "barehand")
+        with (work / self.task.module).open("a") as f:
+            f.write(self.task.solution[2].replace("NUMBER", str(self.task.number)))
+        for kind, good in (("added", True), ("changed", True), ("fixed", True), ("removed", False)):
+            (work / "RELEASE_NOTES.txt").write_text(f"{kind} | scale | A function\n")
+            self.assertEqual(ie.grade(self.task, work) == "", good, kind)
 
     def test_an_unsolved_task_fails_without_an_error(self):
         r = self.session("pi-5m", solve=False)
@@ -249,7 +273,7 @@ class SessionTest(Case):
     def test_a_paid_run_and_its_report(self):
         """All of `run`, with the mock as the API."""
         env = {"ANTHROPIC_API_KEY": "real-key", "IS_SANDBOX": "1"}
-        model = ie.MockModel(self.task, "pi")
+        model = ie.MockModel(self.task, ie.ARMS["pi-5m"])
         with mock.patch.dict(os.environ, env), mock.patch.object(ie, "TASKS", [self.task]), \
                 mock.patch.object(ie, "PAUSE_S", 0.01), model.server as server, \
                 mock.patch.object(ie, "version_of", return_value=ie.MANIFEST["pi"]["version"]):
@@ -302,7 +326,7 @@ class AgentTest(Case):
             agent.ask("prompt 2")  # the old one would raise an error
         self.assertEqual((agent.extra_turns, agent.lines.qsize()), (1, 0))
         self.assertIn("1 turns ended without a prompt", " ".join(
-            ie.problems_of(agent.arm, [], {"extra_turns": agent.extra_turns})))
+            ie.deviations_of(agent.arm, [], {"extra_turns": agent.extra_turns})))
 
     def test_an_extra_turn_that_ends_during_a_prompt_is_noticed_afterwards(self):
         agent = self.claude()
@@ -457,7 +481,8 @@ class ProxyTest(unittest.TestCase):
         # Without its end, the number of output tokens is not final.
         proxy, _ = self.send(Upstream(200, body[:body.index(b"event: x", 10)], cut=True), {"stream": True})
         self.assertIsNone(proxy.calls[0]["cost"])
-        self.assertGreater(proxy.spent, 10 * RATE["output"] / 1e6)
+        # At least the input it reported, and all the output it could still have had.
+        self.assertAlmostEqual(proxy.spent, COST + (10 - 50) * RATE["output"] / 1e6)
         self.assertIsNone(ie.cost_of({"calls": proxy.calls}))
 
     def test_a_call_that_the_agent_left_running_still_counts(self):
@@ -483,6 +508,28 @@ class ProxyTest(unittest.TestCase):
                     self.assertAlmostEqual(got, cost)
                     self.assertAlmostEqual(proxy.spent, cost)
 
+    def test_the_bound_counts_every_byte_and_image(self):
+        raw = b"x" * 3000
+        want = (3000 + 2 * 5000) * RATE["cache_write_1h"] + 7 * RATE["output"]
+        self.assertGreaterEqual(ie.most(raw, {"max_tokens": 7}, 2, RATE) * 1e6, want)
+
+    def test_cache_writes_without_a_split_have_the_ttl_of_the_request(self):
+        usage = {k: v for k, v in USAGE.items() if k != "cache_creation"}
+        rest = COST - (100 * RATE["cache_write_5m"] + 200 * RATE["cache_write_1h"]) / 1e6
+        for ttl in ("5m", "1h"):
+            self.assertAlmostEqual(ie.price(usage, RATE, [ttl]), rest + 300 * RATE[f"cache_write_{ttl}"] / 1e6)
+        for unclear in ([], ["1h", "5m"]):
+            self.assertIsNone(ie.price(usage, RATE, unclear))
+
+    def test_a_prompt_without_any_cache_marker_is_a_deviation(self):
+        def call(step, *ttl):
+            return {"step": step, "status": 200, "tools": 1, "images": 1, "ttl": list(ttl)}
+
+        arm = ie.ARMS["pi-5m"]
+        good = [call("prompt 1", "5m"), call("prompt 2"), call("prompt 2", "5m")]
+        self.assertEqual(ie.deviations_of(arm, good, {}), [])
+        self.assertEqual(ie.deviations_of(arm, [*good, call("prompt 3")], {}), ["never asked for a cache in prompt 3"])
+
     def test_each_session_has_a_prefix_of_its_own(self):
         seen = []
         for _ in range(2):
@@ -502,7 +549,7 @@ class ProxyTest(unittest.TestCase):
         proxy, answers = self.send(Upstream(529, b'{"type":"error"}'), {"tools": [{"name": "bash"}]})
         self.assertEqual((answers[0][0], proxy.spent, proxy.calls[0]["status"]), (529, 0, 529))
         self.assertEqual(ie.cost_of({"calls": proxy.calls}), 0)
-        self.assertIn("1 calls failed at the API", ie.problems_of(ie.ARMS["pi-5m"], proxy.calls, {}))
+        self.assertIn("1 calls failed at the API", ie.problems_of(proxy.calls))
 
     def test_an_unreachable_api_leaves_the_cost_unknown(self):
         upstream = Upstream(200, b"")
@@ -551,11 +598,12 @@ class ReportTest(Case):
         folder = self.tmp / run / arm / task
         folder.mkdir(parents=True)
         (folder / "result.json").write_text(json.dumps({"arm": arm, "task": task, "passed": passed, "error": error,
-                                                        "problems": [], "calls": calls, **extra}))
+                                                        "problems": [], "deviations": [], "calls": calls,
+                                                        **extra}))
 
-    def plan(self, run, arms, tasks, model=MODEL):
+    def plan(self, run, arms, tasks, model=MODEL, rates=RATE):
         (self.tmp / run).mkdir(exist_ok=True)
-        (self.tmp / run / "run.json").write_text(json.dumps({"model": model, "effort": "high", "arms": arms,
+        (self.tmp / run / "run.json").write_text(json.dumps({"model": model, "effort": "high", "arms": arms, "rates": rates,
                                                              "tasks": tasks}))
         return str(self.tmp / run)
 
@@ -563,7 +611,7 @@ class ReportTest(Case):
         for task in ("a", "b"):
             self.write("r", "barehand-1h", task)
         self.write("r", "freehand", "a", passed=False, error="timeout", cost=2)
-        self.write("r", "freehand", "b", cost=None, problems=["no call had the screenshot"])
+        self.write("r", "freehand", "b", cost=None, problems=["1 calls failed at the API"])
         for arm in ("barehand-1h", "freehand"):
             self.write("r", arm, "d", cost=0.25)
         code, out, _ = self.main("report", self.plan("r", ["barehand-1h", "freehand"], ["a", "b", "c", "d"]))
@@ -573,12 +621,29 @@ class ReportTest(Case):
         self.assertRegex(out, r"freehand +2/3 +1 +85\.7% +90\.0% +\$2\.250 \(2 of 3\) +\$2\.250\n")
         self.assertRegex(out, r"barehand-1h +0\.0% +90\.0% +90\.0%")
         # One session of a broke off, and one of b has no known cost.
-        self.assertRegex(out, r"1 of 3 tasks with whole sessions of known cost in every arm:\n"
+        self.assertRegex(out, r"1 of 3 tasks with whole sessions as scripted and of known cost in every arm:\n"
                               r"  barehand-1h +\$0\.250\n  freehand +\$0\.250\n  left out: a, b")
         self.assertRegex(out, r"\na +passed +failed\nb +passed +passed\n")
-        for note in ("freehand a: error: timeout", "freehand b: no call had the screenshot",
+        for note in ("freehand a: error: timeout", "freehand b: 1 calls failed at the API",
                      "freehand b: cost unknown", "freehand c: no result", RATE["source"]):
             self.assertIn(note, out)
+
+    def test_a_session_that_left_its_script_is_not_compared(self):
+        for task in ("a", "b"):
+            self.write("r", "gap-fresh", task)
+            self.write("r", "gap-savepoint", task, deviations=["automatic savepoint: none"] if task == "a" else [])
+        _, out, _ = self.main("report", self.plan("r", ["gap-fresh", "gap-savepoint"], ["a", "b"]))
+        self.assertRegex(out, r"Cost of the 1 of 2 tasks .*\n  gap-fresh +\$0\.500\n  gap-savepoint +\$0\.500\n"
+                              r"  left out: a\n")
+        self.assertIn("gap-savepoint a: not as scripted: automatic savepoint: none", out)
+
+    def test_runs_with_other_prices_are_not_compared(self):
+        old = {**RATE, "output": 1, "source": "old list"}
+        code, _, _ = self.main("report", self.plan("r", [], []), self.plan("s", [], [], rates=old))
+        self.assertIn("prices.json changed", code)
+        self.write("s", "freehand", "a")
+        _, out, _ = self.main("report", self.plan("s", ["freehand"], ["a"], rates=old))
+        self.assertIn("old list", out)
 
     def test_interrupted_sessions_are_not_failures(self):
         self.write("r", "freehand", "a")

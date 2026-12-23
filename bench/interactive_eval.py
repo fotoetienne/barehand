@@ -269,7 +269,7 @@ def grade(task: Task, work: Path) -> str:
         return "check: " + r.stderr.strip()[-600:]
     notes = work / "RELEASE_NOTES.txt"
     lines = notes.read_text(encoding="utf-8", errors="replace").splitlines() if notes.is_file() else []
-    if len(lines) != 1 or not re.fullmatch(rf"added \| {task.function} \| .{{0,99}}[^.]", lines[0]):
+    if len(lines) != 1 or not re.fullmatch(rf"(added|changed|fixed) \| {task.function} \| .{{0,99}}[^.]", lines[0]):
         return f"release note: {lines}"
     return ""
 
@@ -337,16 +337,26 @@ def read_usage(raw: bytes) -> tuple[dict[str, Any], bool]:
     return usage, whole
 
 
-def price(usage: dict[str, Any], rate: dict[str, Any]) -> float | None:
-    """The cost of a call at the rates of bench/prices.json, or None if its usage is not complete."""
+def price(usage: dict[str, Any], rate: dict[str, Any], ttls: list[str]) -> float | None:
+    """The cost of a call at the rates of bench/prices.json, or None if its usage is not complete. `ttls` are those
+    the request asked for."""
     written = usage.get("cache_creation_input_tokens") or 0
-    split = usage.get("cache_creation") or {}
+    split = usage.get("cache_creation")
+    if split is None:  # the API may leave it out; with one TTL in the request it is not needed
+        split = {f"ephemeral_{ttls[0]}_input_tokens": written} if len(ttls) == 1 else {}
     write_5m, write_1h = (split.get(f"ephemeral_{ttl}_input_tokens") or 0 for ttl in ("5m", "1h"))
     if usage.get("input_tokens") is None or usage.get("output_tokens") is None or write_5m + write_1h != written:
         return None
     return (usage["input_tokens"] * rate["input"] + (usage.get("cache_read_input_tokens") or 0) * rate["cached_input"]
             + write_5m * rate["cache_write_5m"] + write_1h * rate["cache_write_1h"]
             + usage["output_tokens"] * rate["output"]) / 1e6
+
+
+def most(raw: bytes, body: dict[str, Any], images: int, rate: dict[str, Any]) -> float:
+    """What a call can cost at most. No token is shorter than a byte, but the size of an image says little about its
+    tokens (under 5,000), and the API adds a few hundred for the use of tools."""
+    tokens = len(raw) + 5000 * images + 1000
+    return (tokens * max(rate["input"], rate["cache_write_1h"]) + (body.get("max_tokens") or 0) * rate["output"]) / 1e6
 
 
 class Proxy:
@@ -442,9 +452,8 @@ class Proxy:
             markers = [b["cache_control"] for b in [body, *found] if b.get("cache_control")]
             call.update(tools=len(body.get("tools") or []), images=sum(b.get("type") == "image" for b in found),
                         ttl=sorted({m.get("ttl", "5m") for m in markers}), breakpoints=len(markers))
-        # What the call can cost at most, in case its usage gets lost: at least 3 bytes make a token.
         rate = PRICES[f"anthropic/{self._model}"]
-        bound = (len(raw) / 3 * rate["cache_write_1h"] + (body.get("max_tokens") or 0) * rate["output"]) / 1e6
+        bound = most(raw, body, call.get("images", 0), rate)  # in case its usage gets lost
         with self._lock:
             if self._closed:
                 return
@@ -463,7 +472,11 @@ class Proxy:
             done["error"] = out[:500].decode(errors="replace")
         elif metered:
             usage, whole = read_usage(out)
-            cost = price(usage, rate) if whole else None
+            cost = price(usage, rate, call["ttl"]) if whole else None
+            if cost is None:
+                # The start of an answer has the final number of input tokens.
+                known = price({**usage, "output_tokens": body.get("max_tokens") or 0}, rate, call["ttl"])
+                bound = bound if known is None else known
             done.update(usage=usage, cost=cost)
         with self._lock:
             if metered and self._running.pop(id(call), None) is None:
@@ -905,20 +918,31 @@ def play(arm: Arm, task: Task, agent: Agent, proxy: Proxy, mock: bool) -> dict[s
     return found
 
 
-def problems_of(arm: Arm, calls: list[dict[str, Any]], found: dict[str, Any]) -> list[str]:
-    """What makes a session differ from its script, although the harness reported no error."""
+def deviations_of(arm: Arm, calls: list[dict[str, Any]], found: dict[str, Any]) -> list[str]:
+    """What makes a session differ from its script, although the harness reported no error. Its cost cannot be compared
+    with that of other sessions."""
     main = [c for c in calls if c.get("tools") and c["status"] == 200]
+    deviations = []
+    if not any(c["images"] for c in main):
+        deviations.append("no call had the screenshot")
+    if wrong := sorted({ttl for c in main for ttl in c["ttl"]} - {arm.ttl}):
+        deviations.append(f"asked for the {wrong[0]} cache instead of {arm.ttl}")
+    # By prompt, because a setting can get lost at the restart. A single call may have a reason to go without.
+    for step in sorted({c["step"] for c in main}):
+        if not any(c["ttl"] for c in main if c["step"] == step):
+            deviations.append(f"never asked for a cache in {step}")
+    if extra := found.get("extra_turns"):
+        deviations.append(f"{extra} turns ended without a prompt, so prompts and answers may not match")
+    if arm.gap == "savepoint" and found.get("savepoint") != "written":
+        deviations.append(f"automatic savepoint: {found.get('savepoint', 'none')}")
+    return deviations
+
+
+def problems_of(calls: list[dict[str, Any]]) -> list[str]:
+    """What else is worth a look."""
     problems = sorted({c["refused"] for c in calls if "refused" in c})
     if failed := sum(c["status"] != 200 and "refused" not in c for c in calls):
         problems.append(f"{failed} calls failed at the API")
-    if not any(c["images"] for c in main):
-        problems.append("no call had the screenshot")
-    if wrong := sorted({ttl for c in main for ttl in c["ttl"]} - {arm.ttl}):
-        problems.append(f"asked for the {wrong[0]} cache instead of {arm.ttl}")
-    if extra := found.get("extra_turns"):
-        problems.append(f"{extra} turns ended without a prompt, so prompts and answers may not match")
-    if arm.gap == "savepoint" and found.get("savepoint") != "written":
-        problems.append(f"automatic savepoint: {found.get('savepoint', 'none')}")
     return problems
 
 
@@ -945,7 +969,8 @@ def run_session(name: str, task: Task, repo: Path, folder: Path, settings: Setti
         except Exception as e:  # noqa: BLE001 - what the agent left can be anything, and the cost must be saved
             wrong = f"cannot check: {type(e).__name__}: {e}"
         result = {"arm": name, "task": task.name, "model": settings.model, "effort": settings.effort,
-                  "passed": not wrong, "wrong": wrong, **found, "problems": problems_of(arm, calls, found),
+                  "passed": not wrong, "wrong": wrong, **found, "problems": problems_of(calls),
+                  "deviations": deviations_of(arm, calls, found),
                   "started": started, "seconds": round(time.time() - started, 1), "charged": proxy.spent, "calls": calls}
         (folder / "result.json").write_text(json.dumps(result, indent=1))
         return result
@@ -1039,7 +1064,8 @@ def run(args: argparse.Namespace) -> int:
     folder = Path(args.results) / f"interactive-{args.model}-{int(time.time())}"
     folder.mkdir(parents=True)
     (folder / "run.json").write_text(json.dumps({
-        "model": args.model, "effort": args.effort, "max_cost": args.max_cost, "versions": versions,
+        "model": args.model, "effort": args.effort, "rates": PRICES[f"anthropic/{args.model}"],
+        "max_cost": args.max_cost, "versions": versions,
         "arms": args.arm, "tasks": [t.name for t in args.task]}, indent=1))
     budget = Budget(args.max_total, args.max_cost)
 
@@ -1120,13 +1146,15 @@ def table(rows: list[list[str]]) -> None:
 
 def report(args: argparse.Namespace) -> int:
     results: dict[str, list[dict[str, Any]]] = {}
-    missing, interrupted, seen = [], [], set()
+    missing, interrupted, seen, rates = [], [], set(), []
     for folder in map(Path, args.runs):
         try:
             planned = json.loads((folder / "run.json").read_text(encoding="utf-8"))
         except OSError:
             sys.exit(f"interactive_eval: {folder} is not the folder of a run")
         seen.add((planned["model"], planned["effort"]))
+        if planned["rates"] not in rates:
+            rates.append(planned["rates"])
         for name in planned["arms"]:
             rows = results.setdefault(name, [])
             for task in planned["tasks"]:
@@ -1142,6 +1170,8 @@ def report(args: argparse.Namespace) -> int:
                     rows.append(r)
     if len(seen) > 1:
         sys.exit("interactive_eval: these runs have different models or efforts, so they cannot be compared")
+    if len(rates) > 1:
+        sys.exit("interactive_eval: bench/prices.json changed between these runs, so their costs cannot be compared")
     (model, effort), = seen
     print(f"{model} at effort {effort}\n")
     rows = [["arm", "passed", "errors", "cached input", "after call 1", "cost", "per solved task"]]
@@ -1160,12 +1190,14 @@ def report(args: argparse.Namespace) -> int:
 
     tasks = list(dict.fromkeys(r["task"] for sessions in results.values() for r in sessions))
     if len(results) > 1:
-        # Totals over different sessions cannot be compared, and one that broke off is cheap for the wrong reason. A
-        # task run more than once counts with its mean.
-        costs = {name: {t: [None if r["error"] else cost_of(r) for r in sessions if r["task"] == t] for t in tasks}
+        # Totals over different sessions cannot be compared, and one that broke off or left its script is cheap or
+        # expensive for the wrong reason. A task run more than once counts with its mean.
+        costs = {name: {t: [None if r["error"] or r["deviations"] else cost_of(r) for r in sessions
+                            if r["task"] == t] for t in tasks}
                  for name, sessions in results.items()}
         both = [t for t in tasks if all(c[t] and None not in c[t] for c in costs.values())]
-        print(f"\nCost of the {len(both)} of {len(tasks)} tasks with whole sessions of known cost in every arm:")
+        print(f"\nCost of the {len(both)} of {len(tasks)} tasks with whole sessions as scripted and of known cost "
+              "in every arm:")
         table([[f"  {name}", f"${sum(sum(c[t]) / len(c[t]) for t in both):.3f}"] for name, c in costs.items()])
         if len(both) < len(tasks):
             print(f"  left out: {', '.join(t for t in tasks if t not in both)}")
@@ -1175,12 +1207,13 @@ def report(args: argparse.Namespace) -> int:
                                  for t in tasks)])
     notes = [f"{name} {r['task']}: {note}" for name, sessions in results.items() for r in sessions
              for note in [*([f"error: {r['error']}"] if r["error"] else []), *r["problems"],
+                          *(f"not as scripted: {d}" for d in r["deviations"]),
                           *(["cost unknown: a call was lost"] if cost_of(r) is None else [])]]
     notes += [f"{m}: no result, so it is in no number above, although it may have cost something" for m in missing]
     notes += interrupted
     if notes:
         print("\nTo look at:\n  " + "\n  ".join(notes))
-    rate = PRICES[f"anthropic/{model}"]
+    rate = rates[0]  # those of the runs, whatever bench/prices.json has now
     print(f"\nEvery cost is that of the tokens the API reported, at the same rates: {rate['source']}, {rate['date']}")
     return 0
 
@@ -1201,8 +1234,8 @@ END"""
 class MockModel:
     """Solves a task with its `solution`: looks at the screenshot, appends the code, and writes the note."""
 
-    def __init__(self, task: Task, agent: str, solve: bool = True) -> None:
-        self.task, self.agent, self.solve = task, agent, solve
+    def __init__(self, task: Task, arm: Arm, solve: bool = True) -> None:
+        self.task, self.arm, self.agent, self.solve = task, arm, arm.agent, solve
         self.server = harness.MockProvider(self.reply)
         self.turns = [0, 0, 0]  # answered calls of each prompt
         self.work = Path()  # set by `run_session`
@@ -1219,6 +1252,11 @@ class MockModel:
         if not body.get("tools") or not asked:
             return harness.Reply(text="Nothing to do.")
         step = asked[-1]
+        # A harness that lost the conversation could still pass, with the files of the earlier turns. After the restart
+        # before prompt 2, a fresh session rightly starts with that prompt.
+        first = 1 if self.arm.gap in ("fresh", "savepoint") and step else 0
+        if lost := [n + 1 for n in range(first, step) if n not in asked]:
+            self.server.errors.append(f"prompt {step + 1} came without prompt {lost[0]}")
         turn = self.turns[step]
         self.turns[step] += 1
         todo = [self.look()] if step == 0 else []
@@ -1244,11 +1282,11 @@ class MockModel:
 def mock_session(name: str, task: Task, repo: Path, folder: Path, model: str, solve: bool = True,
                  max_cost: float = 3.0, timeout: float = 600) -> dict[str, Any]:
     """A whole session against a mock model, without the pauses."""
-    mock = MockModel(task, ARMS[name].agent, solve)
+    mock = MockModel(task, ARMS[name], solve)
     with mock.server as server:
         r = run_session(name, task, repo, folder, Settings(model, "high", max_cost, timeout,
                                                            server.api_base("anthropic"), "mock", mock))
-    r["problems"] += server.errors
+    r["problems"] += dict.fromkeys(server.errors)
     return r
 
 
@@ -1262,7 +1300,8 @@ def run_mock(args: argparse.Namespace) -> int:
 
         with ThreadPoolExecutor(max_workers=args.concurrent) as pool:
             for label, r in pool.map(session, [(t, name) for t in args.task for name in args.arm]):
-                bad = [*([r["error"]] if r["error"] else []), *([r["wrong"]] if r["wrong"] else []), *r["problems"]]
+                bad = [*([r["error"]] if r["error"] else []), *([r["wrong"]] if r["wrong"] else []), *r["problems"],
+                       *r["deviations"]]
                 failed += bool(bad)
                 print(f"{label}: {'; '.join(bad) or 'ok'}, {len(metered(r))} calls, "
                       f"{cached_share(metered(r))} cached", flush=True)
