@@ -468,6 +468,67 @@ mod anthropic {
         }
     }
 
+    /// Wherever they are in the transcript, and with the same bytes in each request.
+    #[tokio::test]
+    async fn large_images_are_sent_as_smaller_copies() {
+        let h = Harness::new();
+        let mut large = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(4000, 40, image::Rgb([9, 8, 7]))
+            .write_to(&mut large, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(h.dir.path().join("large.png"), large.into_inner()).unwrap();
+        let image = json!({"type": "image", "path": "large.png"});
+        let mut items = vec![
+            image.clone(),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": [image.clone()]},
+                image,
+                {"type": "image", "path": "missing.png"},
+            ]}),
+        ];
+        let images = h.dir.path().join("images");
+        let snapshots =
+            barehand::images::snapshot_path_images(&mut items, h.dir.path(), &images, 1 << 20);
+        assert_eq!((snapshots.snapshotted, snapshots.failed), (3, 1));
+
+        let ok = || {
+            Reply::json(&json!({
+                "type": "message", "role": "assistant", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }))
+        };
+        let server = MockServer::start(vec![ok(), ok()]).await;
+        let cfg = Config {
+            stream: false,
+            ..cfg_for(&server, "claude-opus-4-6")
+        };
+        for _ in 0..2 {
+            h.send(&cfg, &items, None).await.result.unwrap();
+        }
+        let requests = server.requests();
+        assert_eq!(requests[0].body, requests[1].body);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let second = &body["messages"][1]["content"];
+        for block in [
+            &body["messages"][0]["content"][0],
+            &second[0]["content"][0],
+            &second[1],
+        ] {
+            use base64::Engine;
+            let data = block["source"]["data"].as_str().unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            assert_eq!(
+                barehand::core::images::parse_image_dimensions(&bytes),
+                Some((3000, 30))
+            );
+        }
+        let text = second[2]["text"].as_str().unwrap();
+        assert!(text.contains("image not sent"), "{text}");
+    }
+
     fn user(text: &str) -> Value {
         json!({"role": "user", "content": [{"type": "text", "text": text}]})
     }
