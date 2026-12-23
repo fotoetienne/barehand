@@ -97,6 +97,7 @@ impl Env {
         cmd.args(args)
             .current_dir(self.work())
             .env("BAREHAND_HOME", self.home())
+            .env("HOME", self.root.path().join("user"))
             .env_remove("BAREHAND_SESSION");
         // The test runner may have inherited it as ignored (`nohup`).
         // SAFETY: `signal` is async-signal-safe.

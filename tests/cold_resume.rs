@@ -92,6 +92,7 @@ impl Env {
         cmd.args(args)
             .current_dir(self.work())
             .env("BAREHAND_HOME", self.home())
+            .env("HOME", self.root.path().join("user"))
             .env_remove("BAREHAND_SESSION");
         cmd
     }
@@ -273,6 +274,9 @@ fn id_of(dir: &Path) -> String {
 async fn continue_and_resume_switch_and_continue_follows_the_chain() {
     for resume in [false, true] {
         let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
+        let skill = env.root.path().join("user/.agents/skills/common/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: common\n---\n").unwrap();
         let old = env.cold_session().await;
         let id = id_of(&old);
         let args: &[&str] = if resume { &["--resume", &id] } else { &["-c"] };
@@ -298,6 +302,7 @@ async fn continue_and_resume_switch_and_continue_follows_the_chain() {
             old.join("log/journal.jsonl").display().to_string(),
             env.home().join("trace").join(&id).display().to_string(),
             "context_tokens=\\\"1000\\\"".to_string(),
+            format!("- common ({})", skill.display()),
         ] {
             assert!(sent.contains(&part), "{part} missing from {sent}");
         }

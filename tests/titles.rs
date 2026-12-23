@@ -69,6 +69,7 @@ impl Env {
             .args(args)
             .current_dir(self.path("work"))
             .env("BAREHAND_HOME", self.path("home"))
+            .env("HOME", self.path("user"))
             .env_remove("BAREHAND_SESSION")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

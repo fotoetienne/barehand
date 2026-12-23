@@ -173,6 +173,7 @@ impl Env {
             .env("OUT", self.root.path())
             .env("TERM", "xterm-256color")
             .env("BAREHAND_HOME", self.path("home"))
+            .env("HOME", self.path("user"))
             .env("BH_TEST_API_KEY", "sk-test")
             .env_remove("BAREHAND_SESSION")
             // Tests of plain output set it themselves.

@@ -870,6 +870,7 @@ impl Env {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
         cmd.args(args)
             .env("BAREHAND_HOME", self.root.path().join("home"))
+            .env("HOME", self.root.path().join("user"))
             .env_remove("BAREHAND_SESSION");
         cmd
     }

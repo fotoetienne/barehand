@@ -1230,6 +1230,7 @@ mod binary {
         cmd.arg("--session")
             .arg(dir)
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1295,6 +1296,7 @@ mod binary {
             .arg(&dir)
             .args(["--max-turns", "2"])
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1316,6 +1318,7 @@ mod binary {
             .arg(dir)
             .args(args)
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env("ANTHROPIC_CUSTOM_HEADERS", env_headers)
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
@@ -1448,6 +1451,7 @@ mod binary {
             .args(args)
             .current_dir(env.work())
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env_remove("BAREHAND_SESSION")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1559,6 +1563,7 @@ mod binary {
         let child = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .args(["-p", "classify this", "--no-tools"])
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1608,6 +1613,7 @@ mod binary {
             .arg(dir)
             .arg("--json")
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2024,6 +2030,7 @@ mod binary {
                 cmd.arg("--session")
                     .arg(&dir)
                     .env("BAREHAND_HOME", env.home())
+                    .env("HOME", env.root.path().join("user"))
                     .env_remove("BAREHAND_SESSION")
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -2162,6 +2169,7 @@ mod binary {
         let alone = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .arg("--json")
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -2178,12 +2186,26 @@ mod binary {
             .args(args)
             .current_dir(env.work())
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env("BH_TEST_API_KEY", "sk-test")
             .env_remove("BAREHAND_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_headless_run_in_an_untrusted_folder_lists_the_skills_in_the_home_directory() {
+        let env = Env::new(vec![say("ok")]).await;
+        let skill = env.root.path().join("user/.agents/skills/common/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: common\n---\n").unwrap();
+        let out = wait(headless(&env, &["-p", "go"])).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let sent = env.server.requests()[0].json().to_string();
+        let listed = format!("- common ({})", skill.display());
+        assert!(sent.contains(&listed), "{sent}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2428,6 +2450,7 @@ mod binary {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
         cmd.args(args)
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env_remove("BAREHAND_SESSION")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -3189,7 +3212,7 @@ fn trust_stops_at_the_trusted_root_not_the_git_root_above_it() {
     let cfg = Config::defaults(false);
     let home = tmp.path().join("home");
     let safe = std::fs::canonicalize(&safe).unwrap();
-    let block = build_context_block_in(&safe, &home, Some(&safe), &cfg);
+    let block = build_context_block_in(&safe, None, &home, Some(&safe), &cfg);
     assert!(block.contains("SAFE-INSTRUCTIONS"), "{block}");
     assert!(!block.contains("PARENT-INSTRUCTIONS"), "{block}");
 }
@@ -4738,7 +4761,7 @@ async fn no_tools_sends_no_tool_definitions_and_a_tool_free_prompt() {
     let mut with_tools = cfg.clone();
     with_tools.no_tools = false;
     let block =
-        barehand::session::build_context_block(&env.work(), &env.home(), false, &with_tools);
+        barehand::session::build_context_block(&env.work(), None, &env.home(), false, &with_tools);
     for hint in ["bash", "shell:", "<mcp_servers>", "<skills>"] {
         assert!(block.contains(hint), "{hint} not in {block}");
     }

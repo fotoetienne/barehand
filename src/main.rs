@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use barehand::agent::default_home as barehand_home;
+use barehand::agent::{default_home as barehand_home, default_user_home};
 use barehand::cli::{
     LateSignals, Start, Target, TrustChange, change_trust, exit_on_signals, resolve_start,
 };
@@ -785,7 +785,7 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
             (Agent::open(child.dir).config(cfg), host)
         }
     };
-    builder = builder.barehand_home(home);
+    builder = builder.barehand_home(home).user_home(default_user_home());
     if let Some(p) = &cli.prompt {
         builder = builder.task(p.clone());
     }
