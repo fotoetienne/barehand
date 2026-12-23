@@ -543,16 +543,19 @@ impl Prefixes {
             // in tokens, so an entry counts if it cannot have more. Any breakpoint can be the one
             // that read.
             let shortest_ttl = sent.marks.iter().map(|m| m.ttl_s).min_by(f64::total_cmp);
-            let mut node = sent.end;
-            while call.read_tokens > 0 && node != ROOT {
-                if let Some(timer) = last.get_mut(&(self.frame(sent, node), node))
-                    && call.sent_at < timer.expires_at
-                    && at_most[&(sent.frame, node)] <= call.read_tokens
-                    && let Some(ttl_s) = shortest_ttl
-                {
-                    timer.refresh(call.sent_at, ttl_s);
+            if let Some(ttl_s) = shortest_ttl
+                && call.read_tokens > 0
+            {
+                let mut node = sent.end;
+                while node != ROOT {
+                    if let Some(timer) = last.get_mut(&(self.frame(sent, node), node))
+                        && call.sent_at < timer.expires_at
+                        && at_most[&(sent.frame, node)] <= call.read_tokens
+                    {
+                        timer.refresh(call.sent_at, ttl_s);
+                    }
+                    node = self.nodes[node].parent;
                 }
-                node = self.nodes[node].parent;
             }
             for mark in &sent.marks {
                 let key = (self.frame(sent, mark.node), mark.node);
