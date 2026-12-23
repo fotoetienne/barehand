@@ -17,6 +17,7 @@ use barehand_core::truncate::middle_truncate_utf8;
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, AgentError, calls_of};
+use crate::config::ProviderKind;
 use crate::digest::{texts, tool_outputs, without_context};
 use crate::events::{AgentEvent, COMPACTED, COMPACTION_FAILED};
 use crate::meter::group_digits;
@@ -27,12 +28,16 @@ use crate::transcript::{TranscriptStore, estimate_items_tokens};
 pub(crate) const SUMMARY_MARKER: &str =
     "[harness] the older part of this conversation was replaced with a summary to save context.";
 
-/// Room for a summary and a little thinking.
+/// Room for a summary and a little thinking. Less if the context window is small.
 const MAX_OUTPUT_TOKENS: u64 = 16_384;
 
 /// Characters kept of a message, and of the output of a command, in the text to summarize.
 const MAX_MESSAGE: usize = 20_000;
 const MAX_OUTPUT: usize = 2_000;
+/// The latter if the text would be too long otherwise.
+const SHORT_OUTPUT: usize = 200;
+
+const UNUSABLE_EDIT: &str = "transcript.json was edited and cannot be used";
 
 /// Bytes of that text for each token it may have. Low, so that the request itself fits.
 const BYTES_PER_TOKEN: u64 = 3;
@@ -44,7 +49,7 @@ the agent will know of this part, so keep what it needs, exactly: what the user 
 every constraint and preference, the current state, decisions and why, what was ruled out, files \
 changed or important, with their paths, commands and names that will be needed again, errors that \
 are not solved, open questions, and the next step. If it starts with an earlier summary, carry over \
-what still matters. Leave out what is done and will not matter again. Be brief.";
+what still matters. Where it says [...], text was left out. Leave out what is done and will not matter again. Be brief.";
 
 /// What starts a compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +147,8 @@ impl Agent {
     }
 
     /// Compacts the history and journals what came of it. The caller has saved the history, in
-    /// which every call has a result, and checked the cost limit. It checks that again afterwards.
+    /// which every call has a result, and checked the cost limit. It checks that again afterwards,
+    /// and checks for edits before it saves.
     pub(crate) async fn compact_context(
         &mut self,
         trigger: Trigger,
@@ -162,8 +168,10 @@ impl Agent {
             _ => (None, None),
         };
         // Otherwise each turn would pay for another summary that does not help.
-        let tokens = tokens_after.unwrap_or_else(|| self.projected_tokens());
-        self.wait_to_compact_again(tokens);
+        if outcome != CompactionOutcome::Cancelled {
+            let tokens = tokens_after.unwrap_or_else(|| self.projected_tokens());
+            self.wait_to_compact_again(tokens);
+        }
         self.journal(
             "compaction",
             json!({
@@ -206,13 +214,13 @@ impl Agent {
         cost_usd: &mut Option<f64>,
     ) -> Result<CompactionOutcome, AgentError> {
         let failed = |why: &str| Ok(CompactionOutcome::Failed(why.to_string()));
-        const UNUSABLE_EDIT: &str = "transcript.json was edited and cannot be used";
         // The result could not be saved.
         if self.holding_unreadable_edit() {
             return failed(UNUSABLE_EDIT);
         }
         let cfg = self.config();
-        let limit = cfg.compaction.limit(cfg.context_window);
+        let window = cfg.context_window;
+        let limit = cfg.compaction.limit(window);
         let mut keep = cfg.compaction.keep_recent();
         // Keeping more than that would not help for long.
         if let Some(limit) = limit {
@@ -224,6 +232,18 @@ impl Agent {
             keep = keep.min(tokens_before / 2);
             max_input = max_input.min(tokens_before / 2);
         }
+        // The cut goes by an estimate, which is too low for some languages.
+        let estimate = self.store_tokens();
+        let measured = tokens_before.saturating_sub(self.fixed_tokens());
+        if measured > estimate {
+            keep = (u128::from(keep) * u128::from(estimate) / u128::from(measured)) as u64;
+        }
+        // Many servers count the output that a request asks for toward the window.
+        let mut max_output = MAX_OUTPUT_TOKENS;
+        if let (Some(window), Some(limit)) = (window, limit) {
+            max_output = max_output.min((window - limit).max(window / 8)).max(1);
+            max_input = max_input.min(window - max_output.min(window));
+        }
         let head = head_len(self.items());
         let cut = cut_point(self.items(), keep);
         // A single item would mostly be the summary of the last time.
@@ -232,14 +252,22 @@ impl Agent {
         }
 
         let text = conversation(&self.items()[..cut], max_input);
-        let aside = cfg.for_aside(MAX_OUTPUT_TOKENS);
+        let aside = cfg.for_aside(max_output);
         let cancel = self.cancel_token();
-        let summary = match self.request_aside(&aside, PROMPT, &text, None).await? {
+        let reply = self.request_aside(&aside, PROMPT, &text, None).await?;
+        if let Ok(reply) = &reply {
+            *cost_usd = reply.cost_usd;
+        }
+        if cancel.is_cancelled() || matches!(&reply, Err(e) if e.is_cancelled()) {
+            return Ok(CompactionOutcome::Cancelled);
+        }
+        // Whatever came back: the summary is not of the edited history, and that may well fit.
+        if let Some(outcome) = self.edited_meanwhile()? {
+            return Ok(outcome);
+        }
+        let summary = match reply {
             Ok(reply) => {
-                *cost_usd = reply.cost_usd;
-                if cancel.is_cancelled() {
-                    return Ok(CompactionOutcome::Cancelled);
-                } else if reply.refused {
+                if reply.refused {
                     return failed("the model refused to write a summary");
                 } else if reply.cut_off {
                     return failed("the summary was cut off");
@@ -248,21 +276,23 @@ impl Agent {
                 }
                 reply.text
             }
-            Err(e) if e.is_cancelled() || cancel.is_cancelled() => {
-                return Ok(CompactionOutcome::Cancelled);
-            }
             Err(e) => return failed(&format!("the request for a summary failed: {e}")),
         };
 
         let archive = self.new_archive_path();
         let message = self.summary_message(summary.trim(), &archive);
         let old = self.items();
-        let items: Vec<Value> = old[..head]
+        let mut items: Vec<Value> = old[..head]
             .iter()
             .chain([&message])
             .chain(&old[cut..])
             .cloned()
             .collect();
+        if self.config().provider == ProviderKind::Anthropic {
+            // Its newer models refuse thinking when anything before it changed, and the first
+            // request would be rejected for that.
+            self.strip_reasoning_of(&mut items);
+        }
         if estimate_items_tokens(&items) >= estimate_items_tokens(old) {
             return failed("the summary was not smaller than what it replaces");
         }
@@ -271,15 +301,13 @@ impl Agent {
         if let Err(e) = write_bytes_atomic(&archive, &original) {
             return failed(&format!("the transcript could not be archived: {e}"));
         }
-        // As the last thing before the history is replaced.
-        let edited = self.sync_transcript("mid-turn");
-        if !matches!(edited, Ok(false)) || self.holding_unreadable_edit() {
+        // Again, as the last thing before the history is replaced.
+        let edited = self.edited_meanwhile();
+        if !matches!(edited, Ok(None)) {
             let _ = std::fs::remove_file(&archive);
-            if !edited? {
-                return failed(UNUSABLE_EDIT);
-            }
-            self.close_and_save()?;
-            return Ok(CompactionOutcome::EditWon);
+        }
+        if let Some(outcome) = edited? {
+            return Ok(outcome);
         }
         let tokens_after = self.replace_history(items, tokens_before)?;
         Ok(CompactionOutcome::Compacted(Compacted {
@@ -289,6 +317,18 @@ impl Agent {
             items_after,
             archive,
         }))
+    }
+
+    /// What an edit of `transcript.json` made during the compaction makes of it. A usable edit is
+    /// adopted and saved. `None` if there is none.
+    fn edited_meanwhile(&mut self) -> Result<Option<CompactionOutcome>, AgentError> {
+        if self.sync_transcript("mid-turn")? {
+            self.close_and_save()?;
+            return Ok(Some(CompactionOutcome::EditWon));
+        }
+        Ok(self
+            .holding_unreadable_edit()
+            .then(|| CompactionOutcome::Failed(UNUSABLE_EDIT.to_string())))
     }
 
     /// A file that does not exist yet. The session is locked, so nobody else takes the name.
@@ -310,6 +350,11 @@ impl Agent {
             "{SUMMARY_MARKER}{place}\n\n<summary>\n{summary}\n</summary>"
         ))
     }
+}
+
+/// Whether `item` is the message with a summary.
+pub(crate) fn is_summary(item: &Value) -> bool {
+    item["role"] == "user" && texts(item).iter().any(|t| t.starts_with(SUMMARY_MARKER))
 }
 
 /// How many items at the start stay as they are: the first message, which has the project
@@ -393,7 +438,24 @@ fn result_ids(item: &Value) -> Vec<&str> {
 /// `items` as text for the model to summarize, of at most about `max_tokens`. Without reasoning,
 /// images, and status lines, and with long outputs cut in the middle.
 fn conversation(items: &[Value], max_tokens: u64) -> String {
-    const CUT: &str = "\n[...]\n";
+    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    let mut out = as_text(items, MAX_OUTPUT);
+    if out.len() as u64 > max_bytes {
+        out = as_text(items, SHORT_OUTPUT);
+    }
+    if out.len() as u64 > max_bytes {
+        // The same share of the characters, which can have several bytes.
+        let chars = out.chars().count() as u128 * u128::from(max_bytes) / out.len() as u128;
+        out = middle_truncate_utf8(&out, chars as usize, CUT);
+    }
+    format!("<conversation>\n{}\n</conversation>", out.trim_end())
+}
+
+/// Stands for text that was left out.
+const CUT: &str = "\n[...]\n";
+
+/// `items` as text, with at most about `max_output` characters of each output.
+fn as_text(items: &[Value], max_output: usize) -> String {
     let mut out = String::new();
     let mut add = |label: &str, text: &str| {
         out.push_str(&format!("[{label}]\n{}\n\n", text.trim_end()));
@@ -422,16 +484,10 @@ fn conversation(items: &[Value], max_tokens: u64) -> String {
             add("tool call", &middle_truncate_utf8(&call, MAX_MESSAGE, CUT));
         }
         for output in tool_outputs(item) {
-            add("output", &middle_truncate_utf8(&output, MAX_OUTPUT, CUT));
+            add("output", &middle_truncate_utf8(&output, max_output, CUT));
         }
     }
-    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
-    if out.len() as u64 > max_bytes {
-        // The same share of the characters, which can have several bytes.
-        let chars = out.chars().count() as u128 * u128::from(max_bytes) / out.len() as u128;
-        out = middle_truncate_utf8(&out, chars as usize, CUT);
-    }
-    format!("<conversation>\n{}\n</conversation>", out.trim_end())
+    out
 }
 
 #[cfg(test)]
@@ -639,6 +695,19 @@ mod tests {
             let text = conversation(&items, 1_000);
             assert!(text.len() < 3_200, "{}", text.len());
             assert!(text.contains("[...]"), "{text}");
+        }
+    }
+
+    #[test]
+    fn long_outputs_are_shortened_before_messages_are_lost() {
+        let mut items = Vec::new();
+        for n in 0..20 {
+            items.push(user(Format::Chat, &format!("message {n}")));
+            items.push(json!({"role": "tool", "tool_call_id": "a", "content": "x".repeat(2_000)}));
+        }
+        let text = conversation(&items, 3_000);
+        for n in 0..20 {
+            assert!(text.contains(&format!("message {n}\n")), "{n}: {text}");
         }
     }
 

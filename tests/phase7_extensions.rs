@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use barehand::agent::{Agent, HeadlessOutcome};
-use barehand::config::{Config, PricingRate, SessionStatus};
+use barehand::config::{Config, PricingRate, ProviderKind, SessionStatus};
 use barehand::extensions::compaction::CompactionOutcome;
 use mock_server::{MockServer, Reply};
 use serde_json::{Value, json};
@@ -438,6 +438,123 @@ async fn an_edit_during_the_summary_wins() {
 }
 
 #[tokio::test]
+async fn an_edit_during_a_summary_that_fails_wins_too() {
+    let cut_off = || {
+        let data = json!({"type": "response.incomplete", "response": {
+            "id": "r", "status": "incomplete", "model": "gpt-5.4",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "message", "role": "assistant", "status": "incomplete",
+                        "content": [{"type": "output_text", "text": "SUMM"}]}],
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }});
+        Reply::sse_bytes(format!("event: response.incomplete\ndata: {data}\n\n").as_bytes())
+            .delay(Duration::from_millis(600))
+    };
+    let failed = || Reply::status(400, "no").delay(Duration::from_millis(600));
+    for summary in [cut_off(), failed()] {
+        let env = Env::new(vec![
+            long_output("c1"),
+            long_output("c2"),
+            summary.clone(),
+            say("all done"),
+        ])
+        .await;
+        let mut agent = env.agent(env.cfg(Some(1_500)));
+        let path = transcript(&agent);
+        let (out, ()) = tokio::join!(agent.run_headless(), edit_during(&env, 2, &path));
+        assert_eq!(out.unwrap().summary, "all done");
+        assert_eq!(compactions(&agent), [pair("threshold", "edit_won")]);
+        assert!(env.input(3).contains("EDITED-MEANWHILE"));
+
+        // The edit may be what makes the context fit.
+        let env = Env::new(vec![
+            long_output("c1"),
+            long_output("c2"),
+            overflow(),
+            summary,
+            say("all done"),
+        ])
+        .await;
+        let mut agent = env.agent(env.cfg(None));
+        let path = transcript(&agent);
+        let (out, ()) = tokio::join!(agent.run_headless(), edit_during(&env, 3, &path));
+        assert_eq!(out.unwrap().summary, "all done");
+        assert_eq!(compactions(&agent), [pair("overflow", "edit_won")]);
+        assert!(env.input(4).contains("EDITED-MEANWHILE"));
+    }
+
+    // The summary reaches the cost limit, so the turn ends, and the edit is still there.
+    let env = Env::new(vec![long_output("c1"), long_output("c2"), cut_off()]).await;
+    let mut agent = env.agent(priced(env.cfg(Some(1_500)), 330.0));
+    let path = transcript(&agent);
+    let (out, ()) = tokio::join!(agent.run_headless(), edit_during(&env, 2, &path));
+    assert_eq!(out.unwrap().status, SessionStatus::StoppedMaxCost);
+    assert!(flat(&disk_items(&path)).contains("EDITED-MEANWHILE"));
+}
+
+#[tokio::test]
+async fn a_summary_leaves_room_in_a_small_window() {
+    let output = async |window: Option<u64>| {
+        let env = Env::new(session_and(vec![say(SUMMARY)])).await;
+        let mut cfg = env.cfg(None);
+        cfg.compaction.enabled = false;
+        cfg.context_window = window;
+        let mut agent = env.agent(cfg);
+        agent.run_headless().await.unwrap();
+        agent.compact().await.unwrap();
+        env.server.requests()[4].json()["max_output_tokens"].clone()
+    };
+    assert_eq!(output(None).await, 16_384);
+    assert_eq!(output(Some(200_000)).await, 16_384);
+    assert_eq!(output(Some(8_000)).await, 4_000);
+}
+
+/// The history has an edit that no request had yet, too.
+#[tokio::test]
+async fn an_anthropic_history_is_compacted_without_the_thinking_that_no_longer_fits() {
+    let env = Env::new(vec![
+        Reply::sse("anthropic_text.sse"),
+        Reply::sse("anthropic_text.sse"),
+    ])
+    .await;
+    let mut cfg = env.cfg(None);
+    cfg.provider = ProviderKind::Anthropic;
+    cfg.model = Some("claude-opus-5-6".into());
+    cfg.api_base = Some(env.server.root());
+    let mut agent = env.agent(cfg);
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let mut items = vec![user("ORIGINAL TASK")];
+    for n in 1..4 {
+        let id = format!("tu_{n}");
+        items.push(json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": format!("SIG_{n}")},
+            {"type": "tool_use", "id": id, "name": "bash",
+             "input": {"command": format!("echo c{n}")}},
+        ]}));
+        items.push(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "0".repeat(8_000)},
+        ]}));
+    }
+    std::fs::write(transcript(&agent), json!({"items": items}).to_string()).unwrap();
+
+    let CompactionOutcome::Compacted(done) = agent.compact().await.unwrap() else {
+        panic!("not compacted");
+    };
+    assert!(flat(&disk_items(&done.archive)).contains("SIG_3"));
+    assert!(agent.meta().transcript_edit_pending);
+    let kept = flat(agent.items());
+    for part in ["ORIGINAL TASK", MARKER, "echo c3", "tool_result"] {
+        assert!(kept.contains(part), "no {part}");
+    }
+    assert!(!kept.contains("SIG_") && !kept.contains("echo c1"));
+
+    agent.submit_user_message("go on").unwrap();
+    agent.run_turn(true).await.unwrap();
+    assert_eq!(env.server.request_count(), 2);
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
 async fn an_unusable_edit_during_the_summary_stays() {
     let summary = say(SUMMARY).delay(Duration::from_millis(600));
     let env = Env::new(session_and(vec![summary])).await;
@@ -617,6 +734,8 @@ async fn a_compacted_history_that_the_api_rejects_is_rolled_back() {
     let next = env.input(5);
     assert!(next.contains("echo c1") && next.contains("echo c2"));
     assert!(!next.contains(MARKER));
+    // The model did not make that change.
+    assert!(next.contains("rejected the transcript with the summary"));
     assert!(!agent.meta().transcript_edit_pending);
 }
 

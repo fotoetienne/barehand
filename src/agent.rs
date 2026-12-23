@@ -37,7 +37,7 @@ use crate::events::{
     AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals,
     summarize_output,
 };
-use crate::extensions::compaction::{CompactionOutcome, Trigger};
+use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
@@ -1137,12 +1137,19 @@ impl Agent {
             Some((tokens, then)) => {
                 (u128::from(tokens) * u128::from(now) / u128::from(then)) as u64
             }
-            None => {
-                let tools: usize = self.tools.iter().map(|t| t.to_string().len()).sum();
-                let fixed = (self.system_prompt.len() + tools) as u64 / CHARS_PER_TOKEN;
-                self.context_tokens().max(now + fixed)
-            }
+            None => self.context_tokens().max(now + self.fixed_tokens()),
         }
+    }
+
+    /// The estimated size of the prompt and the tools.
+    pub(crate) fn fixed_tokens(&self) -> u64 {
+        let tools: usize = self.tools.iter().map(|t| t.to_string().len()).sum();
+        (self.system_prompt.len() + tools) as u64 / CHARS_PER_TOKEN
+    }
+
+    /// The estimated size of the history alone.
+    pub(crate) fn store_tokens(&self) -> u64 {
+        self.store.estimate_tokens()
     }
 
     pub(crate) fn system_prompt(&self) -> &str {
@@ -2244,6 +2251,9 @@ impl Agent {
             self.recoveries = 0;
             self.compacted_this_turn = false;
             if self.is_over_compaction_limit() {
+                // What was just queued is not on disk yet, and the summary takes a while.
+                self.sync_transcript("before the call")?;
+                self.close_and_save()?;
                 let outcome = self.compact_context(Trigger::Threshold).await?;
                 // An overflow may cut closer to the end, so it can still try.
                 self.compacted_this_turn = outcome != CompactionOutcome::NothingToCompact;
@@ -2252,6 +2262,8 @@ impl Agent {
                 }
                 // The summary was billed.
                 if let Some((status, text)) = self.cost_stop() {
+                    // An event handler may have edited the transcript.
+                    self.sync_transcript("mid-turn")?;
                     self.commit(false)?;
                     return self.stop_reporting(status, text);
                 }
@@ -2818,19 +2830,29 @@ impl Agent {
     // ----- compaction -----
 
     /// Whether the context is so large that it is compacted before the next request.
-    fn is_over_compaction_limit(&self) -> bool {
+    fn is_over_compaction_limit(&mut self) -> bool {
         let compaction = &self.cfg.compaction;
-        compaction.enabled
-            && compaction
-                .limit(self.cfg.context_window)
-                .is_some_and(|limit| self.projected_tokens() > limit.max(self.compact_above))
+        let limit = compaction.limit(self.cfg.context_window);
+        let Some(limit) = limit.filter(|_| compaction.enabled) else {
+            return false;
+        };
+        let tokens = self.projected_tokens();
+        if tokens <= limit {
+            self.compact_above = 0;
+        }
+        tokens > limit.max(self.compact_above)
     }
 
     /// After a compaction that left `tokens`: the limit starts the next one only once the context
-    /// has grown by a tenth of the limit. Matters only if it is still over the limit.
+    /// has grown by a tenth of the limit, or by half of what is left of the window if that is less.
+    /// Matters only while it is over the limit.
     pub(crate) fn wait_to_compact_again(&mut self, tokens: u64) {
-        let limit = self.cfg.compaction.limit(self.cfg.context_window);
-        self.compact_above = tokens + limit.unwrap_or(0) / 10;
+        let window = self.cfg.context_window;
+        let mut growth = self.cfg.compaction.limit(window).unwrap_or(0) / 10;
+        if let Some(window) = window.filter(|window| *window > tokens) {
+            growth = growth.min((window - tokens) / 2);
+        }
+        self.compact_above = tokens + growth;
     }
 
     /// Step 2 of the cascade with compaction (`EndCompaction*` in `RecoveryCascade.tla`), after an
@@ -2879,6 +2901,10 @@ impl Agent {
         self.repair_tool_pairs();
         self.flush_notes();
         self.commit(false)
+    }
+
+    pub(crate) fn strip_reasoning_of(&self, items: &mut Vec<Value>) {
+        self.provider.strip_reasoning(items);
     }
 
     /// A `role: "user"` message with `text`.
@@ -2939,6 +2965,12 @@ impl Agent {
             );
         }
         let mut kept_tail = false;
+        let summary = self
+            .store
+            .items
+            .iter()
+            .rfind(|item| is_summary(item))
+            .cloned();
         if step == CascadeStep::RollbackEdit {
             // On disk before the restored transcript is: after a crash in between, that file
             // looks clean and the edit is no longer pending.
@@ -2976,13 +3008,20 @@ impl Agent {
                 Ok(Recovery::Stop(SessionStatus::StoppedUsageLimit, text))
             }
             CascadeStep::RollbackEdit => {
+                // The harness made that one.
+                let what = match summary {
+                    Some(summary) if !self.store.items.contains(&summary) => {
+                        "the transcript with the summary of its older part"
+                    }
+                    _ => "your transcript edit",
+                };
                 let note = if kept_tail {
                     format!(
-                        "[harness] the API rejected your transcript edit ({note_text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
+                        "[harness] the API rejected {what} ({note_text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
                     )
                 } else {
                     format!(
-                        "[harness] the API rejected your transcript edit ({note_text}). The transcript was restored to its last accepted state; anything added since then, including user messages, was removed."
+                        "[harness] the API rejected {what} ({note_text}). The transcript was restored to its last accepted state; anything added since then, including user messages, was removed."
                     )
                 };
                 // Saved without the note first: after a crash, a file equal to `last_good` is
@@ -4799,6 +4838,87 @@ mod tests {
                 last_good
             );
         }
+    }
+
+    /// Whatever write is the last, the next start has the old history or the compacted one, and
+    /// the accepted one stays as it was.
+    #[test]
+    fn a_crash_while_a_compacted_history_is_saved_loses_nothing() {
+        let note = |text: &str| json!({"type": "message", "role": "user", "content": text});
+        let (old, new) = (
+            vec![note("task"), note("old")],
+            vec![note("task"), note("s")],
+        );
+        let mut crashes = 0;
+        loop {
+            let root = tempfile::TempDir::new().unwrap();
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = root.path().to_path_buf();
+            let mut agent = Agent::create(root.path().join("sessions"), cfg.clone())
+                .barehand_home(root.path())
+                .build()
+                .unwrap();
+            let dir = agent.session.dir.clone();
+            agent.start().unwrap();
+            old.iter().for_each(|item| agent.push_item(item.clone()));
+            agent.commit(true).unwrap();
+            let last_good = std::fs::read(&agent.store.last_good_path).unwrap();
+            let mut left = crashes;
+            agent.store.set_crash_hook(move |_| {
+                left -= 1;
+                left < 0
+            });
+            let result = agent.replace_history(new.clone(), 100);
+            drop(agent);
+
+            let mut agent = Agent::open(&dir)
+                .barehand_home(root.path())
+                .config(cfg)
+                .build()
+                .unwrap();
+            agent.start().unwrap();
+            let is_new = agent.items() == new;
+            assert!(is_new || agent.items() == old, "{crashes}");
+            assert_eq!(agent.meta().transcript_edit_pending, is_new, "{crashes}");
+            assert_eq!(
+                std::fs::read(&agent.store.last_good_path).unwrap(),
+                last_good
+            );
+            if result.is_ok() {
+                assert!(is_new);
+                break;
+            }
+            crashes += 1;
+        }
+        assert!(crashes >= 3, "{crashes}");
+    }
+
+    #[test]
+    fn the_limit_starts_a_compaction_again_within_the_window() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        cfg.context_window = Some(200_000);
+        cfg.compaction.enabled = true;
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .build()
+            .unwrap();
+        let now = agent.store.estimate_tokens();
+        let over = |agent: &mut Agent, tokens| {
+            agent.measured = Some((tokens, now));
+            agent.is_over_compaction_limit()
+        };
+        assert!(!over(&mut agent, 183_000));
+        assert!(over(&mut agent, 184_000));
+        agent.wait_to_compact_again(184_000);
+        assert!(!over(&mut agent, 191_000));
+        assert!(over(&mut agent, 193_000));
+        // Once the context was small again, it starts at the limit.
+        assert!(!over(&mut agent, 50_000));
+        assert!(over(&mut agent, 184_000));
     }
 
     /// An operation to crash. It calls its second argument once its setup is done.

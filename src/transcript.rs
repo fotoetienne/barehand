@@ -512,9 +512,9 @@ impl TranscriptStore {
     }
 
     /// Replaces the history, whose context is `tokens_before` large, with `items`, a shorter
-    /// version of it made by the harness, and returns the estimated size of its context. It counts as an edit that is still to be accepted: if
-    /// the API rejects it, a rollback restores `last_good` and everything added since, as they
-    /// were before.
+    /// version of it made by the harness, and returns the estimated size of its context. It counts
+    /// as an edit that is still to be accepted: if the API rejects it, a rollback restores
+    /// `last_good` and everything added since, as they were before.
     ///
     /// Of an edit that was pending already, the Stage 1 marker stays, and so does the fact that it
     /// grew the context, unless the context is now smaller than the accepted one. The caller has
