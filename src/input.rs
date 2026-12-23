@@ -2178,8 +2178,7 @@ impl RawMode {
 impl Drop for RawMode {
     fn drop(&mut self) {
         // Also when the terminal is to hold the keys: with the protocol, `Ctrl-C` would not send its
-        // signal. First, so that the terminal never gets such a key in that mode, and before the
-        // lock, because writing can block.
+        // signal. Before the mode changes, and before the lock, because writing can block.
         if self.keyboard {
             write_stdout(KEYBOARD_OFF);
         }
