@@ -349,7 +349,8 @@ async fn live_openai_chat() {
 /// for the last time by request 13. The one behind message 20 is the stride milestone of all
 /// requests from 12 to 21. After more than 5 minutes of activity, the history is cut back to its
 /// first 24 items, so that it goes on after a complete turn as before. The next request has
-/// breakpoints at both, and must read up to message 22.
+/// breakpoints at both, and must read up to message 22. Requests 14 to 17 must each read beyond
+/// message 22, as a shorter read could be a direct one of that entry.
 ///
 /// The control is a session with another first message, which is sent after request 13. Nothing
 /// reads its entry until the session goes on, just before the history of the other one is cut
@@ -413,11 +414,18 @@ async fn live_anthropic_reading_a_longer_prefix_refreshes_shorter_entries() {
         };
         let (_, seen) = live.say(&text).await;
         let turn = live.agent.meta().turn;
-        inputs.push(usage_of(&seen, turn).0);
+        let (input, cached) = usage_of(&seen, turn);
+        inputs.push(input);
         assert_eq!(
             live.agent.items().len(),
             2 * request,
             "one item per message"
+        );
+        // Requests 12 and 13 ended with the messages 22 and 24.
+        assert!(
+            request <= 13 || cached > inputs[12].midpoint(inputs[13]),
+            "request {request} read only {cached} tokens, so it may have read the entry at \
+             message 22 directly, and this run shows nothing"
         );
         if request == 13 {
             last_read_of_22 = live.agent.meta().last_call_ts;
