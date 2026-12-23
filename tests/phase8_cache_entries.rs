@@ -296,6 +296,26 @@ fn a_refresh_through_a_longer_read_keeps_the_ttl() {
     assert_eq!(first_left(ONE_HOUR, FIVE_MIN), (Some(0), 3390.0));
 }
 
+/// The size of a prefix is only known from the requests that start with it.
+#[test]
+fn a_later_shorter_request_shows_that_an_entry_was_inside_what_was_read() {
+    let all = texts(0..7);
+    let (_dir, trace) = record(&[
+        request(&all, &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+        request(&all[..4], &[], Some(FIVE_MIN)),
+        request(&all[..6], &[(3, FIVE_MIN)], Some(FIVE_MIN)),
+    ]);
+    let mut calls = vec![
+        call(0, 1000.0, 700),
+        call(1, 1010.0, 400),
+        reading(2, 1200.0, 600, 400),
+    ];
+    assert_eq!(left(&trace, &calls, 1210.0)[0], (Some(2), 290.0));
+    // Without request 1, message 2 could end behind what was read.
+    calls.remove(1);
+    assert_eq!(left(&trace, &calls, 1210.0)[0], (Some(2), 90.0));
+}
+
 #[test]
 fn a_miss_of_an_entry_that_longer_reads_kept_alive_is_a_surprise() {
     let all = texts(0..7);

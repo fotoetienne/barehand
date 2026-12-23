@@ -27,7 +27,7 @@ Both decisions read one estimate.
 - The clock returns `Cold` when `meta.version` differs from the running binary, because a changed tool schema or `prompt.md` template breaks the byte match regardless of time.
 - OpenAI's in-memory retention has no published TTL, so OpenAI sessions without `24h` retention report `Unknown` once a few minutes pass. Both decisions do nothing on `Unknown`.
 
-One clock is enough for an idle session. Anthropic keeps one cache entry per breakpoint, each with its own timer that resets only when a request reads that entry. But every breakpoint in the last request (the end of the conversation, `msg[0]`, the stride milestone, the previous-turn anchor) was read or written at `last_call_ts`, so every entry that matters expires at the same moment. Older entries that the last request did not touch expire sooner and cannot help a return anyway. Per-entry timing matters only for edits during a session (see "Live cache entries for edits").
+One clock is enough for an idle session. Anthropic keeps one cache entry per breakpoint, each with its own timer that resets when a request reads that entry or a longer one that contains it. But every breakpoint in the last request (the end of the conversation, `msg[0]`, the stride milestone, the previous-turn anchor) was read or written at `last_call_ts`, so every entry that matters expires at the same moment. Older entries that the last request did not read, such as those of an edited history, expire sooner and cannot help a return anyway. Per-entry timing matters only for edits during a session (see "Live cache entries for edits").
 
 This is an estimate. A provider can evict early, which shows up afterward as a `cache_expired` or `unexpected_cache_miss` journal event.
 

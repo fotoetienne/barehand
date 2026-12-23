@@ -540,19 +540,15 @@ impl Prefixes {
             }
 
             // The shorter entries inside the prefix that it read. How far that goes is only known
-            // in tokens, so an entry counts if it cannot have more.
+            // in tokens, so an entry counts if it cannot have more. Any breakpoint can be the one
+            // that read.
+            let shortest_ttl = sent.marks.iter().map(|m| m.ttl_s).min_by(f64::total_cmp);
             let mut node = sent.end;
             while call.read_tokens > 0 && node != ROOT {
                 if let Some(timer) = last.get_mut(&(self.frame(sent, node), node))
                     && call.sent_at < timer.expires_at
                     && at_most[&(sent.frame, node)] <= call.read_tokens
-                    // Any breakpoint from there on can be the one that read.
-                    && let Some(ttl_s) = sent
-                        .marks
-                        .iter()
-                        .filter(|mark| self.nodes[mark.node].depth >= self.nodes[node].depth)
-                        .map(|mark| mark.ttl_s)
-                        .min_by(f64::total_cmp)
+                    && let Some(ttl_s) = shortest_ttl
                 {
                     timer.refresh(call.sent_at, ttl_s);
                 }
