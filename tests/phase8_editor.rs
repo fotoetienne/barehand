@@ -359,9 +359,30 @@ fn answer_queries(
     });
 }
 
-/// Whether the keyboard protocol is on after `output`.
+/// Whether the keyboard protocol is on after `output`. The terminal keeps a stack: what turns it on
+/// twice has to turn it off twice.
 fn keyboard_on(output: &str) -> bool {
-    output.rfind(KEYBOARD_ON) > output.rfind(KEYBOARD_OFF)
+    let depth = output.split(KEYBOARD_ON).skip(1).fold(0, |depth, after| {
+        (depth + 1_usize).saturating_sub(after.matches(KEYBOARD_OFF).count())
+    });
+    depth > 0
+}
+
+#[test]
+fn the_keyboard_protocol_is_off_after_as_many_pops_as_pushes() {
+    let (on, off) = (KEYBOARD_ON, KEYBOARD_OFF);
+    for (output, expected) in [
+        (String::new(), false),
+        (format!("{on}a"), true),
+        (format!("{on}a{off}"), false),
+        (format!("{on}{on}{off}"), true),
+        (format!("{on}{on}{off}a{off}"), false),
+        // The stack was empty.
+        (format!("{off}{off}{on}"), true),
+        (format!("{on}{off}{off}{on}"), true),
+    ] {
+        assert_eq!(keyboard_on(&output), expected, "{output:?}");
+    }
 }
 
 fn nonzero(size: u16) -> NonZeroU16 {
