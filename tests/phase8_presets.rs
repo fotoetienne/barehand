@@ -596,3 +596,195 @@ fn presets_come_only_from_the_users_config() {
     let err = Config::from_json_overlay(r#"{"presets": ["a"]}"#, false).unwrap_err();
     assert!(err.to_string().contains("presets must be an object"));
 }
+
+// ----- the default model of a session -----
+
+/// Makes the session look as if it was created when the default model was `model`.
+fn set_recorded_default(session: &Path, provider: &str, model: &str) {
+    let path = session.join("config.json");
+    let mut cfg = read_json(&path);
+    assert_eq!(cfg["model"], Value::Null);
+    assert!(cfg["default_models"][provider].is_string(), "{cfg}");
+    cfg["default_models"][provider] = model.into();
+    std::fs::write(path, cfg.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_keeps_its_default_model_when_the_default_changes() {
+    let env = Env::new((0..4).map(|_| say("ok")).collect()).await;
+    let default = ProviderKind::OpenaiResponses.default_model();
+    assert_eq!(env.request(&[]).await["model"], default);
+    let first = env.session();
+    let saved = read_json(&first.join("config.json"));
+    assert_eq!(saved["model"], Value::Null);
+    assert_eq!(
+        saved["default_models"],
+        json!({"openai-responses": default})
+    );
+
+    set_recorded_default(&first, "openai-responses", "gpt-old");
+    assert_eq!(env.request(&["-c"]).await["model"], "gpt-old");
+    let id = first.file_name().unwrap().to_str().unwrap();
+    let fork = env.request(&["--resume", id, "--fork"]).await;
+    assert_eq!(fork["model"], "gpt-old");
+    // Not in the way of a new one, also if the user copied the session's file.
+    env.configure("default_models", json!({"openai-responses": "gpt-old"}));
+    assert_eq!(env.request(&[]).await["model"], default);
+}
+
+#[test]
+fn default_models_in_the_users_config_has_no_effect_even_if_invalid() {
+    for value in [
+        json!({"openai-responses": "gpt-old"}),
+        json!({"acme": "x"}),
+        json!({"openai-responses": 1}),
+        json!("text"),
+        Value::Null,
+    ] {
+        let user = json!({"default_models": value, "max_turns": 7}).to_string();
+        for session in [None, Some("{}")] {
+            let cfg = Config::load_from_json(Some(&user), session, false)
+                .unwrap_or_else(|e| panic!("{user}: {e}"))
+                .config;
+            assert!(cfg.default_models.is_empty(), "{user}");
+            assert_eq!(cfg.effective_model(), cfg.provider.default_model());
+            assert_eq!(cfg.max_turns, Some(7), "the other keys apply");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_session_keeps_the_default_model_of_the_one_it_continues() {
+    let env = Env::new((0..3).map(|_| say("ok")).collect()).await;
+    env.request(&[]).await;
+    let first = env.session();
+    set_recorded_default(&first, "openai-responses", "gpt-old");
+    assert_eq!(env.request(&["-c", "--fresh"]).await["model"], "gpt-old");
+    let dirs = env.sessions();
+    let fresh = dirs.iter().find(|d| **d != first).unwrap();
+    let saved = read_json(&fresh.join("config.json"));
+    assert_eq!(saved["model"], Value::Null);
+    assert_eq!(saved["default_models"]["openai-responses"], "gpt-old");
+    assert_eq!(env.request(&["-c"]).await["model"], "gpt-old");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_a_recorded_default_follows_the_current_one() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.request(&[]).await;
+    let path = env.session().join("config.json");
+    let mut cfg = read_json(&path);
+    cfg.as_object_mut().unwrap().remove("default_models");
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let default = ProviderKind::OpenaiResponses.default_model();
+    assert_eq!(env.request(&["-c"]).await["model"], default);
+    // Not migrated.
+    assert_eq!(read_json(&path), cfg);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_with_another_provider_uses_its_default_but_keeps_a_chosen_model() {
+    for chosen in [None, Some("my-model")] {
+        let env = Env::new(vec![say("one"), say_anthropic("two")]).await;
+        match chosen {
+            Some(model) => {
+                env.request(&["-m", model]).await;
+                let saved = read_json(&env.session().join("config.json"));
+                assert_eq!(saved["model"], model);
+                assert_eq!(saved.get("default_models"), None);
+            }
+            None => {
+                env.request(&[]).await;
+                set_recorded_default(&env.session(), "openai-responses", "gpt-old");
+            }
+        }
+        let flags = env.anthropic_flags();
+        let mut args = vec!["-c", "--provider", "anthropic"];
+        args.extend(flags.iter().map(String::as_str));
+        let body = env.request(&args).await;
+        let default = ProviderKind::Anthropic.default_model();
+        assert_eq!(body["model"], chosen.unwrap_or(default));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_session_after_switch_api_uses_the_default_of_the_new_provider() {
+    use barehand::providers::client::build_client;
+    use barehand::providers::{AnthropicProvider, AnyProvider};
+    for chosen in [None, Some("my-model")] {
+        let env = Env::new(vec![say("one"), say_anthropic("two")]).await;
+        match chosen {
+            Some(model) => {
+                env.request(&["-m", model]).await;
+            }
+            None => {
+                env.request(&[]).await;
+                set_recorded_default(&env.session(), "openai-responses", "gpt-old");
+            }
+        }
+        let cfg = Config::load(&env.home(), Some(&env.session()), false).unwrap();
+        let client = build_client(&env.server.root()).unwrap();
+        let openai = barehand::providers::ResponsesProvider::new(client.clone(), None);
+        let mut agent = barehand::Agent::open(env.session())
+            .barehand_home(env.home())
+            .config(cfg.config)
+            .provider(AnyProvider::Responses(openai))
+            .build()
+            .unwrap();
+        let anthropic = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
+        agent
+            .switch_api(ProviderKind::Anthropic, anthropic)
+            .unwrap();
+        drop(agent);
+
+        let flags = env.anthropic_flags();
+        let mut args = vec!["-c"];
+        args.extend(flags.iter().map(String::as_str));
+        let body = env.request(&args).await;
+        assert!(body["messages"].is_array(), "{body}");
+        let default = ProviderKind::Anthropic.default_model();
+        assert_eq!(body["model"], chosen.unwrap_or(default));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_the_provider_and_back_restores_the_first_model() {
+    use barehand::ModelSwitch;
+    for chosen in [None, Some("my-model")] {
+        let env = Env::new(vec![say("one"), say_anthropic("two"), say("three")]).await;
+        env.configure("auth", "none".into());
+        let first = match chosen {
+            Some(model) => {
+                env.request(&["-m", model]).await;
+                model
+            }
+            None => {
+                env.request(&[]).await;
+                set_recorded_default(&env.session(), "openai-responses", "gpt-old");
+                "gpt-old"
+            }
+        };
+        // Opened anew for each switch, as the default changes with the version of barehand. Only
+        // the library can change the provider without naming a model.
+        let switch = |to: ModelSwitch| {
+            let mut agent = barehand::Agent::open(env.session())
+                .barehand_home(env.home())
+                .build()
+                .unwrap();
+            agent.switch(to).unwrap();
+        };
+        switch(ModelSwitch {
+            provider: Some(ProviderKind::Anthropic),
+            api_base: Some(env.server.root()),
+            no_key: true,
+            ..ModelSwitch::default()
+        });
+        let default = ProviderKind::Anthropic.default_model();
+        assert_eq!(env.request(&["-c"]).await["model"], default);
+        switch(ModelSwitch {
+            provider: Some(ProviderKind::OpenaiResponses),
+            ..ModelSwitch::default()
+        });
+        assert_eq!(env.request(&["-c"]).await["model"], first);
+    }
+}

@@ -512,7 +512,11 @@ impl AgentBuilder {
         // Validate the configuration and resolve the provider (API key included) before
         // touching the disk, so a bad setup leaves no empty session behind.
         let (mut cfg, open_dir) = match self.source {
-            Source::Create { root, cfg } => (*cfg, Err(std::path::absolute(&root)?)),
+            Source::Create { root, mut cfg } => {
+                // Not only in the file: a fresh session that continues this one gets `cfg`.
+                cfg.record_default_model();
+                (*cfg, Err(std::path::absolute(&root)?))
+            }
             Source::Open { dir } => {
                 let dir = std::path::absolute(&dir)?;
                 if !dir.is_dir() {

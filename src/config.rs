@@ -841,7 +841,16 @@ pub enum Notify {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub provider: ProviderKind,
+    /// `None` uses the default of the provider: see [`Self::effective_model`].
     pub model: Option<String>,
+    /// The default model of a provider when the session was created, saved so that the session
+    /// keeps it when the default changes. Only for sessions: ignored in the user-level file.
+    ///
+    /// A session created with the configuration of another one, such as [`crate::Agent::config`],
+    /// takes over its record. Clear this for an unrelated session that is to use the current
+    /// default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_models: BTreeMap<ProviderKind, String>,
     pub api_base: Option<String>,
     pub api_key_env: Option<String>,
     pub auth: String,
@@ -933,6 +942,7 @@ impl Config {
         Self {
             provider: ProviderKind::OpenaiResponses,
             model: None,
+            default_models: BTreeMap::new(),
             api_base: None,
             api_key_env: None,
             auth: "api_key".to_string(),
@@ -1049,10 +1059,16 @@ impl Config {
         session_raw: Option<&str>,
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
-        let base = match user_raw {
-            Some(raw) => Self::from_json_overlay(raw, interactive)?,
-            None => Self::defaults(interactive),
-        };
+        let mut base = Self::defaults(interactive);
+        if let Some(raw) = user_raw {
+            let mut overlay = parse_config_object(raw)?;
+            // The file may be a copy of a session's. Removed before it is read, so that an invalid
+            // value has no effect either.
+            if let Some(map) = overlay.as_object_mut() {
+                map.shift_remove("default_models");
+            }
+            base = base.apply_json_overlay(overlay)?;
+        }
         let mut warnings = Vec::new();
         let user_no_tools = base.no_tools;
         let mut config = match session_raw {
@@ -1063,7 +1079,6 @@ impl Config {
                         "ignored {key} in session config.json: set it in $BAREHAND_HOME/config.json"
                     ));
                 }
-                let mut base = base;
                 if let Some(provider) = overlay.get("provider")
                     && *provider != base.provider.name()
                 {
@@ -1366,10 +1381,22 @@ impl Config {
         }
     }
 
+    /// The configured model, else the default one of the provider: the one recorded for the
+    /// session, if any, or the current one.
     pub fn effective_model(&self) -> &str {
         self.model
             .as_deref()
+            .or_else(|| self.default_models.get(&self.provider).map(String::as_str))
             .unwrap_or_else(|| self.provider.default_model())
+    }
+
+    /// Records the default model for a new session, if it uses that. `model` stays `None`, so
+    /// that another provider still gets its own default.
+    pub(crate) fn record_default_model(&mut self) {
+        if self.model.is_none() {
+            let model = self.effective_model().to_string();
+            self.default_models.insert(self.provider, model);
+        }
     }
 
     /// Whether requests carry Anthropic cache markers with `cache_ttl`: on the Anthropic API,
