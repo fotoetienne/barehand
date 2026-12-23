@@ -717,6 +717,38 @@ mod anthropic {
     }
 
     #[test]
+    fn a_replaced_model_decides_the_thinking_fields_only_when_it_is_a_claude_id() {
+        let items = [user("hi")];
+        let body = |model: &str, replaced: &str, effort: &str| {
+            let mut c = cfg(model);
+            c.reasoning_effort = effort.into();
+            c.request_extra.insert("model".into(), json!(replaced));
+            let b = body_for(&c, &items, &[], &[]);
+            assert_eq!(b["model"], replaced);
+            (b, c.effort_warning())
+        };
+
+        let (b, _) = body("claude-opus-5", "claude-haiku-4-5", "high");
+        assert_eq!(
+            b["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8192})
+        );
+        assert!(b.get("output_config").is_none());
+
+        // An alias says nothing about the model, so the configured one decides.
+        let alias = "my-gateway-alias";
+        let (b, _) = body("claude-opus-4-8", alias, "high");
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(b["output_config"], json!({"effort": "high"}));
+        let (b, warning) = body("claude-opus-5", alias, "off");
+        assert_eq!(b["thinking"], json!({"type": "disabled"}));
+        assert_eq!(warning, None);
+        let (b, warning) = body("claude-opus-5-6", alias, "off");
+        assert_eq!(b["output_config"], json!({"effort": "low"}));
+        assert!(warning.is_some());
+    }
+
+    #[test]
     fn responses_shaped_tools_become_input_schema_tools_in_authored_order() {
         let tool = json!({
             "type": "function", "name": "bash", "description": "run",

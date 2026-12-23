@@ -697,6 +697,10 @@ Map configured `reasoning_effort` per provider instead of forwarding arbitrary s
 | `xhigh` | `xhigh` | `high` | Host-specific (`xhigh` or `high`) |
 | `max` | `xhigh` (OpenAI does not accept `"max"`) | `max` | Host-specific (`max` or `high`) |
 
+On Anthropic Messages, the model that decides is `request_extra.model` when that is a Claude ID, and the configured model otherwise (a gateway alias says nothing about the model).
+
+With thinking disabled, Opus 5 occasionally writes a tool call into its visible text instead of a `tool_use` block. The call never runs and no error is raised, so a turn can end there. Effort `low` avoids this.
+
 ### Prompt caching deep dive and gotchas
 
 Prompt caching is where editable-transcript harnesses quietly lose money if wire serialization, breakpoint placement, or edit patterns fight longest-common-prefix (LCP) cache physics.

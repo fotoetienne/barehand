@@ -1348,7 +1348,7 @@ impl Config {
     /// Says so when `reasoning_effort` asks for no thinking and the model cannot turn it off.
     pub fn effort_warning(&self) -> Option<String> {
         use crate::providers::anthropic::{always_thinks, is_effort_off};
-        let (effort, model) = (&self.reasoning_effort, self.request_model());
+        let (effort, model) = (&self.reasoning_effort, self.thinking_model());
         (self.provider == ProviderKind::Anthropic && is_effort_off(effort) && always_thinks(model))
             .then(|| {
                 format!(
@@ -1403,6 +1403,20 @@ impl Config {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or_else(|| self.effective_model())
+    }
+
+    /// The model that decides the thinking fields of an Anthropic request: the one it names, or
+    /// the configured one when that name is not a Claude ID, such as the alias of a gateway.
+    pub(crate) fn thinking_model(&self) -> &str {
+        let model = self.request_model();
+        if base_model(model)
+            .to_ascii_lowercase()
+            .starts_with("claude-")
+        {
+            model
+        } else {
+            self.effective_model()
+        }
     }
 
     pub fn effective_api_base(&self) -> &str {
