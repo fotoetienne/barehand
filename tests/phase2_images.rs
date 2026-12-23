@@ -790,7 +790,46 @@ mod smaller_copies {
         assert_eq!(decoded.dimensions(), (3000, 81));
         let sum: u64 = decoded.pixels().map(|p| u64::from(p.0[0])).sum();
         let mean = sum / (3000 * 81);
-        assert!(mean > 200, "{mean}");
+        assert!(mean > 250, "{mean}");
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_darken_the_edges_next_to_them() {
+        let env = Env::new();
+        let half = RgbaImage::from_fn(6000, 4, |x, _| {
+            Rgba(if x < 3001 { [255; 4] } else { [0; 4] })
+        });
+        let block = block(&env, "a.png", &encoded(half, ImageFormat::Png));
+        let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        let copy = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert!(copy.pixels().any(|p| (60..200).contains(&p.0[3])));
+        for pixel in copy.pixels().filter(|p| p.0[3] > 20) {
+            assert!(pixel.0[..3].iter().all(|c| *c > 240), "{pixel:?}");
+        }
+    }
+
+    #[test]
+    fn a_lossy_webp_becomes_a_jpeg() {
+        // 3100x31 pixels in one color, made with `cwebp -q 50`.
+        let webp = base64::engine::general_purpose::STANDARD
+            .decode(include_str!("fixtures/lossy_3100x31.webp.b64").trim())
+            .unwrap();
+        let env = Env::new();
+        let block = block(&env, "a.webp", &webp);
+        let (mime, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(parse_image_dimensions(&bytes), Some((3000, 30)));
+    }
+
+    #[test]
+    fn a_copy_has_8_bits_per_channel() {
+        let env = Env::new();
+        let deep = image::ImageBuffer::from_pixel(3100, 3, Rgb([65535u16, 32768, 0]));
+        let block = block(&env, "a.png", &encoded(deep, ImageFormat::Png));
+        let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        let copy = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(copy.color(), image::ColorType::Rgb8);
+        assert_eq!(copy.into_rgb8().get_pixel(9, 1).0, [255, 128, 0]);
     }
 
     #[test]

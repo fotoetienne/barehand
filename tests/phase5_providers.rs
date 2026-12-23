@@ -468,6 +468,44 @@ mod anthropic {
         }
     }
 
+    /// The runtime has one thread, so the request ends early only if the image is made on another.
+    #[tokio::test]
+    async fn a_request_can_be_cancelled_while_an_image_is_made_smaller() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("large.png");
+        image::RgbaImage::from_pixel(6000, 2000, image::Rgba([9, 8, 7, 6]))
+            .save(&path)
+            .unwrap();
+        let items = [json!({"role": "user", "content": [{"type": "image", "path": path}]})];
+        let images = dir.path().join("images");
+        let server = MockServer::start(vec![]).await;
+        let cfg = cfg_for(&server, "claude-opus-4-6");
+        let provider =
+            AnthropicProvider::new(build_client(cfg.effective_api_base()).unwrap(), None);
+        let meta = meta_with(&[]);
+        let cancel = CancellationToken::new();
+        let mut ctx = SendContext {
+            cfg: &cfg,
+            meta: &meta,
+            system_prompt: "",
+            tools: &[],
+            items: &items,
+            workdir: dir.path(),
+            images_dir: &images,
+            trace: None,
+            observer: None,
+            on_abandoned: None,
+            cancel: cancel.clone(),
+        };
+        let (sent, ()) = tokio::join!(provider.send(&mut ctx), async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            cancel.cancel();
+        });
+        assert!(sent.result.unwrap_err().is_cancelled());
+        assert_eq!(server.request_count(), 0);
+        assert!(!images.exists(), "the copy was already finished");
+    }
+
     /// Wherever they are in the transcript, and with the same bytes in each request.
     #[tokio::test]
     async fn large_images_are_sent_as_smaller_copies() {

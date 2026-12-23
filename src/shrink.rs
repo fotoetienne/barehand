@@ -1,6 +1,7 @@
 //! Smaller copies of images for Anthropic, which refuses an image with a side over
 //! [`MAX_SENT_SIDE`] when a request has more than 20 of them.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -17,15 +18,18 @@ use crate::session::{sha256_hex, write_bytes_atomic};
 /// The longest side of an image that is sent to Anthropic as it is, and of a smaller copy.
 pub(crate) const MAX_SENT_SIDE: u32 = 3000;
 
-/// What the decoder may allocate. The largest image that is taken, 8000x8000 pixels with 8 bits
-/// per channel, needs half of it.
+/// The largest decoded image. One with 8000x8000 pixels and 8 bits per channel needs half of it.
+/// Decoders and the resizing need memory of their own, which only the number of pixels limits:
+/// together it can be a bit over 1 GB.
 const MAX_DECODER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Tried in this order until the file is small enough.
 const JPEG_QUALITIES: [u8; 3] = [90, 75, 50];
 
-/// Held while an image is shrunk, so that the memory for it is needed only once.
-static SHRINKING: Mutex<()> = Mutex::new(());
+/// The digests of images without a usable copy, each with the size limit, so that they are not
+/// tried again for every request. Locked while an image is shrunk, so that the memory for it is
+/// needed only once.
+static FAILED: Mutex<BTreeSet<(String, usize)>> = Mutex::new(BTreeSet::new());
 
 /// The copy of `bytes` to send instead, which has at most `max_bytes`. It is made once and kept
 /// in `images_dir`. `None` if the image is to be sent as it is: it is small enough, is larger
@@ -41,7 +45,7 @@ pub(crate) fn smaller_copy(
     if side <= MAX_SENT_SIDE || max_side(ProviderKind::Anthropic).is_some_and(|max| side > max) {
         return None;
     }
-    let _one_at_a_time = SHRINKING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
     let sha256 = sha256_hex(bytes);
     let file =
         |mime: ImageMime| images_dir.join(format!("{sha256}.{MAX_SENT_SIDE}px.{}", mime.ext()));
@@ -53,10 +57,16 @@ pub(crate) fn smaller_copy(
             return Some((copy, mime));
         }
     }
+    let attempt = (sha256.clone(), max_bytes);
+    if failed.contains(&attempt) {
+        return None;
+    }
     // The file is not trusted: a bug in a decoder must not end the request.
-    let (copy, mime) = std::panic::catch_unwind(|| shrink(bytes, mime, size, max_bytes))
-        .ok()
-        .flatten()?;
+    let made = std::panic::catch_unwind(|| shrink(bytes, mime, size, max_bytes));
+    let Some((copy, mime)) = made.ok().flatten() else {
+        failed.insert(attempt);
+        return None;
+    };
     // If it cannot be stored, the next request makes the same copy again.
     let _ = write_bytes_atomic(&file(mime), &copy);
     Some((copy, mime))
@@ -85,9 +95,7 @@ fn shrink(
     if (original.width(), original.height()) != size {
         return None;
     }
-    let small = original.resize(MAX_SENT_SIDE, MAX_SENT_SIDE, FilterType::Lanczos3);
-    drop(original);
-    let small = with_8_bits(small);
+    let small = resized(with_8_bits(original));
 
     let is_photo = match mime {
         ImageMime::Jpeg => true,
@@ -128,6 +136,28 @@ fn with_8_bits(image: DynamicImage) -> DynamicImage {
     } else {
         image.into()
     }
+}
+
+fn resized(image: DynamicImage) -> DynamicImage {
+    let resize =
+        |image: DynamicImage| image.resize(MAX_SENT_SIDE, MAX_SENT_SIDE, FilterType::Lanczos3);
+    let DynamicImage::ImageRgba8(mut image) = image else {
+        return resize(image);
+    };
+    // Weighted by the opacity, so that the invisible color of transparent pixels, often black,
+    // does not get into the edges next to them.
+    for pixel in image.pixels_mut() {
+        let [r, g, b, a] = pixel.0.map(u32::from);
+        let weigh = |c: u32| ((c * a + 127) / 255) as u8;
+        pixel.0 = [weigh(r), weigh(g), weigh(b), pixel.0[3]];
+    }
+    let mut image = resize(image.into()).into_rgba8();
+    for pixel in image.pixels_mut() {
+        let [r, g, b, a] = pixel.0.map(u32::from);
+        let restore = |c: u32| ((c * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
+        pixel.0 = [restore(r), restore(g), restore(b), pixel.0[3]];
+    }
+    image.into()
 }
 
 /// JPEG has no transparency.
