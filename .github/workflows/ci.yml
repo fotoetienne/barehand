@@ -178,6 +178,7 @@ jobs:
           test -x "$BAREHAND_BIN"
           python3 bench/test_bench.py -v
           python3 bench/test_dev_slice.py -v
+          python3 bench/test_interactive_eval.py -v
           python3 contrib/harbor/test_barehand_agent.py -v
       - name: Upload x86_64 binary
         if: matrix.target == 'x86_64-unknown-linux-musl'

@@ -222,14 +222,20 @@ class Reply:
     text: str = ""
     # Put a text block before every call (Anthropic only), so the calls are not one run.
     interleaved: bool = False
+    # Calls of other tools than `bash`: the name and the arguments.
+    tools: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
 
 def _usage(req: Request) -> dict[str, Any]:
     if req.provider == "anthropic":
+        # One TTL for the whole request: the one of the automatic breakpoint, else the first found.
+        ttl = ((req.body.get("cache_control") or {}).get("ttl") if "cache_control" in req.body
+               else "1h" if '"ttl": "1h"' in json.dumps(req.body) else None) or "5m"
         return {
             "input_tokens": req.tokens - req.cached - req.written,
             "cache_read_input_tokens": req.cached,
             "cache_creation_input_tokens": req.written,
+            "cache_creation": {f"ephemeral_{t}_input_tokens": req.written if t == ttl else 0 for t in ("5m", "1h")},
             "output_tokens": 20,
         }
     details = {"cached_tokens": req.cached}
@@ -262,7 +268,8 @@ def _anthropic_deltas(block: dict[str, Any]) -> tuple[dict[str, Any], list[dict[
 def render_reply(req: Request, n: int, reply: Reply) -> tuple[str, bytes]:
     """Content type and body of the reply to request number `n`: that provider's event stream,
     or one JSON object when the request did not ask to stream."""
-    calls = [(f"call_{n}_{i}", {"command": c}) for i, c in enumerate(reply.commands)]
+    calls = [(f"call_{n}_{i}", name, args) for i, (name, args) in
+             enumerate([*(("bash", {"command": c}) for c in reply.commands), *reply.tools])]
     model, usage = req.body.get("model"), _usage(req)
     whole: dict[str, Any]
     if req.provider == "openai-responses":
@@ -272,7 +279,7 @@ def render_reply(req: Request, n: int, reply: Reply) -> tuple[str, bytes]:
             output.append({"id": f"msg_{n}", "type": "message", "role": "assistant", "status": "completed",
                            "content": [{"type": "output_text", "text": reply.text, "annotations": []}]})
         output += [{"id": f"fc_{cid}", "type": "function_call", "status": "completed", "call_id": cid,
-                    "name": "bash", "arguments": json.dumps(args)} for cid, args in calls]
+                    "name": name, "arguments": json.dumps(args)} for cid, name, args in calls]
         whole = {"id": f"resp_{n}", "object": "response", "status": "completed", "model": model,
                  "output": output, "usage": usage}
         events = [("response.completed", {"type": "response.completed", "response": whole})]
@@ -280,8 +287,8 @@ def render_reply(req: Request, n: int, reply: Reply) -> tuple[str, bytes]:
         message: dict[str, Any] = {"role": "assistant", "content": reply.text or None}
         if calls:
             message["tool_calls"] = [{"id": cid, "type": "function",
-                                      "function": {"name": "bash", "arguments": json.dumps(args)}}
-                                     for cid, args in calls]
+                                      "function": {"name": name, "arguments": json.dumps(args)}}
+                                     for cid, name, args in calls]
         finish = "tool_calls" if calls else "stop"
         base = {"id": f"chatcmpl-{n}", "created": 0, "model": model}
         whole = {**base, "object": "chat.completion", "usage": usage,
@@ -300,10 +307,10 @@ def render_reply(req: Request, n: int, reply: Reply) -> tuple[str, bytes]:
         blocks: list[dict[str, Any]] = [{"type": "thinking", "thinking": f"step {n}", "signature": f"sig-{n}"}]
         if reply.text:
             blocks.append({"type": "text", "text": reply.text})
-        for cid, args in calls:
+        for cid, name, args in calls:
             if reply.interleaved:
                 blocks.append({"type": "text", "text": f"Next: {cid}."})
-            blocks.append({"type": "tool_use", "id": cid, "name": "bash", "input": args})
+            blocks.append({"type": "tool_use", "id": cid, "name": name, "input": args})
         stop = {"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}
         whole = {"id": f"msg_{n}", "type": "message", "role": "assistant", "model": model, "content": blocks,
                  "usage": usage, **stop}
@@ -358,7 +365,7 @@ class MockProvider:
         self.port = self._server.server_address[1]
 
     def _answer(self, path: str, raw: bytes) -> tuple[str, bytes]:
-        provider, body = PATHS[path], json.loads(raw)
+        provider, body = PATHS[path.split("?")[0]], json.loads(raw)
         with self._lock:
             units, images = split_units(provider, body)
             cached, written = self._caches[provider].score(body, units)
@@ -434,15 +441,20 @@ def padded_task(task: str) -> str:
     return f"{task}\n\nProject notes:\n" + "\n".join(lines)
 
 
-def png(shade: int) -> bytes:
-    """A 16x16 grayscale PNG filled with `shade`."""
+def grayscale_png(rows: list[list[int]]) -> bytes:
+    """A PNG of 8-bit gray pixels."""
 
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    rows = (b"\0" + bytes([shade]) * 16) * 16
-    header = struct.pack(">IIBBBBB", 16, 16, 8, 0, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    header = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 0, 0, 0, 0)
+    data = zlib.compress(b"".join(b"\0" + bytes(row) for row in rows))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", data) + chunk(b"IEND", b"")
+
+
+def png(shade: int) -> bytes:
+    """A 16x16 grayscale PNG filled with `shade`."""
+    return grayscale_png([[shade] * 16] * 16)
 
 
 # ----- process measurements, used by overhead.sh -----
