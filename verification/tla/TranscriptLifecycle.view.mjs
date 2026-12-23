@@ -25,12 +25,17 @@ export const group = (v) => {
     case "saving_pend_tr":
     case "saving_pend_sha":
     case "saving_pend_clear":
+    case "aside_copy":
+    case "aside_blank":
+    case "aside_tr":
+    case "aside_meta":
       return "Saving";
     case "ready_api":
       return "Pending";
     case "crashed":
       return "Crash";
     case "resume_classify":
+    case "resume_restore":
     case "resume_fallback_meta":
     case "resume_sha":
     case "resume_merge":
@@ -63,6 +68,12 @@ export const state = (v) => {
     case "saving_pend_sha":
     case "saving_pend_clear":
       return "Pending edit saving";
+    case "aside_copy":
+      return "Edit in the old provider's format";
+    case "aside_blank":
+    case "aside_tr":
+    case "aside_meta":
+      return "Stale edit set aside, history being written back";
     case "ready_api":
       return v.d_meta_tried_s1
         ? "Stage 1 rolled back (tail kept)"
@@ -71,8 +82,10 @@ export const state = (v) => {
           : "Edit pending (no tail)";
     case "crashed":
       if (v.d_tr.base === "corrupt") return "Crashed (corrupt transcript)";
+      if (v.d_tr.base === "stale") return "Crashed (edit in the old provider's format)";
       return v.d_inflight ? "Crashed (inflight.json left)" : "Crashed (no inflight.json)";
     case "resume_classify":
+    case "resume_restore":
     case "resume_fallback_meta":
     case "resume_sha":
     case "resume_merge":
@@ -131,6 +144,16 @@ export const step = (action, from, to) => {
       return from.mem_pt.length > 0
         ? "user edits after recovery (recovered calls kept in the tail)"
         : "user edits between turns";
+    case "StaleEdit":
+      return "transcript.json is replaced by one in the old provider's format";
+    case "SaveStaleCopy":
+      return "save the stale edit in a file of its own";
+    case "AsideBlankMeta":
+      return "write meta.json (still pending, blank sha)";
+    case "AsideWriteTranscript":
+      return "write the history back to transcript.json";
+    case "AsideWriteMeta":
+      return "write meta.json for the restored history";
     case "CorruptTranscriptBeforeCrash":
       return "transcript corrupted on disk";
     case "CrashMidTurn":
@@ -141,8 +164,10 @@ export const step = (action, from, to) => {
       return to.d_report_all && !from.d_report_all
         ? "restart takes the lock and marks the calls as in doubt"
         : "restart takes the lock";
+    case "ResumeSaveStaleCopy":
+      return "save the stale edit in a file of its own";
     case "ResumeClassify":
-      if (from.d_tr.base === "corrupt") return "restore transcript.json from last_good";
+      if (from.d_tr.base === "corrupt" || from.d_tr.base === "stale") return "restore transcript.json from last_good";
       if (to.phase === "resume_merge") {
         return sameTranscript(from.d_meta_sha, to.d_meta_sha)
           ? "keep transcript.json and meta.json"
