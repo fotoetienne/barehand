@@ -12,8 +12,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cli::{Sig, Signals};
 use crate::events::{
-    AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, WriteWarning,
-    try_eprintln,
+    AgentEvent, COMPACTED, COMPACTING, COMPACTION_FAILED, IMAGE_NOT_STORED, STALE_EDIT,
+    SetAsidePrinter, UNDO_SWITCH, WriteWarning, try_eprintln,
 };
 use crate::markdown::{BOLD, DIM, Markdown, RED, RESET, sanitize, sanitize_part};
 
@@ -69,7 +69,7 @@ impl<W: Fn(&str) -> std::io::Result<()>> SessionPrinter<W> {
             self.printer.lock().end_line();
             self.set_aside.event(&event);
         } else if let AgentEvent::Recovery {
-            action: IMAGE_NOT_STORED,
+            action: IMAGE_NOT_STORED | COMPACTING | COMPACTED | COMPACTION_FAILED,
             message,
             ..
         } = &event

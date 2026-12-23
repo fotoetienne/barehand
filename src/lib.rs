@@ -14,6 +14,7 @@ mod complete;
 pub mod config;
 pub mod digest;
 pub mod events;
+pub mod extensions;
 pub mod headers;
 pub mod hooks;
 pub mod images;

@@ -727,6 +727,39 @@ async fn ctrl_c_abandons_the_draft_and_interrupts_a_turn() {
     assert_eq!(env.finish(&term).await, 0);
 }
 
+/// What was typed before the `Ctrl-C` is dropped with the summary.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_during_compact_drops_what_was_typed() {
+    let env = Env::new(
+        vec![
+            say(&"word ".repeat(4_000)),
+            say("short"),
+            say("never").delay(Duration::from_secs(120)),
+            say("after"),
+        ],
+        json!({"compaction": {"keep_recent_tokens": 100}}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("one\r");
+    term.prompt(2).await;
+    term.keys("two\r");
+    term.prompt(3).await;
+    term.keys("/compact\r");
+    wait_until("the summary", &term, || env.server.request_count() == 3).await;
+    term.keys("TYPED-AHEAD");
+    // The terminal passes these on in order, so the signal comes after them.
+    term.keys(CTRL_C);
+    term.shows("stopped; the conversation is unchanged").await;
+    term.prompt(4).await;
+    term.keys("next\r");
+    term.prompt(5).await;
+    assert_eq!(env.user_text(3), "next");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
 /// Sends `sig` while a draft is being typed, at the trust question or at the prompt.
 async fn killed_at_the_prompt(sig: i32, config: Value) -> i32 {
     let env = Env::with_keyboard(vec![], config).await;

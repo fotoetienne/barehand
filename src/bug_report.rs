@@ -50,6 +50,7 @@ const META_FIELDS: &[(&str, Kind)] = &[
     ("usage_complete", Kind::Flag),
     ("usage_pending", Kind::Flag),
     ("last_context_tokens", Kind::Number),
+    ("last_context_estimate", Kind::Number),
     ("last_cache_ttl_s", Kind::Number),
     ("last_call_ts", Kind::Number),
     ("prefix_changed", Kind::Flag),

@@ -10,9 +10,10 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ## Covered code and sync record
 
 - **Status:** Phase 2 transcript store and Phase 3 SSE framing, `canonicalize_json`, the Responses wire builder, and `pair_calls` active. Phase 4's provider error golden table is active. Phase 5's Anthropic Messages provider (wire builder, cache breakpoints, SSE, `pair_calls`), cross-provider conversion (`src/providers/convert.rs`), and provider-switch persistence are active, as is the Chat Completions provider (`src/providers/chat.rs`).
-- **sync_commit:** `69438b9` (the workspace tests pass, the state machine also with `PROPTEST_CASES=2000`, and every scratch break below was rerun at this commit and fails its named tests)
+- **sync_commit:** `69438b9` (the workspace tests pass, the state machine also with `PROPTEST_CASES=2000`, and every scratch break below was rerun at this commit and fails its named tests), except for the Phase 7 section, which was checked at `308d55a`
 - **Covered files and functions:**
   - `src/transcript.rs`: `TranscriptStore::{commit, persist_meta, write_inflight, clear_inflight, load_if_edited, pending_tail, append_pending_tail, rewrite_items, rollback_pending, confirm_accepted, recover_on_start, estimate_tokens}`, `save_files` and `commit_clean` (the two save orders), `record_tail` (every save, and acceptance), `parse_edit`, `check_edit`, `set_stale_edit_aside` and `EditOutcome::SetAside` (an edit in the format of the provider before a switch), `viewed_images`, and the `CrashPoint` hook (`checkpoint`, `set_crash_hook`)
+  - Compaction: `TranscriptStore::{compact, replace_items, undo_compaction}` and `before_compaction`, with `compaction_tests` in the same file; `cut_point`, `splits_group`, `result_ids`, `conversation` in `src/extensions/compaction.rs`, with its unit tests; `tests/phase7_extensions.rs`
   - `tests/phase2_transcript.rs`: unit tests, the crash-injection test, and the model-based `proptest`
   - `src/providers/sse.rs`: `SseReader::{next_frame, drain_lines, flush_eof, process_line}`
   - `src/providers/mod.rs`: `canonicalize_json`, `map_effort`, `send_once` and `send_with` (a single request)
@@ -74,12 +75,30 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 - **Bounds and exclusions:** Default 256 cases, JSON depth 4 with at most 4 keys per object from a 10-key alphabet, up to 13 items and 4 call ids. `canonicalize_json` sorts by UTF-8 byte order of keys. The Anthropic and Chat `pair_calls` are covered under Phase 5 below.
 - **Scratch break (verified to fail, then reverted):** In `build_body`, map `ctx.tools` through `canonicalize_json`. `golden_wire_sorts_input_but_not_tools` fails (`tools[].parameters.properties` reorders).
 
+### Phase 7: where compaction cuts, and how it is saved and undone
+- **Property (cut):** `a_cut_never_splits_a_group_and_keeps_the_recent_part` generates histories in all three wire formats (reasoning, texts, up to 3 parallel calls, ids that are used again, status lines, user messages) and a size to keep. `cut_point` never separates a call from its result or splits the output items of one response, keeps at least that size and the last thing the model said, and keeps no more than needed.
+- **Property (save and undo):** The compacted history is saved as a pending edit, `meta.json` first. `prev_cache_anchors` and the Stage 1 marker of an edit that was pending already stay, and `edit_grew_context` stays only above the accepted size. An edit that lands before the final rename wins. `a_crash_while_a_compacted_history_is_saved_loses_nothing` (`src/agent.rs`) and `a_crash_while_an_undo_is_saved_loses_nothing` stop after each write: a restart finds the history from before or the compacted one, and `last_good` is unchanged. An undo restores the items, the flags and the anchors from before, plus what was added since.
+- **Harm:** An orphaned tool result makes the API reject the request, or a rejected compaction loses the user's edit or messages, or an overflow reverts a wrong edit, or stale anchors mark a prefix that is not cached.
+- **Bounds and exclusions:** 256 cases, up to 11 responses of up to 600 characters per part. The state machine in `tests/phase2_transcript.rs` has no compaction; the cases above are example tests, and `RecoveryCascade.tla` covers the order of the recovery steps. Between the comparison and the rename a very short moment remains in which an edit is lost.
+- **Scratch breaks (each verified to fail at `308d55a`, then reverted):**
+  - In `cut_point`, skip `splits_group`. The property test fails (and adds a seed to `proptest-regressions/extensions/compaction.txt`; restore that file).
+  - In `replace_items`, drop the `self.saved_len = ...` update. `a_compaction_that_cannot_be_saved_keeps_the_boundary_of_the_tail` fails. Only this one, because a save that works sets `saved_len` again.
+  - In `replace_items`, always take the current anchors, clear the Stage 1 marker, or keep `edit_grew_context` whatever the size. `a_compacted_edit_grew_the_context_only_above_the_accepted_size` fails each time.
+  - In `compact`, skip the first `save_meta`. `a_crash_while_a_compacted_history_is_saved_loses_nothing` fails.
+  - In `compact`, skip the comparison before the rename. `an_edit_right_before_the_compacted_history_is_written_wins` fails.
+  - In `undo_compaction`, always end clean. `undoing_a_compaction_brings_back_the_pending_edit` and `a_crash_while_an_undo_is_saved_loses_nothing` fail.
+  - In `rewrite_items`, leave `before_compaction` as it is. `a_repair_also_reaches_what_an_undo_brings_back` fails.
+
 ## How to run
 
 ```bash
 cargo test --test phase2_transcript
 cargo test --test phase3_responses
 cargo test --test phase5_providers
+cargo test --lib compact
+cargo test --lib undo
+cargo test --lib a_cut_never
+cargo test --test phase7_extensions
 # Replay a shrunk failure: proptest writes tests/phase2_transcript.proptest-regressions
 cargo test --test phase2_transcript transcript_state_machine
 ```

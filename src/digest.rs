@@ -5,6 +5,7 @@ use barehand_core::truncate::middle_truncate_utf8;
 use serde_json::Value;
 
 use crate::agent::calls_of;
+use crate::extensions::compaction::SUMMARY_MARKER;
 
 /// Characters kept of an assistant message, and of a tool error.
 const MAX_CHARS: usize = 2_000;
@@ -12,7 +13,8 @@ const MAX_CHARS: usize = 2_000;
 /// The user prompts, assistant messages, commands, and tool errors in `items`, each after the
 /// index of its item. Starts at item `from`.
 ///
-/// Leaves out what the harness wrote (the `<context>` block, status lines, and notes), the
+/// Leaves out what the harness wrote (the `<context>` block, status lines, and notes, but not the
+/// summary that compaction puts in place of older items), the
 /// output of commands that succeeded, reasoning, and images.
 pub fn digest(items: &[Value], from: usize) -> String {
     let mut out = String::new();
@@ -32,6 +34,7 @@ pub fn digest(items: &[Value], from: usize) -> String {
                         add("user: ", text);
                     }
                 }
+                "user" if text.starts_with(SUMMARY_MARKER) => add("summary: ", text),
                 "user" if !text.starts_with("[harness] ") => add("user: ", text),
                 _ => {}
             }
@@ -143,7 +146,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// The text parts of a user or assistant message.
-fn texts(item: &Value) -> Vec<&str> {
+pub(crate) fn texts(item: &Value) -> Vec<&str> {
     parts(&item["content"])
         .into_iter()
         .filter(|text| !text.trim().is_empty())
@@ -171,7 +174,7 @@ fn parts(content: &Value) -> Vec<&str> {
 /// A text part of the first message without the block the harness puts in front of the prompt.
 /// `None` if nothing is left. The block is a part of its own, but converting a session to Chat
 /// makes one text of both, which is then the `only` part.
-fn without_context(text: &str, only: bool) -> Option<&str> {
+pub(crate) fn without_context(text: &str, only: bool) -> Option<&str> {
     for (start, end) in [
         ("<context>\n", "\n</context>\n"),
         ("<environment>\n", "\n</environment>\n"),
@@ -188,7 +191,7 @@ fn without_context(text: &str, only: bool) -> Option<&str> {
 
 /// The tool results an item holds: a Responses `function_call_output`, a Chat `tool` message, or
 /// Anthropic `tool_result` blocks.
-fn tool_outputs(item: &Value) -> Vec<String> {
+pub(crate) fn tool_outputs(item: &Value) -> Vec<String> {
     let text = |content: &Value| parts(content).join("\n");
     if item["type"] == "function_call_output" {
         return vec![text(&item["output"])];

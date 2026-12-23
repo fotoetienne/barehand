@@ -66,6 +66,7 @@ In interactive mode, use these slash commands:
 - `/resume <prefix>`: open the session whose ID starts with `prefix`.
 - `/reopen`: go back to the old session after `barehand` continued it in a fresh one.
 - `/edit`: open the session's `transcript.json` in `$VISUAL` or `$EDITOR`. A valid edit is in the next request; an invalid one is reported and stays in the file for you to repair. Until then, the conversation is not saved and the model cannot run commands; the repair saves what was said meanwhile.
+- `/compact`: replace the older part of the conversation with a summary that the model writes, to free context. The first message and about the last 20,000 tokens stay as they are, and the full transcript is kept in the session's `log/outputs/`. `Ctrl-C` stops it. To have this happen by itself, see [`compaction`](docs/design-spec.md#configuration-schema-configjson).
 - `/<skill> [arguments]`: have the model use one of your skills, or one of the project if you trust the folder. Built-in commands win over a skill with the same name. The model gets a list of your skills with short descriptions; `barehand skill list [<name>...]` prints the full ones.
 - `/exit`: save the session as idle and quit.
 

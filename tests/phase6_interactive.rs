@@ -1273,7 +1273,7 @@ async fn settings_without_an_effect_give_one_warning_each() {
         (
             json!({"compaction": {"enabled": true}, "progress_updates": true}),
             &[],
-            &["compaction.enabled", "progress_updates"],
+            &["progress_updates"],
         ),
         (
             json!({"progress_updates": true}),
@@ -1319,7 +1319,7 @@ async fn settings_without_an_effect_give_one_warning_each() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_session_does_not_repeat_the_warning_about_a_setting_without_an_effect() {
     let env = Env::new(vec![]).await;
-    env.write_home_config_with(&json!({"compaction": {"enabled": true}}));
+    env.write_home_config_with(&json!({"progress_updates": true}));
     let mut p = env.spawn(&[]);
     p.wait_for("barehand: session ", 1).await;
     p.send("/new");
@@ -1328,6 +1328,50 @@ async fn a_second_session_does_not_repeat_the_warning_about_a_setting_without_an
     assert_eq!(p.exit_code().await, Some(0));
     let err = p.stderr();
     assert_eq!(err.matches(UNSUPPORTED).count(), 1, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_replaces_the_older_part_of_the_conversation() {
+    let hang = say("never").hang_after_frames(0);
+    let env = Env::new(vec![
+        say("first answer"),
+        say("second answer"),
+        hang,
+        say("THE-SUMMARY"),
+        say("third answer"),
+    ])
+    .await;
+    env.write_home_config_with(&json!({"compaction": {"keep_recent_tokens": 1}}));
+    let mut p = env.spawn(&[]);
+    p.send(&"long prompt ".repeat(200));
+    p.wait_for("first answer", 1).await;
+    p.send("/compact");
+    p.wait_for("nothing to compact", 1).await;
+    p.send(&"another long prompt ".repeat(200));
+    p.wait_for("second answer", 1).await;
+
+    p.send("/compact now");
+    p.wait_for("usage: /compact", 1).await;
+    p.send("/compact");
+    p.wait_for("writing a summary", 2).await;
+    while env.server.request_count() < 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    p.signal(libc::SIGINT);
+    p.wait_for("the conversation is unchanged", 1).await;
+
+    p.send("/compact");
+    p.wait_for("was replaced with a summary: about", 1).await;
+    p.send("and now?");
+    p.wait_for("third answer", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let last = env.server.requests()[4].json()["input"].to_string();
+    assert!(
+        last.contains("THE-SUMMARY") && last.contains("and now?"),
+        "{last}"
+    );
+    assert!(!last.contains("another long prompt"), "{last}");
 }
 
 /// `-c` first looks at the configuration for new sessions, which has tools.

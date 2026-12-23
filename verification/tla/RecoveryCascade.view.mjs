@@ -21,6 +21,7 @@ export const group = (v) => {
 
 export const state = (v) => {
   if (v.status === "running") {
+    if (v.compacting !== "no") return "Waiting for a summary";
     if (v.empty_replies > 0) return "Retrying empty reply";
     if (v.incomplete_streak > 0) return "Continuing cutoff reply";
     if (v.edit_unsent) return "Failed request, unsent edit";
@@ -40,6 +41,8 @@ export const state = (v) => {
     case "stopped_max_cost":
     case "context_full":
       return "Stopped (budget or context limit)";
+    case "interrupted":
+      return "Interrupted";
     case "stopped_usage_limit":
     case "error":
       return "Failed (error or quota)";
@@ -74,7 +77,22 @@ export const step = (action, from, to) => {
     case "ErrStep2OverflowCompactOrStop":
       return to.status === "context_full"
         ? "Step 2: context overflow stops"
-        : "Step 2: compact context and retry";
+        : "Step 2: context overflow, ask for a summary";
+    case "BeginThresholdCompaction":
+      return "context over the limit: ask for a summary";
+    case "EditDuringCompaction":
+      return "transcript.json is edited while the summary is written";
+    case "EndCompactionReplaced":
+      return "older history is replaced with the summary";
+    case "EndCompactionEditWon":
+      return "the edit wins: throw the summary away";
+    case "EndCompactionFailed":
+      if (to.status === "stopped_max_cost") return "no usable summary, max_cost_usd reached";
+      return to.status === "context_full"
+        ? "no usable summary: context_full"
+        : "no usable summary: go on as before";
+    case "EndCompactionCancelled":
+      return "cancelled while the summary is written";
     case "ApiBoundThinkingError":
       return "request fails: thinking lost its prefix";
     case "AdoptEditInFlight":
@@ -83,6 +101,8 @@ export const step = (action, from, to) => {
       return "unreadable transcript.json is repaired";
     case "ErrStep3SendNewEdit":
       return "Step 3: send the edit the server has not seen";
+    case "ErrStep3UndoCompaction":
+      return "Step 3: undo the compaction";
     case "ErrStep3RollbackStage1":
       return "Step 3: Stage 1 rollback (keep tail)";
     case "ErrStep3RollbackStage2":
