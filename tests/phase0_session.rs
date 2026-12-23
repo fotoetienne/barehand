@@ -1535,6 +1535,8 @@ fn progress_updates_count_as_set_only_if_the_user_set_them() {
         (None, Some(interactive.as_str()), false),
         (Some(off), Some(interactive.as_str()), false),
         (Some(on), Some(interactive.as_str()), true),
+        // A copy of a session's file, which now is for every session.
+        (Some(interactive.as_str()), None, true),
         // It is off in this session.
         (Some(on), Some(headless.as_str()), false),
         // Written by hand, for a container.

@@ -1072,6 +1072,7 @@ impl Config {
         let mut progress_updates_set = false;
         if let Some(raw) = user_raw {
             let mut overlay = parse_config_object(raw)?;
+            // Also in a copy of a session's file: here the value is for every session.
             progress_updates_set |= turns_on_progress(&overlay);
             // The file may be a copy of a session's. Removed before it is read, so that an invalid
             // value has no effect either.
