@@ -588,16 +588,48 @@ mod tests {
         assert_eq!(image_paths(&mention(&b), Path::new("/")), [b]);
     }
 
+    /// The CPU time this thread has used. Unlike the time on the clock, it leaves out the time the
+    /// thread waits for a CPU.
+    fn cpu_time() -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is valid for writes during the call.
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    /// Compares the CPU time for a text with that for one 8 times as long, so a slow machine does not
+    /// matter. A linear scan takes 8 times as long, a quadratic one up to 64 times.
     #[test]
-    fn a_long_text_without_spaces_takes_no_time() {
-        let started = Instant::now();
+    fn a_long_text_without_spaces_takes_linear_time() {
+        const SHORT: usize = 40_000;
+        const GROWTH: usize = 8;
+        const LIMIT: f64 = 24.0;
         for part in [r#"{"a":[1,2]},"#, "`", "é", "@", "```a\n", " ``a", "\"@"] {
-            assert!(image_paths(&part.repeat(100_000), Path::new("/")).is_empty());
+            let scan = |bytes: usize| {
+                let text = part.repeat(bytes / part.len());
+                let started = cpu_time();
+                assert!(image_paths(&text, Path::new("/")).is_empty());
+                (cpu_time() - started).as_secs_f64()
+            };
+            // Other work, or a slower CPU core, can make a scan take longer. So one try with a low
+            // growth is enough.
+            let mut growth = f64::INFINITY;
+            for _ in 0..3 {
+                let short = (0..3).map(|_| scan(SHORT)).fold(f64::INFINITY, f64::min);
+                growth = growth.min(scan(SHORT * GROWTH) / short);
+                if growth < LIMIT {
+                    break;
+                }
+            }
+            assert!(
+                growth < LIMIT,
+                "{part:?}: a text {GROWTH} times as long takes {growth:.1} times as long"
+            );
         }
-        // Long enough that reading the rest of the line for each span takes about a minute.
-        assert!(image_paths(&" ``a".repeat(1_000_000), Path::new("/")).is_empty());
-        // Generous, since the test shares the CPUs with others.
-        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
