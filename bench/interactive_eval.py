@@ -62,6 +62,7 @@ API = "https://api.anthropic.com"
 PAUSE_S, GAP_S = 6 * 60, 70 * 60
 AGENTS_MD_BYTES = 16_000  # about 4,000 tokens
 STOP = threading.Event()  # set when the run is interrupted
+INTERRUPTED = "interrupted"  # the `error` of the sessions that this ends
 
 
 @dataclass(frozen=True)
@@ -532,7 +533,8 @@ def command_of(agent: str) -> list[str]:
     """The command of a harness, from its variable or the PATH."""
     given = os.environ.get(f"{agent.upper()}_BIN")
     if given:
-        return shlex.split(given)
+        # The agents start in another folder. Links stay, since a virtual environment depends on them.
+        return [os.path.abspath(word) if "/" in word and os.path.exists(word) else word for word in shlex.split(given)]
     built = harness.REPO / "target/release/barehand"
     return [str(built)] if agent == "barehand" and built.is_file() else [agent]
 
@@ -552,12 +554,15 @@ class Agent:
     """A harness that reads and writes JSON lines. `start` begins the session, or resumes it later."""
 
     env: dict[str, str] = {}
+    turn_end = ""  # the type of the message that ends a turn, unless it names its prompt
 
     def __init__(self, arm: Arm, root: Path, url: str, model: str, effort: str, timeout: float) -> None:
         self.arm, self.root, self.url, self.model, self.effort = arm, root, url, model, effort
         self.work, self.home, self.timeout = root / "work", root / "home", timeout
         self.session = ""
         self.proc: subprocess.Popen[str] | None = None
+        self.pending = False  # a prompt was sent, and its turn has not ended
+        self.extra_turns = 0  # turns that ended although no prompt was pending
         self.home.mkdir()
         self.configure()
 
@@ -580,7 +585,8 @@ class Agent:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, encoding="utf-8",
                                          errors="replace", start_new_session=True)
         self.lines: queue.Queue[dict[str, Any] | None] = queue.Queue()
-        threading.Thread(target=self._read, args=(self.proc, self.lines), daemon=True).start()
+        self.reader = threading.Thread(target=self._read, args=(self.proc, self.lines), daemon=True)
+        self.reader.start()
 
     def _read(self, proc: subprocess.Popen[str], lines: queue.Queue[dict[str, Any] | None]) -> None:
         assert proc.stdout
@@ -601,6 +607,26 @@ class Agent:
         except OSError as e:
             raise AgentError(f"{self.arm.agent} does not read its input: {e}") from None
 
+    def ask(self, text: str) -> None:
+        """Runs `prompt`, and notices if a turn that nobody asked for has ended before or ends later."""
+        self.drain()
+        self.pending = True
+        self.prompt(text)  # after an error the turn may still end, which is no extra one
+        self.pending = False
+
+    def drain(self) -> None:
+        """Drops what arrived since the last turn."""
+        while True:
+            try:
+                message = self.lines.get_nowait()
+            except queue.Empty:
+                return
+            if message is None:
+                self.lines.put(None)  # `wait` reports the end of the process
+                return
+            if self.turn_end and message.get("type") == self.turn_end and not self.pending:
+                self.extra_turns += 1
+
     def wait(self, matches: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
         """The next message that matches."""
         end = time.monotonic() + self.timeout
@@ -616,7 +642,7 @@ class Agent:
                 raise AgentError(f"{self.arm.agent} ended by itself with exit code {self.proc.wait()}")
             if matches(message):
                 return message
-        raise AgentError("interrupted")
+        raise AgentError(INTERRUPTED)
 
     def stop(self) -> None:
         """Ends the process as a user would, by closing its input, and then whatever it left running."""
@@ -630,12 +656,15 @@ class Agent:
             os.killpg(self.proc.pid, signal.SIGKILL)
         self.proc.wait()
         self.proc = None
+        self.reader.join(5)
+        self.drain()
 
 
 class Barehand(Agent):
     """`--rpc`, or the interactive mode on a pipe where an automatic savepoint is needed: only that one asks for
     it. The interactive mode has no messages to read, so the end of a turn comes from `meta.json`."""
 
+    turn_end = "idle"
     piped = False
     lead: int | None = None  # `savepoint_lead`, for the mock
 
@@ -689,7 +718,7 @@ class Barehand(Agent):
                 if self.proc and self.proc.poll() is not None:
                     raise AgentError(f"barehand ended by itself with exit code {self.proc.returncode}")
                 if STOP.wait(0.2):
-                    raise AgentError("interrupted")
+                    raise AgentError(INTERRUPTED)
                 if time.monotonic() > end:
                     raise AgentError(f"timeout: no end of the turn after {self.timeout:g} s")
             self.session = self.folder().name
@@ -749,6 +778,8 @@ class Freehand(Agent):
 class Pi(Agent):
     """`pi --mode rpc`."""
 
+    turn_end = "agent_settled"
+
     def configure(self) -> None:
         self.session = str(uuid.uuid4())
         self.env = {"PI_OFFLINE": "1", "PI_TELEMETRY": "0", "PI_SKIP_VERSION_CHECK": "1",
@@ -794,10 +825,14 @@ class Pi(Agent):
 class Claude(Agent):
     """`claude -p` with streamed input, which goes on after a turn."""
 
+    turn_end = "result"
+
     def configure(self) -> None:
         self.session = str(uuid.uuid4())
         self.env = {"ANTHROPIC_BASE_URL": self.url, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                     "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
+                    # The end of a background command would start a turn that no prompt asked for.
+                    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
                     # Its helper calls would go to another model, and the comparison is about one.
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL": self.model, "ANTHROPIC_SMALL_FAST_MODEL": self.model,
                     "ENABLE_PROMPT_CACHING_1H" if self.arm.ttl == "1h" else "FORCE_PROMPT_CACHING_5M": "1"}
@@ -841,7 +876,7 @@ def play(arm: Arm, task: Task, agent: Agent, proxy: Proxy, mock: bool) -> dict[s
         for step, value in steps(arm):
             if step == "prompt":
                 proxy.step = f"prompt {value + 1}"
-                agent.prompt(task.prompts[value])
+                agent.ask(task.prompts[value])
                 if proxy.limited:
                     raise AgentError("cost limit")
             elif step == "pause":
@@ -860,12 +895,13 @@ def play(arm: Arm, task: Task, agent: Agent, proxy: Proxy, mock: bool) -> dict[s
                 proxy.restarted()
                 agent.start(resume=True)
             if STOP.is_set():
-                raise AgentError("interrupted")
+                raise AgentError(INTERRUPTED)
     except Exception as e:  # noqa: BLE001 - an answer that no driver expects is an error of the harness, too
         reason = str(e) if isinstance(e, AgentError) else f"{type(e).__name__}: {e}"
-        found["error"] = "cost limit" if proxy.limited else reason
+        found["error"] = "cost limit" if proxy.limited else INTERRUPTED if STOP.is_set() else reason
     finally:
         agent.stop()
+        found["extra_turns"] = agent.extra_turns
     return found
 
 
@@ -879,6 +915,8 @@ def problems_of(arm: Arm, calls: list[dict[str, Any]], found: dict[str, Any]) ->
         problems.append("no call had the screenshot")
     if wrong := sorted({ttl for c in main for ttl in c["ttl"]} - {arm.ttl}):
         problems.append(f"asked for the {wrong[0]} cache instead of {arm.ttl}")
+    if extra := found.get("extra_turns"):
+        problems.append(f"{extra} turns ended without a prompt, so prompts and answers may not match")
     if arm.gap == "savepoint" and found.get("savepoint") != "written":
         problems.append(f"automatic savepoint: {found.get('savepoint', 'none')}")
     return problems
@@ -935,6 +973,11 @@ def plan(args: argparse.Namespace) -> None:
     count = len(args.arm) * len(args.task)
     print(f"\n{count} sessions with {args.model} at effort {args.effort}, {args.concurrent} at a time, each for at most "
           f"${args.max_cost:g}, all together for at most ${args.max_total:g}")
+    pauses = [sum(value for step, value in steps(ARMS[name]) if step == "pause") for name in args.arm]
+    total = sum(pauses) * len(args.task)
+    together = max(1, min(args.concurrent, int(args.max_total / args.max_cost + 1e-9)))
+    print(f"The pauses alone take {total / 3600:.1f} h, so the run takes at least "
+          f"{max(total / together, *pauses) / 3600:.1f} h with {together} sessions at a time")
 
 
 def preflight(args: argparse.Namespace) -> dict[str, str]:
@@ -1010,7 +1053,7 @@ def run(args: argparse.Namespace) -> int:
             r = run_session(name, task, repos[task.name], folder / name / task.name, settings)
             cost = r["charged"]
             print(f"{name} {task.name}: {verdict(r)}, ${cost:.2f}", flush=True)
-            return True
+            return not r["error"]
         except Exception as e:  # noqa: BLE001 - one broken session must not end the others
             print(f"{name} {task.name}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             return False
@@ -1077,7 +1120,7 @@ def table(rows: list[list[str]]) -> None:
 
 def report(args: argparse.Namespace) -> int:
     results: dict[str, list[dict[str, Any]]] = {}
-    missing, seen = [], set()
+    missing, interrupted, seen = [], [], set()
     for folder in map(Path, args.runs):
         try:
             planned = json.loads((folder / "run.json").read_text(encoding="utf-8"))
@@ -1088,9 +1131,15 @@ def report(args: argparse.Namespace) -> int:
             rows = results.setdefault(name, [])
             for task in planned["tasks"]:
                 try:
-                    rows.append(json.loads((folder / name / task / "result.json").read_text(encoding="utf-8")))
+                    r = json.loads((folder / name / task / "result.json").read_text(encoding="utf-8"))
                 except OSError:
                     missing.append(f"{name} {task}")
+                    continue
+                if r["error"] == INTERRUPTED:  # says when the run was stopped, not how good the arm is
+                    interrupted.append(f"{name} {task}: interrupted, so it is in no number above. It cost "
+                                       f"{dollars([r])[0]}")
+                else:
+                    rows.append(r)
     if len(seen) > 1:
         sys.exit("interactive_eval: these runs have different models or efforts, so they cannot be compared")
     (model, effort), = seen
@@ -1128,6 +1177,7 @@ def report(args: argparse.Namespace) -> int:
              for note in [*([f"error: {r['error']}"] if r["error"] else []), *r["problems"],
                           *(["cost unknown: a call was lost"] if cost_of(r) is None else [])]]
     notes += [f"{m}: no result, so it is in no number above, although it may have cost something" for m in missing]
+    notes += interrupted
     if notes:
         print("\nTo look at:\n  " + "\n  ".join(notes))
     rate = PRICES[f"anthropic/{model}"]

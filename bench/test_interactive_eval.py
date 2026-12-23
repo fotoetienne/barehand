@@ -289,12 +289,49 @@ class AgentTest(Case):
                 agent.stop()
 
 
+    def claude(self):
+        agent = ie.Claude(ie.ARMS["claude-5m"], self.tmp, "http://127.0.0.1:1", MODEL, "high", timeout=5)
+        agent.lines = ie.queue.Queue()
+        return agent
+
+    def test_a_turn_that_nobody_asked_for_does_not_end_the_next_prompt(self):
+        agent = self.claude()
+        old, new = ({"type": "result", "subtype": s} for s in ("error", "success"))
+        agent.lines.put(old)
+        with mock.patch.object(agent, "send", side_effect=lambda _: agent.lines.put(new)):
+            agent.ask("prompt 2")  # the old one would raise an error
+        self.assertEqual((agent.extra_turns, agent.lines.qsize()), (1, 0))
+        self.assertIn("1 turns ended without a prompt", " ".join(
+            ie.problems_of(agent.arm, [], {"extra_turns": agent.extra_turns})))
+
+    def test_an_extra_turn_that_ends_during_a_prompt_is_noticed_afterwards(self):
+        agent = self.claude()
+        result = {"type": "result", "subtype": "success"}
+        with mock.patch.object(agent, "send", side_effect=lambda _: [agent.lines.put(result) for _ in range(2)]):
+            agent.ask("prompt 2")
+        agent.drain()  # as `stop` does
+        self.assertEqual(agent.extra_turns, 1)
+
+    def test_a_relative_command_works_from_another_folder(self):
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin/tool").symlink_to(sys.executable)
+        (self.tmp / "bin/cli.py").write_text("")
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.tmp)
+        for given, want in (("bin/tool bin/cli.py --a/b", [str(self.tmp / "bin/tool"), str(self.tmp / "bin/cli.py"),
+                                                          "--a/b"]), ("pi", ["pi"])):
+            with mock.patch.dict(os.environ, {"PI_BIN": given}):
+                self.assertEqual(ie.command_of("pi"), want)
+
+
 class RunTest(Case):
     def test_without_spend_nothing_runs(self):
         with mock.patch.object(ie, "run_session") as session, mock.patch.object(ie, "fetch") as fetch:
             code, out, _ = self.main("run", "--model", MODEL)
         self.assertEqual((code, session.called, fetch.called), (0, False, False))
         self.assertIn("110 sessions", out)
+        self.assertIn("The pauses alone take 43.0 h, so the run takes at least 10.8 h with 4 sessions at a time", out)
         self.assertIn("pause of 70 min, restart and resume, prompt 2", out)
         self.assertIn("Nothing was run", out)
 
@@ -323,6 +360,15 @@ class RunTest(Case):
         # After $8 another one could reach $11.
         self.assertEqual((code, len(started), out.count("not run")), (1, 4, 6))
         self.assertIn("About $8.00 of $10 spent", out)
+
+    def test_a_session_that_broke_off_fails_the_run(self):
+        env = {"ANTHROPIC_API_KEY": "k", "IS_SANDBOX": "1"}
+        broken = {"passed": False, "error": "timeout", "charged": 1.0}
+        with mock.patch.dict(os.environ, env), mock.patch.object(ie, "run_session", return_value=broken), \
+                mock.patch.object(ie, "fetch"), mock.patch.object(ie, "preflight", return_value={}):
+            code, _, _ = self.main("run", "--model", MODEL, "--arm", "freehand", "--task", "boltons", "--spend",
+                                   "--results", str(self.tmp))
+        self.assertEqual(code, 1)
 
     def test_running_sessions_count_with_their_limit(self):
         budget = ie.Budget(total=7, each=3)
@@ -533,6 +579,13 @@ class ReportTest(Case):
         for note in ("freehand a: error: timeout", "freehand b: no call had the screenshot",
                      "freehand b: cost unknown", "freehand c: no result", RATE["source"]):
             self.assertIn(note, out)
+
+    def test_interrupted_sessions_are_not_failures(self):
+        self.write("r", "freehand", "a")
+        self.write("r", "freehand", "b", passed=False, error="interrupted", cost=0.25)
+        _, out, _ = self.main("report", self.plan("r", ["freehand"], ["a", "b"]))
+        self.assertRegex(out, r"freehand +1/1 +0 ")
+        self.assertIn("freehand b: interrupted, so it is in no number above. It cost $0.250", out)
 
     def test_runs_of_different_models_are_not_compared(self):
         code, _, _ = self.main("report", self.plan("r", [], []), self.plan("s", [], [], model="other"))
