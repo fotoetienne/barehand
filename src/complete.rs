@@ -711,8 +711,8 @@ mod tests {
         ] {
             assert_eq!(done(text), (expected.to_string(), vec![]), "{text}");
         }
-        let choices = vec!["/context".to_string(), "/cost".to_string()];
-        assert_eq!(done("/c|"), ("/co|".to_string(), choices));
+        let choices = ["/compact", "/context", "/cost"].map(String::from);
+        assert_eq!(done("/c|"), ("/co|".to_string(), choices.to_vec()));
         assert_eq!(done("/|").1.len(), builtin_names().count());
     }
 
@@ -827,16 +827,16 @@ mod tests {
             assert_eq!(done(text), (expected.to_string(), vec![]), "{text}");
         }
         // With several matches, nothing is lost.
-        for (text, expected) in [
-            ("/c|ost", "/co|st"),
-            ("/c|xyz", "/co|xyz"),
-            ("/re|set", "/re|set"),
-            ("@my\\ notes/|a", "@my\\ notes/a\\ |"),
-            ("@\"my notes/| b\"", "@\"my notes/a | b\""),
+        for (text, expected, matches) in [
+            ("/c|ost", "/co|st", 3),
+            ("/c|xyz", "/co|xyz", 3),
+            ("/re|set", "/re|set", 2),
+            ("@my\\ notes/|a", "@my\\ notes/a\\ |", 2),
+            ("@\"my notes/| b\"", "@\"my notes/a | b\"", 2),
         ] {
             let (text, choices) = (text, done(text));
             assert_eq!(choices.0, expected, "{text}");
-            assert_eq!(choices.1.len(), 2, "{text}");
+            assert_eq!(choices.1.len(), matches, "{text}");
         }
     }
 

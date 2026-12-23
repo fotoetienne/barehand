@@ -26,7 +26,12 @@ pub(crate) const UNDO_SWITCH: &str = "undo_switch";
 /// The `action` of the [`AgentEvent::Recovery`] about an image that a queued message goes without.
 pub(crate) const IMAGE_NOT_STORED: &str = "image_not_stored";
 
-/// The same for an edit in the format of the provider used before a switch.
+/// The `action` of the [`AgentEvent::Recovery`] about an automatic compaction, and about one that
+/// failed.
+pub(crate) const COMPACTED: &str = "compact";
+pub(crate) const COMPACTION_FAILED: &str = "compact_failed";
+
+/// Like [`UNDO_SWITCH`], for an edit in the format of the provider used before a switch.
 pub(crate) const STALE_EDIT: &str = "stale_edit";
 
 /// Token and cost counters accumulated over the whole session, earlier runs included.

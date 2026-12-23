@@ -1,0 +1,637 @@
+//! Phase 7: compaction, against the mock Responses server.
+
+#[path = "support/mock_server.rs"]
+mod mock_server;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use barehand::agent::{Agent, HeadlessOutcome};
+use barehand::config::{Config, PricingRate, SessionStatus};
+use barehand::extensions::compaction::CompactionOutcome;
+use mock_server::{MockServer, Reply};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const SUMMARY: &str = "SUMMARY-OF-THE-WORK";
+const MARKER: &str = "the older part of this conversation was replaced with a summary";
+const OVERFLOW: &str =
+    r#"{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}"#;
+
+fn completed(output: Value) -> Reply {
+    completed_with(100, output)
+}
+
+fn completed_with(input_tokens: u64, output: Value) -> Reply {
+    let data = json!({"type": "response.completed", "response": {
+        "id": "r", "status": "completed", "model": "gpt-5.4", "output": output,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 10},
+    }});
+    Reply::sse_bytes(format!("event: response.completed\ndata: {data}\n\n").as_bytes())
+}
+
+fn say(text: &str) -> Reply {
+    completed(
+        json!([{"type": "message", "role": "assistant", "status": "completed",
+                      "content": [{"type": "output_text", "text": text}]}]),
+    )
+}
+
+/// Has the model run a command whose output is about 2,000 tokens long.
+fn long_output(call_id: &str) -> Reply {
+    let args = json!({"command": format!("echo {call_id}; printf '%08000d' 0")}).to_string();
+    completed(json!([
+        {"type": "reasoning", "id": format!("rs_{call_id}"), "summary": []},
+        {"type": "function_call", "status": "completed", "call_id": call_id, "name": "bash",
+         "arguments": args},
+    ]))
+}
+
+fn overflow() -> Reply {
+    Reply::status(400, OVERFLOW)
+}
+
+struct Env {
+    root: TempDir,
+    server: MockServer,
+}
+
+impl Env {
+    async fn new(replies: Vec<Reply>) -> Self {
+        Self {
+            root: TempDir::new().unwrap(),
+            server: MockServer::start(replies).await,
+        }
+    }
+
+    /// Automatic compaction is on, and the end of the history that stays is short.
+    fn cfg(&self, threshold: Option<u64>) -> Config {
+        let work = self.root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut c = Config::defaults(false);
+        c.api_base = Some(self.server.api_base());
+        c.auth = "none".into();
+        c.workdir = work;
+        c.request_max_retries = 0;
+        c.stream_max_retries = 0;
+        c.unbounded_connection_retries = false;
+        c.compaction.enabled = true;
+        c.compaction.threshold_tokens = threshold;
+        c.compaction.keep_recent_tokens = Some(500);
+        c
+    }
+
+    fn agent(&self, cfg: Config) -> Agent {
+        Agent::create(self.root.path().join("sessions"), cfg)
+            .barehand_home(self.root.path().join("home"))
+            .task("do the task")
+            .build()
+            .unwrap()
+    }
+
+    /// A session that is over, with three long outputs, made without compaction.
+    async fn finished(&self) -> Agent {
+        let mut cfg = self.cfg(None);
+        cfg.compaction.enabled = false;
+        let mut agent = self.agent(cfg);
+        assert_eq!(
+            agent.run_headless().await.unwrap().status,
+            SessionStatus::Done
+        );
+        agent
+    }
+
+    /// The input of request `n` as text.
+    fn input(&self, n: usize) -> String {
+        self.server.requests()[n].json()["input"].to_string()
+    }
+
+    /// Waits until the server has request `n`.
+    async fn wait_for_request(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.server.request_count() <= n {
+            assert!(Instant::now() < deadline, "no request {n}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// What [`Env::finished`] needs.
+fn session() -> Vec<Reply> {
+    vec![
+        long_output("c1"),
+        long_output("c2"),
+        long_output("c3"),
+        say("done"),
+    ]
+}
+
+fn session_and(more: Vec<Reply>) -> Vec<Reply> {
+    [session(), more].concat()
+}
+
+async fn run(env: &Env, cfg: Config) -> (HeadlessOutcome, Agent) {
+    let mut agent = env.agent(cfg);
+    let outcome = agent.run_headless().await.unwrap();
+    (outcome, agent)
+}
+
+fn disk_items(path: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    v["items"].as_array().unwrap().clone()
+}
+
+fn transcript(agent: &Agent) -> PathBuf {
+    agent.session().dir.join("transcript.json")
+}
+
+fn last_good(agent: &Agent) -> Vec<Value> {
+    disk_items(&agent.session().dir.join(".state/transcript.last_good.json"))
+}
+
+fn archives(agent: &Agent) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(agent.session().dir.join("log/outputs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("compaction-"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The journaled compactions as `(trigger, outcome)`.
+fn compactions(agent: &Agent) -> Vec<(String, String)> {
+    std::fs::read_to_string(agent.session().dir.join("log/journal.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["kind"] == "compaction")
+        .map(|e| {
+            let text = |key: &str| e[key].as_str().unwrap().to_string();
+            (text("trigger"), text("outcome"))
+        })
+        .collect()
+}
+
+fn pair(trigger: &str, outcome: &str) -> (String, String) {
+    (trigger.to_string(), outcome.to_string())
+}
+
+fn flat(items: &[Value]) -> String {
+    serde_json::to_string(items).unwrap()
+}
+
+/// Every token costs one dollar.
+fn priced(mut cfg: Config, max: f64) -> Config {
+    cfg.pricing_per_token.insert(
+        "*".into(),
+        PricingRate {
+            input: 1.0,
+            cached_input: 1.0,
+            cache_write: None,
+            cache_write_1h: None,
+            output: 1.0,
+            long: None,
+            long_above: None,
+        },
+    );
+    cfg.max_cost_usd = Some(max);
+    cfg
+}
+
+#[tokio::test]
+async fn a_context_over_the_threshold_is_compacted_before_the_next_request() {
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        say(SUMMARY),
+        say("all done"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg(Some(1_500))).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.summary, "all done");
+    assert_eq!(env.server.request_count(), 4);
+    assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+
+    // The request for the summary is one of its own, without tools.
+    let request = env.server.requests()[2].json();
+    assert!(request.get("tools").is_none_or(|t| t == &json!([])));
+    assert_eq!(request["input"].as_array().unwrap().len(), 1);
+    assert!(env.input(2).contains("echo c1"));
+
+    // The first message and the last tool call stay, and the rest is in the summary.
+    let next = env.input(3);
+    for part in ["do the task", MARKER, SUMMARY, "echo c2"] {
+        assert!(next.contains(part), "no {part}");
+    }
+    assert!(!next.contains("echo c1"));
+    assert!(next.len() < env.input(1).len() + 2_000);
+
+    // The archive has the history as it was.
+    let [archive] = &archives(&agent)[..] else {
+        panic!("{:?}", archives(&agent));
+    };
+    let archived = flat(&disk_items(archive));
+    assert!(archived.contains("echo c1") && archived.contains("echo c2"));
+    assert!(!archived.contains(SUMMARY));
+    assert!(next.contains(archive.to_str().unwrap()));
+
+    // The API accepted the shorter history. The summary counts as a call, not as a turn.
+    assert!(!agent.meta().transcript_edit_pending);
+    assert!(flat(&last_good(&agent)).contains(SUMMARY));
+    assert_eq!(disk_items(&transcript(&agent)), agent.items());
+    assert_eq!(agent.meta().model_calls, 4);
+    assert_eq!(agent.meta().turn, 3);
+    assert_eq!(agent.meta().input_tokens, 400);
+}
+
+#[tokio::test]
+async fn the_context_window_gives_a_limit_too() {
+    let replies = vec![
+        long_output("c1"),
+        long_output("c2"),
+        say(SUMMARY),
+        say("all done"),
+    ];
+    let env = Env::new(replies).await;
+    let mut cfg = env.cfg(Some(1_000_000));
+    cfg.context_window = Some(3_000);
+    cfg.compaction.reserve_tokens = Some(1_500);
+    let (_, agent) = run(&env, cfg).await;
+    assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+}
+
+#[tokio::test]
+async fn nothing_is_compacted_while_it_is_off() {
+    let env = Env::new(session()).await;
+    let mut cfg = env.cfg(Some(1));
+    cfg.compaction.enabled = false;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(env.server.request_count(), 4);
+    assert!(compactions(&agent).is_empty());
+    // Each request extends the one before.
+    for n in 1..4 {
+        let (old, new) = (env.input(n - 1), env.input(n));
+        assert!(new.starts_with(old.strip_suffix(']').unwrap()), "{n}");
+    }
+
+    let env = Env::new(vec![long_output("c1"), long_output("c2"), overflow()]).await;
+    let mut cfg = env.cfg(None);
+    cfg.compaction.enabled = false;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::ContextFull);
+    assert_eq!(env.server.request_count(), 3);
+    assert!(compactions(&agent).is_empty());
+}
+
+#[tokio::test]
+async fn an_overflow_is_compacted_and_the_turn_goes_on() {
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        say(SUMMARY),
+        say("all done"),
+    ])
+    .await;
+    // No limit is known.
+    let (out, agent) = run(&env, env.cfg(None)).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(compactions(&agent), [pair("overflow", "compacted")]);
+    let next = env.input(4);
+    assert!(next.contains(SUMMARY) && !next.contains("echo c1"));
+    // The retry is part of the same turn.
+    assert_eq!(agent.meta().turn, 3);
+}
+
+#[tokio::test]
+async fn a_turn_compacts_once_and_then_stops_with_context_full() {
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        say(SUMMARY),
+        overflow(),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg(None)).await;
+    assert_eq!(out.status, SessionStatus::ContextFull);
+    assert_eq!(env.server.request_count(), 5);
+    assert_eq!(compactions(&agent).len(), 1);
+    // The shorter history stays, still to be accepted.
+    assert!(agent.meta().transcript_edit_pending);
+    assert!(flat(&disk_items(&transcript(&agent))).contains(SUMMARY));
+    assert!(!flat(&last_good(&agent)).contains(SUMMARY));
+}
+
+#[tokio::test]
+async fn a_summary_that_is_too_long_is_rejected() {
+    let long = "long ".repeat(4_000);
+    // Over the threshold the turn goes on with the history as it is, and later turns do not pay
+    // for another try right away.
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        say(&long),
+        // Still over the threshold.
+        completed_with(
+            2_100,
+            json!([{"type": "function_call", "status": "completed", "call_id": "c3",
+                          "name": "bash", "arguments": "{\"command\":\"true\"}"}]),
+        ),
+        say("all done"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg(Some(1_500))).await;
+    assert_eq!(out.summary, "all done");
+    assert_eq!(env.server.request_count(), 5);
+    assert_eq!(compactions(&agent), [pair("threshold", "failed")]);
+    assert!(env.input(4).contains("echo c1"));
+    assert!(!flat(agent.items()).contains("long long"));
+    assert!(archives(&agent).is_empty());
+
+    // After an overflow nothing else is left to try.
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        say(&long),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg(None)).await;
+    assert_eq!(out.status, SessionStatus::ContextFull);
+    assert!(out.summary.contains("not smaller"), "{}", out.summary);
+    assert!(!agent.meta().transcript_edit_pending);
+    assert!(flat(agent.items()).contains("echo c1"));
+}
+
+#[tokio::test]
+async fn a_failed_request_for_a_summary_leaves_the_history_alone() {
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        Reply::status(400, "no"),
+        say("all done"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg(Some(1_500))).await;
+    assert_eq!(out.summary, "all done");
+    assert_eq!(compactions(&agent), [pair("threshold", "failed")]);
+    assert!(env.input(3).contains("echo c1"));
+}
+
+/// Adds a message to `transcript.json`, as another program would, once the server has request `n`.
+async fn edit_during(env: &Env, n: usize, path: &Path) {
+    env.wait_for_request(n).await;
+    let mut items = disk_items(path);
+    items.push(json!({"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": "EDITED-MEANWHILE"}]}));
+    std::fs::write(path, json!({"items": items}).to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_during_the_summary_wins() {
+    let summary = || say(SUMMARY).delay(Duration::from_millis(600));
+    // Over the threshold, after an overflow, and on demand.
+    let replies = vec![
+        long_output("c1"),
+        long_output("c2"),
+        summary(),
+        say("all done"),
+    ];
+    let env = Env::new(replies).await;
+    let mut agent = env.agent(env.cfg(Some(1_500)));
+    let path = transcript(&agent);
+    let (out, ()) = tokio::join!(agent.run_headless(), edit_during(&env, 2, &path));
+    assert_eq!(out.unwrap().summary, "all done");
+    assert_eq!(compactions(&agent), [pair("threshold", "edit_won")]);
+    let next = env.input(3);
+    assert!(next.contains("EDITED-MEANWHILE") && next.contains("echo c1"));
+    assert!(!next.contains(SUMMARY));
+    assert!(archives(&agent).is_empty());
+
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        summary(),
+        say("all done"),
+    ])
+    .await;
+    let mut agent = env.agent(env.cfg(None));
+    let path = transcript(&agent);
+    let (out, ()) = tokio::join!(agent.run_headless(), edit_during(&env, 3, &path));
+    assert_eq!(out.unwrap().summary, "all done");
+    assert_eq!(compactions(&agent), [pair("overflow", "edit_won")]);
+    assert!(env.input(4).contains("EDITED-MEANWHILE"));
+
+    let env = Env::new(session_and(vec![summary()])).await;
+    let mut agent = env.finished().await;
+    let path = transcript(&agent);
+    let (outcome, ()) = tokio::join!(agent.compact(), edit_during(&env, 4, &path));
+    assert_eq!(outcome.unwrap(), CompactionOutcome::EditWon);
+    assert!(agent.meta().transcript_edit_pending);
+    let saved = flat(&disk_items(&path));
+    assert!(saved.contains("EDITED-MEANWHILE") && !saved.contains(SUMMARY));
+}
+
+#[tokio::test]
+async fn an_unusable_edit_during_the_summary_stays() {
+    let summary = say(SUMMARY).delay(Duration::from_millis(600));
+    let env = Env::new(session_and(vec![summary])).await;
+    let mut agent = env.finished().await;
+    let before = agent.items().to_vec();
+    let path = transcript(&agent);
+    let (outcome, ()) = tokio::join!(agent.compact(), async {
+        env.wait_for_request(4).await;
+        std::fs::write(&path, "{broken").unwrap();
+    });
+    assert!(matches!(outcome.unwrap(), CompactionOutcome::Failed(_)));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+    assert_eq!(agent.items(), before);
+    // It does not ask again while the file is like that.
+    assert!(matches!(
+        agent.compact().await.unwrap(),
+        CompactionOutcome::Failed(_)
+    ));
+    assert_eq!(env.server.request_count(), 5);
+}
+
+#[tokio::test]
+async fn cancelling_the_summary_leaves_the_history_alone() {
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        say(SUMMARY).hang_after_frames(0),
+    ])
+    .await;
+    let mut agent = env.agent(env.cfg(Some(1_500)));
+    let cancel = agent.cancel_token();
+    let (out, ()) = tokio::join!(agent.run_headless(), async {
+        env.wait_for_request(2).await;
+        cancel.cancel();
+    });
+    assert_eq!(out.unwrap().status, SessionStatus::Interrupted);
+    assert_eq!(compactions(&agent), [pair("threshold", "cancelled")]);
+    assert_eq!(env.server.request_count(), 3);
+    let saved = flat(&disk_items(&transcript(&agent)));
+    assert!(saved.contains("echo c1") && !saved.contains(MARKER));
+    // What the cancelled request cost is not known.
+    assert!(!agent.meta().usage_complete);
+
+    let env = Env::new(session_and(vec![say(SUMMARY).hang_after_frames(0)])).await;
+    let mut agent = env.finished().await;
+    let before = std::fs::read(transcript(&agent)).unwrap();
+    let cancel = agent.cancel_token();
+    let (outcome, ()) = tokio::join!(agent.compact(), async {
+        env.wait_for_request(4).await;
+        cancel.cancel();
+    });
+    assert_eq!(outcome.unwrap(), CompactionOutcome::Cancelled);
+    assert_eq!(std::fs::read(transcript(&agent)).unwrap(), before);
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn a_summary_counts_toward_the_cost_limit() {
+    // A call costs $110, so the summary, the third one, reaches the limit.
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        say(SUMMARY),
+        say("too much"),
+    ])
+    .await;
+    let (out, agent) = run(&env, priced(env.cfg(Some(1_500)), 330.0)).await;
+    assert_eq!(out.status, SessionStatus::StoppedMaxCost);
+    assert_eq!(env.server.request_count(), 3);
+    assert!((agent.meta().cost_usd - 330.0).abs() < 1e-9);
+    // It is paid for, so it is kept.
+    assert!(flat(&disk_items(&transcript(&agent))).contains(SUMMARY));
+
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        say(SUMMARY),
+        say("too much"),
+    ])
+    .await;
+    let (out, _) = run(&env, priced(env.cfg(None), 330.0)).await;
+    assert_eq!(out.status, SessionStatus::StoppedMaxCost);
+    assert_eq!(env.server.request_count(), 4);
+
+    // At the limit, no summary is asked for.
+    let env = Env::new(session()).await;
+    let mut agent = env.agent(priced(env.cfg(None), 440.0));
+    agent.run_headless().await.unwrap();
+    assert!(matches!(
+        agent.compact().await.unwrap(),
+        CompactionOutcome::CostLimit(_)
+    ));
+    assert_eq!(env.server.request_count(), 4);
+}
+
+#[tokio::test]
+async fn a_session_is_compacted_on_demand_also_when_it_is_off() {
+    let env = Env::new(session_and(vec![say(SUMMARY), say("hello again")])).await;
+    let mut agent = env.finished().await;
+    let before = agent.items().to_vec();
+    let CompactionOutcome::Compacted(done) = agent.compact().await.unwrap() else {
+        panic!("not compacted");
+    };
+    assert!(done.tokens_after < done.tokens_before, "{done:?}");
+    assert_eq!(done.items_before, before.len());
+    assert_eq!(done.items_after, agent.items().len());
+    assert_eq!(disk_items(&done.archive), before);
+    assert_eq!(agent.items()[0], before[0]);
+    assert_eq!(agent.items().last(), before.last());
+    let (dir, items) = (agent.session().dir.clone(), agent.items().to_vec());
+    drop(agent);
+
+    // It lasts, and the next request goes out with it.
+    let mut cfg = env.cfg(None);
+    cfg.compaction.enabled = false;
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.root.path().join("home"))
+        .config(cfg)
+        .task("next task")
+        .build()
+        .unwrap();
+    assert_eq!(agent.run_headless().await.unwrap().summary, "hello again");
+    let next = env.input(5);
+    assert!(next.contains(SUMMARY) && next.contains("next task"));
+    assert!(agent.items().starts_with(&items));
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn a_second_compaction_has_the_summary_of_the_first() {
+    let env = Env::new(session_and(vec![
+        say(SUMMARY),
+        long_output("c4"),
+        long_output("c5"),
+        say("done"),
+        say("SECOND-SUMMARY"),
+    ]))
+    .await;
+    let mut agent = env.finished().await;
+    agent.compact().await.unwrap();
+    // Nothing was said since.
+    assert_eq!(
+        agent.compact().await.unwrap(),
+        CompactionOutcome::NothingToCompact
+    );
+    assert_eq!(env.server.request_count(), 5);
+
+    agent.submit_user_message("go on").unwrap();
+    agent.run_turn(true).await.unwrap();
+    agent.compact().await.unwrap();
+    assert!(env.input(8).contains(SUMMARY));
+    let items = flat(agent.items());
+    assert!(items.contains("SECOND-SUMMARY") && !items.contains(SUMMARY));
+    assert_eq!(items.matches(MARKER).count(), 1);
+    assert_eq!(archives(&agent).len(), 2);
+}
+
+#[tokio::test]
+async fn a_compacted_history_that_the_api_rejects_is_rolled_back() {
+    let rejected = Reply::status(
+        400,
+        r#"{"error":{"message":"input[1] is invalid","param":"input[1].content"}}"#,
+    );
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        say(SUMMARY),
+        rejected,
+        say("all done"),
+    ])
+    .await;
+    let (out, agent) = run(&env, env.cfg(None)).await;
+    assert_eq!(out.summary, "all done");
+    // Also the output that no request had when it was compacted.
+    let next = env.input(5);
+    assert!(next.contains("echo c1") && next.contains("echo c2"));
+    assert!(!next.contains(MARKER));
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn a_short_session_has_nothing_to_compact() {
+    let env = Env::new(vec![say("hi")]).await;
+    let mut agent = env.finished().await;
+    assert_eq!(
+        agent.compact().await.unwrap(),
+        CompactionOutcome::NothingToCompact
+    );
+    let mut empty = env.agent(env.cfg(None));
+    assert_eq!(
+        empty.compact().await.unwrap(),
+        CompactionOutcome::NothingToCompact
+    );
+    assert_eq!(env.server.request_count(), 1);
+}

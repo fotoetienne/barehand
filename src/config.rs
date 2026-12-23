@@ -47,7 +47,6 @@ const NO_SAVEPOINT_KEYS: &[&str] = &[
 
 /// `request_extra` keys, besides those in [`TOOL_REQUEST_KEYS`] and [`NO_SAVEPOINT_KEYS`], that are
 /// about the conversation and not the endpoint, so a request for a title goes without them.
-#[cfg(feature = "cli")]
 const CONVERSATION_KEYS: &[&str] = &[
     "system",
     "instructions",
@@ -62,7 +61,6 @@ const CONVERSATION_KEYS: &[&str] = &[
 
 /// `request_extra` keys that set how much the model thinks. A Chat host may need the spelling the
 /// user chose. The other APIs have only one, which `reasoning_effort` covers.
-#[cfg(feature = "cli")]
 const THINKING_KEYS: &[&str] = &[
     "reasoning",
     "reasoning_effort",
@@ -72,7 +70,6 @@ const THINKING_KEYS: &[&str] = &[
 ];
 
 /// `request_extra` keys that replace the generated output limit.
-#[cfg(feature = "cli")]
 const OUTPUT_LIMIT_KEYS: &[&str] = &["max_tokens", "max_completion_tokens", "max_output_tokens"];
 
 /// Room for a title and a little thinking.
@@ -803,6 +800,30 @@ pub struct CompactionConfig {
     pub keep_recent_tokens: Option<u64>,
 }
 
+impl CompactionConfig {
+    /// `reserve_tokens` if it is not set.
+    const DEFAULT_RESERVE: u64 = 16_384;
+    /// `keep_recent_tokens` if it is not set.
+    const DEFAULT_KEEP_RECENT: u64 = 20_000;
+
+    /// The context size over which automatic compaction starts:
+    /// `min(threshold_tokens, context_window - reserve_tokens)`, of what is known. `None` if
+    /// neither is, and then only an overflow starts it.
+    pub fn limit(&self, context_window: Option<u64>) -> Option<u64> {
+        let below_window = context_window.map(|window| {
+            let reserve = self.reserve_tokens.unwrap_or(Self::DEFAULT_RESERVE);
+            // The reserve must not take a small window whole.
+            window - reserve.min(window / 2)
+        });
+        self.threshold_tokens.into_iter().chain(below_window).min()
+    }
+
+    /// How much of the end of the history stays as it is, at least.
+    pub fn keep_recent(&self) -> u64 {
+        self.keep_recent_tokens.unwrap_or(Self::DEFAULT_KEEP_RECENT)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ShellEnvironmentPolicy {
     #[serde(default)]
@@ -1339,10 +1360,16 @@ impl Config {
             .any(|key| self.request_extra.contains_key(*key))
     }
 
-    /// The configuration for a request that asks for a title: the same model and endpoint, without
-    /// what is about the conversation of the session, and with little thinking.
+    /// The configuration for a request that asks for a title.
     #[cfg(feature = "cli")]
     pub(crate) fn for_title(&self) -> Self {
+        self.for_aside(TITLE_MAX_OUTPUT_TOKENS)
+    }
+
+    /// The configuration for a request of its own, with at most `max_output` tokens of output: the
+    /// same model and endpoint, without what is about the conversation of the session, and with
+    /// little thinking.
+    pub(crate) fn for_aside(&self, max_output: u64) -> Self {
         use crate::providers::anthropic::is_effort_off;
         let mut cfg = self.clone();
         let chat = self.provider == ProviderKind::OpenaiChat;
@@ -1364,13 +1391,13 @@ impl Config {
         // The thinking the user asked for may need more.
         let thinks = |key: &&str| cfg.request_extra.contains_key(*key);
         if !THINKING_KEYS.iter().any(thinks) {
-            let max = cfg.max_output_tokens.unwrap_or(TITLE_MAX_OUTPUT_TOKENS);
-            cfg.max_output_tokens = Some(max.min(TITLE_MAX_OUTPUT_TOKENS));
+            let max = cfg.max_output_tokens.unwrap_or(max_output);
+            cfg.max_output_tokens = Some(max.min(max_output));
             // They win over it. The key stays, because a host may need that spelling.
             for key in OUTPUT_LIMIT_KEYS {
                 if let Some(value) = cfg.request_extra.get_mut(*key) {
-                    let max = value.as_u64().unwrap_or(TITLE_MAX_OUTPUT_TOKENS);
-                    *value = max.min(TITLE_MAX_OUTPUT_TOKENS).into();
+                    let max = value.as_u64().unwrap_or(max_output);
+                    *value = max.min(max_output).into();
                 }
             }
         }

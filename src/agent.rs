@@ -2,9 +2,9 @@
 //!
 //! `run_turn` follows the eleven steps of `docs/design-spec.md` §6.
 //! A `ModelError` that survives the retry loop goes through the 8-step recovery cascade:
-//! [`cascade_step`] picks the step and [`Agent::recover_model_error`] runs it. Step 2 does not
-//! compact yet (there is no compaction), so an overflow other than a growth-edit rollback
-//! ends the turn as `context_full`.
+//! [`cascade_step`] picks the step and [`Agent::recover_model_error`] runs it. Step 2 asks the
+//! loop to compact the history (`src/extensions/compaction.rs`) if that is enabled; otherwise an
+//! overflow other than a growth-edit rollback ends the turn as `context_full`.
 //!
 //! Functions here anchored to `verification/tla/RecoveryCascade.tla`:
 //! `run_turn` (the turn loop and its budget), the inner empty-reply retry (`EmptyReplyBound`),
@@ -37,6 +37,7 @@ use crate::events::{
     AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals,
     summarize_output,
 };
+use crate::extensions::compaction::{CompactionOutcome, Trigger};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
@@ -171,6 +172,9 @@ pub enum Recovery {
     Stop(SessionStatus, String),
     /// History was repaired; call the model again inside the same turn.
     Retry,
+    /// The context overflowed. Compact the history and call the model again inside the same turn,
+    /// or end it as `context_full` with this text.
+    Compact(String),
 }
 
 /// The step of the 8-step recovery cascade (`docs/design-spec.md` §6) that handles an error.
@@ -670,6 +674,9 @@ impl AgentBuilder {
             unreadable_sha: None,
             result_error: None,
             recoveries: 0,
+            compacted_this_turn: false,
+            compact_above: 0,
+            measured: None,
             stripped_images: false,
             stripped_reasoning: false,
             signal: Arc::new(AtomicI32::new(0)),
@@ -982,7 +989,6 @@ pub(crate) enum EditSeen {
 }
 
 /// The answer to [`Agent::request_aside`].
-#[cfg(feature = "cli")]
 pub(crate) struct Aside {
     pub text: String,
     pub cut_off: bool,
@@ -1032,6 +1038,13 @@ pub struct Agent {
     result_error: Option<String>,
     /// Recovery retries in this turn, at most [`MAX_INNER_ITERATIONS`].
     recoveries: u32,
+    /// Automatic compaction ran in this turn, whatever came of it.
+    compacted_this_turn: bool,
+    /// The context size over which the limit may start another automatic compaction.
+    compact_above: u64,
+    /// The size of the last request with the history, in tokens as the API counted them, and as
+    /// [`TranscriptStore::estimate_tokens`] did.
+    measured: Option<(u64, u64)>,
     /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
     /// `last_good`, which still has it, so it is stripped again.
     stripped_images: bool,
@@ -1111,6 +1124,24 @@ impl Agent {
             Some(tokens) => tokens,
             None if meta.transcript_edit_pending => self.store.estimate_tokens(),
             None => meta.last_context_tokens,
+        }
+    }
+
+    /// The estimated size of the next request, in tokens. Unlike [`Self::context_tokens`], with
+    /// what was added since the last one.
+    pub(crate) fn projected_tokens(&self) -> u64 {
+        let now = self.store.estimate_tokens();
+        match self.measured {
+            // What the estimate leaves out, such as the prompt, does not grow with the history.
+            Some((tokens, then)) if now >= then => tokens + (now - then),
+            Some((tokens, then)) => {
+                (u128::from(tokens) * u128::from(now) / u128::from(then)) as u64
+            }
+            None => {
+                let tools: usize = self.tools.iter().map(|t| t.to_string().len()).sum();
+                let fixed = (self.system_prompt.len() + tools) as u64 / CHARS_PER_TOKEN;
+                self.context_tokens().max(now + fixed)
+            }
         }
     }
 
@@ -1344,6 +1375,7 @@ impl Agent {
         // `last_good` is now the converted live transcript, with the strips in it.
         self.stripped_images = false;
         self.stripped_reasoning = false;
+        self.measured = None;
         self.provider = provider;
         Ok(())
     }
@@ -2209,10 +2241,24 @@ impl Agent {
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
+            self.recoveries = 0;
+            self.compacted_this_turn = false;
+            if self.is_over_compaction_limit() {
+                let outcome = self.compact_context(Trigger::Threshold).await?;
+                // An overflow may cut closer to the end, so it can still try.
+                self.compacted_this_turn = outcome != CompactionOutcome::NothingToCompact;
+                if outcome == CompactionOutcome::Cancelled {
+                    return self.interrupted();
+                }
+                // The summary was billed.
+                if let Some((status, text)) = self.cost_stop() {
+                    self.commit(false)?;
+                    return self.stop_reporting(status, text);
+                }
+            }
 
             // Steps 4 to 8: the bounded inner loop around the model call.
             let mut empty_replies = 0u32;
-            self.recoveries = 0;
             let (resp, new_items, tool_calls, reply_text) = loop {
                 debug_assert!(
                     self.provider.open_calls(&self.store.items).is_empty(),
@@ -2234,8 +2280,18 @@ impl Agent {
                         if err.is_cancelled() || self.cancel.is_cancelled() {
                             return self.interrupted();
                         }
-                        match self.recover_model_error(&err)? {
+                        let recovery = match self.recover_model_error(&err)? {
+                            Recovery::Compact(text) => match self.compact_overflow(text).await? {
+                                Some(recovery) => recovery,
+                                None => return self.interrupted(),
+                            },
+                            recovery => recovery,
+                        };
+                        match recovery {
                             Recovery::Stop(status, text) => return self.stop(status, text),
+                            Recovery::Compact(text) => {
+                                return self.stop(SessionStatus::ContextFull, text);
+                            }
                             Recovery::Retry => {
                                 // The provider resets only the retries it makes itself.
                                 if self.partial_stream.load(Ordering::SeqCst)
@@ -2669,21 +2725,21 @@ impl Agent {
         })
     }
 
-    // ----- title -----
+    // ----- requests of their own -----
 
     /// Sends `text` with `system_prompt` in one request of its own, with the provider of this
     /// session and `cfg`. It is neither in the history nor in the call trace, and nothing that is
     /// known about the context and the prompt cache changes. Only the totals count it, and they are
-    /// saved. Gives up after `limit`.
+    /// saved. With a `limit`, one request is sent at most, and given up after that time. Without one,
+    /// a failed request is sent again as in a turn.
     ///
     /// The inner `Err` is that of the request, which the session does not depend on.
-    #[cfg(feature = "cli")]
     pub(crate) async fn request_aside(
         &mut self,
         cfg: &Config,
         system_prompt: &str,
         text: &str,
-        limit: std::time::Duration,
+        limit: Option<Duration>,
     ) -> Result<Result<Aside, ModelError>, AgentError> {
         let meta_path = self.session.meta_path();
         // As in `call_model`: its usage is never silently missing.
@@ -2713,15 +2769,19 @@ impl Agent {
                 on_abandoned: Some(&on_abandoned),
                 cancel: cancel.clone(),
             };
-            let send = self.provider.send_once(&mut ctx);
-            tokio::pin!(send);
-            tokio::select! {
-                biased;
-                retried = &mut send => retried,
-                () = tokio::time::sleep(limit) => {
-                    cancel.cancel();
-                    send.await
+            if let Some(limit) = limit {
+                let send = self.provider.send_once(&mut ctx);
+                tokio::pin!(send);
+                tokio::select! {
+                    biased;
+                    retried = &mut send => retried,
+                    () = tokio::time::sleep(limit) => {
+                        cancel.cancel();
+                        send.await
+                    }
                 }
+            } else {
+                self.provider.send(&mut ctx).await
             }
         };
         let cancelled = matches!(&retried.result, Err(e) if e.is_cancelled());
@@ -2755,6 +2815,79 @@ impl Agent {
         self.session.meta.title_attempted = true;
     }
 
+    // ----- compaction -----
+
+    /// Whether the context is so large that it is compacted before the next request.
+    fn is_over_compaction_limit(&self) -> bool {
+        let compaction = &self.cfg.compaction;
+        compaction.enabled
+            && compaction
+                .limit(self.cfg.context_window)
+                .is_some_and(|limit| self.projected_tokens() > limit.max(self.compact_above))
+    }
+
+    /// After a compaction that left `tokens`: the limit starts the next one only once the context
+    /// has grown by a tenth of the limit. Matters only if it is still over the limit.
+    pub(crate) fn wait_to_compact_again(&mut self, tokens: u64) {
+        let limit = self.cfg.compaction.limit(self.cfg.context_window);
+        self.compact_above = tokens + limit.unwrap_or(0) / 10;
+    }
+
+    /// Step 2 of the cascade with compaction (`EndCompaction*` in `RecoveryCascade.tla`), after an
+    /// overflow that `text` describes. `None` if it was cancelled.
+    async fn compact_overflow(&mut self, text: String) -> Result<Option<Recovery>, AgentError> {
+        self.compacted_this_turn = true;
+        let outcome = self.compact_context(Trigger::Overflow).await?;
+        let why = match outcome {
+            CompactionOutcome::Cancelled => return Ok(None),
+            // The rejected request did not have the edit, so it is sent, as in step 3.
+            CompactionOutcome::Compacted(_) | CompactionOutcome::EditWon => {
+                self.recoveries += 1;
+                let step = CascadeStep::ContextOverflow as u8;
+                self.journal("recovery", json!({"step": step}));
+                // The summary was billed.
+                return Ok(Some(match self.cost_stop() {
+                    Some((status, text)) => Recovery::Stop(status, text),
+                    None => Recovery::Retry,
+                }));
+            }
+            CompactionOutcome::NothingToCompact => "there is nothing to compact".to_string(),
+            CompactionOutcome::Failed(why) | CompactionOutcome::CostLimit(why) => why,
+        };
+        Ok(Some(Recovery::Stop(
+            SessionStatus::ContextFull,
+            format!("{text} (compaction did not help: {why})"),
+        )))
+    }
+
+    /// Replaces the history, whose context is `tokens_before` large, with the shorter `items`, and
+    /// saves it as a pending edit. Returns the estimated size of the new context.
+    pub(crate) fn replace_history(
+        &mut self,
+        items: Vec<Value>,
+        tokens_before: u64,
+    ) -> Result<u64, AgentError> {
+        let tokens = self
+            .store
+            .replace_items(&mut self.session.meta, items, tokens_before);
+        self.commit(false)?;
+        Ok(tokens)
+    }
+
+    /// Makes an adopted edit ready to be sent, and saves it.
+    pub(crate) fn close_and_save(&mut self) -> Result<(), AgentError> {
+        self.repair_tool_pairs();
+        self.flush_notes();
+        self.commit(false)
+    }
+
+    /// A `role: "user"` message with `text`.
+    pub(crate) fn harness_message(&self, text: &str) -> Value {
+        self.provider.user_message(&[text])
+    }
+
+    // ----- recovery -----
+
     /// The single call site for the 8-step recovery cascade (`RecoveryCascade.tla`,
     /// `ErrStep1Config400` to `ErrStep8OtherOrRecoveryCap`). [`cascade_step`] picks the step;
     /// this runs it. A retry mutates history and saves before returning
@@ -2765,8 +2898,9 @@ impl Agent {
     /// says nothing about it: instead of a repair, a rollback or a stop for an overflow, it gets
     /// a request of its own.
     ///
-    /// Step 2 has no compaction to run yet, so an overflow that is not a growth-edit
-    /// rollback ends the turn as `context_full`.
+    /// An overflow that is not a growth-edit rollback is left to the caller if the history can be
+    /// compacted ([`Recovery::Compact`]): compaction is enabled, did not run in this turn, and a
+    /// retry is left. Otherwise it ends the turn as `context_full`.
     pub fn recover_model_error(&mut self, err: &ModelError) -> Result<Recovery, AgentError> {
         self.start()?;
         let turn = self.session.meta.turn;
@@ -2828,7 +2962,14 @@ impl Agent {
             }
             CascadeStep::ContextOverflow => {
                 self.commit(false)?;
-                Ok(Recovery::Stop(SessionStatus::ContextFull, text))
+                let can_compact = self.cfg.compaction.enabled
+                    && !self.compacted_this_turn
+                    && self.recoveries < MAX_INNER_ITERATIONS;
+                Ok(if can_compact {
+                    Recovery::Compact(text)
+                } else {
+                    Recovery::Stop(SessionStatus::ContextFull, text)
+                })
             }
             CascadeStep::Quota => {
                 self.commit(false)?;
@@ -2852,6 +2993,10 @@ impl Agent {
                 }
                 if self.stripped_reasoning {
                     self.strip_reasoning();
+                }
+                if self.compacted_this_turn {
+                    // It may have been the compacted history that was rejected.
+                    self.wait_to_compact_again(self.projected_tokens());
                 }
                 self.finish_recovery(step, step.name(), &note)
             }
@@ -3032,7 +3177,7 @@ impl Agent {
 
     // ----- helpers -----
 
-    fn event(&self, event: AgentEvent) {
+    pub(crate) fn event(&self, event: AgentEvent) {
         if let Some(sink) = &self.events {
             sink(event);
         }
@@ -3176,6 +3321,9 @@ impl Agent {
             tokens => tokens,
         };
         self.session.meta.last_context_tokens = context_tokens;
+        // Only compaction needs it, and it reads the whole history.
+        self.measured = (self.cfg.compaction.enabled && resp.usage.input_tokens > 0)
+            .then(|| (context_tokens, self.store.estimate_tokens()));
         let request = self
             .trace
             .as_ref()
@@ -3297,7 +3445,7 @@ impl Agent {
 
     /// Whether `transcript.json` still holds the unusable edit found earlier. Clears the
     /// record once the file has changed.
-    fn holding_unreadable_edit(&mut self) -> bool {
+    pub(crate) fn holding_unreadable_edit(&mut self) -> bool {
         let Some(bad) = &self.unreadable_sha else {
             return false;
         };

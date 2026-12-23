@@ -452,7 +452,6 @@ fn unsupported_warnings(cfg: &Config, progress_updates_set: bool) -> Vec<String>
             "MCP servers",
             "mcp_servers",
         ),
-        (cfg.compaction.enabled, "compaction", "compaction.enabled"),
         (progress_updates_set, "progress updates", "progress_updates"),
     ];
     settings

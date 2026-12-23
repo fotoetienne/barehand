@@ -33,6 +33,7 @@ use crate::config::{
 };
 use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
+use crate::extensions::compaction::CompactionOutcome;
 use crate::input::{Control, Ended, Input, Picked, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
@@ -95,6 +96,7 @@ enum Builtin {
     Resume,
     Fork,
     Edit,
+    Compact,
     Reopen,
     Session,
     Context,
@@ -147,6 +149,11 @@ const BUILTINS: &[BuiltinHelp] = &[
         command: Builtin::Edit,
         names: &["edit"],
         help: "/edit                     open transcript.json in $VISUAL or $EDITOR",
+    },
+    BuiltinHelp {
+        command: Builtin::Compact,
+        names: &["compact"],
+        help: "/compact                  replace the older part of the conversation with a summary",
     },
     BuiltinHelp {
         command: Builtin::Reopen,
@@ -2830,6 +2837,11 @@ async fn command(
             try_eprintln!("barehand: usage: /edit");
             Command::Continue
         }
+        Builtin::Compact if args.is_empty() => compact_command(ui, agent, signals).await,
+        Builtin::Compact => {
+            try_eprintln!("barehand: usage: /compact");
+            Command::Continue
+        }
         Builtin::New => Command::Switch(Target::New),
         Builtin::Fork => Command::Switch(Target::Fork {
             dir: agent.session().dir.clone(),
@@ -2987,6 +2999,63 @@ async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signal
         // Reported as an event.
         Ok(EditSeen::SetAside) => {}
         Err(e) => try_eprintln!("barehand: cannot load the edited transcript: {e}"),
+    }
+    Command::Continue
+}
+
+/// `/compact`: replaces the older part of the history with a summary. `Ctrl-C` stops it.
+async fn compact_command(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Command {
+    let cancel = agent.cancel_token();
+    let mut stopped: Option<Sig> = None;
+    try_eprintln!("barehand: writing a summary; Ctrl-C stops it");
+    let result = {
+        let compaction = agent.compact();
+        tokio::pin!(compaction);
+        loop {
+            tokio::select! {
+                result = &mut compaction => break result,
+                sig = signals.next() => {
+                    if stopped.is_some() && sig != Sig::Hup {
+                        exit_now(sig.exit_code());
+                    }
+                    if !stopped.is_some_and(Sig::ends_session) {
+                        stopped = Some(sig);
+                    }
+                    cancel.cancel();
+                }
+            }
+        }
+    };
+    if let Some(sig) = stopped.filter(|sig| sig.ends_session()) {
+        return Command::Terminate(sig);
+    }
+    if stopped.is_some() {
+        // A cancelled token stays cancelled.
+        agent.rearm();
+    }
+    match result {
+        Ok(CompactionOutcome::Compacted(done)) => {
+            ui.printer.line(&done.report());
+            return Command::Edited;
+        }
+        Ok(CompactionOutcome::EditWon) => {
+            try_eprintln!(
+                "barehand: transcript.json was edited meanwhile; your next message goes out with \
+                 the edit, and the summary was thrown away"
+            );
+            return Command::Edited;
+        }
+        Ok(CompactionOutcome::NothingToCompact) => try_eprintln!(
+            "barehand: nothing to compact: the conversation is no longer than the part that is \
+             kept (compaction.keep_recent_tokens)"
+        ),
+        Ok(CompactionOutcome::Cancelled) => {
+            try_eprintln!("barehand: stopped; the conversation is unchanged");
+        }
+        Ok(CompactionOutcome::CostLimit(why) | CompactionOutcome::Failed(why)) => {
+            try_eprintln!("barehand: not compacted: {}", sanitize(&why));
+        }
+        Err(e) => try_eprintln!("barehand: cannot compact the conversation: {e}"),
     }
     Command::Continue
 }

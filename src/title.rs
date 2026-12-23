@@ -60,7 +60,7 @@ impl Agent {
         let cancel = self.cancel_token();
         self.mark_title_attempt();
         let mut cost_usd = None;
-        let (outcome, error) = match self.request_aside(&cfg, PROMPT, &text, LIMIT).await {
+        let (outcome, error) = match self.request_aside(&cfg, PROMPT, &text, Some(LIMIT)).await {
             Ok(Ok(reply)) => {
                 cost_usd = reply.cost_usd;
                 let title = clean(&reply.text);

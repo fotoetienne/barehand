@@ -511,6 +511,47 @@ impl TranscriptStore {
         true
     }
 
+    /// Replaces the history, whose context is `tokens_before` large, with `items`, a shorter
+    /// version of it made by the harness, and returns the estimated size of its context. It counts as an edit that is still to be accepted: if
+    /// the API rejects it, a rollback restores `last_good` and everything added since, as they
+    /// were before.
+    ///
+    /// Of an edit that was pending already, the Stage 1 marker stays, and so does the fact that it
+    /// grew the context, unless the context is now smaller than the accepted one. The caller has
+    /// checked `transcript.json` for edits, and calls `commit` before anything else reads it.
+    pub(crate) fn replace_items(
+        &mut self,
+        meta: &mut Meta,
+        items: Vec<Value>,
+        tokens_before: u64,
+    ) -> u64 {
+        self.record_tail();
+        let was_pending = meta.transcript_edit_pending;
+        let prev_cache_anchors = if was_pending {
+            meta.prev_cache_anchors.clone()
+        } else {
+            self.baseline_tokens = self.context_est;
+            meta.cache_anchors.clone()
+        };
+        let tokens = scale_tokens(tokens_before, &self.items, &items);
+        let grew_context = was_pending
+            && meta.edit_grew_context
+            && self.baseline_tokens.is_none_or(|before| tokens > before);
+        let (first_changed_idx, _) = common_ends(&self.items, &items, false);
+        prune_cache_anchors(&mut meta.cache_anchors, TranscriptIdx(first_changed_idx));
+        meta.set_edit_state(EditState::Pending {
+            grew_context,
+            tried_with_tail: was_pending && meta.rollback_tried_with_tail,
+            prev_cache_anchors,
+        });
+        self.items = items;
+        // It replaces the file rather than extending it.
+        self.saved_len = self.items.len();
+        self.tail_recorded = 0;
+        self.context_est = Some(tokens);
+        tokens
+    }
+
     /// Why `transcript.json` cannot be used as it is on disk now; `None` if it can, or if it
     /// is missing, since then there is no edit to lose. [`Self::load_if_edited`] says so only
     /// the first time it reads such a file.
@@ -1314,13 +1355,13 @@ fn stripped_chars(items: &[Value]) -> u64 {
         .unwrap_or(0)
 }
 
-fn estimate_items_tokens(items: &[Value]) -> u64 {
+pub(crate) fn estimate_items_tokens(items: &[Value]) -> u64 {
     stripped_chars(items) / CHARS_PER_TOKEN + IMAGE_TOKEN_ESTIMATE * count_images(items) as u64
 }
 
 /// Scales the prior context estimate by the ratio of image-stripped JSON lengths, then adds
 /// the fixed per-image estimate.
-fn scale_tokens(prior_total: u64, old: &[Value], new: &[Value]) -> u64 {
+pub(crate) fn scale_tokens(prior_total: u64, old: &[Value], new: &[Value]) -> u64 {
     let prior_images = IMAGE_TOKEN_ESTIMATE * count_images(old) as u64;
     let prior_text = prior_total.saturating_sub(prior_images);
     let (old_chars, new_chars) = (stripped_chars(old), stripped_chars(new));

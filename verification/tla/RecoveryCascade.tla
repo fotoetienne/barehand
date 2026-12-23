@@ -3,7 +3,7 @@
  * Models barehand's core ReAct turn loop, 6-iteration inner recovery loop,
  * 8-step ModelError recovery cascade, empty-reply retry cap (2 retries),
  * consecutive incomplete-cutoff cap (5 -> stopped_incomplete), safety refusal
- * purity, and budget enforcement in both headless and interactive modes.
+ * purity, opt-in compaction, and budget enforcement in both headless and interactive modes.
  *
  * Design spec references:
  *   - docs/design-spec.md Section 6 (Turn lifecycle & Error recovery cascade)
@@ -12,6 +12,9 @@
  *   - src/agent.rs: Agent::run_turn, inner recovery loop, 8-step cascade
  *   - src/providers/mod.rs: ModelError::{is_non_history_config_error,
  *       is_context_overflow, rejects_transcript_edit}
+ *   - src/extensions/compaction.rs: Agent::compact_context (a compaction is a phase of its own
+ *       here, between BeginThresholdCompaction or ErrStep2OverflowCompactOrStop and one of the
+ *       EndCompaction* actions; /compact between turns is a pending edit in Init)
  *)
 
 EXTENDS Naturals
@@ -35,6 +38,8 @@ VARIABLES
     edit_unsent,             \* The edit was adopted after the rejected request went out
     err_bound,               \* The request failed because thinking lost its prefix ("bound to a
                              \* different conversation"), and no step has handled that yet
+    compaction_on,           \* compaction.enabled
+    compacting,              \* "no", or what started the summary request that is running
     compacted_this_turn,     \* Compaction already ran on this turn
     has_unpaired,            \* Transcript has unpaired tool calls
     has_images,              \* Transcript has image parts
@@ -47,14 +52,17 @@ vars == <<
     interactive, status, turn, cost, tool_turns_left,
     inner_recoveries, empty_replies, incomplete_streak,
     edited_pending, edit_grew, tried_s1, has_pending_tail, unreadable, edit_unsent, err_bound,
-    compacted_this_turn, has_unpaired, has_images, has_reasoning,
+    compaction_on, compacting, compacted_this_turn, has_unpaired, has_images, has_reasoning,
     refusal_pure, precedence_ok, last_was_recovery
 >>
+
+\* Only the compaction actions change what is running.
+compaction == <<compaction_on, compacting>>
 
 TerminalStatuses == {
     "done", "replied", "stopped_max_turns", "stopped_max_cost",
     "stopped_refusal", "stopped_incomplete", "context_full",
-    "stopped_usage_limit", "error"
+    "stopped_usage_limit", "error", "interrupted"
 }
 
 MaxTurnsHeadless == 2
@@ -66,11 +74,12 @@ MaxIncompleteContinuations == 5
 \* Strictly decreasing measure across every recovery retry inside a single turn. Only an edit
 \* adopted in flight can raise it, which is why the retries also need a budget. The Stage 1 term
 \* does not depend on has_pending_tail: the note of any retry can fill an empty tail.
+\* Compaction outweighs the edit, since a compacted history is an edit that is still to be accepted.
 RecoveryRank ==
-    (IF edit_unsent THEN 128 ELSE 0)
+    (IF edit_unsent THEN 256 ELSE 0)
+  + (IF ~compacted_this_turn THEN 128 ELSE 0)
   + (IF edited_pending THEN 64 ELSE 0)
   + (IF edited_pending /\ ~tried_s1 THEN 32 ELSE 0)
-  + (IF ~compacted_this_turn THEN 16 ELSE 0)
   + (IF has_unpaired THEN 8 ELSE 0)
   + (IF has_images THEN 4 ELSE 0)
   + (IF has_reasoning THEN 2 ELSE 0)
@@ -90,6 +99,8 @@ Init ==
     /\ has_pending_tail \in (IF edited_pending THEN {TRUE, FALSE} ELSE {FALSE})
     /\ unreadable \in BOOLEAN
     /\ edit_unsent = FALSE
+    /\ compaction_on \in BOOLEAN
+    /\ compacting = "no"
     /\ compacted_this_turn = FALSE
     /\ has_unpaired \in {TRUE, FALSE}
     /\ has_images \in {TRUE, FALSE}
@@ -101,6 +112,7 @@ Init ==
 
 CanCall ==
     /\ status = "running"
+    /\ compacting = "no"
     /\ (interactive \/ turn < MaxTurnsHeadless)
     /\ cost < MaxCost
 
@@ -121,10 +133,11 @@ MayFindUnreadable == unreadable' \in {unreadable, TRUE}
 RepairUnreadable ==
     \* Someone repairs or replaces the file. (If it is an edit, see AdoptEditInFlight.)
     /\ status = "running"
+    /\ compacting = "no"
     /\ unreadable
     /\ unreadable' = FALSE
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, edit_unsent, err_bound, compacted_this_turn,
                    has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok>>
@@ -135,25 +148,27 @@ RepairUnreadable ==
 
 StopMaxTurns ==
     /\ status = "running"
+    /\ compacting = "no"
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
     /\ ~interactive
     /\ turn >= MaxTurnsHeadless
     /\ status' = "stopped_max_turns"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 StopMaxCost ==
     /\ status = "running"
+    /\ compacting = "no"
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
     /\ cost >= MaxCost
     /\ status' = "stopped_max_cost"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
@@ -176,7 +191,7 @@ ApiReplyDone ==
     /\ has_pending_tail' = (unreadable /\ has_pending_tail)
     /\ compacted_this_turn' = FALSE
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, tool_turns_left, has_unpaired, has_images,
+    /\ UNCHANGED <<compaction, interactive, tool_turns_left, has_unpaired, has_images,
                    has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 ApiToolCallTurn ==
@@ -198,7 +213,7 @@ ApiToolCallTurn ==
     /\ MayFindUnreadable
     /\ compacted_this_turn' = FALSE
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, has_unpaired, has_images,
+    /\ UNCHANGED <<compaction, interactive, has_unpaired, has_images,
                    has_reasoning, refusal_pure, precedence_ok>>
 
 ApiRefusal ==
@@ -212,7 +227,7 @@ ApiRefusal ==
     /\ has_pending_tail' = (unreadable /\ has_pending_tail)
     /\ cost' \in {cost, cost + 1}
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, precedence_ok, unreadable>>
 
@@ -232,7 +247,7 @@ ApiEmptyReply ==
                   ELSE IF empty_replies < MaxEmptyRetries THEN "running"
                   ELSE "error"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, tool_turns_left, inner_recoveries,
                    incomplete_streak, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok>>
 
@@ -257,7 +272,7 @@ ApiIncompleteNoTools ==
        ELSE /\ incomplete_streak' = incomplete_streak + 1
             /\ turn' = IF interactive THEN turn ELSE turn + 1
             /\ status' = "running"
-    /\ UNCHANGED <<interactive, tool_turns_left, has_unpaired, has_images,
+    /\ UNCHANGED <<compaction, interactive, tool_turns_left, has_unpaired, has_images,
                    has_reasoning, refusal_pure, precedence_ok>>
 
 \* ---------------------------------------------------------------------------
@@ -274,33 +289,139 @@ ErrStep1Config400 ==
     /\ err_bound' = FALSE
     /\ status' = "error"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 ErrStep2OverflowCompactOrStop ==
-    \* Overflow when NOT (edited_pending /\ edit_grew): compact once or stop context_full.
+    \* Overflow when NOT (edited_pending /\ edit_grew): compact once, if that is enabled, or stop
+    \* context_full.
     /\ CanCall
     /\ MayFindUnreadable
     /\ ~err_bound
     /\ ~edit_unsent
-    /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
     /\ ~(edited_pending /\ edit_grew)
-    /\ IF ~compacted_this_turn /\ inner_recoveries < MaxInnerRecoveries
-       THEN /\ compacted_this_turn' = TRUE
-            /\ has_unpaired' = FALSE
-            /\ inner_recoveries' = inner_recoveries + 1
-            /\ last_was_recovery' = TRUE
-            /\ status' = "running"
-       ELSE /\ status' = "context_full"
-            /\ last_was_recovery' = FALSE
-            /\ UNCHANGED <<compacted_this_turn, inner_recoveries, has_unpaired>>
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, empty_replies,
-                   incomplete_streak, edited_pending, edit_grew, tried_s1,
-                   has_pending_tail, has_images, has_reasoning,
+    /\ IF compaction_on /\ ~compacted_this_turn /\ inner_recoveries < MaxInnerRecoveries
+       THEN compacting' = "overflow" /\ status' = "running"
+       ELSE compacting' = "no" /\ status' = "context_full"
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<compaction_on, interactive, turn, cost, tool_turns_left, empty_replies,
+                   incomplete_streak, edited_pending, edit_grew, tried_s1, edit_unsent,
+                   has_pending_tail, has_images, has_reasoning, compacted_this_turn,
+                   inner_recoveries, has_unpaired, refusal_pure, precedence_ok>>
+
+\* ---------------------------------------------------------------------------
+\* Compaction (Agent::compact_context): one request for a summary, without tools
+\* ---------------------------------------------------------------------------
+
+BeginThresholdCompaction ==
+    \* Step 3: before the first request of a turn, after open calls were closed.
+    /\ CanCall
+    /\ compaction_on
+    /\ ~compacted_this_turn
+    /\ inner_recoveries = 0 /\ empty_replies = 0
+    /\ ~edit_unsent /\ ~err_bound /\ ~has_unpaired
+    /\ compacting' = "threshold"
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<compaction_on, interactive, status, turn, cost, tool_turns_left,
+                   inner_recoveries, empty_replies, incomplete_streak, edited_pending, edit_grew,
+                   tried_s1, has_pending_tail, unreadable, edit_unsent, err_bound,
+                   compacted_this_turn, has_unpaired, has_images, has_reasoning, refusal_pure,
+                   precedence_ok>>
+
+EditDuringCompaction ==
+    \* transcript.json gets a usable edit while the summary is written.
+    /\ status = "running"
+    /\ compacting # "no"
+    /\ ~edit_unsent
+    /\ edit_unsent' = TRUE
+    /\ edited_pending' = TRUE
+    /\ unreadable' = FALSE
+    /\ edit_grew' \in BOOLEAN
+    /\ tried_s1' = FALSE
+    /\ has_pending_tail' \in BOOLEAN
+    /\ has_unpaired' \in BOOLEAN
+    /\ has_images' \in BOOLEAN
+    /\ has_reasoning' \in BOOLEAN
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
+                   inner_recoveries, empty_replies, incomplete_streak, compacted_this_turn,
+                   refusal_pure, precedence_ok, err_bound>>
+
+\* The turn goes on. After an overflow that is a retry. The summary is billed.
+GoOnAfterCompaction ==
+    /\ cost' \in {cost, cost + 1}
+    /\ status' = IF cost' >= MaxCost THEN "stopped_max_cost" ELSE "running"
+    /\ last_was_recovery' = (compacting = "overflow" /\ status' = "running")
+    /\ inner_recoveries' = inner_recoveries + (IF compacting = "overflow" THEN 1 ELSE 0)
+
+EndCompactionReplaced ==
+    \* TranscriptStore::replace_items: the shorter history is a pending edit that did not grow
+    \* the context. What no request had joins the tail.
+    /\ status = "running"
+    /\ compacting # "no"
+    /\ ~edit_unsent
+    /\ ~unreadable
+    /\ GoOnAfterCompaction
+    /\ compacting' = "no"
+    /\ compacted_this_turn' = TRUE
+    /\ edited_pending' = TRUE
+    /\ edit_grew' \in {FALSE, edit_grew}
+    /\ has_pending_tail' \in {TRUE, has_pending_tail}
+    /\ has_unpaired' = FALSE  \* a cut never separates a call from its result
+    /\ has_images' \in {FALSE, has_images}
+    /\ has_reasoning' \in {FALSE, has_reasoning}
+    /\ UNCHANGED <<compaction_on, interactive, turn, tool_turns_left, empty_replies,
+                   incomplete_streak, tried_s1, unreadable, edit_unsent, err_bound,
                    refusal_pure, precedence_ok>>
+
+EndCompactionEditWon ==
+    \* The edit was found before the history was replaced. It is sent instead.
+    /\ status = "running"
+    /\ compacting # "no"
+    /\ edit_unsent
+    /\ GoOnAfterCompaction
+    /\ compacting' = "no"
+    /\ compacted_this_turn' = TRUE
+    /\ edit_unsent' = FALSE
+    /\ has_unpaired' = FALSE  \* Agent::close_and_save closes every open call
+    /\ has_pending_tail' = TRUE  \* the note joins the tail
+    /\ UNCHANGED <<compaction_on, interactive, turn, tool_turns_left, empty_replies,
+                   incomplete_streak, edited_pending, edit_grew, tried_s1, unreadable, err_bound,
+                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+
+EndCompactionFailed ==
+    \* No usable or smaller summary, or an unusable edit. After an overflow nothing else is left.
+    /\ status = "running"
+    /\ compacting # "no"
+    /\ ~edit_unsent
+    /\ MayFindUnreadable
+    /\ cost' \in {cost, cost + 1}
+    /\ status' = IF compacting = "overflow" THEN "context_full"
+                  ELSE IF cost' >= MaxCost THEN "stopped_max_cost" ELSE "running"
+    /\ compacting' = "no"
+    /\ compacted_this_turn' = TRUE
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<compaction_on, interactive, turn, tool_turns_left, inner_recoveries,
+                   empty_replies, incomplete_streak, edited_pending, edit_grew, tried_s1,
+                   has_pending_tail, edit_unsent, err_bound, has_unpaired, has_images,
+                   has_reasoning, refusal_pure, precedence_ok>>
+
+EndCompactionCancelled ==
+    \* Agent::interrupted saves the history, and an edit made meanwhile.
+    /\ status = "running"
+    /\ compacting # "no"
+    /\ compacting' = "no"
+    /\ status' = "interrupted"
+    /\ edit_unsent' = FALSE
+    /\ has_unpaired' = FALSE
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<compaction_on, interactive, turn, cost, tool_turns_left, inner_recoveries,
+                   empty_replies, incomplete_streak, edited_pending, edit_grew, tried_s1,
+                   has_pending_tail, unreadable, err_bound, compacted_this_turn, has_images,
+                   has_reasoning, refusal_pure, precedence_ok>>
 
 ApiBoundThinkingError ==
     \* Something before a thinking block changed, so the API refuses the block. Only step 6 may
@@ -309,7 +430,7 @@ ApiBoundThinkingError ==
     /\ has_reasoning
     /\ err_bound' = TRUE
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, edit_unsent, compacted_this_turn,
                    has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
@@ -329,7 +450,7 @@ AdoptEditInFlight ==
     /\ has_images' \in BOOLEAN
     /\ has_reasoning' \in BOOLEAN
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    inner_recoveries, empty_replies, incomplete_streak,
                    compacted_this_turn, refusal_pure, precedence_ok, err_bound>>
 
@@ -345,7 +466,7 @@ ErrStep3SendNewEdit ==
     /\ has_pending_tail' = TRUE  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, compacted_this_turn, has_images, has_reasoning,
                    refusal_pure, precedence_ok, unreadable>>
@@ -369,7 +490,7 @@ ErrStep3RollbackStage1 ==
     /\ has_reasoning' \in BOOLEAN
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    has_pending_tail, compacted_this_turn, refusal_pure,
                    precedence_ok>>
@@ -395,7 +516,7 @@ ErrStep3RollbackStage2 ==
     /\ has_reasoning' \in BOOLEAN
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, compacted_this_turn,
                    refusal_pure, precedence_ok>>
 
@@ -416,7 +537,7 @@ ErrStep4RepairToolPairs ==
     /\ has_pending_tail' = edited_pending  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, compacted_this_turn,
                    has_images, has_reasoning, refusal_pure, precedence_ok>>
@@ -435,7 +556,7 @@ ErrStep5StripImages ==
     /\ has_pending_tail' = edited_pending  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, compacted_this_turn,
                    has_reasoning, refusal_pure, precedence_ok>>
@@ -453,7 +574,7 @@ ErrStep6StripReasoning ==
     /\ has_pending_tail' = edited_pending  \* the note joins the tail
     /\ inner_recoveries' = inner_recoveries + 1
     /\ last_was_recovery' = TRUE
-    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
+    /\ UNCHANGED <<compaction, interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, compacted_this_turn,
                    has_images, refusal_pure, precedence_ok>>
@@ -465,7 +586,7 @@ ErrStep7Quota ==
     /\ err_bound' = FALSE
     /\ status' = "stopped_usage_limit"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
@@ -477,7 +598,7 @@ ErrStep8OtherOrRecoveryCap ==
     /\ err_bound' = FALSE
     /\ status' = "error"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
+    /\ UNCHANGED <<compaction, interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
@@ -496,6 +617,12 @@ Next ==
     \/ ApiIncompleteNoTools
     \/ ErrStep1Config400
     \/ ErrStep2OverflowCompactOrStop
+    \/ BeginThresholdCompaction
+    \/ EditDuringCompaction
+    \/ EndCompactionReplaced
+    \/ EndCompactionEditWon
+    \/ EndCompactionFailed
+    \/ EndCompactionCancelled
     \/ ApiBoundThinkingError
     \/ AdoptEditInFlight
     \/ RepairUnreadable
@@ -520,6 +647,8 @@ TypeOK ==
     /\ interactive \in BOOLEAN
     /\ err_bound \in BOOLEAN
     /\ unreadable \in BOOLEAN
+    /\ compaction_on \in BOOLEAN
+    /\ compacting \in {"no", "threshold", "overflow"}
     /\ status \in ({"running"} \cup TerminalStatuses)
     /\ turn \in 0..MaxTurnsHeadless
     /\ cost \in 0..MaxCost
@@ -552,6 +681,11 @@ BudgetStopsLoop ==
     \* Also no retry of an empty reply, which stays in the same turn.
     /\ (empty_replies > 0 /\ cost >= MaxCost) => status # "running"
 
+\* With compaction off, none ever starts. No turn ends while a summary is written.
+CompactionIsOptIn ==
+    /\ ~compaction_on => (compacting = "no" /\ ~compacted_this_turn)
+    /\ (compacting # "no") => status = "running"
+
 \* ---------------------------------------------------------------------------
 \* Temporal action and liveness properties (PROPERTIES)
 \* ---------------------------------------------------------------------------
@@ -583,6 +717,18 @@ UnreadableKeepsEdit ==
           /\ tool_turns_left' = tool_turns_left
           /\ ~last_was_recovery' => UNCHANGED <<edited_pending, edit_grew, tried_s1>>
           /\ (~last_was_recovery' /\ has_pending_tail) => has_pending_tail']_vars
+
+\* Action property: a turn compacts at most once, whatever starts it.
+CompactsOncePerTurn ==
+    [][(compacting = "no" /\ compacting' # "no") => ~compacted_this_turn]_vars
+
+\* Action property: the end of a compaction starts no turn and runs no tool, and an edit made while
+\* the summary was written is kept as it is.
+CompactionKeepsNewEdit ==
+    [][(compacting # "no" /\ compacting' = "no") =>
+          /\ UNCHANGED <<turn, tool_turns_left>>
+          /\ edit_unsent => UNCHANGED <<edited_pending, edit_grew, tried_s1, has_images,
+                                       has_reasoning>>]_vars
 
 \* Liveness property: every run (including interactive mode with max_turns = null)
 \* eventually reaches a terminal status under weak fairness.
