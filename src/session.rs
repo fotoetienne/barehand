@@ -518,6 +518,13 @@ impl Session {
                 }
             })?;
         }
+        // Save the model the session starts with, also when it is the provider's default, so a
+        // later change of the default does not switch the model of an existing session.
+        if let Some(config) = session_config.as_object_mut()
+            && config.get("model").is_none_or(serde_json::Value::is_null)
+        {
+            config.insert("model".into(), cfg.effective_model().into());
+        }
         write_json_atomic(&dir.join("config.json"), &session_config)?;
 
         let initial_transcript = b"{\n \"items\": []\n}\n";

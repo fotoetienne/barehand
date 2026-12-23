@@ -1163,6 +1163,34 @@ fn new_session_config_omits_user_level_keys_while_full_config_round_trips() {
 }
 
 #[test]
+fn new_session_saves_the_default_model_so_a_later_default_does_not_switch_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_root = dir.path().join("sessions");
+    let mut cfg = Config::defaults(false);
+    cfg.provider = ProviderKind::Anthropic;
+    assert_eq!(cfg.model, None);
+
+    let session = Session::create(&sessions_root, &cfg, false).expect("create session");
+    let session_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(session.config_path()).expect("read config"))
+            .expect("parse session config");
+    assert_eq!(
+        session_json["model"],
+        json!(ProviderKind::Anthropic.default_model()),
+        "the effective default model must be saved, not null"
+    );
+
+    // An explicit model is saved as it is.
+    let mut explicit = Config::defaults(false);
+    explicit.model = Some("claude-opus-5-6".to_string());
+    let session = Session::create(&sessions_root, &explicit, false).expect("create session");
+    let session_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(session.config_path()).expect("read config"))
+            .expect("parse session config");
+    assert_eq!(session_json["model"], json!("claude-opus-5-6"));
+}
+
+#[test]
 fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
     let dir = TempDir::new().expect("tempdir");
     let home = dir.path().join("barehand_home");
