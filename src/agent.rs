@@ -323,8 +323,8 @@ fn report_edits(
             ),
             EditKind::Replaced => (
                 REPLACED_EDIT,
-                "transcript.json was edited just before the session saved its history there, so \
-                 that edit was replaced and has no effect; a copy of it was saved as",
+                "transcript.json was edited just before the session saved its history there. The \
+                 save replaces that edit, unless it failed; a copy of the edit was saved as",
             ),
         };
         events(AgentEvent::Recovery {
@@ -456,8 +456,9 @@ impl AgentBuilder {
     /// usage, errors, and recoveries. `SessionStart` and `SessionEnd` are left to the
     /// caller, which also knows about failures outside the agent.
     ///
-    /// Without a listener, an edit of `transcript.json` that was set aside goes unreported until a later process opens the session with one. A caller that
-    /// wants no other event can use [`Self::print_edits_set_aside`].
+    /// Without a listener, an edit of `transcript.json` that was set aside goes unreported
+    /// until a later process opens the session with one. A caller that wants no other event can use
+    /// [`Self::print_edits_set_aside`].
     pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
         self.events = Some(Arc::new(f));
         self
@@ -474,8 +475,8 @@ impl AgentBuilder {
     }
 
     /// Prints a warning on stderr when an edit of `transcript.json` was set aside, and no other
-    /// event. If it cannot be printed, the next process
-    /// reports the edit again. Replaces [`Self::on_event`] and [`Self::confirm_events`].
+    /// event. If it cannot be printed, the next process reports the edit again. Replaces
+    /// [`Self::on_event`] and [`Self::confirm_events`].
     pub fn print_edits_set_aside(self) -> Self {
         let printer = Arc::new(SetAsidePrinter::stderr());
         let events = printer.clone();

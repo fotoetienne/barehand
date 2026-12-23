@@ -332,7 +332,8 @@ impl TranscriptStore {
     }
 
     /// The content of `transcript.json` if this store neither read nor wrote it, and it is not the
-    /// one with the hash `copied`. A mere reformat holds nothing new.
+    /// one with the hash `copied`. The saved history in another format holds nothing new. As when an
+    /// edit is loaded, only the items count.
     fn edit_to_keep(&self, copied: Option<&str>) -> Result<Option<Vec<u8>>, SessionError> {
         let known = |sha: &str| {
             sha == self.transcript_sha
@@ -357,7 +358,8 @@ impl TranscriptStore {
             return Ok(None);
         }
         if let Ok(items) = parse_items(&raw)
-            && known(&sha256_hex(&Self::serialize_items(&items)?))
+            && (known(&sha256_hex(&Self::serialize_items(&items)?))
+                || items == self.items[..self.saved_len.min(self.items.len())])
         {
             return Ok(None);
         }
@@ -2126,7 +2128,7 @@ mod late_edit_tests {
     #[test]
     fn a_save_copies_nothing_that_is_not_an_edit() {
         type Change = fn(&mut Saved);
-        let cases: [(&str, Change); 5] = [
+        let cases: [(&str, Change); 7] = [
             ("untouched", |_| {}),
             ("missing", |t| std::fs::remove_file(&t.store.path).unwrap()),
             ("reformatted", |t| {
@@ -2135,6 +2137,17 @@ mod late_edit_tests {
             ("known to be unusable", |t| {
                 t.write("{broken");
                 assert!(matches!(t.load(), EditOutcome::Invalid { .. }));
+            }),
+            ("broken, then restored", |t| {
+                let saved = std::fs::read(&t.store.path).unwrap();
+                t.write("{broken");
+                assert!(matches!(t.load(), EditOutcome::Invalid { .. }));
+                t.write(saved);
+            }),
+            ("reformatted twice", |t| {
+                t.write(serde_json::to_vec(&t.store.items).unwrap());
+                assert!(matches!(t.load(), EditOutcome::NoOpReformat));
+                t.write(serde_json::to_vec_pretty(&t.store.items).unwrap());
             }),
             ("adopted", |t| {
                 t.write(TranscriptStore::serialize_items(&[user("edited")]).unwrap());
@@ -2186,6 +2199,22 @@ mod late_edit_tests {
             t.assert_saved();
             assert_eq!(t.copies(), [edit]);
         }
+    }
+
+    /// The save fails after the copy, so the edit is still there to be adopted.
+    #[test]
+    fn an_edit_that_was_copied_but_not_replaced_is_adopted_later() {
+        let mut t = Saved::new();
+        let edit = TranscriptStore::serialize_items(&[user("edited")]).unwrap();
+        t.write(&edit);
+        // The first attempt, the list, the copy, the second attempt.
+        failpoint::arm(Some(3), usize::MAX);
+        t.commit().unwrap_err();
+        failpoint::disarm();
+        assert_eq!(std::fs::read(&t.store.path).unwrap(), edit);
+        assert_eq!(t.copies(), [edit]);
+        assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+        assert_eq!(t.store.items, [user("edited")]);
     }
 
     /// Recovery reads the file and then saves it: `meta.json` first for a pending edit.
