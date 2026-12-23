@@ -1,7 +1,7 @@
 """Harbor adapter: runs the static `barehand` binary inside the task container.
 
     PYTHONPATH=contrib/harbor harbor run -p tasks/<task> -a barehand_agent:BarehandAgent \
-        -m anthropic/claude-sonnet-5-6 --ak mode=parity --ak reasoning_effort=high
+        -m anthropic/claude-sonnet-5-5 --ak mode=parity --ak reasoning_effort=high
 
 Build the binary for the container's architecture first:
 

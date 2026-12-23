@@ -322,7 +322,7 @@ fn pricing_min_cache_tokens_config_overlay_and_prompt_rendering() {
     assert!(Config::defaults(true).prompt_cache_hint);
 
     // The default Anthropic model must also have known pricing.
-    assert_eq!(ProviderKind::Anthropic.default_model(), "claude-sonnet-5-6");
+    assert_eq!(ProviderKind::Anthropic.default_model(), "claude-sonnet-5-5");
     assert!(builtin_pricing(ProviderKind::Anthropic.default_model()).is_some());
 
     // Per-model min_cache_tokens table
