@@ -10,7 +10,7 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 ## Covered code and sync record
 
 - **Status:** Phase 3 retry and Phase 5 cache breakpoints active. CI runs `cargo kani -p barehand-core` on every push and pull request.
-- **sync_commit:** `69438b9` (all 18 harnesses pass with Kani 0.68.0; the five files with proofs have not changed since `3050c0c`)
+- **sync_commit:** `69438b9` (all 18 harnesses pass with Kani 0.68.0; in the five files with proofs, only unit tests have changed since `3050c0c`)
 - **Covered files and functions:**
   - `crates/barehand-core/src/pricing.rs`: `compute_call_cost` (`verify_cost_non_negative_never_nan`, `verify_cost_finite_within_bounds`, `verify_cost_split_write_billing`, `verify_cost_long_tier_switch`)
   - `crates/barehand-core/src/images.rs`: `sniff_image_mime`, `parse_image_dimensions`, `jpeg_step`, `jpeg_segment_end` (`verify_image_sniff_mime_total`, `verify_image_parse_png_gif_webp_total`, `verify_image_parse_jpeg_sof_terminates`, `verify_image_parse_jpeg_walk_small`)
@@ -55,12 +55,11 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Mutants that the unit tests miss
 
-`just mutants` runs only the unit tests of the crate, so it exits with an error while mutants are missed. At `69438b9` it misses 25 of 366 mutants (322 caught, 5 timeouts, 14 that do not build):
+`just mutants` runs only the unit tests of the crate, so it exits with an error while mutants are missed. With the tests added for #236 it misses 21 of 366 mutants (326 caught, 5 timeouts, 14 that do not build):
 
 - **Same behaviour as the code (8):** `|` replaced by `^` in `be16`, `le16`, `be32`, `le24` and `parse_webp`, where the bits never overlap.
-- **Caught by another check (6):** The three in `insertion_sort` (`verify_anthropic_anchor_pruning_and_ttl_order`), `<` for `>` in the budget test of `on_error` (`verify_retry_backoff_and_budget`), the guard on `unbounded_connection` (`verify_retry_independent_bounds`), and `wire_len <= 2` in `select_into` (`short_transcripts_skip_explicit_breakpoints_without_underflow` in `tests/phase5_providers.rs`).
+- **Caught by another check (5):** The three in `insertion_sort` (`verify_anthropic_anchor_pruning_and_ttl_order`), the guard on `unbounded_connection` (`verify_retry_independent_bounds`), and `wire_len <= 2` in `select_into` (`short_transcripts_skip_explicit_breakpoints_without_underflow` in `tests/phase5_providers.rs`).
 - **Getters (8):** The four retry counters replaced by `0` or `1`. Not checked against other tests.
-- **Caught by nothing (3):** `>=` for `>` in the budget test of `on_error` (a retry that ends exactly at the budget), the top four bits of the height in `VP8L` images, and `<=` for `<` on the length of a JPEG SOF segment (exactly 7 bytes).
 
 ## How to run
 
