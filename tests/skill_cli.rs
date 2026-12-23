@@ -1,4 +1,4 @@
-//! `barehand skill install` through the real binary.
+//! `barehand skill install` and `barehand skill list` through the real binary.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -213,4 +213,150 @@ fn force_leaves_a_file_that_the_skill_links_to_alone() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("broken link"));
     stdout(&run(&["--force"]));
     assert!(!skill.is_symlink() && !target.join("gone.md").exists());
+}
+
+/// Has the folders `user` (`~`), `home` (`$BAREHAND_HOME`), and `work/sub`.
+struct Skills {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Skills {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["user", "home", "work/sub"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        Self { _dir: dir, root }
+    }
+
+    /// Writes a skill to the skills directory `dir` and returns the path of its `SKILL.md`.
+    fn add(&self, dir: &str, name: &str, frontmatter: &str) -> String {
+        let folder = self.root.join(dir).join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("SKILL.md");
+        std::fs::write(&path, format!("---\nname: {name}\n{frontmatter}\n---\n")).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn trust_work(&self) {
+        let config =
+            serde_json::json!({"projects": {self.root.join("work").to_str().unwrap(): true}});
+        std::fs::write(self.root.join("home/config.json"), config.to_string()).unwrap();
+    }
+
+    fn list(&self, names: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        cmd.args(["skill", "list"])
+            .args(names)
+            .env("HOME", self.root.join("user"))
+            .env("BAREHAND_HOME", self.root.join("home"))
+            .env_remove("BAREHAND_SESSION")
+            .current_dir(self.root.join("work"));
+        cmd
+    }
+}
+
+#[test]
+fn list_prints_paths_and_full_descriptions() {
+    let env = Skills::new();
+    let out = env.list(&[]).output().unwrap();
+    assert_eq!(stdout(&out), "");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no skills"));
+
+    let long = "é".repeat(2_000);
+    let a = env.add("user/.agents/skills", "a", &format!("description: {long}"));
+    let b = env.add("home/skills", "b", "description: >\n  two\n  lines");
+    let p = env.add("work/.agents/skills", "p", "description: project");
+    let hidden = "disable-model-invocation: true";
+    env.add("home/skills", "hidden", hidden);
+    let [a, b, p] = [
+        format!("- a ({a}): {long}\n"),
+        format!("- b ({b}): two lines\n"),
+        format!("- p ({p}): project\n"),
+    ];
+    let list = |names: &[&str]| stdout(&env.list(names).output().unwrap());
+    assert_eq!(list(&[]), format!("{a}{b}"));
+    env.trust_work();
+    assert_eq!(list(&[]), format!("{p}{a}{b}"));
+    assert_eq!(list(&["a"]), a);
+    assert_eq!(list(&["b", "p"]), format!("{p}{b}"));
+
+    // The one of the project counts, although the model may not start it.
+    env.add("work/.agents/skills", "a", hidden);
+    assert_eq!(list(&[]), format!("{p}{b}"));
+}
+
+#[test]
+fn list_fails_for_a_skill_the_model_is_not_told_about() {
+    let env = Skills::new();
+    env.add("home/skills", "known", "");
+    env.add("home/skills", "hidden", "disable-model-invocation: true");
+    env.add("work/.agents/skills", "untrusted", "");
+    for name in ["gone", "hidden", "untrusted"] {
+        let out = env.list(&["known", name]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("no skill named \"{name}\";")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn list_inside_a_session_shows_the_skills_of_its_folder() {
+    let env = Skills::new();
+    env.trust_work();
+    env.add("work/.agents/skills", "p", "description: project");
+    let session = env.root.join("session");
+    std::fs::create_dir(&session).unwrap();
+    let config = serde_json::json!({"workdir": env.root.join("work")});
+    std::fs::write(session.join("config.json"), config.to_string()).unwrap();
+
+    let elsewhere = env.root.join("user");
+    let out = env.list(&[]).current_dir(&elsewhere).output().unwrap();
+    assert_eq!(stdout(&out), "");
+    let out = env
+        .list(&["p"])
+        .current_dir(&elsewhere)
+        .env("BAREHAND_SESSION", &session)
+        .output()
+        .unwrap();
+    assert!(stdout(&out).starts_with("- p ("));
+
+    // A relative folder is where the command starts, not one below it.
+    std::fs::write(session.join("config.json"), r#"{"workdir": "work"}"#).unwrap();
+    let out = env
+        .list(&["p"])
+        .env("BAREHAND_SESSION", &session)
+        .output()
+        .unwrap();
+    assert!(stdout(&out).starts_with("- p ("));
+}
+
+#[test]
+fn list_shows_the_skills_of_the_configured_workdir() {
+    let env = Skills::new();
+    let here = env.root.join("work");
+    let configured = env.root.join("configured");
+    env.add("work/.agents/skills", "here", "");
+    let path = env.add("configured/.agents/skills", "there", "description: x");
+    let config = serde_json::json!({
+        "workdir": configured,
+        "projects": {here.to_str().unwrap(): true, configured.to_str().unwrap(): true},
+    });
+    std::fs::write(env.root.join("home/config.json"), config.to_string()).unwrap();
+    let out = env.list(&[]).current_dir(&here).output().unwrap();
+    assert_eq!(stdout(&out), format!("- there ({path}): x\n"));
+}
+
+#[test]
+fn list_prints_no_control_sequences() {
+    let env = Skills::new();
+    let path = env.add("home/skills", "s", "description: a\x1b[2Jb");
+    let out = env.list(&[]).output().unwrap();
+    assert_eq!(stdout(&out), format!("- s ({path}): ab\n"));
 }

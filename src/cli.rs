@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
-    default_user_home, trust_decision, trust_root, trust_root_by,
+    default_user_home, trust_decision, trust_root, trust_root_by, trusted_root,
 };
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
@@ -45,7 +45,7 @@ use crate::resume::{
     latest_savepoint, title_of,
 };
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
-use crate::session::{Session, write_json_atomic};
+use crate::session::{Session, SkillPlaces, write_json_atomic};
 use crate::shell::{Attached, Ran, UserCommand};
 use crate::transcript::parse_items;
 
@@ -2108,6 +2108,36 @@ fn print_result(result: Result<Vec<u8>, String>) -> i32 {
             1
         }
     }
+}
+
+/// Prints the skills the model may start, with their paths and whole descriptions: those called
+/// `names`, or all if there are none. They are those of a new session, so of the configured
+/// `workdir` (the current directory by default). In a command of a session (`BAREHAND_SESSION`) they
+/// are those of its working directory, wherever the command runs, if the session has the absolute
+/// path. Only reads. Returns the exit code.
+pub fn print_skills(home: &Path, names: &[String]) -> i32 {
+    let session = std::env::var_os("BAREHAND_SESSION").map(PathBuf::from);
+    let list = Config::load(home, session.as_deref(), true)
+        .map_err(|e| e.to_string())
+        .and_then(|loaded| {
+            let mut cfg = loaded.config;
+            // A session saves a relative one as it is, but its commands already start in it.
+            if session.is_some() && cfg.workdir.is_relative() {
+                cfg.workdir = std::env::current_dir()
+                    .map_err(|e| format!("cannot find the current directory: {e}"))?;
+            }
+            let places = SkillPlaces {
+                trust_root: trusted_root(&cfg),
+                workdir: cfg.workdir,
+                user_home: default_user_home(),
+                barehand_home: home.to_path_buf(),
+            };
+            places.describe(names)
+        });
+    if list.as_ref().is_ok_and(String::is_empty) {
+        try_eprintln!("barehand: no skills");
+    }
+    print_result(list.map(|list| sanitize(&list).into_bytes()))
 }
 
 /// Whether no command has run in the `fresh` session yet, after which [`reopen`] fails.

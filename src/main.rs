@@ -282,7 +282,7 @@ enum Cmd {
     /// Read the call trace of a session.
     #[command(subcommand)]
     Trace(TraceCmd),
-    /// Manage the skill that teaches other agents to use barehand.
+    /// List skills, or install the one that teaches other agents to use barehand.
     #[command(subcommand)]
     Skill(SkillCmd),
 }
@@ -325,6 +325,14 @@ enum TraceCmd {
 
 #[derive(Clone, Subcommand)]
 enum SkillCmd {
+    /// Print the name, path, and full description of the skills the model can use in the configured
+    /// `workdir` (the current directory by default), or inside a barehand session, in that session.
+    /// Leaves out those of a folder you do not trust, and those that only you can start.
+    List {
+        /// Only these skills.
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+    },
     /// Copy the skill built into this binary to ~/.agents/skills/barehand/.
     Install {
         /// Install into ./.agents/skills/barehand/ instead.
@@ -1225,6 +1233,9 @@ fn main() {
                 session,
                 *n,
             ));
+        }
+        Some(Cmd::Skill(SkillCmd::List { names })) => {
+            std::process::exit(barehand::cli::print_skills(&barehand_home(), names))
         }
         Some(Cmd::Skill(SkillCmd::Install {
             project,
