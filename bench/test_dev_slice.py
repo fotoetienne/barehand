@@ -64,10 +64,11 @@ def trial(folder: Path, task: str, reward, status, exception=None, model="anthro
         freehand_log(path.parent, "12:00:00 done\n")
 
 
-def freehand_log(folder: Path, text: str) -> None:
+def freehand_log(folder: Path, text: str, *events: dict) -> None:
     path = folder / "agent/harness/log/harness.log"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
+    (path.parent / "journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
 
 
 class Case(unittest.TestCase):
@@ -219,10 +220,18 @@ class NormalizedCostTest(Case):
     def test_a_freehand_trial_that_lost_a_call_is_not_priced(self):
         self.assertIn("log is missing", self.price(FREEHAND)[1])
         retry = "12:00:00 model call failed ({}); retrying in 1s (stream retry 1)\n"
+        last = "12:00:00 model call failed after retrying for 0s: "
+        wrapped = "the connection failed (ConnectionError: Anthropic API connection failed: Connection error. "
         for text, whole in (("12:00:00 done\n", True),
                             (retry.format("HTTP 529"), True),
                             (retry.format("the connection was refused (is the service running?)"), True),
                             (retry.format("the service's address could not be found (DNS)"), True),
+                            (retry.format(wrapped + "([Errno 111] Connection refused))"), True),
+                            (retry.format(wrapped + "([Errno -2] Name or service not known))"), True),
+                            (retry.format(wrapped + "([Errno 104] Connection reset by peer))"), False),
+                            (last + 'HTTP 529: {"type": "overloaded_error"}\n', True),
+                            (last + 'HTTP 200: {"type": "overloaded_error"}\n', False),
+                            (last + "the service did not answer in time\n", False),
                             (retry.format("the service did not answer in time"), False),
                             (retry.format("HTTP 529") + retry.format("the response could not be read"), False),
                             ("12:00:00 crash:\nTraceback\n", False)):
@@ -232,10 +241,35 @@ class NormalizedCostTest(Case):
                 self.assertEqual(cost is not None, whole)
                 self.assertEqual("lost a call" in why, not whole)
 
-    def test_a_freehand_that_logged_nothing_is_priced(self):
-        (self.tmp / "agent/harness/log").mkdir(parents=True)
-        (self.tmp / "agent/harness/log/journal.jsonl").touch()
-        self.assertIsNotNone(self.price(FREEHAND)[0])
+    def test_a_freehand_error_is_priced_only_if_its_cause_costs_nothing(self):
+        freehand_log(self.tmp, "12:00:00 finished: error after 3 turns, $0.10\n")
+        for summary, whole in (("api.anthropic.com answered HTTP 400: bad request", True),
+                               ("api.openai.com is failing (HTTP 503), still after retrying for 9s: busy", True),
+                               ("the model returned no assistant text or tool calls in 3 consecutive responses", True),
+                               ("api.anthropic.com sent a reply that could not be read: HTTP 500", False),
+                               ("No answer from api.anthropic.com: the service did not answer in time", False),
+                               (None, False)):
+            with self.subTest(summary):
+                cost, why = self.price({**FREEHAND, "status": "error", "finish_summary": summary})
+                self.assertEqual(cost is not None, whole)
+                self.assertEqual("lost a call" in why, not whole)
+
+    def test_a_failed_cache_refresh_is_a_lost_call(self):
+        text = {"kind": "tool_call", "args": '"cache_keepalive"'}
+        for event, whole in (({"ok": True, "hit": True}, True), ({"ok": False, "status": 529}, True),
+                             ({"ok": False, "status": None}, False)):
+            with self.subTest(event):
+                freehand_log(self.tmp, "12:00:00 done\n", text, {"kind": "cache_keepalive", **event})
+                cost, why = self.price(FREEHAND)
+                self.assertEqual(cost is not None, whole)
+                self.assertEqual("cache refresh" in why, not whole)
+
+    def test_the_report_mentions_refreshes_that_freehand_does_not_record(self):
+        trial(self.tmp / "b", "a", 1, "done")
+        trial(self.tmp / "f", "a", 1, "done", meta=FREEHAND)
+        trial(self.tmp / "o", "a", 1, "done", meta=FREEHAND, model="openai/gpt-5.4")
+        self.assertIn("lack a few cache reads", self.report("f"))
+        self.assertNotIn("cache reads", self.report("b", "o"))
 
     def test_trials_without_a_result_are_mentioned(self):
         trial(self.tmp / "b/1-set", "a", 1, "done")

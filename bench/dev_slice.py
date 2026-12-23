@@ -143,23 +143,38 @@ def run(args: argparse.Namespace) -> int:
     return status
 
 
-# A line of FreeHand's log about a call whose usage is lost, though it may be billed: the process
-# crashed, or the call is sent again. An HTTP error, or no connection at all, costs nothing.
-FREEHAND_LOST_CALL = re.compile(r"^\S+ (crash:|model call failed \((?!HTTP \d|the connection was refused|"
-                                r"the service's address could not be found))", re.MULTILINE)
+# What FreeHand says about a failed call that cannot be billed: an HTTP error, or no connection. Its
+# Anthropic provider words the latter in its own way, with the cause at the end.
+FREE = (r"HTTP [45]\d\d|the connection was refused|the service's address could not be found|nothing is listening at|"
+        r"the connection failed \(ConnectionError: Anthropic API connection failed: .*(?:Connection refused|"
+        r"Name or service not known|Name does not resolve|Temporary failure in name resolution|"
+        r"No address associated with hostname)")
+# The lines of its log about any other call without usage: a crash, a call sent again, or the last try.
+FREEHAND_LOST_CALL = re.compile(rf"^\S+ (?:crash:|model call failed (?:\(|after retrying for \S+: )(?!{FREE}))",
+                                re.MULTILINE)
+# An error at the end is not always in the log, but the summary names it before the first colon.
+FREEHAND_FREE_ERROR = re.compile(r"[^:]*\bHTTP [45]\d\d\b|the model returned no assistant text")
 
 
-def freehand_incomplete(status: str | None, trial: Path) -> str:
+def freehand_incomplete(meta: dict, trial: Path) -> str:
     """Why FreeHand's counts may lack a call, which it does not save with them, or ""."""
-    if status == "running":
+    if meta.get("status") == "running":
         return "incomplete usage: FreeHand was stopped"
     try:
-        log = (trial / "agent/harness/log/harness.log").read_text(encoding="utf-8", errors="replace")
+        log, journal = ((trial / "agent/harness/log" / name).read_text(encoding="utf-8", errors="replace")
+                        for name in ("harness.log", "journal.jsonl"))
     except FileNotFoundError:
-        # FreeHand makes the file only when it has something to log.
-        saved = (trial / "agent/harness/log/journal.jsonl").is_file()
-        return "" if saved else "FreeHand's log is missing, so lost calls cannot be ruled out"
-    return "incomplete usage: FreeHand lost a call" if FREEHAND_LOST_CALL.search(log) else ""
+        return "FreeHand's log is missing, so lost calls cannot be ruled out"
+    if FREEHAND_LOST_CALL.search(log) or (
+            meta.get("status") == "error" and not FREEHAND_FREE_ERROR.match(meta.get("finish_summary") or "")):
+        return "incomplete usage: FreeHand lost a call"
+    for line in journal.splitlines():
+        if '"cache_keepalive"' in line:
+            event = json.loads(line)
+            # Without an HTTP status, the request may have been answered and billed.
+            if event["kind"] == "cache_keepalive" and not event["ok"] and (event.get("status") or 0) < 400:
+                return "incomplete usage: FreeHand lost a cache refresh"
+    return ""
 
 
 def normalized(model: str | None, usage: dict, trial: Path) -> tuple[float | None, str]:
@@ -172,7 +187,7 @@ def normalized(model: str | None, usage: dict, trial: Path) -> tuple[float | Non
         return None, "no usage"
     if meta.get("usage_complete") is False or meta.get("usage_pending"):
         return None, "incomplete usage"
-    if meta.get("harness") == "freehand" and (why := freehand_incomplete(meta.get("status"), trial)):
+    if meta.get("harness") == "freehand" and (why := freehand_incomplete(meta, trial)):
         return None, why
     written = meta.get("cache_write_tokens")
     if meta.get("harness") == "freehand" and meta.get("version") == MANIFEST["freehand"]["version"]:
@@ -204,7 +219,8 @@ def trials(folder: Path) -> dict[str, dict]:
         model = ((r.get("config") or {}).get("agent") or {}).get("model_name")
         price, unpriced = normalized(model, usage, path.parent)
         found[r["task_name"].split("/")[-1]] = {
-            "model": model, "normalized": price, "unpriced": unpriced,
+            "harness": (usage.get("metadata") or {}).get("harness"), "model": model,
+            "normalized": price, "unpriced": unpriced,
             "reward": rewards.get("reward"), "exception": exception,
             # FreeHand's adapter ignores the exit code, which is an error for these two. barehand's
             # raises an exception instead.
@@ -273,6 +289,10 @@ def report(args: argparse.Namespace) -> int:
         print(f"\nRates of {model}: {rate['source']}, {rate['date']}")
         if "long_context_above" in rate:
             print(f"  Its higher rates for prompts over {rate['long_context_above']:,} tokens are left out.")
+    if any(r["harness"] == "freehand" and str(r["model"]).startswith("anthropic/") and r["normalized"] is not None
+           for rows in jobs.values() for r in rows.values()):
+        print("\nFreeHand refreshes the prompt cache during long commands. It does not record a refresh that is still "
+              "running\nwhen the command ends, so its cost can lack a few cache reads.")
     print("\ntask | " + " | ".join(jobs))
     for task in tasks:
         print(f"{task} | " + " | ".join(cell(rows.get(task)) for rows in jobs.values()))
