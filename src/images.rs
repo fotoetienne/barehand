@@ -355,11 +355,25 @@ pub fn materialize_path_image(
     provider: ProviderKind,
     max_bytes: usize,
 ) -> Value {
+    materialize_unless_cancelled(block, images_dir, workdir, provider, max_bytes, &|| false)
+}
+
+/// [`materialize_path_image`]. If `cancelled` says so, the image may be left as large as it is.
+pub(crate) fn materialize_unless_cancelled(
+    block: &Value,
+    images_dir: &Path,
+    workdir: &Path,
+    provider: ProviderKind,
+    max_bytes: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Value {
     let cache_control = block.get("cache_control");
     match load_image_bytes(block, images_dir, workdir, max_bytes) {
         Ok((bytes, mime)) => {
             let smaller = match provider {
-                ProviderKind::Anthropic => smaller_copy(&bytes, mime, images_dir, max_bytes),
+                ProviderKind::Anthropic => {
+                    smaller_copy(&bytes, mime, images_dir, max_bytes, cancelled)
+                }
                 ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat => None,
             };
             let (bytes, mime) = smaller.unwrap_or((bytes, mime));

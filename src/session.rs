@@ -64,6 +64,10 @@ pub enum SessionError {
     },
 }
 
+/// The name of a temporary file of [`write_bytes_atomic`] starts and ends with these.
+const TEMP_PREFIX: &str = ".barehand.";
+const TEMP_SUFFIX: &str = ".tmp";
+
 /// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
 /// and atomically replaces `target` via rename.
 ///
@@ -89,8 +93,8 @@ pub(crate) fn write_bytes_atomic_if(
     };
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
-        .prefix(".barehand.")
-        .suffix(".tmp")
+        .prefix(TEMP_PREFIX)
+        .suffix(TEMP_SUFFIX)
         .tempfile_in(parent)?;
     tmp.write_all(bytes)?;
     #[cfg(not(test))]
@@ -676,13 +680,14 @@ impl Session {
         if parent_images.is_dir() {
             for entry in std::fs::read_dir(&parent_images)? {
                 let entry = entry?;
+                // The parent may be storing an image: the file can be incomplete, and can vanish.
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX) {
+                    continue;
+                }
                 if entry.file_type()?.is_file() {
-                    let bytes = match std::fs::read(entry.path()) {
-                        Ok(bytes) => bytes,
-                        // The temporary file of an image that the parent has just stored.
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => return Err(SessionError::Io(err)),
-                    };
+                    let bytes = std::fs::read(entry.path())?;
                     write_bytes_atomic(
                         &new_dir
                             .join(".state")
@@ -1734,6 +1739,9 @@ mod tests {
                 .expect("create parent");
         write_bytes_atomic(&parent.images_dir().join("snap.png"), b"img-bytes")
             .expect("seed parent image");
+        // What a parent that is storing an image has for a moment.
+        std::fs::write(parent.images_dir().join(".barehand.x1.tmp"), b"img")
+            .expect("seed temporary file");
 
         let existing =
             Session::create_with_id_source(&sessions_root, &cfg, true, || colliding_id.clone())
@@ -1763,6 +1771,8 @@ mod tests {
             std::fs::read(child.images_dir().join("snap.png")).expect("copied image"),
             b"img-bytes"
         );
+        let copied = std::fs::read_dir(child.images_dir()).expect("child images");
+        assert_eq!(copied.count(), 1, "the temporary file is not copied");
         let child_prompt =
             std::fs::read_to_string(child.dir.join("prompt.md")).expect("child prompt");
         assert!(child_prompt.contains(&child.transcript_path().to_string_lossy().to_string()));

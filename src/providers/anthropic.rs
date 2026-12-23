@@ -2,7 +2,6 @@
 //! breakpoints, the SSE state machine, non-stream validation, digesting, and call pairing.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 use std::time::SystemTime;
 
 use barehand_core::cache_points::{select_cache_breakpoints, validate_ttl_order};
@@ -24,7 +23,7 @@ use crate::config::{
     Config, ProviderKind, base_model, claude_version, default_max_output_tokens, min_cache_tokens,
 };
 use crate::headers::custom_headers;
-use crate::images::{materialize_path_image, wrap_bare_image_item};
+use crate::images::{materialize_path_image, materialize_unless_cancelled, wrap_bare_image_item};
 
 /// Why a cut-off tool call must not run.
 pub const CUT_OFF_REASON: &str = "response cut off before tool input completed";
@@ -85,10 +84,21 @@ impl AnthropicProvider {
                 };
             }
         };
-        let prepared = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return cancelled(),
-            items = with_native_images(ctx) => items,
+        let (images_dir, workdir) = (ctx.images_dir.to_path_buf(), ctx.workdir.to_path_buf());
+        let max_bytes = ctx.cfg.max_image_bytes();
+        let cancel = ctx.cancel.clone();
+        let image = move |block: &Value| {
+            materialize_unless_cancelled(
+                block,
+                &images_dir,
+                &workdir,
+                ProviderKind::Anthropic,
+                max_bytes,
+                &|| cancel.is_cancelled(),
+            )
+        };
+        let Ok(prepared) = with_native_images(ctx, image).await else {
+            return cancelled();
         };
         let body = build_body(&SendContext {
             items: prepared.as_deref().unwrap_or(ctx.items),
@@ -607,7 +617,13 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     let tools: Vec<Value> = ctx.tools.iter().map(wire_tool).collect();
 
     let mut wire = wire_messages(ctx, &|block| {
-        native_image(block, ctx.images_dir, ctx.workdir, cfg.max_image_bytes())
+        materialize_path_image(
+            block,
+            ctx.images_dir,
+            ctx.workdir,
+            ProviderKind::Anthropic,
+            cfg.max_image_bytes(),
+        )
     });
     let final_tools = cfg
         .request_extra
@@ -764,31 +780,22 @@ pub(crate) fn wire_indices(ctx: &SendContext<'_>) -> Vec<Option<usize>> {
     wire_messages(ctx, &|_| json!({"type": "text", "text": "image"})).transcript_to_wire
 }
 
-/// The native block for a `path` image block.
-fn native_image(block: &Value, images_dir: &Path, workdir: &Path, max_bytes: usize) -> Value {
-    materialize_path_image(
-        block,
-        images_dir,
-        workdir,
-        ProviderKind::Anthropic,
-        max_bytes,
-    )
-}
-
-/// The items of `ctx` with native blocks for their `path` images, or `None` if they have none.
-/// Works on a thread of its own, since a large image can take seconds the first time. If that
-/// fails, the result is `None` too, and [`build_body`] does the work.
-async fn with_native_images(ctx: &SendContext<'_>) -> Option<Vec<Value>> {
+/// The items of `ctx` with the native blocks that `image` makes for their `path` images, or
+/// `None` if they have none. Works on a thread of its own, since a large image can take seconds
+/// the first time. If that fails, the result is `None` too, and [`build_body`] does the work.
+/// Does not wait for the thread once `ctx` is cancelled, which is the only error.
+async fn with_native_images(
+    ctx: &SendContext<'_>,
+    image: impl Fn(&Value) -> Value + Send + 'static,
+) -> Result<Option<Vec<Value>>, ModelError> {
     if !ctx.items.iter().any(has_path_image) {
-        return None;
+        return Ok(None);
     }
     let mut items: Vec<Value> = ctx.items.iter().map(wrap_bare_image_item).collect();
-    let (images_dir, workdir) = (ctx.images_dir.to_path_buf(), ctx.workdir.to_path_buf());
-    let max_bytes = ctx.cfg.max_image_bytes();
     let cancel = ctx.cancel.clone();
     let (done, result) = tokio::sync::oneshot::channel();
     // Not `spawn_blocking`: the runtime would wait for it at exit.
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("images".into())
         .spawn(move || {
             let blocks = items
@@ -796,18 +803,24 @@ async fn with_native_images(ctx: &SendContext<'_>) -> Option<Vec<Value>> {
                 .filter_map(|item| item.get_mut("content")?.as_array_mut())
                 .flatten();
             for block in blocks {
-                materialize_images(block, &|image| {
+                materialize_images(block, &|b| {
                     // Nobody waits for the result any more.
                     if cancel.is_cancelled() {
-                        return image.clone();
+                        return b.clone();
                     }
-                    native_image(image, &images_dir, &workdir, max_bytes)
+                    image(b)
                 });
             }
             let _ = done.send(items);
-        })
-        .ok()?;
-    result.await.ok()
+        });
+    if worker.is_err() {
+        return Ok(None);
+    }
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => Err(ModelError::cancelled()),
+        items = result => Ok(items.ok()),
+    }
 }
 
 /// Whether [`materialize_images`] has something to replace in `item`.
@@ -1556,6 +1569,45 @@ fn parse_usage(usage: &Value, ttl: CacheTtl) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime has one thread, so this also shows that the image is made on another.
+    #[tokio::test]
+    async fn a_cancelled_request_does_not_wait_for_an_image() {
+        let cfg = Config::default();
+        let meta = crate::config::Meta::new(String::new(), String::new(), 0.0, None);
+        let image = json!({"type": "image", "path": "a.png"});
+        let items = [json!({"role": "user", "content": [image.clone(), image]})];
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ctx = SendContext {
+            cfg: &cfg,
+            meta: &meta,
+            system_prompt: "",
+            tools: &[],
+            items: &items,
+            workdir: std::path::Path::new(""),
+            images_dir: std::path::Path::new(""),
+            trace: None,
+            observer: None,
+            on_abandoned: None,
+            cancel: cancel.clone(),
+        };
+        let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let make = move |block: &Value| {
+            started.send(()).unwrap();
+            may_finish.recv().unwrap();
+            block.clone()
+        };
+        let (prepared, ()) = tokio::join!(with_native_images(&ctx, make), async {
+            has_started.recv().await.unwrap();
+            cancel.cancel();
+        });
+        // The worker still waits here.
+        assert!(prepared.unwrap_err().is_cancelled());
+        finish.send(()).unwrap();
+        // It ends without starting the second image, and drops its sender.
+        assert_eq!(has_started.recv().await, None);
+    }
 
     #[test]
     fn models_that_cannot_turn_thinking_off() {

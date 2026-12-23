@@ -712,20 +712,37 @@ mod smaller_copies {
         let sha = block["snapshot"]["sha256"].as_str().unwrap();
         assert_eq!(
             files(&env),
-            [format!("{sha}.3000px.png"), format!("{sha}.png")]
+            [
+                format!("{sha}.3000px.png"),
+                format!("{sha}.3000px.png.sha256"),
+                format!("{sha}.png")
+            ]
         );
 
         // What is stored is what is sent, so it was not made again.
         let copy = env.images().join(format!("{sha}.3000px.png"));
         let other = encoded(halves(3000, 7), ImageFormat::Png);
+        let digest = env.images().join(format!("{sha}.3000px.png.sha256"));
+        let made = fs::read(&copy).unwrap();
+        let made_digest = fs::read(&digest).unwrap();
         fs::write(&copy, &other).unwrap();
+        fs::write(&digest, barehand::session::sha256_hex(&other)).unwrap();
         let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
         assert_eq!(bytes, other);
 
-        for damaged in [&b""[..], b"text", &png(4000, 10, 0)] {
+        // Also with an intact header, which has the dimensions.
+        let mut flipped = made.clone();
+        flipped[made.len() / 2] ^= 1;
+        for damaged in [&b""[..], &made[..33], &made[..made.len() - 1], &flipped] {
             fs::write(&copy, damaged).unwrap();
+            fs::write(&digest, &made_digest).unwrap();
             assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);
-            assert_ne!(fs::read(&copy).unwrap(), damaged);
+            assert_eq!(fs::read(&copy).unwrap(), made);
+        }
+        for damaged in [&b""[..], b"text"] {
+            fs::write(&digest, damaged).unwrap();
+            assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);
+            assert_eq!(fs::read(&digest).unwrap(), made_digest);
         }
         fs::remove_file(&copy).unwrap();
         assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);

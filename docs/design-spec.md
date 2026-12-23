@@ -49,7 +49,7 @@ $BAREHAND_SESSION/
     switch_edits.unreported     # Names of the switch_edit and stale_edit files that were not reported yet
     inflight.json               # Current turn's assistant tool calls written atomically before running bash
     images/                     # Immutable content-addressed snapshots (<sha256>.<ext>) of path images,
-                                # and smaller copies for Anthropic (<sha256>.3000px.<ext>)
+                                # and smaller copies for Anthropic (<sha256>.3000px.<ext>, with its own digest in <name>.sha256)
     session.lock                # Advisory non-blocking exclusive file lock (std::fs::File::try_lock)
     last_error.txt              # Panic or crash diagnostics written on unexpected exit
 ```
@@ -561,7 +561,7 @@ Because there is no separate image tool, the model inspects local screenshots or
 
 - **Smaller copies of large images for Anthropic.** With more than 20 images in a request, Anthropic refuses an image that is too large, whatever turn it is from; up to 3000 pixels on a side always work. So with the `anthropic` provider, a `path` image with a side over 3000 pixels is sent as a copy whose longest side is 3000 pixels, with the same proportions. Coordinates that the model gives for such an image therefore refer to the smaller copy.
   - It happens from the first request on, however many images there are, so the history does not change when the 21st image comes and the prompt cache is kept.
-  - The copy is stored as `.state/images/<sha256>.3000px.<ext>`, named after the original, and used again for each request, also after a resume and in a fork. The snapshot and `transcript.json` stay as they are, and the other providers get the original.
+  - The copy is stored as `.state/images/<sha256>.3000px.<ext>`, named after the original, with its own digest in a file next to it that ends in `.sha256`. As long as the two fit, it is used again for each request, also after a resume and in a fork. The snapshot and `transcript.json` stay as they are, and the other providers get the original.
   - It is a JPEG if the original is a JPEG or an opaque lossy WEBP, and otherwise a PNG. If the PNG is over the size limit (`image_max_bytes` or its default), it is a JPEG too, with transparent areas on white. JPEG quality goes down from 90 to 50 until the file fits. An image with few colors can grow, since resizing adds colors: if an opaque PNG copy is larger than both the original and 1 MB, and a JPEG of quality 90 is smaller, the JPEG is used.
   - The EXIF orientation is not applied, since Anthropic ignores metadata. Only the first frame of an animation is used.
   - The image is sent as it is if it cannot be decoded, if it takes more than 512 MB when decoded, or if no copy fits the size limit. (Decoding and resizing need further memory, together up to about 1 GB for 8000x8000 pixels. A JPEG that is cut off can often be decoded in part, and then the copy shows that part.) So is one over 8000 pixels, which can only be in the transcript when the model or another provider's session put it there; the API refuses it.
