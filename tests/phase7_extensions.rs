@@ -4,10 +4,12 @@
 mod mock_server;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use barehand::agent::{Agent, HeadlessOutcome};
-use barehand::config::{Config, PricingRate, ProviderKind, SessionStatus};
+use barehand::config::{Config, PricingRate, PromptOverride, ProviderKind, SessionStatus};
+use barehand::events::AgentEvent;
 use barehand::extensions::compaction::CompactionOutcome;
 use mock_server::{MockServer, Reply};
 use serde_json::{Value, json};
@@ -244,6 +246,126 @@ async fn a_context_over_the_threshold_is_compacted_before_the_next_request() {
     assert_eq!(agent.meta().model_calls, 4);
     assert_eq!(agent.meta().turn, 3);
     assert_eq!(agent.meta().input_tokens, 400);
+}
+
+/// The prompt alone takes about 10,000 of the 12,000 tokens, and compaction cannot shrink it.
+#[tokio::test]
+async fn a_large_prompt_does_not_make_every_turn_compact() {
+    let run = |id: &str, tokens: u64, command: &str| {
+        let args = json!({"command": command}).to_string();
+        let call = json!([{"type": "function_call", "status": "completed", "call_id": id,
+                           "name": "bash", "arguments": args}]);
+        completed_with(tokens, call)
+    };
+    let long = "printf '%08000d' 0";
+    let env = Env::new(vec![
+        run("c1", 10_300, long),
+        run("c2", 12_400, long),
+        say(SUMMARY),
+        // Over the limit again right away, and there is something to compact.
+        run("c3", 12_600, "printf '%02400d' 0"),
+        completed_with(
+            13_300,
+            json!([{"type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "all done"}]}]),
+        ),
+    ])
+    .await;
+    let mut agent = Agent::create(env.root.path().join("sessions"), env.cfg(Some(12_000)))
+        .barehand_home(env.root.path().join("home"))
+        .prompt_override(PromptOverride::Replace("p ".repeat(20_000)))
+        .task("do the task")
+        .build()
+        .unwrap();
+    assert_eq!(agent.run_headless().await.unwrap().summary, "all done");
+    assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+    let journal = std::fs::read_to_string(agent.session().dir.join("log/journal.jsonl")).unwrap();
+    let entry = journal
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["kind"] == "compaction")
+        .unwrap();
+    // The real size is about 12,400.
+    let after = entry["tokens_after"].as_u64().unwrap();
+    assert!((11_500..13_500).contains(&after), "{entry}");
+}
+
+#[tokio::test]
+async fn an_automatic_compaction_says_when_it_starts() {
+    for (threshold, replies) in [
+        (Some(1_500), vec![say(SUMMARY)]),
+        (None, vec![overflow(), say(SUMMARY)]),
+    ] {
+        let mut all = vec![long_output("c1"), long_output("c2")];
+        all.extend(replies);
+        all.push(say("all done"));
+        let env = Env::new(all).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = seen.clone();
+        let mut agent = Agent::create(env.root.path().join("sessions"), env.cfg(threshold))
+            .barehand_home(env.root.path().join("home"))
+            .task("do the task")
+            .on_event(move |event| {
+                if let AgentEvent::Recovery { action, .. } = event {
+                    events.lock().unwrap().push(action);
+                }
+            })
+            .build()
+            .unwrap();
+        agent.run_headless().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["compact_start", "compact"]);
+    }
+}
+
+#[tokio::test]
+async fn a_chat_history_is_compacted() {
+    let reply = |message: Value, finish: &str| {
+        Reply::json(&json!({
+            "model": "gpt-5.4",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }))
+    };
+    let call = |id: &str| {
+        let args = json!({"command": format!("echo {id}; printf '%08000d' 0")}).to_string();
+        let calls = json!([{"id": id, "type": "function",
+                            "function": {"name": "bash", "arguments": args}}]);
+        reply(
+            json!({"role": "assistant", "content": null, "tool_calls": calls}),
+            "tool_calls",
+        )
+    };
+    let text = |text: &str| reply(json!({"role": "assistant", "content": text}), "stop");
+    let env = Env::new(vec![
+        call("c1"),
+        call("c2"),
+        text(SUMMARY),
+        text("all done"),
+    ])
+    .await;
+    let mut cfg = env.cfg(Some(1_500));
+    cfg.provider = ProviderKind::OpenaiChat;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.summary, "all done");
+    assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+
+    let summary = env.server.requests()[2].json();
+    assert!(summary.get("tools").is_none_or(|t| t == &json!([])));
+    assert!(summary["messages"].to_string().contains("echo c1"));
+
+    let next = env.server.requests()[3].json();
+    let roles: Vec<&str> = next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .filter(|role| *role != "system")
+        .collect();
+    // The task and the summary, then the last call with its result and the status line.
+    assert_eq!(roles, ["user", "user", "assistant", "tool", "user"]);
+    let next = next["messages"].to_string();
+    assert!(next.contains(SUMMARY) && next.contains("echo c2") && !next.contains("echo c1"));
+    assert!(!agent.meta().transcript_edit_pending);
 }
 
 #[tokio::test]

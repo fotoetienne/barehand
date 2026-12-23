@@ -511,7 +511,8 @@ impl TranscriptStore {
         true
     }
 
-    /// Replaces the history, whose context is `tokens_before` large, with `items`, a shorter
+    /// Replaces the history, whose context is `tokens_before` large, `fixed_tokens` of them for the
+    /// prompt and the tools, with `items`, a shorter
     /// version of it made by the harness, and returns the estimated size of its context. It counts
     /// as an edit that is still to be accepted: if the API rejects it, a rollback restores
     /// `last_good` and everything added since, as they were before.
@@ -524,6 +525,7 @@ impl TranscriptStore {
         meta: &mut Meta,
         items: Vec<Value>,
         tokens_before: u64,
+        fixed_tokens: u64,
     ) -> u64 {
         self.record_tail();
         let was_pending = meta.transcript_edit_pending;
@@ -533,7 +535,9 @@ impl TranscriptStore {
             self.baseline_tokens = self.context_est;
             meta.cache_anchors.clone()
         };
-        let tokens = scale_tokens(tokens_before, &self.items, &items);
+        // The prompt and the tools do not shrink with the history.
+        let fixed = fixed_tokens.min(tokens_before);
+        let tokens = fixed + scale_tokens(tokens_before - fixed, &self.items, &items);
         let grew_context = was_pending
             && meta.edit_grew_context
             && self.baseline_tokens.is_none_or(|before| tokens > before);
@@ -1329,6 +1333,14 @@ fn strip_item(item: &Value, stub: &dyn Fn(&Map<String, Value>) -> Value) -> Valu
         }
     }
     out
+}
+
+/// The path of every image in `item`. `None` for one without a path.
+pub(crate) fn image_paths(item: &Value) -> Vec<Option<&str>> {
+    image_blocks(item)
+        .into_iter()
+        .map(|block| block.get("path").and_then(Value::as_str))
+        .collect()
 }
 
 fn count_images(items: &[Value]) -> usize {

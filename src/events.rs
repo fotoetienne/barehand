@@ -26,8 +26,9 @@ pub(crate) const UNDO_SWITCH: &str = "undo_switch";
 /// The `action` of the [`AgentEvent::Recovery`] about an image that a queued message goes without.
 pub(crate) const IMAGE_NOT_STORED: &str = "image_not_stored";
 
-/// The `action` of the [`AgentEvent::Recovery`] about an automatic compaction, and about one that
-/// failed.
+/// The `action` of the [`AgentEvent::Recovery`] about an automatic compaction that starts, one that
+/// is done, and one that failed.
+pub(crate) const COMPACTING: &str = "compact_start";
 pub(crate) const COMPACTED: &str = "compact";
 pub(crate) const COMPACTION_FAILED: &str = "compact_failed";
 

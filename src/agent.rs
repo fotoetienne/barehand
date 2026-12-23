@@ -1135,7 +1135,8 @@ impl Agent {
             // What the estimate leaves out, such as the prompt, does not grow with the history.
             Some((tokens, then)) if now >= then => tokens + (now - then),
             Some((tokens, then)) => {
-                (u128::from(tokens) * u128::from(now) / u128::from(then)) as u64
+                let fixed = self.fixed_tokens().min(tokens);
+                fixed + (u128::from(tokens - fixed) * u128::from(now) / u128::from(then)) as u64
             }
             None => self.context_tokens().max(now + self.fixed_tokens()),
         }
@@ -2889,9 +2890,10 @@ impl Agent {
         items: Vec<Value>,
         tokens_before: u64,
     ) -> Result<u64, AgentError> {
+        let fixed = self.fixed_tokens();
         let tokens = self
             .store
-            .replace_items(&mut self.session.meta, items, tokens_before);
+            .replace_items(&mut self.session.meta, items, tokens_before, fixed);
         self.commit(false)?;
         Ok(tokens)
     }
