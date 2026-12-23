@@ -246,6 +246,22 @@ impl Env {
         // SAFETY: the pid is our own live child.
         assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
     }
+
+    /// Waits until `sig` has reached the process: the kernel makes one signal of two that wait at
+    /// the same time. Only Linux tells; elsewhere this returns at once.
+    async fn signal_taken(&self, term: &Term, sig: i32) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let status = format!("/proc/{}/status", self.read("pid").trim());
+        wait_until("the signal to be taken", term, || {
+            let status = std::fs::read_to_string(&status).unwrap();
+            let waiting = status.lines().find_map(|l| l.strip_prefix("ShdPnd:"));
+            let waiting = u64::from_str_radix(waiting.unwrap().trim(), 16).unwrap();
+            waiting & (1 << (sig - 1)) == 0
+        })
+        .await;
+    }
 }
 
 /// Collects the terminal output, draws it on `screen`, and answers what a terminal answers: the
@@ -2268,10 +2284,20 @@ async fn end_without_output(signals: &[libc::c_int], code: &str) {
     term.keys("run\r");
     wait_until("the output", &term, || term.paused.load(Ordering::SeqCst)).await;
     std::fs::write(env.path("work/end"), "").unwrap();
-    wait_until("the last reply", &term, || env.server.request_count() == 2).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Saved at the very end of the turn. A signal that still comes before the editor is told to stop
+    // counts just the same.
+    wait_until("the end of the turn", &term, || {
+        let mut sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+        let meta = sessions.next().unwrap().unwrap().path();
+        let meta = std::fs::read_to_string(meta.join(".state/meta.json")).unwrap();
+        serde_json::from_str::<Value>(&meta).unwrap()["status"] == "replied"
+    })
+    .await;
     for (i, signal) in signals.iter().enumerate() {
         if i > 0 {
+            env.signal_taken(&term, signals[i - 1]).await;
+            // Only now, because the same signal soon after it was taken counts as a copy. Also time
+            // in which the first one could wrongly end the process.
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert_eq!(env.read("code"), "");
         }

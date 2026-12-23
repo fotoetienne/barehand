@@ -368,10 +368,11 @@ impl Input {
         }
         // The signal of a `Ctrl-C` in the last moment belongs to the turn too. At the prompt it
         // would clear the draft.
-        if control.late_interrupt.swap(false, Ordering::SeqCst)
-            && let Ok(sig) = tokio::time::timeout(LATE_SIGNAL, signals.next()).await
-        {
-            caught(&mut stopped, sig);
+        if control.late_interrupt.swap(false, Ordering::SeqCst) {
+            let end = tokio::time::Instant::now() + LATE_SIGNAL;
+            while let Ok(sig) = tokio::time::timeout_at(end, signals.next()).await {
+                caught(&mut stopped, sig);
+            }
         }
         printer.print_directly();
         if let Source::Editor(e) = &mut self.source {
@@ -552,12 +553,14 @@ impl Input {
             }
         };
         let code = status.code();
-        // The `Ctrl-C` that ended it must not abandon the next prompt.
-        if (status.signal() == Some(libc::SIGINT) || code == Some(128 + libc::SIGINT))
-            && let Ok(sig) = tokio::time::timeout(LATE_SIGNAL, signals.next()).await
-            && sig.ends_session()
-        {
-            caught.get_or_insert(sig);
+        // The `Ctrl-C` that ended it must not abandon the next prompt, however often it was pressed.
+        if status.signal() == Some(libc::SIGINT) || code == Some(128 + libc::SIGINT) {
+            let end = tokio::time::Instant::now() + LATE_SIGNAL;
+            while let Ok(sig) = tokio::time::timeout_at(end, signals.next()).await {
+                if sig.ends_session() {
+                    caught.get_or_insert(sig);
+                }
+            }
         }
         if guard.is_some() {
             // A shell reports a signal that ended its child as a code above 128.
