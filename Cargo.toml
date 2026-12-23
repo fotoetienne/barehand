@@ -46,6 +46,7 @@ futures-util = "0.3"
 glob-match = "0.2"
 hex = "0.4"
 httpdate = "1.0"
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 indexmap = { version = "2.6", features = ["serde"] }
 libc = "0.2"
 # The styles in the API of `reedline`.

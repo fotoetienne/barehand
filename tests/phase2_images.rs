@@ -595,3 +595,236 @@ fn symlinked_cache_entry_is_not_a_pinned_snapshot() {
     assert!(is_unsent(&out), "{out}");
     assert!(out["text"].as_str().unwrap().contains("not a regular file"));
 }
+
+/// Real images, larger than Anthropic takes when a request has many.
+mod smaller_copies {
+    use super::*;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+
+    fn encoded(image: impl Into<DynamicImage>, format: ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.into().write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    /// Left half red, right half blue.
+    fn halves(w: u32, h: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, _| {
+            Rgb(if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] })
+        })
+    }
+
+    /// Does not compress.
+    fn noise(w: u32, h: u32, alpha: u8) -> RgbaImage {
+        let mut state = 1u32;
+        RgbaImage::from_fn(w, h, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [_, r, g, b] = state.to_le_bytes();
+            Rgba([r, g, b, alpha])
+        })
+    }
+
+    fn block(env: &Env, name: &str, bytes: &[u8]) -> Value {
+        env.write(name, bytes);
+        let mut items = [json!({"type": "image", "path": name})];
+        assert_eq!(env.snap(&mut items).snapshotted, 1);
+        let [item] = items;
+        item
+    }
+
+    fn sent(wire: &Value) -> (String, Vec<u8>) {
+        let source = &wire["source"];
+        let data = source["data"].as_str().unwrap_or_else(|| panic!("{wire}"));
+        (
+            source["media_type"].as_str().unwrap().to_string(),
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+        )
+    }
+
+    fn files(env: &Env) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(env.images())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn each_format_is_shrunk_for_anthropic_only() {
+        for (name, format, mime) in [
+            ("a.png", ImageFormat::Png, "image/png"),
+            ("a.gif", ImageFormat::Gif, "image/png"),
+            // The encoder only writes lossless ones.
+            ("a.webp", ImageFormat::WebP, "image/png"),
+            ("a.jpg", ImageFormat::Jpeg, "image/jpeg"),
+        ] {
+            let env = Env::new();
+            let original = encoded(halves(4000, 40), format);
+            let block = block(&env, name, &original);
+            let before = block.clone();
+            let (sent_mime, copy) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+            assert_eq!(sent_mime, mime, "{name}");
+            let decoded = image::load_from_memory(&copy).unwrap().into_rgb8();
+            assert_eq!(decoded.dimensions(), (3000, 30), "{name}");
+            let near = |x, want: [u8; 3]| {
+                let got = decoded.get_pixel(x, 15).0;
+                (0..3).all(|i| got[i].abs_diff(want[i]) < 12)
+            };
+            assert!(near(300, [255, 0, 0]) && near(2700, [0, 0, 255]), "{name}");
+
+            assert_eq!(block, before);
+            let chat = env.mat(&block, ProviderKind::OpenaiChat, MAX);
+            let url = chat["image_url"]["url"].as_str().unwrap();
+            assert!(url.ends_with(&b64(&original)), "{name}");
+            let responses = env.mat(&block, ProviderKind::OpenaiResponses, MAX);
+            let url = responses["image_url"].as_str().unwrap();
+            assert!(url.ends_with(&b64(&original)), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_side_from_3001_to_8000_pixels_is_shrunk() {
+        for (w, h, want) in [
+            (3000, 3, (3000, 3)),
+            (3001, 3, (3000, 3)),
+            (2, 3001, (2, 3000)),
+            (8000, 1, (3000, 1)),
+            (8001, 1, (8001, 1)),
+        ] {
+            let env = Env::new();
+            let original = encoded(halves(w, h), ImageFormat::Png);
+            let block = block(&env, "a.png", &original);
+            let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+            assert_eq!(parse_image_dimensions(&bytes), Some(want), "{w}x{h}");
+            assert_eq!(bytes == original, (w, h) == want, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_copy_is_kept_and_made_again_if_it_is_unusable() {
+        let env = Env::new();
+        let block = block(&env, "a.png", &encoded(halves(3300, 11), ImageFormat::Png));
+        let first = env.mat(&block, ProviderKind::Anthropic, MAX);
+        let sha = block["snapshot"]["sha256"].as_str().unwrap();
+        assert_eq!(
+            files(&env),
+            [format!("{sha}.3000px.png"), format!("{sha}.png")]
+        );
+
+        // What is stored is what is sent, so it was not made again.
+        let copy = env.images().join(format!("{sha}.3000px.png"));
+        let other = encoded(halves(3000, 7), ImageFormat::Png);
+        fs::write(&copy, &other).unwrap();
+        let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        assert_eq!(bytes, other);
+
+        for damaged in [&b""[..], b"text", &png(4000, 10, 0)] {
+            fs::write(&copy, damaged).unwrap();
+            assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);
+            assert_ne!(fs::read(&copy).unwrap(), damaged);
+        }
+        fs::remove_file(&copy).unwrap();
+        assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_stored_is_sent() {
+        let env = Env::new();
+        let block = block(&env, "a.png", &encoded(halves(3300, 11), ImageFormat::Png));
+        let sha = block["snapshot"]["sha256"].as_str().unwrap();
+        // A directory in its place can be neither read nor replaced.
+        fs::create_dir(env.images().join(format!("{sha}.3000px.png"))).unwrap();
+        let first = env.mat(&block, ProviderKind::Anthropic, MAX);
+        let (_, bytes) = sent(&first);
+        assert_eq!(parse_image_dimensions(&bytes), Some((3000, 10)));
+        assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_decoded_is_sent_as_it_is() {
+        let env = Env::new();
+        let mut cut = encoded(noise(3100, 20, 255), ImageFormat::Png);
+        cut.truncate(cut.len() / 2);
+        for (name, bytes) in [("header.png", png(4000, 4000, 0)), ("cut.png", cut)] {
+            let block = block(&env, name, &bytes);
+            let wire = env.mat(&block, ProviderKind::Anthropic, MAX);
+            assert_eq!(sent(&wire).1, bytes, "{name}");
+        }
+        assert_eq!(files(&env).len(), 2);
+    }
+
+    #[test]
+    fn the_copy_fits_the_size_limit() {
+        // Few colors, so the file is small, but the pixels between them in the copy are not.
+        let mut dots = noise(3700, 100, 255);
+        for pixel in dots.pixels_mut() {
+            pixel.0 = if pixel.0[2] < 128 {
+                [0, 0, 0, 0]
+            } else {
+                [255; 4]
+            };
+        }
+        let env = Env::new();
+        let mut original = Vec::new();
+        let encoder = PngEncoder::new_with_quality(
+            &mut original,
+            CompressionType::Default,
+            FilterType::NoFilter,
+        );
+        dots.write_with_encoder(encoder).unwrap();
+        let block = block(&env, "a.png", &original);
+        let (mime, large) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        assert_eq!(mime, "image/png");
+        assert!(large.len() > original.len());
+
+        let (mime, copy) = sent(&env.mat(&block, ProviderKind::Anthropic, large.len() - 1));
+        assert_eq!(mime, "image/jpeg");
+        assert!(copy.len() < large.len());
+        // Transparent areas are white, like the dots.
+        let decoded = image::load_from_memory(&copy).unwrap().into_luma8();
+        assert_eq!(decoded.dimensions(), (3000, 81));
+        let sum: u64 = decoded.pixels().map(|p| u64::from(p.0[0])).sum();
+        let mean = sum / (3000 * 81);
+        assert!(mean > 200, "{mean}");
+    }
+
+    #[test]
+    fn exif_orientation_is_not_applied() {
+        let env = Env::new();
+        let jpeg = encoded(halves(3200, 16), ImageFormat::Jpeg);
+        // An APP1 segment with orientation 6 (rotate by 90 degrees).
+        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        exif.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut rotated = jpeg[..2].to_vec();
+        rotated.extend(jpeg_segment(0xE1, &exif));
+        rotated.extend_from_slice(&jpeg[2..]);
+        let block = block(&env, "a.jpg", &rotated);
+        let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        assert_eq!(parse_image_dimensions(&bytes), Some((3000, 15)));
+        assert!(!bytes.windows(4).any(|w| w == b"Exif"));
+    }
+
+    #[test]
+    fn the_first_frame_of_an_animation_is_used() {
+        use image::codecs::gif::GifEncoder;
+        let env = Env::new();
+        let mut gif = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif);
+            for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                let frame = RgbaImage::from_pixel(3100, 4, Rgba(color));
+                encoder.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        let block = block(&env, "a.gif", &gif);
+        let (_, bytes) = sent(&env.mat(&block, ProviderKind::Anthropic, MAX));
+        let decoded = image::load_from_memory(&bytes).unwrap().into_rgb8();
+        let [r, _, b] = decoded.get_pixel(1500, 2).0;
+        assert!(r > 240 && b < 15, "{r} {b}");
+    }
+}

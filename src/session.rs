@@ -677,7 +677,12 @@ impl Session {
             for entry in std::fs::read_dir(&parent_images)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
-                    let bytes = std::fs::read(entry.path())?;
+                    let bytes = match std::fs::read(entry.path()) {
+                        Ok(bytes) => bytes,
+                        // The temporary file of an image that the parent has just stored.
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(SessionError::Io(err)),
+                    };
                     write_bytes_atomic(
                         &new_dir
                             .join(".state")

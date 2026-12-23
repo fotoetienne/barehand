@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::ProviderKind;
 use crate::session::{sha256_hex, write_bytes_atomic};
+use crate::shrink::smaller_copy;
 
 /// Counts reported to the transcript store after a snapshot pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -216,17 +217,20 @@ pub(crate) fn store_snapshot(
 /// Symlinks and hard-linked files are refused so a cache entry can never alias the source
 /// (overwriting the source would otherwise change the "immutable" snapshot).
 fn cache_matches(target: &Path, sha256: &str, len: usize) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(target) else {
-        return false;
-    };
-    if !meta.is_file() || usize::try_from(meta.len()).ok() != Some(len) || has_other_links(&meta) {
-        return false;
+    read_independent_file(target, len)
+        .is_some_and(|existing| existing.len() == len && sha256_hex(&existing) == sha256)
+}
+
+/// The content of `file` if it is a regular file without other links and has at most `max_bytes`.
+pub(crate) fn read_independent_file(file: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    let fits = usize::try_from(meta.len()).is_ok_and(|len| len <= max_bytes);
+    if !meta.is_file() || !fits || has_other_links(&meta) {
+        return None;
     }
-    // The file may have grown since `metadata`: read at most `len + 1` bytes and re-check.
-    matches!(
-        read_capped(target, len),
-        Ok(existing) if existing.len() == len && sha256_hex(&existing) == sha256
-    )
+    // The file may have grown since `metadata`.
+    let bytes = read_capped(file, max_bytes).ok()?;
+    (bytes.len() <= max_bytes).then_some(bytes)
 }
 
 #[cfg(unix)]
@@ -341,6 +345,9 @@ pub(crate) fn snapshot_file(snapshot: &Value, images_dir: &Path) -> Option<(Stri
 ///
 /// Falling back to the live `path` (snapshot file missing) can send different bytes than the
 /// original turn and bust the prompt cache; callers wiring this up should surface that drift.
+///
+/// For Anthropic, an image with a side over 3000 pixels is replaced by a smaller copy, which is
+/// kept in `images_dir`. Making it can take seconds, so do not call this on an async thread.
 pub fn materialize_path_image(
     block: &Value,
     images_dir: &Path,
@@ -350,7 +357,14 @@ pub fn materialize_path_image(
 ) -> Value {
     let cache_control = block.get("cache_control");
     match load_image_bytes(block, images_dir, workdir, max_bytes) {
-        Ok((bytes, mime)) => encode(provider, mime, &bytes, cache_control),
+        Ok((bytes, mime)) => {
+            let smaller = match provider {
+                ProviderKind::Anthropic => smaller_copy(&bytes, mime, images_dir, max_bytes),
+                ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat => None,
+            };
+            let (bytes, mime) = smaller.unwrap_or((bytes, mime));
+            encode(provider, mime, &bytes, cache_control)
+        }
         Err(reason) => not_sent_text(provider, &reason, cache_control),
     }
 }

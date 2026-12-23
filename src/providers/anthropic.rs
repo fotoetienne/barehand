@@ -2,6 +2,7 @@
 //! breakpoints, the SSE state machine, non-stream validation, digesting, and call pairing.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::time::SystemTime;
 
 use barehand_core::cache_points::{select_cache_breakpoints, validate_ttl_order};
@@ -64,12 +65,13 @@ impl AnthropicProvider {
         single: bool,
     ) -> Retried<NormalizedResponse> {
         // Request prep reads, hashes and encodes images; skip it when cancelled.
+        let cancelled = || Retried {
+            result: Err(ModelError::cancelled()),
+            retry_sleep: std::time::Duration::ZERO,
+            last_attempt_after: std::time::Duration::ZERO,
+        };
         if ctx.cancel.is_cancelled() {
-            return Retried {
-                result: Err(ModelError::cancelled()),
-                retry_sleep: std::time::Duration::ZERO,
-                last_attempt_after: std::time::Duration::ZERO,
-            };
+            return cancelled();
         }
         let headers = match custom_headers(ctx.cfg, ProviderKind::Anthropic) {
             Ok(h) => h,
@@ -83,7 +85,18 @@ impl AnthropicProvider {
                 };
             }
         };
-        let body = build_body(ctx);
+        let prepared = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return cancelled(),
+            items = with_native_images(ctx) => items,
+        };
+        let body = build_body(&SendContext {
+            items: prepared.as_deref().unwrap_or(ctx.items),
+            trace: None,
+            cancel: ctx.cancel.clone(),
+            ..*ctx
+        });
+        drop(prepared);
         let bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,
             Err(e) => {
@@ -593,7 +606,9 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         .unwrap_or_else(|| default_max_output_tokens(model, stream));
     let tools: Vec<Value> = ctx.tools.iter().map(wire_tool).collect();
 
-    let mut wire = wire_messages(ctx);
+    let mut wire = wire_messages(ctx, &|block| {
+        native_image(block, ctx.images_dir, ctx.workdir, cfg.max_image_bytes())
+    });
     let final_tools = cfg
         .request_extra
         .get("tools")
@@ -745,16 +760,72 @@ struct Wire {
 /// The wire index of each transcript item, or `None` for one that is not sent.
 #[cfg(feature = "cli")]
 pub(crate) fn wire_indices(ctx: &SendContext<'_>) -> Vec<Option<usize>> {
-    wire_messages(ctx).transcript_to_wire
+    // Which messages are sent does not depend on what is in an image, so none is read.
+    wire_messages(ctx, &|_| json!({"type": "text", "text": "image"})).transcript_to_wire
 }
 
-/// Sanitize a clone of the transcript items for the wire.
-fn wire_messages(ctx: &SendContext<'_>) -> Wire {
+/// The native block for a `path` image block.
+fn native_image(block: &Value, images_dir: &Path, workdir: &Path, max_bytes: usize) -> Value {
+    materialize_path_image(
+        block,
+        images_dir,
+        workdir,
+        ProviderKind::Anthropic,
+        max_bytes,
+    )
+}
+
+/// The items of `ctx` with native blocks for their `path` images, or `None` if they have none.
+/// Works on a thread of its own, since a large image can take seconds the first time. If that
+/// fails, the result is `None` too, and [`build_body`] does the work.
+async fn with_native_images(ctx: &SendContext<'_>) -> Option<Vec<Value>> {
+    if !ctx.items.iter().any(has_path_image) {
+        return None;
+    }
+    let mut items: Vec<Value> = ctx.items.iter().map(wrap_bare_image_item).collect();
+    let (images_dir, workdir) = (ctx.images_dir.to_path_buf(), ctx.workdir.to_path_buf());
     let max_bytes = ctx.cfg.max_image_bytes();
+    let cancel = ctx.cancel.clone();
+    let (done, result) = tokio::sync::oneshot::channel();
+    // Not `spawn_blocking`: the runtime would wait for it at exit.
+    std::thread::Builder::new()
+        .name("images".into())
+        .spawn(move || {
+            let blocks = items
+                .iter_mut()
+                .filter_map(|item| item.get_mut("content")?.as_array_mut())
+                .flatten();
+            for block in blocks {
+                materialize_images(block, &|image| {
+                    // Nobody waits for the result any more.
+                    if cancel.is_cancelled() {
+                        return image.clone();
+                    }
+                    native_image(image, &images_dir, &workdir, max_bytes)
+                });
+            }
+            let _ = done.send(items);
+        })
+        .ok()?;
+    result.await.ok()
+}
+
+/// Whether [`materialize_images`] has something to replace in `item`.
+fn has_path_image(item: &Value) -> bool {
+    is_path_image(item)
+        || item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(has_path_image))
+}
+
+/// Sanitize a clone of the transcript items for the wire. `image` makes the block that is sent
+/// for a `path` image block.
+fn wire_messages(ctx: &SendContext<'_>, image: &dyn Fn(&Value) -> Value) -> Wire {
     let mut messages = Vec::with_capacity(ctx.items.len());
     let mut transcript_to_wire = Vec::with_capacity(ctx.items.len());
     for item in ctx.items {
-        match wire_message(item, ctx, max_bytes) {
+        match wire_message(item, ctx, image) {
             Some(msg) => {
                 transcript_to_wire.push(Some(messages.len()));
                 messages.push(msg);
@@ -768,7 +839,11 @@ fn wire_messages(ctx: &SendContext<'_>) -> Wire {
     }
 }
 
-fn wire_message(item: &Value, ctx: &SendContext<'_>, max_bytes: usize) -> Option<Value> {
+fn wire_message(
+    item: &Value,
+    ctx: &SendContext<'_>,
+    image: &dyn Fn(&Value) -> Value,
+) -> Option<Value> {
     let mut msg = wrap_bare_image_item(item);
     let obj = msg.as_object_mut()?;
     // Never a mid-conversation `system` message: fold it into a `user` turn.
@@ -787,7 +862,7 @@ fn wire_message(item: &Value, ctx: &SendContext<'_>, max_bytes: usize) -> Option
         .into_iter()
         .filter(keep_block)
         .map(|mut b| {
-            materialize_images(&mut b, ctx, max_bytes);
+            materialize_images(&mut b, image);
             b
         })
         .collect();
@@ -896,21 +971,15 @@ fn is_path_image(block: &Value) -> bool {
         && (block.get("path").is_some() || block.get("snapshot").is_some())
 }
 
-/// Replace `path` image blocks (also inside `tool_result.content`) with native ones.
-fn materialize_images(block: &mut Value, ctx: &SendContext<'_>, max_bytes: usize) {
+/// Replace `path` image blocks (also inside `tool_result.content`) with what `image` returns.
+fn materialize_images(block: &mut Value, image: &dyn Fn(&Value) -> Value) {
     if is_path_image(block) {
-        *block = materialize_path_image(
-            block,
-            ctx.images_dir,
-            ctx.workdir,
-            ProviderKind::Anthropic,
-            max_bytes,
-        );
+        *block = image(block);
     } else if block_type(block) == Some("tool_result")
         && let Some(Value::Array(inner)) = block.get_mut("content")
     {
         for b in inner {
-            materialize_images(b, ctx, max_bytes);
+            materialize_images(b, image);
         }
     }
 }

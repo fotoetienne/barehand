@@ -37,6 +37,7 @@ pub mod session;
 #[cfg(feature = "cli")]
 mod shell;
 pub mod shellenv;
+mod shrink;
 mod switch_undo;
 #[cfg(feature = "cli")]
 mod title;
