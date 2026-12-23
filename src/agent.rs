@@ -360,6 +360,7 @@ enum Source {
 pub struct AgentBuilder {
     source: Source,
     home: Option<PathBuf>,
+    user_home: Option<PathBuf>,
     interactive: bool,
     task: Option<String>,
     config: Option<Config>,
@@ -377,6 +378,7 @@ impl AgentBuilder {
         Self {
             source,
             home: None,
+            user_home: None,
             interactive: false,
             task: None,
             config: None,
@@ -393,6 +395,14 @@ impl AgentBuilder {
     /// `$BAREHAND_HOME` (defaults to the environment variable, then `~/.barehand`).
     pub fn barehand_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.home = Some(home.into());
+        self
+    }
+
+    /// `~`: skills in its `.agents/skills` are the user's own. `None` stands for the default:
+    /// `$HOME`, but nothing if [`AgentBuilder::barehand_home`] is set, so that a program that keeps
+    /// barehand's files elsewhere does not depend on who runs it.
+    pub fn user_home(mut self, home: Option<PathBuf>) -> Self {
+        self.user_home = home;
         self
     }
 
@@ -491,6 +501,10 @@ impl AgentBuilder {
 
     /// Creates or opens the session directory and takes `SessionLock`.
     pub fn build(self) -> Result<Agent, AgentError> {
+        let user_home = match &self.home {
+            Some(_) => self.user_home,
+            None => self.user_home.or_else(default_user_home),
+        };
         let home = self.home.unwrap_or_else(default_home);
         let mut notes: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
@@ -630,6 +644,7 @@ impl AgentBuilder {
             session,
             cfg,
             home,
+            user_home,
             provider,
             store,
             system_prompt,
@@ -672,6 +687,13 @@ pub fn default_home() -> PathBuf {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".barehand"))
         .unwrap_or_else(|| PathBuf::from(".barehand"))
+}
+
+/// `~` as `$HOME` has it. `None` if that is unset or empty.
+pub fn default_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Refuses to open a session whose transcript is recorded to be in the format `format` with
@@ -974,6 +996,8 @@ pub struct Agent {
     session: Session,
     cfg: Config,
     home: PathBuf,
+    /// See [`AgentBuilder::user_home`].
+    user_home: Option<PathBuf>,
     provider: AnyProvider,
     store: TranscriptStore,
     system_prompt: String,
@@ -1071,6 +1095,10 @@ impl Agent {
         &self.home
     }
 
+    pub(crate) fn user_home(&self) -> Option<&Path> {
+        self.user_home.as_deref()
+    }
+
     pub(crate) fn is_interactive(&self) -> bool {
         self.interactive
     }
@@ -1130,6 +1158,7 @@ impl Agent {
     fn generated_context(&self) -> String {
         build_context_block_in(
             &self.cfg.workdir,
+            self.user_home(),
             &self.home,
             trusted_root(&self.cfg).as_deref(),
             &self.cfg,
@@ -1139,7 +1168,8 @@ impl Agent {
     fn report_skipped_context(&self) {
         if let Some(report) = &self.context_skipped
             && trust_decision(&self.cfg.projects, &self.cfg.workdir).is_none()
-            && let Some(skipped) = skipped_context(&self.cfg.workdir, &self.home, &self.cfg)
+            && let Some(skipped) =
+                skipped_context(&self.cfg.workdir, self.user_home(), &self.home, &self.cfg)
         {
             report(&skipped);
         }
@@ -3449,10 +3479,9 @@ impl Agent {
         if self.cfg.no_tools {
             return None;
         }
-        let user_home = std::env::var_os("HOME").filter(|home| !home.is_empty());
         Some(crate::session::SkillPlaces {
             workdir: self.cfg.workdir.clone(),
-            user_home: user_home.map(PathBuf::from),
+            user_home: self.user_home.clone(),
             barehand_home: self.home.clone(),
             trust_root: trusted_root(&self.cfg),
         })

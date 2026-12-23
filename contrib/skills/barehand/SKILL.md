@@ -16,6 +16,8 @@ barehand docs design-spec | awk '/^#### Headless JSONL/{f=1} /^#### RPC/{f=0} f'
 
 Delegate a subtask that stands on its own: a search, a refactor in a separate worktree, a review, or a summary. It keeps the details out of your context and can run on a cheaper model. Don't delegate work that needs your conversation's context, or that you could do in a few commands.
 
+If you run in barehand yourself (`$BAREHAND_SESSION` is set), delegate to it only when the user asks you to.
+
 ```sh
 out=$(mktemp -d)
 printf '%s' "$task" | barehand -p - --max-cost 1 --max-turns 50 \

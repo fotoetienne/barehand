@@ -96,6 +96,7 @@ impl Env {
             .args(args)
             .current_dir(self.work())
             .env("BAREHAND_HOME", self.home())
+            .env("HOME", self.root.path().join("user"))
             .env("BH_TEST_API_KEY", "sk-test")
             .env_remove("BAREHAND_SESSION")
             .env_remove("ANTHROPIC_API_KEY")

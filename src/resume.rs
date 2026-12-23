@@ -413,6 +413,7 @@ impl Agent {
         let root = dir.parent().unwrap_or(Path::new("/"));
         let builder = Agent::create(root, self.config().clone())
             .barehand_home(self.home())
+            .user_home(self.user_home().map(Path::to_path_buf))
             .interactive(self.is_interactive())
             .continues(self.as_prior_session()?);
         let fresh = customize(builder).build()?;

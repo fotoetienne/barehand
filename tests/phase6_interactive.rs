@@ -131,6 +131,8 @@ impl Env {
             .args(extra)
             .current_dir(cwd)
             .env("BAREHAND_HOME", home)
+            // `~`, next to it.
+            .env("HOME", home.with_file_name("user"))
             .env("BH_TEST_API_KEY", API_KEY)
             .env_remove("BAREHAND_SESSION")
             .stdin(Stdio::piped())
@@ -771,6 +773,7 @@ impl Env {
             .args(args)
             .current_dir(cwd)
             .env("BAREHAND_HOME", self.home())
+            .env("HOME", self.root.path().join("user"))
             .env("BH_TEST_API_KEY", API_KEY)
             .env_remove("BAREHAND_SESSION")
             .stdin(stdin);
@@ -1986,6 +1989,7 @@ async fn model_switches_the_provider_and_the_session_can_be_resumed() {
             .args(flags)
             .current_dir(env.work())
             .env("BAREHAND_HOME", env.home())
+            .env("HOME", env.root.path().join("user"))
             .env("BH_TEST_API_KEY", API_KEY)
             .env("BH_TEST_OTHER_KEY", API_KEY)
             .env_remove("BAREHAND_SESSION")
@@ -2159,12 +2163,10 @@ fn user_text(env: &Env, n: usize) -> String {
     parts.filter_map(|c| c["text"].as_str()).collect()
 }
 
-/// Starts the interactive mode with these variables. `~` has nothing in it but what the test puts
-/// there.
+/// Starts the interactive mode with these variables.
 fn spawn_with(env: &Env, vars: &[(&str, &str)], extra: &[&str]) -> Interactive {
     let mut cmd = env.command(&env.work(), &env.home(), extra);
-    cmd.env("HOME", env.root.path().join("user"))
-        .env_remove("VISUAL")
+    cmd.env_remove("VISUAL")
         .env_remove("EDITOR")
         .envs(vars.iter().copied());
     let mut p = Interactive::start(cmd);
@@ -2201,6 +2203,8 @@ async fn a_skill_command_tells_the_model_to_use_the_skill() {
         "{text}"
     );
     assert!(!text.contains("hidden"), "{text}");
+    let listed = format!("- common ({})", common.display());
+    assert!(text.contains(&listed), "{text}");
     // Only the user starts this one.
     p.send("/hidden");
     p.wait_for("reply 1", 1).await;

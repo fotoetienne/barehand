@@ -291,7 +291,7 @@ fn context_block_respects_trust_boundary_and_outermost_first_order() {
     let cfg = Config::defaults(true);
 
     // Untrusted: omits project instructions & project skills, keeps user instructions & user skill
-    let untrusted = build_context_block(&sub, &home, false, &cfg);
+    let untrusted = build_context_block(&sub, None, &home, false, &cfg);
     assert!(untrusted.contains("USER_GLOBAL_INSTR"));
     assert!(untrusted.contains("user version"));
     assert!(!untrusted.contains("ROOT_INSTR"));
@@ -299,7 +299,7 @@ fn context_block_respects_trust_boundary_and_outermost_first_order() {
     assert!(!untrusted.contains("project override"));
 
     // Trusted: includes root before sub (outermost-first), project overrides user skill, hides disabled
-    let trusted = build_context_block(&sub, &home, true, &cfg);
+    let trusted = build_context_block(&sub, None, &home, true, &cfg);
     let root_pos = trusted.find("ROOT_INSTR").expect("root instr present");
     let sub_pos = trusted.find("SUB_INSTR").expect("sub instr present");
     assert!(root_pos < sub_pos, "must load outermost-first");

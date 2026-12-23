@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
-    trust_decision, trust_root, trust_root_by,
+    default_user_home, trust_decision, trust_root, trust_root_by,
 };
 #[cfg(unix)]
 use crate::agent::{HANGUP_WINDOW, HangupWindow};
@@ -714,7 +714,7 @@ fn shown_title(title: Option<&str>, dir: &Path) -> Option<String> {
 /// The sessions as `/resume` shows them on a terminal.
 fn picker_rows(sessions: &[SessionEntry], agent: &Agent) -> Vec<Row> {
     const MAX_PATH: usize = 1_000;
-    let user_home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    let user_home = default_user_home();
     let now = std::time::SystemTime::now();
     let row = |s: &SessionEntry| {
         let dir = s.workdir.as_ref().map_or("?".to_string(), |dir| {
@@ -896,14 +896,19 @@ impl Sessions {
         if let Some(change) = self.prompt_override.as_ref().filter(|_| override_prompt) {
             builder = builder.prompt_override(change.clone());
         }
-        let agent = observe(builder.barehand_home(&self.home).interactive(true))
-            .build()
-            .map_err(|e| {
-                if let Some(dir) = forked {
-                    Session::discard_fork(&dir);
-                }
-                e.to_string()
-            })?;
+        let agent = observe(
+            builder
+                .barehand_home(&self.home)
+                .user_home(default_user_home())
+                .interactive(true),
+        )
+        .build()
+        .map_err(|e| {
+            if let Some(dir) = forked {
+                Session::discard_fork(&dir);
+            }
+            e.to_string()
+        })?;
         self.first_provider.get_or_init(|| agent.config().provider);
         Ok(agent)
     }
@@ -2262,6 +2267,7 @@ fn reopen(ui: &Ui, fresh: &mut Agent, undo: Option<&Undo>) -> Result<Agent, Stri
     let builder = Agent::open(&undo.old)
         .config(fresh.config().clone())
         .barehand_home(&ui.sessions.home)
+        .user_home(default_user_home())
         .interactive(true);
     let mut old = ui.observe(builder).build().map_err(|e| e.to_string())?;
     // Before the old session is saved, so that that is the latest one.

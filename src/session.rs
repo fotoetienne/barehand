@@ -1052,16 +1052,18 @@ fn strip_tool_hints(context: &str) -> Option<String> {
 /// Builds the first-message `<context>` block once at session creation.
 ///
 /// Project instructions (`AGENTS.md` / `CLAUDE.md`) and project skills load only when
-/// `trusted` is true. Git is always invoked with `-c core.fsmonitor=false`.
+/// `trusted` is true. Skills of the user come from `.agents/skills` in `user_home` (`~`) and from
+/// `barehand_home`. Git is always invoked with `-c core.fsmonitor=false`.
 pub fn build_context_block(
     workdir: &Path,
+    user_home: Option<&Path>,
     barehand_home: &Path,
     trusted: bool,
     cfg: &Config,
 ) -> String {
     // Plain "trusted" covers the whole repository, as it always has.
     let root = trusted.then(|| detect_git_root(workdir).unwrap_or_else(|| workdir.to_path_buf()));
-    build_context_block_in(workdir, barehand_home, root.as_deref(), cfg)
+    build_context_block_in(workdir, user_home, barehand_home, root.as_deref(), cfg)
 }
 
 /// [`build_context_block`] with trust limited to `trust_root`: project instructions and
@@ -1072,6 +1074,7 @@ pub fn build_context_block(
 /// `<skills>` (the model cannot open skill files), and `<mcp_servers>`.
 pub fn build_context_block_in(
     workdir: &Path,
+    user_home: Option<&Path>,
     barehand_home: &Path,
     trust_root: Option<&Path>,
     cfg: &Config,
@@ -1130,12 +1133,8 @@ pub fn build_context_block_in(
     }
 
     // <skills> (user skills always; project skills only if trusted, project overrides user)
-    let mut skills: BTreeMap<String, SkillSummary> = BTreeMap::new();
-    for dir in skill_dirs(barehand_home, walk_root.as_deref()) {
-        for s in scan_skills_dir(&dir).into_iter().filter(|s| !s.user_only) {
-            skills.insert(collapse_newlines(&s.name), s);
-        }
-    }
+    let mut skills = find_skills(user_home, barehand_home, walk_root.as_deref());
+    skills.retain(|_, s| !s.user_only);
     if !skills.is_empty() && !cfg.no_tools {
         let lines: Vec<String> = skills
             .iter()
@@ -1162,8 +1161,11 @@ pub fn build_context_block_in(
     format!("<context>\n{}\n</context>", sections.join("\n\n"))
 }
 
+/// Where agents look for skills, below the home directory or a project. The same as in `skill.rs`.
+const AGENTS_SKILLS_DIR: &str = ".agents/skills";
+
 /// Where a project keeps its skills, in ascending priority.
-const PROJECT_SKILL_DIRS: [&str; 2] = [".agents/skills", ".barehand/skills"];
+const PROJECT_SKILL_DIRS: [&str; 2] = [AGENTS_SKILLS_DIR, ".barehand/skills"];
 
 /// Where discovery of project files starts: the Git root when it lies inside `trust_root`, else
 /// `trust_root` itself. `None` if `workdir` is not trusted: trust covers `trust_root` and what is
@@ -1183,19 +1185,36 @@ fn project_root(
     Some(root.unwrap_or(trust_root).to_path_buf())
 }
 
-/// The skill directories the model is told about, in ascending priority. `project_root` is
-/// [`project_root`]'s.
-fn skill_dirs(barehand_home: &Path, project_root: Option<&Path>) -> Vec<PathBuf> {
+/// The directories of the user's own skills, in ascending priority.
+fn user_skill_dirs(
+    user_home: Option<&Path>,
+    barehand_home: &Path,
+) -> impl Iterator<Item = PathBuf> {
+    user_home
+        .map(|home| home.join(AGENTS_SKILLS_DIR))
+        .into_iter()
+        .chain([barehand_home.join("skills")])
+}
+
+/// The skills by name, both for the model and for the user. Of several with the same name, the
+/// one in the directory with the highest priority counts: those of the project go before those of
+/// the user. `project_root` is [`project_root`]'s.
+fn find_skills(
+    user_home: Option<&Path>,
+    barehand_home: &Path,
+    project_root: Option<&Path>,
+) -> BTreeMap<String, SkillSummary> {
     let project = project_root
         .into_iter()
         .flat_map(|root| PROJECT_SKILL_DIRS.map(|rel| root.join(rel)));
-    std::iter::once(barehand_home.join("skills"))
+    user_skill_dirs(user_home, barehand_home)
         .chain(project)
+        .flat_map(|dir| scan_skills_dir(&dir))
+        .map(|s| (collapse_newlines(&s.name), s))
         .collect()
 }
 
-/// Where to look for the skills the user can call. User skills are those in `~/.agents/skills` and in
-/// `barehand_home`; project skills go before them, and count only below `trust_root`, as in
+/// Where to look for the skills the user can call: the same places as in
 /// [`build_context_block_in`].
 #[cfg(feature = "cli")]
 #[derive(Clone)]
@@ -1209,30 +1228,25 @@ pub(crate) struct SkillPlaces {
 
 #[cfg(feature = "cli")]
 impl SkillPlaces {
-    /// Of several skills with the same name, the first one counts.
-    fn skills(&self) -> impl Iterator<Item = SkillSummary> {
+    fn skills(&self) -> BTreeMap<String, SkillSummary> {
         let trust_root = self.trust_root.as_deref();
         let git_root = trust_root.and_then(|_| detect_git_root(&self.workdir));
         let project_root = project_root(&self.workdir, trust_root, git_root.as_deref());
-        let user_home = self
-            .user_home
-            .iter()
-            .map(|home| home.join(".agents/skills"));
-        let mut dirs: Vec<PathBuf> = user_home.collect();
-        dirs.extend(skill_dirs(&self.barehand_home, project_root.as_deref()));
-        dirs.into_iter().rev().flat_map(|dir| scan_skills_dir(&dir))
+        find_skills(
+            self.user_home.as_deref(),
+            &self.barehand_home,
+            project_root.as_deref(),
+        )
     }
 
     /// The `SKILL.md` of the skill the user calls `name`.
     pub(crate) fn find(&self, name: &str) -> Option<PathBuf> {
-        self.skills()
-            .find(|s| collapse_newlines(&s.name) == name)
-            .map(|s| s.path)
+        self.skills().remove(name).map(|s| s.path)
     }
 
     /// The names that [`SkillPlaces::find`] finds.
     pub(crate) fn names(&self) -> Vec<String> {
-        self.skills().map(|s| collapse_newlines(&s.name)).collect()
+        self.skills().into_keys().collect()
     }
 }
 
@@ -1281,20 +1295,27 @@ impl std::fmt::Display for SkippedContext {
 /// below its root are not listed, because that decision would not load them.
 pub(crate) fn skipped_context(
     workdir: &Path,
+    user_home: Option<&Path>,
     barehand_home: &Path,
     cfg: &Config,
 ) -> Option<SkippedContext> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     // These are loaded as the user's own, trusted folder or not.
-    let user = ["AGENTS.md", "skills"].map(|name| canonical(&barehand_home.join(name)));
+    let user: Vec<PathBuf> = user_skill_dirs(user_home, barehand_home)
+        .chain([barehand_home.join("AGENTS.md")])
+        .map(|path| canonical(&path))
+        .collect();
     let found = |root: &Path| -> Vec<PathBuf> {
         let instructions = project_instructions(workdir, Some(root))
             .into_iter()
             .map(|(path, _)| path);
+        // Only directories with a skill that would be listed: another one can hide it.
+        let mut listed = find_skills(user_home, barehand_home, Some(root));
+        listed.retain(|_, s| !s.user_only && !cfg.no_tools);
         let skills = PROJECT_SKILL_DIRS
             .iter()
             .map(|rel| root.join(rel))
-            .filter(|dir| !cfg.no_tools && scan_skills_dir(dir).iter().any(|s| !s.user_only));
+            .filter(|dir| listed.values().any(|s| s.path.starts_with(dir)));
         instructions
             .chain(skills)
             .filter(|p| !user.contains(&canonical(p)))
@@ -1367,13 +1388,16 @@ fn truncate_instruction(content: &str, path: &Path) -> String {
     )
 }
 
+/// The skills in `dir`, sorted by the names of their folders.
 fn scan_skills_dir(dir: &Path) -> Vec<SkillSummary> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let mut folders: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    folders.sort();
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let skill_md = entry.path().join("SKILL.md");
+    for folder in folders {
+        let skill_md = folder.join("SKILL.md");
         if !skill_md.is_file() {
             continue;
         }
@@ -2026,7 +2050,7 @@ description: |
         .expect("write literal skill");
 
         let cfg = Config::defaults(false);
-        let ctx = build_context_block(&workdir, &home, false, &cfg);
+        let ctx = build_context_block(&workdir, None, &home, false, &cfg);
 
         let skills_start =
             ctx.find("<skills>\n").expect("skills block present") + "<skills>\n".len();
@@ -2141,9 +2165,9 @@ disable-model-invocation: false
         std::fs::create_dir_all(&other).expect("mkdir");
         std::fs::write(other.join("AGENTS.md"), "untrusted rules").expect("write");
         let cfg = Config::defaults(false);
-        let ctx = build_context_block_in(&other, &home, Some(&trusted), &cfg);
+        let ctx = build_context_block_in(&other, None, &home, Some(&trusted), &cfg);
         assert!(!ctx.contains("untrusted rules"), "{ctx}");
-        let ctx = build_context_block_in(&other, &home, Some(&other), &cfg);
+        let ctx = build_context_block_in(&other, None, &home, Some(&other), &cfg);
         assert!(ctx.contains("untrusted rules"), "{ctx}");
     }
 
@@ -2162,15 +2186,15 @@ disable-model-invocation: false
             .status()
             .expect("git");
         assert!(git.success());
-        assert_eq!(skipped_context(&sub, &home, &cfg), None);
+        assert_eq!(skipped_context(&sub, None, &home, &cfg), None);
 
         // Blank files are not loaded either.
         std::fs::write(sub.join("AGENTS.md"), " \n").expect("write");
-        assert_eq!(skipped_context(&sub, &home, &cfg), None);
+        assert_eq!(skipped_context(&sub, None, &home, &cfg), None);
 
         // Trusting the working directory is enough for what is in it.
         std::fs::write(sub.join("AGENTS.md"), "sub rules").expect("write");
-        let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
+        let skipped = skipped_context(&sub, None, &home, &cfg).expect("skipped");
         assert_eq!(skipped.folder, sub);
         assert_eq!(skipped.paths, [sub.join("AGENTS.md")]);
 
@@ -2178,19 +2202,19 @@ disable-model-invocation: false
         std::fs::create_dir_all(&skill).expect("mkdir");
         std::fs::write(skill.join("SKILL.md"), "---\nname: deploy\n---\n").expect("write");
         std::fs::write(repo.join("CLAUDE.md"), "repo rules").expect("write");
-        let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
+        let skipped = skipped_context(&sub, None, &home, &cfg).expect("skipped");
         assert_eq!(skipped.folder, repo);
         let files = [repo.join("CLAUDE.md"), sub.join("AGENTS.md")];
         assert_eq!(skipped.paths[..2], files);
         assert_eq!(skipped.paths[2..], [repo.join(".agents/skills")]);
-        let ctx = build_context_block_in(&sub, &home, Some(&skipped.folder), &cfg);
+        let ctx = build_context_block_in(&sub, None, &home, Some(&skipped.folder), &cfg);
         for text in ["repo rules", "sub rules", "- deploy ("] {
             assert!(ctx.contains(text), "{text}: {ctx}");
         }
 
         // Skills are never offered without tools.
         cfg.no_tools = true;
-        let skipped = skipped_context(&sub, &home, &cfg).expect("skipped");
+        let skipped = skipped_context(&sub, None, &home, &cfg).expect("skipped");
         assert_eq!(skipped.paths, files);
     }
 
@@ -2215,8 +2239,116 @@ disable-model-invocation: false
         std::fs::write(skill.join("SKILL.md"), "---\nname: mine\n---\n").expect("write");
         std::fs::write(home.join("AGENTS.md"), "user rules").expect("write");
         let cfg = Config::defaults(false);
-        assert_eq!(skipped_context(dir.path(), &home, &cfg), None);
-        assert_eq!(skipped_context(&home, &home, &cfg), None);
+        assert_eq!(skipped_context(dir.path(), None, &home, &cfg), None);
+        assert_eq!(skipped_context(&home, None, &home, &cfg), None);
+    }
+
+    fn write_skill(dir: &Path, name: &str, frontmatter: &str) -> PathBuf {
+        let path = dir.join(name).join("SKILL.md");
+        std::fs::create_dir_all(dir.join(name)).expect("mkdir");
+        std::fs::write(&path, format!("---\nname: {name}\n{frontmatter}---\n")).expect("write");
+        path
+    }
+
+    #[test]
+    fn skills_in_the_home_directory_are_listed_in_an_untrusted_folder() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let [user, home, work] = ["user", "home", "work"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(&work).expect("mkdir");
+        let shared = user.join(".agents/skills");
+        let common = write_skill(&shared, "common", "description: for all agents\n");
+        write_skill(&shared, "hidden", "disable-model-invocation: true\n");
+        write_skill(&work.join(".agents/skills"), "project", "");
+        let mut cfg = Config::defaults(false);
+        let ctx = build_context_block(&work, Some(&user), &home, false, &cfg);
+        let list = format!(
+            "<skills>\n- common ({}): for all agents\n</skills>",
+            common.display()
+        );
+        assert!(ctx.contains(&list), "{ctx}");
+        cfg.no_tools = true;
+        let ctx = build_context_block(&work, Some(&user), &home, false, &cfg);
+        assert!(!ctx.contains("<skills>"), "{ctx}");
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_model_and_the_user_get_the_same_skill_for_a_name() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let [user, home, work] = ["user", "home", "work"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(&work).expect("mkdir");
+        let cfg = Config::defaults(false);
+        let places = SkillPlaces {
+            workdir: work.clone(),
+            user_home: Some(user.clone()),
+            barehand_home: home.clone(),
+            trust_root: Some(work.clone()),
+        };
+        let context = || build_context_block_in(&work, Some(&user), &home, Some(&work), &cfg);
+        // In ascending priority.
+        let dirs = [
+            user.join(".agents/skills"),
+            home.join("skills"),
+            work.join(".agents/skills"),
+            work.join(".barehand/skills"),
+        ];
+        for skills in &dirs {
+            let path = write_skill(skills, "same", "");
+            assert_eq!(places.find("same").as_ref(), Some(&path));
+            let ctx = context();
+            let line = format!("- same ({})", path.display());
+            assert!(ctx.contains(&line), "{line}: {ctx}");
+            assert_eq!(ctx.matches("- same (").count(), 1, "{ctx}");
+        }
+        // The model is not offered another skill than the one the user would start.
+        let path = write_skill(&dirs[3], "same", "disable-model-invocation: true\n");
+        assert_eq!(places.find("same"), Some(path));
+        assert!(!context().contains("- same ("));
+    }
+
+    #[test]
+    fn of_skills_with_one_name_in_a_directory_the_last_folder_counts() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let skills = dir.path().join("skills");
+        // Not created in sorted order, and enough that the file system's order is not the sorted one.
+        for i in (0..20).rev() {
+            let folder = skills.join(format!("s{i:02}"));
+            std::fs::create_dir_all(&folder).expect("mkdir");
+            std::fs::write(folder.join("SKILL.md"), "---\nname: same\n---\n").expect("write");
+        }
+        let found = find_skills(None, dir.path(), None);
+        assert_eq!(found["same"].path, skills.join("s19/SKILL.md"));
+    }
+
+    #[test]
+    fn a_skill_that_trust_would_not_list_is_not_skipped_context() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
+        let [home, work] = ["home", "work"].map(|name| root.join(name));
+        let [agents, own] = PROJECT_SKILL_DIRS.map(|rel| work.join(rel));
+        let cfg = Config::defaults(false);
+        let skipped = || skipped_context(&work, None, &home, &cfg).map(|s| s.paths);
+        write_skill(&agents, "foo", "");
+        assert_eq!(skipped(), Some(vec![agents.clone()]));
+        // This one goes before the other, and only the user starts it.
+        write_skill(&own, "foo", "disable-model-invocation: true\n");
+        assert_eq!(skipped(), None);
+        let ctx = build_context_block_in(&work, None, &home, Some(&work), &cfg);
+        assert!(!ctx.contains("<skills>"), "{ctx}");
+        write_skill(&agents, "bar", "");
+        assert_eq!(skipped(), Some(vec![agents]));
+    }
+
+    #[test]
+    fn skills_in_the_home_directory_are_not_skipped_context() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let user = dir.path();
+        let home = user.join(".barehand");
+        write_skill(&user.join(".agents/skills"), "common", "");
+        let cfg = Config::defaults(false);
+        assert_eq!(skipped_context(user, Some(user), &home, &cfg), None);
+        // Of another folder, they are.
+        assert!(skipped_context(user, None, &home, &cfg).is_some());
     }
 
     #[test]
@@ -2242,9 +2374,9 @@ disable-model-invocation: false
                 cfg.mcp_servers
                     .insert("srv".into(), serde_json::json!({"command": "x"}));
             }
-            let with_tools = build_context_block(&work, &home, false, &cfg);
+            let with_tools = build_context_block(&work, None, &home, false, &cfg);
             cfg.no_tools = true;
-            let no_tools = build_context_block(&work, &home, false, &cfg);
+            let no_tools = build_context_block(&work, None, &home, false, &cfg);
             assert!(no_tools.contains(lookalikes));
             assert_eq!(strip_tool_hints(&with_tools).as_ref(), Some(&no_tools));
             assert_eq!(strip_tool_hints(&no_tools), None);
@@ -2277,7 +2409,7 @@ disable-model-invocation: false
         .expect("write proj skill");
 
         let cfg = Config::defaults(false);
-        let ctx = build_context_block(&workdir, &home, true, &cfg);
+        let ctx = build_context_block(&workdir, None, &home, true, &cfg);
         let skills_start =
             ctx.find("<skills>\n").expect("skills block present") + "<skills>\n".len();
         let skills_end = ctx[skills_start..]
