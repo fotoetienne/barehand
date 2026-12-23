@@ -3,7 +3,7 @@ mod docs;
 mod skill;
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -442,6 +442,28 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())
 }
 
+/// A warning for each setting in `cfg` that is accepted but has no effect in this version. Names
+/// the keys only: the values can hold credentials.
+fn unsupported_warnings(cfg: &Config, progress_updates_set: bool) -> Vec<String> {
+    let settings = [
+        (
+            // Without tools the servers would not be used anyway.
+            !cfg.mcp_servers.is_empty() && !cfg.no_tools,
+            "MCP servers",
+            "mcp_servers",
+        ),
+        (cfg.compaction.enabled, "compaction", "compaction.enabled"),
+        (progress_updates_set, "progress updates", "progress_updates"),
+    ];
+    settings
+        .into_iter()
+        .filter(|(is_set, ..)| *is_set)
+        .map(|(_, feature, key)| {
+            format!("this version does not support {feature}: the setting {key} has no effect")
+        })
+        .collect()
+}
+
 /// Names the custom headers of the configuration `cfg` if the preset in `cli` sends them to
 /// another provider. That is not as plain to see as with `--provider`.
 fn preset_headers_warning(cfg: &Config, cli: &Cli) -> Option<String> {
@@ -652,6 +674,9 @@ fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Co
     }
     let mut cfg = loaded.config;
     apply_overrides(&mut cfg, cli)?;
+    for w in unsupported_warnings(&cfg, loaded.progress_updates_set) {
+        say(&format!("warning: {w}"));
+    }
     Ok(cfg)
 }
 
@@ -1129,6 +1154,7 @@ fn run_interactive(cli: Cli) -> i32 {
     let expanded = OnceLock::new();
     // The configuration is loaded more than once for a session.
     let headers_warned = Cell::new(false);
+    let unsupported_warned = RefCell::new(Vec::new());
     run(barehand::cli::Options {
         home,
         start,
@@ -1172,6 +1198,15 @@ fn run_interactive(cli: Cli) -> i32 {
             }
             let mut cfg = loaded.config;
             apply_overrides(&mut cfg, &flags)?;
+            if !looking {
+                let mut warned = unsupported_warned.borrow_mut();
+                for w in unsupported_warnings(&cfg, loaded.progress_updates_set) {
+                    if !warned.contains(&w) {
+                        warn(&w);
+                        warned.push(w);
+                    }
+                }
+            }
             Ok(cfg)
         }),
     })

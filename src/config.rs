@@ -96,6 +96,11 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "presets",
 ];
 
+/// A key that barehand writes to the `config.json` of every session it creates, and that hardly
+/// anyone sets by hand. It tells such a file, which has the defaults in it, from one that the user
+/// wrote for a container.
+const SAVED_CONFIG_KEY: &str = "cache_stride";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("I/O error reading config: {0}")]
@@ -122,6 +127,9 @@ pub struct LoadedConfig {
     /// The custom headers that may go to `config.provider`, as recorded when the session's
     /// provider was switched. Empty for a session that never switched.
     pub confirmed_headers: ConfirmedHeaders,
+    /// `config.progress_updates` is on because the user set it, not because it is the default of
+    /// interactive sessions.
+    pub progress_updates_set: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -1060,8 +1068,11 @@ impl Config {
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
         let mut base = Self::defaults(interactive);
+        let turns_on_progress = |overlay: &Value| overlay["progress_updates"] == true;
+        let mut progress_updates_set = false;
         if let Some(raw) = user_raw {
             let mut overlay = parse_config_object(raw)?;
+            progress_updates_set |= turns_on_progress(&overlay);
             // The file may be a copy of a session's. Removed before it is read, so that an invalid
             // value has no effect either.
             if let Some(map) = overlay.as_object_mut() {
@@ -1085,6 +1096,8 @@ impl Config {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();
                 }
+                progress_updates_set |=
+                    turns_on_progress(&overlay) && overlay.get(SAVED_CONFIG_KEY).is_none();
                 base.apply_json_overlay(overlay)?
             }
             None => base,
@@ -1092,6 +1105,7 @@ impl Config {
         // A safety setting: every session saves a value, and it must not undo the user's.
         config.no_tools |= user_no_tools;
         Ok(LoadedConfig {
+            progress_updates_set: progress_updates_set && config.progress_updates,
             config,
             warnings,
             switched_from: None,

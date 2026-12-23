@@ -513,7 +513,7 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 ### Phase 7: Optional extensions (post-v1)
 
-Implement behind modular structs so core headless runs stay untouched:
+Implement behind modular structs so core headless runs stay untouched. Until they exist, `compaction.enabled`, `progress_updates`, and `mcp_servers` only give a warning (`unsupported_warnings` in `src/main.rs`): the change that adds one of these features removes its warning, and the MCP client also puts the `<mcp_servers>` section back into the first message.
 
 1. `src/extensions/compaction.rs`: Opt-in rolling summarization (`enabled: false` default) with tool-pair-safe boundary splitting, isolated no-tool summary call, concurrent-edit SHA guard, archive to `log/outputs/compaction-*.json`, and size-reduction check.
 2. `src/extensions/progress.rs`: Opt-in silence-budget reminders (5 tool-only turns or 60s, max 3 per user turn) riding existing requests.

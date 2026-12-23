@@ -1048,7 +1048,7 @@ pub(crate) fn without_tool_hints(items: &[serde_json::Value]) -> Option<Vec<serd
 }
 
 /// Removes the generated `shell` line, `<skills>`, and `<mcp_servers>` from a `<context>`
-/// block. Only their exact generated positions are matched (the first section, and the last
+/// block. Only sessions created by an earlier version have `<mcp_servers>`. Only their exact generated positions are matched (the first section, and the last
 /// ones), so lookalikes inside user or project instructions stay.
 fn strip_tool_hints(context: &str) -> Option<String> {
     let body = context
@@ -1095,8 +1095,8 @@ pub fn build_context_block(
 /// skills come only from `trust_root` and the directories below it, never from a Git root
 /// above it. `None` means untrusted.
 ///
-/// With `cfg.no_tools` the block leaves out what only a shell can use: the `shell` line,
-/// `<skills>` (the model cannot open skill files), and `<mcp_servers>`.
+/// With `cfg.no_tools` the block leaves out what only a shell can use: the `shell` line and
+/// `<skills>` (the model cannot open skill files).
 pub fn build_context_block_in(
     workdir: &Path,
     user_home: Option<&Path>,
@@ -1161,15 +1161,6 @@ pub fn build_context_block_in(
     let skills = find_skills(user_home, barehand_home, walk_root.as_deref());
     if !cfg.no_tools {
         sections.extend(skills_section(&for_model(skills)));
-    }
-
-    // <mcp_servers> (user-level config only)
-    if !cfg.mcp_servers.is_empty() && !cfg.no_tools {
-        let names: Vec<String> = cfg.mcp_servers.keys().cloned().collect();
-        sections.push(format!(
-            "<mcp_servers>\nConfigured servers: {}\nInvoke via: `barehand mcp tools <server>`, `barehand mcp tools <server> <tool>`, `barehand mcp call <server> <tool> '<json>'`\n</mcp_servers>",
-            names.join(", ")
-        ));
     }
 
     format!("<context>\n{}\n</context>", sections.join("\n\n"))
@@ -2476,11 +2467,15 @@ disable-model-invocation: false
                 let _ = std::fs::remove_dir_all(home.join("skills"));
             }
             let mut cfg = Config::defaults(false);
+            let mut with_tools = build_context_block(&work, None, &home, false, &cfg);
             if mcp {
-                cfg.mcp_servers
-                    .insert("srv".into(), serde_json::json!({"command": "x"}));
+                // As earlier versions wrote it.
+                let end = with_tools.len() - "\n</context>".len();
+                with_tools.insert_str(
+                    end,
+                    "\n\n<mcp_servers>\nConfigured servers: srv\n</mcp_servers>",
+                );
             }
-            let with_tools = build_context_block(&work, None, &home, false, &cfg);
             cfg.no_tools = true;
             let no_tools = build_context_block(&work, None, &home, false, &cfg);
             assert!(no_tools.contains(lookalikes));

@@ -1515,3 +1515,39 @@ fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
     all["provider"] = "anthropic".into();
     assert!(load(all).is_empty());
 }
+
+#[test]
+fn progress_updates_count_as_set_only_if_the_user_set_them() {
+    // A session saves the default of the mode it was created in.
+    let saved = |interactive| {
+        let cfg = Config::defaults(interactive);
+        cfg.to_session_json().expect("session json").to_string()
+    };
+    let (interactive, headless) = (saved(true), saved(false));
+    let (on, off) = (
+        r#"{"progress_updates": true}"#,
+        r#"{"progress_updates": false}"#,
+    );
+    for (user, session, expected) in [
+        (None, None, false),
+        (Some(on), None, true),
+        (Some(off), None, false),
+        (None, Some(interactive.as_str()), false),
+        (Some(off), Some(interactive.as_str()), false),
+        (Some(on), Some(interactive.as_str()), true),
+        // It is off in this session.
+        (Some(on), Some(headless.as_str()), false),
+        // Written by hand, for a container.
+        (None, Some(on), true),
+        (Some(on), Some(off), false),
+    ] {
+        for mode in [true, false] {
+            let loaded = Config::load_from_json(user, session, mode).expect("load");
+            assert_eq!(
+                loaded.progress_updates_set, expected,
+                "{user:?} {session:?} {mode}"
+            );
+            assert!(loaded.warnings.is_empty());
+        }
+    }
+}
