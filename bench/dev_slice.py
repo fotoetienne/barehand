@@ -16,7 +16,8 @@ the limit of a task, so a run can end slightly above it. A trial without a known
 its full limit.
 
 `report` shows the cost that each harness logged, and the normalized cost: the logged tokens at the
-rates of bench/prices.json, the same for every harness.
+rates of bench/prices.json, the same for every harness. FreeHand's cost limit uses these rates too, so
+it runs only with a model that has a price there.
 """
 
 from __future__ import annotations
@@ -38,8 +39,6 @@ KEYS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 BASES = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
 PROVIDERS = {"anthropic": "anthropic", "openai": "openai-responses"}
 PRICES = json.loads((REPO / "bench/prices.json").read_text(encoding="utf-8"))["models"]
-# FreeHand has no price of its own for these, and without one its cost limit does nothing.
-FREEHAND_UNPRICED = {"openai/gpt-5.4"}
 
 
 def need(name: str) -> str:
@@ -81,13 +80,14 @@ def command(args: argparse.Namespace, dataset: str, tasks: list[str], jobs: Path
         return cmd + ["-a", "barehand_agent:BarehandAgent", "--ak", "mode=parity",
                       "--ak", f"binary={need('BAREHAND_MUSL_BIN')}"]
     need("FREEHAND_UV")
-    if args.model in FREEHAND_UNPRICED:
-        rate = PRICES[args.model]
-        price = {"input": rate["input"], "cached_input": rate["cached_input"],
-                 "cache_write": rate["cache_write_5m"], "output": rate["output"]}
-        price = {kind: usd / 1e6 for kind, usd in price.items()}
-        cmd += ["--ak", f"pricing_per_token={json.dumps(price)}"]
-    return cmd + ["-a", "freehand_agent:FreehandAgent", "--ak", f"provider={PROVIDERS[vendor]}",
+    # Its limit must use the rates of the report, not its own table, which can be wrong or lack the model.
+    # It takes one rate for cache writes: the 5m one, since the manifest's version never asks for the 1h cache.
+    rate = PRICES[args.model]
+    price = {"input": rate["input"], "cached_input": rate["cached_input"],
+             "cache_write": rate["cache_write_5m"], "output": rate["output"]}
+    price = {kind: usd / 1e6 for kind, usd in price.items()}
+    return cmd + ["--ak", f"pricing_per_token={json.dumps(price)}",
+                  "-a", "freehand_agent:FreehandAgent", "--ak", f"provider={PROVIDERS[vendor]}",
                   "--ak", f"api_base={BASES[vendor]}", "--ak", f"api_key_env={KEYS[vendor]}"]
 
 
@@ -95,6 +95,8 @@ def run(args: argparse.Namespace) -> int:
     vendor = args.model.split("/", 1)[0]
     if vendor not in KEYS:
         sys.exit("dev_slice: --model must start with anthropic/ or openai/")
+    if args.agent == "freehand" and args.model not in PRICES:
+        sys.exit(f"dev_slice: no price for {args.model} in bench/prices.json, which FreeHand's cost limit needs")
     if args.action == "smoke":
         dataset, task = MANIFEST["smoke_task"].split("/")
         jobs = {next(d for d in MANIFEST["datasets"] if d.startswith(dataset)): [task]}
