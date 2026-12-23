@@ -632,6 +632,27 @@ async fn a_new_session_keeps_its_default_model_when_the_default_changes() {
     assert_eq!(env.request(&[]).await["model"], default);
 }
 
+#[test]
+fn default_models_in_the_users_config_has_no_effect_even_if_invalid() {
+    for value in [
+        json!({"openai-responses": "gpt-old"}),
+        json!({"acme": "x"}),
+        json!({"openai-responses": 1}),
+        json!("text"),
+        Value::Null,
+    ] {
+        let user = json!({"default_models": value, "max_turns": 7}).to_string();
+        for session in [None, Some("{}")] {
+            let cfg = Config::load_from_json(Some(&user), session, false)
+                .unwrap_or_else(|e| panic!("{user}: {e}"))
+                .config;
+            assert!(cfg.default_models.is_empty(), "{user}");
+            assert_eq!(cfg.effective_model(), cfg.provider.default_model());
+            assert_eq!(cfg.max_turns, Some(7), "the other keys apply");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_session_keeps_the_default_model_of_the_one_it_continues() {
     let env = Env::new((0..3).map(|_| say("ok")).collect()).await;

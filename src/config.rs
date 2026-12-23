@@ -845,6 +845,10 @@ pub struct Config {
     pub model: Option<String>,
     /// The default model of a provider when the session was created, saved so that the session
     /// keeps it when the default changes. Only for sessions: ignored in the user-level file.
+    ///
+    /// A session created with the configuration of another one, such as [`crate::Agent::config`],
+    /// takes over its record. Clear this for an unrelated session that is to use the current
+    /// default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_models: BTreeMap<ProviderKind, String>,
     pub api_base: Option<String>,
@@ -1055,12 +1059,16 @@ impl Config {
         session_raw: Option<&str>,
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
-        let mut base = match user_raw {
-            Some(raw) => Self::from_json_overlay(raw, interactive)?,
-            None => Self::defaults(interactive),
-        };
-        // It may be a copy of a session's file.
-        base.default_models.clear();
+        let mut base = Self::defaults(interactive);
+        if let Some(raw) = user_raw {
+            let mut overlay = parse_config_object(raw)?;
+            // The file may be a copy of a session's. Removed before it is read, so that an invalid
+            // value has no effect either.
+            if let Some(map) = overlay.as_object_mut() {
+                map.shift_remove("default_models");
+            }
+            base = base.apply_json_overlay(overlay)?;
+        }
         let mut warnings = Vec::new();
         let user_no_tools = base.no_tools;
         let mut config = match session_raw {
