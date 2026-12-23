@@ -19,7 +19,7 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
   - `crates/barehand-core/src/retry.rs`: `RetryState::on_error` and the backoff functions (`verify_retry_independent_bounds`, `verify_retry_localhost_and_fail_fast`, `verify_retry_reset_event_exact`, `verify_retry_backoff_and_budget`)
   - `crates/barehand-core/src/cache_points.rs`: `select_cache_breakpoints` (proved through its allocation-free core `select_into`), `prune_cache_anchors`, `validate_ttl_order` (`verify_anthropic_breakpoint_budget_cap`, `verify_anthropic_breakpoint_indices_valid`, `verify_anthropic_anchor_pruning_and_ttl_order`)
 - **In the crate, without a Kani proof:** `cache_state.rs` (unit tests and `tests/cache_state_props.rs`), `resume.rs` and `savepoint.rs` (unit tests). `just mutants` covers all three.
-- **Callers:** `classify` in `src/providers/retry.rs` picks the `RetryErrorClass` that `RetryState` gets. A spent quota and an error that failed validation are `Fatal`. A single request (`send_with` with `single`) does not use `RetryState` for a second attempt. `tests/phase3_responses.rs` and `tests/phase5_providers.rs` cover this, not the proofs.
+- **Callers:** `classify` in `src/providers/retry.rs` picks the `RetryErrorClass` that `RetryState` gets. A spent quota and an error that failed validation are `Fatal`. A single request (`SendContext::retry_config`) runs the same loop with a budget of 0, so `on_error` refuses every retry: the budget test matters to savepoint and title requests too. `tests/phase3_responses.rs` and `tests/phase5_providers.rs` cover these callers.
 
 ## Properties and harm
 

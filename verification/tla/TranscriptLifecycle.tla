@@ -940,21 +940,28 @@ StartedCallsNeverDuplicated ==
 FinishedCallsNeverReported ==
     (phase = "resume_finish" /\ d_lg.calls > 0) => (mem_tr.note = 0 /\ "note" \notin mem_pt)
 
-\* 14. Neither adopting an edit nor setting a stale one aside removes anything from the tail.
+\* 14. Neither adopting an edit nor setting a stale one aside removes anything from the tail, and
+\*     a call that ran before a stale edit was found joins it.
 EditKeepsTail ==
-    [][phase' \in {"saving_pend_meta"} \cup AsidePhases => mem_pt \subseteq mem_pt']_vars
+    [][/\ (\/ phase' \in {"saving_pend_meta"} \cup AsidePhases
+           \/ phase \in AsidePhases /\ phase' # "crashed") => mem_pt \subseteq mem_pt'
+       /\ (phase = "bash_running" /\ phase' = "aside_copy") => "call" \in mem_pt']_vars
 
-\* 15. The harness never replaces a file in the old provider's format before a copy of it is on
-\*     disk. (Whoever made the edit may replace it: EditAfterCrash.)
+\* 15. The harness never replaces a file that it found in the old provider's format before a copy
+\*     of it is on disk. (Whoever made the edit may replace it: EditAfterCrash.)
 StaleEditKept ==
     [][(d_tr = Stale /\ d_tr' # Stale /\ phase # "crashed") => d_aside]_vars
 
 \* 16. Setting a stale edit aside puts back the history the process holds, and leaves a pending
-\*     edit, its rollback stage and its anchors as they were.
+\*     edit, its rollback stage and its anchors as they were at every step. While an edit is
+\*     pending, meta.json has a blank SHA before transcript.json is written.
 SetAsideKeepsHistory ==
-    [][(phase = "aside_meta" /\ phase' = aside_next) =>
-          /\ d_tr' = mem_tr /\ d_meta_sha' = mem_tr
-          /\ UNCHANGED <<d_lg, d_inflight, d_meta_pending, d_meta_grew, d_meta_tried_s1,
-                         d_meta_anchor, d_meta_prev_anchor>>]_vars
+    [][/\ (phase \in AsidePhases /\ phase' # "crashed") =>
+              UNCHANGED <<d_lg, d_inflight, d_meta_pending, d_meta_grew, d_meta_tried_s1,
+                          d_meta_anchor, d_meta_prev_anchor>>
+       /\ (phase = "aside_tr" /\ phase' = "aside_meta" /\ d_meta_pending) =>
+              d_meta_sha = BlankSha
+       /\ (phase = "aside_meta" /\ phase' = aside_next) =>
+              d_tr' = mem_tr /\ d_meta_sha' = mem_tr]_vars
 
 =============================================================================

@@ -77,7 +77,7 @@ Init ==
     /\ interactive \in {TRUE, FALSE}
     /\ status = "running"
     /\ turn = 0
-    /\ cost \in 0..MaxCost  \* what the earlier sessions of the chain spent (Agent::leave_chain)
+    /\ cost \in 0..MaxCost  \* spent before this turn, by this session or earlier ones of its chain
     /\ tool_turns_left = 1
     /\ inner_recoveries = 0
     /\ empty_replies = 0
@@ -183,26 +183,35 @@ ApiRefusal ==
     /\ err_bound' = FALSE
     /\ status' = "stopped_refusal"
     /\ refusal_pure' = TRUE
+    /\ edited_pending' = FALSE  \* the request was accepted, and the edit in it
+    /\ edit_grew' = FALSE
+    /\ tried_s1' = FALSE
+    /\ has_pending_tail' = FALSE
+    /\ cost' \in {cost, cost + 1}
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
-                   empty_replies, incomplete_streak, edited_pending, edit_grew,
-                   tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
+    /\ UNCHANGED <<interactive, turn, tool_turns_left, inner_recoveries,
+                   empty_replies, incomplete_streak, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, precedence_ok>>
 
 ApiEmptyReply ==
     \* Step 8: inner retry up to 2 times without incrementing turn; 3rd -> error.
+    \* The reply is billed, and the cost cap is checked first. (cost may stay: it is a coarse
+    \* count, and one reply need not raise it.)
     /\ CanReply
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
-    /\ IF empty_replies < MaxEmptyRetries
-       THEN /\ empty_replies' = empty_replies + 1
-            /\ status' = "running"
-       ELSE /\ empty_replies' = empty_replies + 1
-            /\ status' = "error"
+    /\ empty_replies' = empty_replies + 1
+    /\ edited_pending' = FALSE  \* the request was accepted, and the edit in it
+    /\ edit_grew' = FALSE
+    /\ tried_s1' = FALSE
+    /\ has_pending_tail' = FALSE
+    /\ cost' \in {cost, cost + 1}
+    /\ status' = IF cost' >= MaxCost THEN "stopped_max_cost"
+                  ELSE IF empty_replies < MaxEmptyRetries THEN "running"
+                  ELSE "error"
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
-                   incomplete_streak, edited_pending, edit_grew, tried_s1,
-                   has_pending_tail, compacted_this_turn, has_unpaired,
+    /\ UNCHANGED <<interactive, turn, tool_turns_left, inner_recoveries,
+                   incomplete_streak, compacted_this_turn, has_unpaired,
                    has_images, has_reasoning, refusal_pure, precedence_ok>>
 
 ApiIncompleteNoTools ==
@@ -218,14 +227,14 @@ ApiIncompleteNoTools ==
     /\ has_pending_tail' = FALSE
     /\ compacted_this_turn' = FALSE
     /\ last_was_recovery' = FALSE
+    /\ cost' \in {cost, cost + 1}
     /\ IF incomplete_streak + 1 >= MaxIncompleteContinuations
        THEN /\ incomplete_streak' = incomplete_streak + 1
             /\ status' = "stopped_incomplete"
-            /\ UNCHANGED <<turn, cost>>
+            /\ UNCHANGED turn
        ELSE /\ incomplete_streak' = incomplete_streak + 1
             /\ turn' = IF interactive THEN turn ELSE turn + 1
             /\ status' = "running"
-            /\ UNCHANGED <<cost>>
     /\ UNCHANGED <<interactive, tool_turns_left, has_unpaired, has_images,
                    has_reasoning, refusal_pure, precedence_ok>>
 
@@ -500,7 +509,7 @@ RecoveryRetriesArePaired ==
 
 EmptyReplyBound ==
     /\ empty_replies <= MaxEmptyRetries + 1
-    /\ (empty_replies = MaxEmptyRetries + 1) => (status = "error")
+    /\ (empty_replies = MaxEmptyRetries + 1) => (status \in {"error", "stopped_max_cost"})
 
 IncompleteContinuationsBound ==
     /\ incomplete_streak <= MaxIncompleteContinuations
@@ -509,6 +518,8 @@ IncompleteContinuationsBound ==
 BudgetStopsLoop ==
     /\ (~interactive => turn <= MaxTurnsHeadless)
     /\ cost <= MaxCost
+    \* Also no retry of an empty reply, which stays in the same turn.
+    /\ (empty_replies > 0 /\ cost >= MaxCost) => status # "running"
 
 \* ---------------------------------------------------------------------------
 \* Temporal action and liveness properties (PROPERTIES)
