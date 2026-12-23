@@ -166,6 +166,17 @@ class RunTest(Case):
                 (self.tmp / "fh/a.py").write_text("2")
                 self.assertIn("local changes", self.run_slice("--spend", "--agent", "freehand")[0])
 
+    def test_freehand_without_a_price_is_refused_before_anything_starts(self):
+        with mock.patch.dict(os.environ, {"FREEHAND_SRC": str(self.tmp)}), \
+                mock.patch.object(dev_slice, "check_versions"):
+            for spend in ([], ["--spend"]):
+                with self.subTest(spend):
+                    code, out, _ = self.run_slice("--agent", "freehand", "--model", "openai/gpt-x", *spend)
+                    self.assertIn("no price for openai/gpt-x", str(code))
+                    self.assertEqual((out, self.batches()), ("", []))
+            # barehand's limit does not depend on this table.
+            self.assertEqual(self.run_slice("--model", "openai/gpt-x")[0], 0)
+
 
 class ReportTest(Case):
     def test_an_error_status_is_an_error_and_a_late_pass_is_shown(self):
@@ -337,16 +348,22 @@ class NormalizedCostTest(Case):
         for rate in dev_slice.PRICES.values():
             self.assertTrue(rate["source"].startswith("https://") and rate["date"])
 
-    def test_freehand_gets_a_price_for_its_limit_only_where_it_has_none(self):
+    def test_the_limit_of_freehand_uses_the_rates_of_the_report(self):
         args = SimpleNamespace(agent="freehand", effort="high", max_cost=3, concurrent=1)
+        want = {"anthropic/claude-sonnet-5-5": {"input": 2, "cached_input": 0.1, "cache_write": 2.5, "output": 10},
+                "openai/gpt-5.4": {"input": 2.5, "cached_input": 0.25, "cache_write": 2.5, "output": 15}}
+        # On purpose: a model added to bench/prices.json needs its rates here too, written out by hand.
+        self.assertEqual(set(want), set(dev_slice.PRICES))
         with mock.patch.dict(os.environ, {"FREEHAND_UV": "/uv"}):
-            for model, given in (("openai/gpt-5.4", True), ("anthropic/claude-sonnet-5-5", False)):
-                args.model = model
-                price = [a for a in dev_slice.command(args, "d", [], self.tmp, "n") if a.startswith("pricing")]
-                self.assertEqual(len(price), given)
-                if given:
-                    self.assertEqual(json.loads(price[0].split("=", 1)[1]), {
-                        "input": 2.5e-6, "cached_input": 0.25e-6, "cache_write": 2.5e-6, "output": 15e-6})
+            for args.model, rates in want.items():
+                with self.subTest(args.model):
+                    cmd = dev_slice.command(args, "d", [], self.tmp, "n")
+                    price, = [a for a in cmd if a.startswith("pricing_per_token=")]
+                    self.assertEqual(cmd[cmd.index(price) - 1], "--ak")
+                    given = json.loads(price.split("=", 1)[1])
+                    self.assertEqual(set(given), set(rates))
+                    for kind, usd in rates.items():
+                        self.assertAlmostEqual(given[kind] * 1e6, usd)
 
 
 class KeyTest(unittest.TestCase):
