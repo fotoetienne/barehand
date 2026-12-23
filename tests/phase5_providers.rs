@@ -654,7 +654,12 @@ mod anthropic {
         assert_eq!(c.effort_warning(), None);
 
         // These models always think, so "off" is the lowest effort instead, and says so.
-        for model in [None, Some("claude-opus-5-6"), Some("claude-fable-5-2")] {
+        for model in [
+            None,
+            Some("claude-opus-5-6"),
+            Some("claude-sonnet-5-5"),
+            Some("claude-fable-5-2"),
+        ] {
             for effort in ["off", "none"] {
                 c.model = model.map(String::from);
                 c.reasoning_effort = effort.into();
@@ -667,6 +672,80 @@ mod anthropic {
         }
         c.reasoning_effort = "low".into();
         assert_eq!(c.effort_warning(), None);
+    }
+
+    #[test]
+    fn effort_off_disables_thinking_only_on_models_that_need_and_accept_it() {
+        let items = [user("hi")];
+        let disabled = json!({"type": "disabled"});
+        for (model, want) in [
+            ("claude-opus-5", Some(&disabled)),
+            ("claude-sonnet-5", Some(&disabled)),
+            ("claude-haiku-5-5", Some(&disabled)),
+            // These do not think without the field.
+            ("claude-opus-4-8", None),
+            ("claude-sonnet-4-6", None),
+            ("claude-haiku-4-5", None),
+            // Not recognized.
+            ("claude-opus-latest", None),
+            ("some-model", None),
+        ] {
+            for effort in ["off", "none"] {
+                let mut c = cfg(model);
+                c.reasoning_effort = effort.into();
+                let b = body_for(&c, &items, &[], &[]);
+                assert_eq!(b.get("thinking"), want, "{model} {effort}");
+                assert!(b.get("output_config").is_none(), "{model} {effort}");
+                assert_eq!(c.effort_warning(), None, "{model} {effort}");
+            }
+        }
+
+        let mut c = cfg("claude-opus-5");
+        c.reasoning_effort = "off".into();
+        let own = json!({"type": "adaptive", "display": "summarized"});
+        c.request_extra.insert("thinking".into(), own.clone());
+        assert_eq!(body_for(&c, &items, &[], &[])["thinking"], own);
+
+        // The model in `request_extra` is the one that has to accept the field.
+        c.request_extra.remove("thinking");
+        c.request_extra
+            .insert("model".into(), json!("claude-opus-5-6"));
+        let b = body_for(&c, &items, &[], &[]);
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(b["output_config"]["effort"], "low");
+        assert!(c.effort_warning().unwrap().contains("claude-opus-5-6"));
+    }
+
+    #[test]
+    fn a_replaced_model_decides_the_thinking_fields_only_when_it_is_a_claude_id() {
+        let items = [user("hi")];
+        let body = |model: &str, replaced: &str, effort: &str| {
+            let mut c = cfg(model);
+            c.reasoning_effort = effort.into();
+            c.request_extra.insert("model".into(), json!(replaced));
+            let b = body_for(&c, &items, &[], &[]);
+            assert_eq!(b["model"], replaced);
+            (b, c.effort_warning())
+        };
+
+        let (b, _) = body("claude-opus-5", "claude-haiku-4-5", "high");
+        assert_eq!(
+            b["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8192})
+        );
+        assert!(b.get("output_config").is_none());
+
+        // An alias says nothing about the model, so the configured one decides.
+        let alias = "my-gateway-alias";
+        let (b, _) = body("claude-opus-4-8", alias, "high");
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(b["output_config"], json!({"effort": "high"}));
+        let (b, warning) = body("claude-opus-5", alias, "off");
+        assert_eq!(b["thinking"], json!({"type": "disabled"}));
+        assert_eq!(warning, None);
+        let (b, warning) = body("claude-opus-5-6", alias, "off");
+        assert_eq!(b["output_config"], json!({"effort": "low"}));
+        assert!(warning.is_some());
     }
 
     #[test]

@@ -540,6 +540,18 @@ pub fn always_thinks(model: &str) -> bool {
         && claude_version(model).is_some_and(|v| v >= (5, 5))
 }
 
+/// Whether the model thinks when the field is left out, but accepts
+/// `thinking: {"type": "disabled"}`. Same source as [`always_thinks`]. Only known models: an
+/// unknown one could reject the field.
+pub fn thinks_unless_disabled(model: &str) -> bool {
+    let m = base_model(model).to_ascii_lowercase();
+    match claude_version(model) {
+        Some((5, 0)) => m.starts_with("claude-opus") || m.starts_with("claude-sonnet"),
+        Some((5, 5)) => m.starts_with("claude-haiku"),
+        _ => false,
+    }
+}
+
 /// Whether the configured effort asks for no thinking.
 pub fn is_effort_off(effort: &str) -> bool {
     matches!(effort, "off" | "none")
@@ -638,12 +650,19 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         }
     }
     body.insert("stream".into(), json!(stream));
+    let model = cfg.thinking_model();
     let mut effort = cfg.reasoning_effort.as_str();
     if is_effort_off(effort) && always_thinks(model) {
         // The least thinking these models allow. Without it they think at their default effort.
         effort = "low";
     }
-    if !is_effort_off(effort) {
+    if is_effort_off(effort) {
+        if thinks_unless_disabled(model) {
+            // Without `output_config`: Opus 5 and Haiku 5.5 reject this at `xhigh` and `max`, and
+            // their default effort is lower.
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+        }
+    } else {
         match thinking_mode(model) {
             ThinkingMode::Adaptive => {
                 body.insert("thinking".into(), json!({"type": "adaptive"}));
@@ -1505,6 +1524,29 @@ mod tests {
             ("gpt-5.4", false),
         ] {
             assert_eq!(always_thinks(model), want, "{model}");
+        }
+    }
+
+    #[test]
+    fn models_that_think_unless_disabled() {
+        for (model, want) in [
+            ("claude-opus-5", true),
+            ("claude-opus-5-20260724", true),
+            ("claude-sonnet-5", true),
+            ("us.anthropic.claude-sonnet-5", true),
+            ("claude-haiku-5-5", true),
+            ("anthropic/claude-haiku-5-5", true),
+            ("claude-opus-5-5", false),
+            ("claude-sonnet-5-5", false),
+            ("claude-sonnet-5-6", false),
+            ("claude-fable-5", false),
+            ("claude-mythos-5", false),
+            ("claude-opus-4-8", false),
+            ("claude-haiku-4-5", false),
+            ("claude-opus-latest", false),
+            ("gpt-5.4", false),
+        ] {
+            assert_eq!(thinks_unless_disabled(model), want, "{model}");
         }
     }
 
