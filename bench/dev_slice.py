@@ -14,6 +14,9 @@ A run stays within --max-total: it starts only as many tasks at a time as could 
 --max-cost, and then continues with what is left. Both harnesses stop after the call that reaches
 the limit of a task, so a run can end slightly above it. A trial without a known cost counts with
 its full limit.
+
+`report` shows the cost that each harness logged, and the normalized cost: the logged tokens at the
+rates of bench/prices.json, the same for every harness.
 """
 
 from __future__ import annotations
@@ -33,9 +36,9 @@ MANIFEST = json.loads((REPO / "bench/manifest.json").read_text(encoding="utf-8")
 KEYS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 BASES = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
 PROVIDERS = {"anthropic": "anthropic", "openai": "openai-responses"}
-# USD per million tokens, the rates in src/config.rs, for models that FreeHand has no price for:
-# without one its cost limit does nothing.
-RATES = {"gpt-5.4": {"input": 2.5, "cached_input": 0.25, "cache_write": 2.5, "output": 15.0}}
+PRICES = json.loads((REPO / "bench/prices.json").read_text(encoding="utf-8"))["models"]
+# FreeHand has no price of its own for these, and without one its cost limit does nothing.
+FREEHAND_UNPRICED = {"openai/gpt-5.4"}
 
 
 def need(name: str) -> str:
@@ -77,9 +80,11 @@ def command(args: argparse.Namespace, dataset: str, tasks: list[str], jobs: Path
         return cmd + ["-a", "barehand_agent:BarehandAgent", "--ak", "mode=parity",
                       "--ak", f"binary={need('BAREHAND_MUSL_BIN')}"]
     need("FREEHAND_UV")
-    model = args.model.split("/", 1)[1]
-    if model in RATES:
-        price = {kind: usd / 1e6 for kind, usd in RATES[model].items()}
+    if args.model in FREEHAND_UNPRICED:
+        rate = PRICES[args.model]
+        price = {"input": rate["input"], "cached_input": rate["cached_input"],
+                 "cache_write": rate["cache_write_5m"], "output": rate["output"]}
+        price = {kind: usd / 1e6 for kind, usd in price.items()}
         cmd += ["--ak", f"pricing_per_token={json.dumps(price)}"]
     return cmd + ["-a", "freehand_agent:FreehandAgent", "--ak", f"provider={PROVIDERS[vendor]}",
                   "--ak", f"api_base={BASES[vendor]}", "--ak", f"api_key_env={KEYS[vendor]}"]
@@ -137,6 +142,34 @@ def run(args: argparse.Namespace) -> int:
     return status
 
 
+def normalized(model: str | None, usage: dict) -> tuple[float | None, str]:
+    """The cost of a trial at the rates of bench/prices.json, or None and why it has no price."""
+    rate, meta = PRICES.get(model), usage.get("metadata") or {}
+    if rate is None:
+        return None, f"no price for model {model}"
+    total, cached, out = (usage.get(f"n_{kind}_tokens") for kind in ("input", "cache", "output"))
+    if not total or cached is None or out is None:
+        return None, "no usage"
+    # FreeHand does not mark a call that was cut off, but its status then stays at "running".
+    if meta.get("usage_complete") is False or meta.get("usage_pending") or (
+            meta.get("harness") == "freehand" and meta.get("status") == "running"):
+        return None, "incomplete usage"
+    written = meta.get("cache_write_tokens")
+    if meta.get("harness") == "freehand" and meta.get("version") == MANIFEST["freehand"]["version"]:
+        # It saves only the sum, but this version never asks for the 1h cache.
+        write_5m, write_1h = written, 0
+    else:
+        write_5m, write_1h = meta.get("cache_write_5m_tokens"), meta.get("cache_write_1h_tokens")
+    if None in (written, write_5m, write_1h) or write_5m + write_1h != written:
+        return None, "no split of the cache writes into 5m and 1h"
+    # In both harnesses the input count includes the tokens read from and written to the cache.
+    plain = total - cached - written
+    if plain < 0:
+        return None, "more cached and written tokens than input"
+    return (plain * rate["input"] + cached * rate["cached_input"] + write_5m * rate["cache_write_5m"]
+            + write_1h * rate["cache_write_1h"] + out * rate["output"]) / 1e6, ""
+
+
 def trials(folder: Path) -> dict[str, dict]:
     """The trials of a run, or of one of its jobs."""
     found = {}
@@ -148,7 +181,10 @@ def trials(folder: Path) -> dict[str, dict]:
         rewards = (r.get("verifier_result") or {}).get("rewards") or {}
         status = (usage.get("metadata") or {}).get("status")
         exception = (r.get("exception_info") or {}).get("exception_type")
+        model = ((r.get("config") or {}).get("agent") or {}).get("model_name")
+        price, unpriced = normalized(model, usage)
         found[r["task_name"].split("/")[-1]] = {
+            "model": model, "normalized": price, "unpriced": unpriced,
             "reward": rewards.get("reward"), "exception": exception,
             # FreeHand's adapter ignores the exit code, which is an error for these two. barehand's
             # raises an exception instead.
@@ -165,20 +201,47 @@ def cell(r: dict | None) -> str:
     return f"{reward} ({', '.join(filter(None, [r['status'], r['exception']])) or 'no status'})"
 
 
+def costs(rows: dict[str, dict], key: str) -> str:
+    """The total and the cost per solved task, both over the trials whose cost is known."""
+    known = [r for r in rows.values() if r[key] is not None]
+    if not known:
+        return "unknown"
+    total, solved = sum(r[key] for r in known), sum(r["reward"] == 1 for r in known)
+    each = f"${total / solved:.3f} per solved task" if solved else "no solved task"
+    partial = f" (only the {len(known)} of {len(rows)} trials with a known cost)" if len(known) < len(rows) else ""
+    return f"${total:.3f}, {each}{partial}"
+
+
 def report(args: argparse.Namespace) -> int:
     # By the path as given: two folders can have the same name.
     jobs = {job: trials(Path(job)) for job in args.jobs}
     for name, rows in jobs.items():
         def total(key: str, rows: dict = rows) -> float:
             return sum(r[key] or 0 for r in rows.values())
-        unpriced = sum(r["cost"] is None for r in rows.values())
         print(f"{name}\n  passed {sum(r['reward'] == 1 for r in rows.values())}/{len(rows)}, "
-              f"errors {sum(r['error'] for r in rows.values())}, cost ${total('cost'):.2f} as logged"
-              f"{f' ({unpriced} trials without a price)' if unpriced else ''}, "
+              f"errors {sum(r['error'] for r in rows.values())}, "
               f"cached {total('cached') / max(total('in'), 1):.0%} of {total('in'):,} input tokens, "
               f"{total('out'):,} output tokens")
+        print(f"  logged cost: {costs(rows, 'cost')}\n  normalized cost: {costs(rows, 'normalized')}")
+        for task, r in rows.items():
+            if r["unpriced"]:
+                print(f"  not priced: {task} ({r['unpriced']})")
+    tasks = sorted(set().union(*jobs.values()))
+    if len(jobs) > 1:
+        # Totals over different tasks cannot be compared.
+        both = [t for t in tasks if all(t in rows and rows[t]["normalized"] is not None for rows in jobs.values())]
+        print(f"\nNormalized cost of the {len(both)} of {len(tasks)} tasks that are priced in every run:")
+        for name, rows in jobs.items():
+            print(f"  {name}: {costs({t: rows[t] for t in both}, 'normalized')}")
+        if len(both) < len(tasks):
+            print(f"  left out: {', '.join(t for t in tasks if t not in both)}")
+    for model in sorted({r["model"] for rows in jobs.values() for r in rows.values() if r["model"] in PRICES}):
+        rate = PRICES[model]
+        print(f"\nRates of {model}: {rate['source']}, {rate['date']}")
+        if "long_context_above" in rate:
+            print(f"  Its higher rates for prompts over {rate['long_context_above']:,} tokens are left out.")
     print("\ntask | " + " | ".join(jobs))
-    for task in sorted(set().union(*jobs.values())):
+    for task in tasks:
         print(f"{task} | " + " | ".join(cell(rows.get(task)) for rows in jobs.values()))
     return 0
 
