@@ -861,6 +861,187 @@ async fn a_compacted_history_that_the_api_rejects_is_rolled_back() {
     assert!(!agent.meta().transcript_edit_pending);
 }
 
+/// The user edits an accepted message and compacts. The API does not like the compacted history.
+#[tokio::test]
+async fn a_rejected_compaction_keeps_the_edit_from_before() {
+    let rejected = Reply::status(
+        400,
+        r#"{"error":{"message":"input[1] is invalid","param":"input[1].content"}}"#,
+    );
+    let env = Env::new(session_and(vec![say(SUMMARY), rejected, say("all done")])).await;
+    let mut agent = env.finished().await;
+    let path = transcript(&agent);
+    let edited = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("do the task", "do the EDITED task");
+    std::fs::write(&path, edited).unwrap();
+    agent.compact().await.unwrap();
+    assert!(!flat(agent.items()).contains("echo c1"));
+
+    agent.submit_user_message("go on").unwrap();
+    agent.run_turn(true).await.unwrap();
+    let next = env.input(6);
+    for part in ["do the EDITED task", "echo c1", "echo c3", "go on"] {
+        assert!(next.contains(part), "no {part}");
+    }
+    assert!(!next.contains(MARKER));
+    assert!(next.contains("rejected the transcript with the summary"));
+    assert!(!agent.meta().transcript_edit_pending);
+}
+
+#[tokio::test]
+async fn a_failed_summary_after_an_overflow_respects_the_cost_limit() {
+    let long = "long ".repeat(4_000);
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        overflow(),
+        say(&long),
+    ])
+    .await;
+    let (out, agent) = run(&env, priced(env.cfg(None), 330.0)).await;
+    assert_eq!(compactions(&agent), [pair("overflow", "failed")]);
+    assert_eq!(out.status, SessionStatus::StoppedMaxCost, "{}", out.summary);
+}
+
+/// One long message is all there is between the first one and the end that stays.
+#[tokio::test]
+async fn a_single_long_item_is_compacted() {
+    let env = Env::new(vec![say(SUMMARY)]).await;
+    let mut agent = env.agent(env.cfg(None));
+    let message = |role: &str, kind: &str, text: &str| json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]});
+    let long = "word ".repeat(4_000);
+    let items = [
+        message("user", "input_text", "do the task"),
+        message("assistant", "output_text", &long),
+        message("user", "input_text", &"and now ".repeat(300)),
+        message("assistant", "output_text", "short"),
+    ];
+    std::fs::write(transcript(&agent), json!({"items": items}).to_string()).unwrap();
+    let outcome = agent.compact().await.unwrap();
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(agent.items().len(), 4);
+    let text = flat(agent.items());
+    assert!(text.contains(SUMMARY) && !text.contains("word word") && text.contains("and now"));
+
+    // A summary alone is not summarized again.
+    assert_eq!(
+        agent.compact().await.unwrap(),
+        CompactionOutcome::NothingToCompact
+    );
+    assert_eq!(env.server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn a_summary_is_reported_as_usage() {
+    for summary in [say(SUMMARY), say("")] {
+        let env = Env::new(vec![
+            long_output("c1"),
+            long_output("c2"),
+            summary,
+            say("all done"),
+        ])
+        .await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = seen.clone();
+        let mut agent = Agent::create(env.root.path().join("sessions"), env.cfg(Some(1_500)))
+            .barehand_home(env.root.path().join("home"))
+            .task("do the task")
+            .on_event(move |event| {
+                if let AgentEvent::Usage { turn, total, .. } = event {
+                    events.lock().unwrap().push((turn, total.model_calls));
+                }
+            })
+            .build()
+            .unwrap();
+        agent.run_headless().await.unwrap();
+        // The summary, the third call, belongs to the third turn.
+        assert_eq!(*seen.lock().unwrap(), [(1, 1), (2, 2), (3, 3), (3, 4)]);
+    }
+}
+
+/// The API counted four times what the harness estimates, and the session was closed since.
+#[tokio::test]
+async fn a_reopened_session_counts_what_was_added_since_the_last_request() {
+    let reply = json!([{"type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "done"}]}]);
+    let env = Env::new(vec![
+        long_output("c1"),
+        long_output("c2"),
+        completed_with(20_000, reply),
+        say(SUMMARY),
+        say("all done"),
+    ])
+    .await;
+    let cfg = env.cfg(Some(24_000));
+    let mut agent = env.agent(cfg.clone());
+    agent.run_headless().await.unwrap();
+    assert!(compactions(&agent).is_empty());
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.root.path().join("home"))
+        .config(cfg)
+        // About 5,000 tokens.
+        .task("word ".repeat(4_000))
+        .build()
+        .unwrap();
+    assert_eq!(agent.run_headless().await.unwrap().summary, "all done");
+    assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+}
+
+#[tokio::test]
+async fn what_the_user_wants_to_keep_is_kept_at_the_threshold() {
+    let run_long = |id: &str, tokens: u64| {
+        let args = json!({"command": format!("echo {id}; printf '%08000d' 0")}).to_string();
+        let call = json!([{"type": "function_call", "status": "completed", "call_id": id,
+                           "name": "bash", "arguments": args}]);
+        completed_with(tokens, call)
+    };
+    let kept = async |keep: Option<u64>| {
+        let env = Env::new(vec![
+            run_long("c1", 500),
+            run_long("c2", 500),
+            run_long("c3", 2_500),
+            say(SUMMARY),
+            say("all done"),
+        ])
+        .await;
+        // The third output takes the context over it.
+        let mut cfg = env.cfg(Some(4_000));
+        cfg.compaction.keep_recent_tokens = keep;
+        let (_, agent) = run(&env, cfg).await;
+        assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+        let next = env.input(4);
+        [next.contains("echo c1"), next.contains("echo c2")]
+    };
+    // The default of 20,000 is lowered to half of the limit, about one output.
+    assert_eq!(kept(None).await, [false, false]);
+    assert_eq!(kept(Some(3_000)).await, [false, true]);
+}
+
+/// `--resume` of the old session has to keep leading to the one that continues it.
+#[tokio::test]
+async fn a_compact_that_does_nothing_leaves_the_chain_alone() {
+    let env = Env::new(vec![say("hi")]).await;
+    let mut agent = env.finished().await;
+    let dir = agent.session().dir.clone();
+    // It exists, since a link that leads nowhere does not count.
+    let next = env.agent(env.cfg(None)).session().dir.clone();
+    let path = dir.join("session.json");
+    let session = json!({"continued_in": next.file_name().unwrap().to_str().unwrap()});
+    std::fs::write(&path, session.to_string()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        agent.compact().await.unwrap(),
+        CompactionOutcome::NothingToCompact
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 #[tokio::test]
 async fn a_short_session_has_nothing_to_compact() {
     let env = Env::new(vec![say("hi")]).await;

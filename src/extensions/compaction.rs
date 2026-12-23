@@ -7,8 +7,7 @@
 //!
 //! The first message stays, since it has the `<context>` block, and so does the end of the history,
 //! from [`cut_point`] on. The result is a pending edit of the transcript
-//! ([`TranscriptStore::replace_items`]): if the API rejects it, a rollback brings back what was
-//! there before.
+//! ([`TranscriptStore::compact`]): if the API rejects it, what was there before comes back.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -114,6 +113,16 @@ impl Compacted {
     }
 }
 
+/// What [`Agent::plan`] decided.
+struct Plan {
+    /// The items from `head` to `cut` are summarized.
+    head: usize,
+    cut: usize,
+    /// In tokens, of the request for the summary.
+    max_input: u64,
+    max_output: u64,
+}
+
 impl CompactionOutcome {
     fn name(&self) -> &'static str {
         match self {
@@ -138,6 +147,16 @@ impl Agent {
             self.close_and_save()?;
         }
         if self.items().is_empty() {
+            return Ok(CompactionOutcome::NothingToCompact);
+        }
+        if self.holding_unreadable_edit() {
+            return Ok(CompactionOutcome::Failed(UNUSABLE_EDIT.to_string()));
+        }
+        // Before this session takes over from the one that continued it.
+        if self
+            .plan(Trigger::Request, self.projected_tokens())
+            .is_none()
+        {
             return Ok(CompactionOutcome::NothingToCompact);
         }
         // This spends, as a turn does.
@@ -224,41 +243,12 @@ impl Agent {
         if self.holding_unreadable_edit() {
             return failed(UNUSABLE_EDIT);
         }
-        let cfg = self.config();
-        let window = cfg.context_window;
-        let limit = cfg.compaction.limit(window);
-        let mut keep = cfg.compaction.keep_recent();
-        // Keeping more than that would not help for long.
-        if let Some(limit) = limit {
-            keep = keep.min(limit / 2);
-        }
-        let mut max_input = limit.unwrap_or(tokens_before);
-        if trigger == Trigger::Overflow {
-            // The context did not fit, whatever the limit is.
-            keep = keep.min(tokens_before / 2);
-            max_input = max_input.min(tokens_before / 2);
-        }
-        // The cut goes by an estimate, which is too low for some languages.
-        let estimate = self.store_tokens();
-        let measured = tokens_before.saturating_sub(self.fixed_tokens());
-        if measured > estimate {
-            keep = (u128::from(keep) * u128::from(estimate) / u128::from(measured)) as u64;
-        }
-        // Many servers count the output that a request asks for toward the window.
-        let mut max_output = MAX_OUTPUT_TOKENS;
-        if let (Some(window), Some(limit)) = (window, limit) {
-            max_output = max_output.min((window - limit).max(window / 8)).max(1);
-            max_input = max_input.min(window - max_output.min(window));
-        }
-        let head = head_len(self.items());
-        let cut = cut_point(self.items(), keep);
-        // A single item would mostly be the summary of the last time.
-        if cut < head + 2 {
+        let Some(plan) = self.plan(trigger, tokens_before) else {
             return Ok(CompactionOutcome::NothingToCompact);
-        }
-
-        let text = conversation(&self.items()[..cut], max_input);
-        let aside = cfg.for_aside(max_output);
+        };
+        let Plan { head, cut, .. } = plan;
+        let text = conversation(&self.items()[..cut], plan.max_input);
+        let aside = self.config().for_aside(plan.max_output, true);
         let cancel = self.cancel_token();
         if trigger != Trigger::Request {
             // It can take a while.
@@ -268,6 +258,7 @@ impl Agent {
         let reply = self.request_aside(&aside, PROMPT, &text, None).await?;
         if let Ok(reply) = &reply {
             *cost_usd = reply.cost_usd;
+            self.report_usage(&reply.model, &reply.usage, reply.cost_usd, reply.latency_s);
         }
         if cancel.is_cancelled() || matches!(&reply, Err(e) if e.is_cancelled()) {
             return Ok(CompactionOutcome::Cancelled);
@@ -312,15 +303,13 @@ impl Agent {
         if let Err(e) = write_bytes_atomic(&archive, &original) {
             return failed(&format!("the transcript could not be archived: {e}"));
         }
-        // Again, as the last thing before the history is replaced.
-        let edited = self.edited_meanwhile();
-        if !matches!(edited, Ok(None)) {
+        let Some(tokens_after) = self.replace_history(items, tokens_before)? else {
             let _ = std::fs::remove_file(&archive);
-        }
-        if let Some(outcome) = edited? {
-            return Ok(outcome);
-        }
-        let tokens_after = self.replace_history(items, tokens_before)?;
+            return match self.edited_meanwhile()? {
+                Some(outcome) => Ok(outcome),
+                None => failed("transcript.json changed meanwhile"),
+            };
+        };
         Ok(CompactionOutcome::Compacted(Compacted {
             tokens_before,
             tokens_after,
@@ -328,6 +317,51 @@ impl Agent {
             items_after,
             archive,
         }))
+    }
+
+    /// What a compaction does now. `None` if there is nothing to compact.
+    fn plan(&self, trigger: Trigger, tokens_before: u64) -> Option<Plan> {
+        let cfg = self.config();
+        let window = cfg.context_window;
+        let limit = cfg.compaction.limit(window);
+        let mut keep = cfg.compaction.keep_recent();
+        // The default is for large windows. What the user has set is kept.
+        if let (None, Some(limit)) = (cfg.compaction.keep_recent_tokens, limit) {
+            keep = keep.min(limit / 2);
+        }
+        // Without a limit, a part of what fits so far does too.
+        let mut max_input = limit.unwrap_or(u64::MAX);
+        if trigger == Trigger::Overflow {
+            // The context did not fit, whatever the limits are.
+            keep = keep.min(tokens_before / 2);
+            max_input = max_input.min(tokens_before / 2);
+        }
+        // The cut goes by an estimate, which is too low for some languages.
+        let estimate = self.store_tokens();
+        let measured = tokens_before.saturating_sub(self.fixed_tokens());
+        if measured > estimate {
+            keep = (u128::from(keep) * u128::from(estimate) / u128::from(measured)) as u64;
+        }
+        // Many servers count the output that a request asks for toward the window.
+        let mut max_output = MAX_OUTPUT_TOKENS;
+        if let (Some(window), Some(limit)) = (window, limit) {
+            max_output = max_output.min((window - limit).max(window / 8)).max(1);
+            max_input = max_input.min(window - max_output.min(window));
+        }
+        let items = self.items();
+        let head = head_len(items);
+        let cut = cut_point(items, keep);
+        // The summary of the last time alone would not get shorter.
+        let removed = items.get(head..cut)?;
+        if removed.iter().all(is_summary) {
+            return None;
+        }
+        Some(Plan {
+            head,
+            cut,
+            max_input,
+            max_output,
+        })
     }
 
     /// What an edit of `transcript.json` made during the compaction makes of it. A usable edit is
@@ -456,13 +490,23 @@ fn conversation(items: &[Value], max_tokens: u64) -> String {
         out = as_text(items, SHORT_OUTPUT);
     }
     if out.len() as u64 > max_bytes {
-        // The same share of the characters, which can have several bytes.
-        let chars = out.chars().count() as u128 * u128::from(max_bytes) / out.len() as u128;
-        out = middle_truncate_utf8(&out, chars as usize, CUT);
+        out = truncate_middle_bytes(&out, max_bytes as usize);
     }
     let out = out.trim_end();
     let tag = format!("conversation-{}", &sha256_hex(out.as_bytes())[..16]);
     format!("<{tag}>\n{out}\n</{tag}>")
+}
+
+/// At most `max_bytes` bytes of `text`, half from each end, with [`CUT`] in between.
+fn truncate_middle_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let boundary = |at: &usize| text.is_char_boundary(*at);
+    let head = (0..=max_bytes / 2).rev().find(boundary).unwrap_or(0);
+    let tail_from = text.len() - (max_bytes - max_bytes / 2);
+    let tail = (tail_from..text.len()).find(boundary).unwrap_or(text.len());
+    format!("{}{CUT}{}", &text[..head], &text[tail..])
 }
 
 /// Stands for text that was left out.
@@ -490,6 +534,10 @@ fn as_text(items: &[Value], max_output: usize) -> String {
                     if let Some(text) = text {
                         add("user", &middle_truncate_utf8(text, MAX_MESSAGE, CUT));
                     }
+                }
+                // Instructions too, and no format of the harness.
+                "system" | "developer" => {
+                    add(role, &middle_truncate_utf8(text, MAX_MESSAGE, CUT));
                 }
                 _ => {}
             }
@@ -726,6 +774,39 @@ mod tests {
         assert!(close.starts_with("</conversation-"), "{close}");
         assert_eq!(text.matches(&close).count(), 1, "{text}");
         assert!(text.starts_with(&close.replace("</", "<")), "{text}");
+    }
+
+    #[test]
+    fn the_text_to_summarize_fits_its_budget_with_mixed_scripts() {
+        let mut items = vec![user(Format::Chat, &"語".repeat(1_500))];
+        items.extend((0..10).map(|_| user(Format::Chat, &"x".repeat(15_000))));
+        items.push(user(Format::Chat, &"語".repeat(1_500)));
+        let text = conversation(&items, 1_000);
+        // Its budget is 3,000 bytes. The tags and the mark for the cut come on top.
+        assert!(text.len() < 3_100, "{}", text.len());
+        assert!(text.contains("語") && text.contains("[...]"), "{text}");
+    }
+
+    #[test]
+    fn a_cut_in_the_middle_of_a_text_keeps_whole_characters() {
+        for max in 0..12 {
+            let cut = truncate_middle_bytes("語語語語", max);
+            let kept = cut.replace(CUT, "");
+            assert!(
+                kept.len() <= max && kept.chars().all(|c| c == '語'),
+                "{max}: {cut}"
+            );
+        }
+        assert_eq!(truncate_middle_bytes("語語語語", 6), format!("語{CUT}語"));
+        assert_eq!(truncate_middle_bytes("語語語語", 12), "語語語語");
+    }
+
+    #[test]
+    fn instructions_in_the_history_are_in_the_text_to_summarize() {
+        for role in ["system", "developer"] {
+            let items = [json!({"role": role, "content": "never push"})];
+            assert_eq!(as_text(&items, 100), format!("[{role}]\nnever push\n\n"));
+        }
     }
 
     #[test]

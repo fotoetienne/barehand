@@ -57,7 +57,7 @@ use crate::session::{
     write_bytes_atomic, write_meta,
 };
 use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
-use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore};
+use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore, fixed_part};
 use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
 
@@ -676,7 +676,6 @@ impl AgentBuilder {
             recoveries: 0,
             compacted_this_turn: false,
             compact_above: 0,
-            measured: None,
             stripped_images: false,
             stripped_reasoning: false,
             signal: Arc::new(AtomicI32::new(0)),
@@ -990,6 +989,9 @@ pub(crate) enum EditSeen {
 
 /// The answer to [`Agent::request_aside`].
 pub(crate) struct Aside {
+    pub model: String,
+    pub usage: Usage,
+    pub latency_s: f64,
     pub text: String,
     pub cut_off: bool,
     pub refused: bool,
@@ -1042,9 +1044,6 @@ pub struct Agent {
     compacted_this_turn: bool,
     /// The context size over which the limit may start another automatic compaction.
     compact_above: u64,
-    /// The size of the last request with the history, in tokens as the API counted them, and as
-    /// [`TranscriptStore::estimate_tokens`] did.
-    measured: Option<(u64, u64)>,
     /// What steps 5 and 6 stripped since the API last accepted a request. A rollback restores
     /// `last_good`, which still has it, so it is stripped again.
     stripped_images: bool,
@@ -1131,11 +1130,14 @@ impl Agent {
     /// what was added since the last one.
     pub(crate) fn projected_tokens(&self) -> u64 {
         let now = self.store.estimate_tokens();
-        match self.measured {
+        let meta = &self.session.meta;
+        let measured = (meta.last_context_estimate > 0)
+            .then_some((meta.last_context_tokens, meta.last_context_estimate));
+        match measured {
             // What the estimate leaves out, such as the prompt, does not grow with the history.
             Some((tokens, then)) if now >= then => tokens + (now - then),
             Some((tokens, then)) => {
-                let fixed = self.fixed_tokens().min(tokens);
+                let fixed = fixed_part(self.fixed_tokens(), tokens);
                 fixed + (u128::from(tokens - fixed) * u128::from(now) / u128::from(then)) as u64
             }
             None => self.context_tokens().max(now + self.fixed_tokens()),
@@ -1383,7 +1385,7 @@ impl Agent {
         // `last_good` is now the converted live transcript, with the strips in it.
         self.stripped_images = false;
         self.stripped_reasoning = false;
-        self.measured = None;
+        self.session.meta.last_context_estimate = 0;
         self.provider = provider;
         Ok(())
     }
@@ -2812,6 +2814,9 @@ impl Agent {
                 retried.retry_sleep.as_secs_f64(),
             );
             Aside {
+                model: model.to_string(),
+                usage: resp.usage.clone(),
+                latency_s: account.latency_s,
                 text: self.provider.digest(&resp, false).reply_text,
                 cut_off: resp.status == ResponseStatus::Incomplete,
                 refused: is_refusal(&resp),
@@ -2877,25 +2882,28 @@ impl Agent {
             CompactionOutcome::NothingToCompact => "there is nothing to compact".to_string(),
             CompactionOutcome::Failed(why) | CompactionOutcome::CostLimit(why) => why,
         };
+        // A summary that is of no use was billed too.
+        if let Some((status, text)) = self.cost_stop() {
+            return Ok(Some(Recovery::Stop(status, text)));
+        }
         Ok(Some(Recovery::Stop(
             SessionStatus::ContextFull,
             format!("{text} (compaction did not help: {why})"),
         )))
     }
 
-    /// Replaces the history, whose context is `tokens_before` large, with the shorter `items`, and
-    /// saves it as a pending edit. Returns the estimated size of the new context.
+    /// [`TranscriptStore::compact`]. `None` if `transcript.json` was edited meanwhile.
     pub(crate) fn replace_history(
         &mut self,
         items: Vec<Value>,
         tokens_before: u64,
-    ) -> Result<u64, AgentError> {
+    ) -> Result<Option<u64>, AgentError> {
         let fixed = self.fixed_tokens();
-        let tokens = self
+        let meta_path = self.session.meta_path();
+        let meta = &mut self.session.meta;
+        Ok(self
             .store
-            .replace_items(&mut self.session.meta, items, tokens_before, fixed);
-        self.commit(false)?;
-        Ok(tokens)
+            .compact(meta, &meta_path, items, tokens_before, fixed)?)
     }
 
     /// Makes an adopted edit ready to be sent, and saves it.
@@ -2967,6 +2975,7 @@ impl Agent {
             );
         }
         let mut kept_tail = false;
+        let mut undid_compaction = false;
         let summary = self
             .store
             .items
@@ -2979,7 +2988,14 @@ impl Agent {
             self.session.meta.prefix_changed = true;
             self.store
                 .persist_meta(&self.session.meta, &self.session.meta_path())?;
-            match self.store.rollback_pending(&mut self.session.meta) {
+            // After an overflow, the longer history from before would not fit either.
+            undid_compaction =
+                !err.is_context_overflow() && self.store.undo_compaction(&mut self.session.meta);
+            let rolled_back = match undid_compaction {
+                true => Ok(true),
+                false => self.store.rollback_pending(&mut self.session.meta),
+            };
+            match rolled_back {
                 Ok(kept) => kept_tail = kept,
                 Err(_) => {
                     // An unreadable `last_good` is no rollback target, as if it were missing.
@@ -3017,7 +3033,11 @@ impl Agent {
                     }
                     _ => "your transcript edit",
                 };
-                let note = if kept_tail {
+                let note = if undid_compaction {
+                    format!(
+                        "[harness] the API rejected {what} ({note_text}). The transcript from before that is back, with everything added since."
+                    )
+                } else if kept_tail {
                     format!(
                         "[harness] the API rejected {what} ({note_text}). The edit was reverted; the messages, tool calls and results this process added since the last accepted request were kept; anything else that no accepted request included, such as user messages saved before a restart, was removed."
                     )
@@ -3362,9 +3382,10 @@ impl Agent {
             tokens => tokens,
         };
         self.session.meta.last_context_tokens = context_tokens;
-        // Only compaction needs it, and it reads the whole history.
-        self.measured = (self.cfg.compaction.enabled && resp.usage.input_tokens > 0)
-            .then(|| (context_tokens, self.store.estimate_tokens()));
+        self.session.meta.last_context_estimate = match resp.usage.input_tokens {
+            0 => 0,
+            _ => self.store.estimate_tokens(),
+        };
         let request = self
             .trace
             .as_ref()
@@ -3396,20 +3417,31 @@ impl Agent {
             let since_sent = call.latency_s - call.last_attempt_after.as_secs_f64();
             self.journal_edit_miss(&prev, &resp.usage, request, since_sent);
         }
+        self.report_usage(&model, &resp.usage, account.cost_usd, account.latency_s);
+        Ok(account.cost_usd)
+    }
+
+    /// Sends the event about a model call whose counters are saved.
+    pub(crate) fn report_usage(
+        &mut self,
+        model: &str,
+        usage: &Usage,
+        cost_usd: Option<f64>,
+        latency_s: f64,
+    ) {
         self.event(AgentEvent::Usage {
             turn: self.session.meta.turn,
-            model: model.clone(),
-            reported: resp.usage.reported,
-            input_tokens: resp.usage.input_tokens,
-            cached_tokens: resp.usage.cached_tokens,
-            cache_write_tokens: resp.usage.cache_write_tokens,
-            output_tokens: resp.usage.output_tokens,
-            reasoning_tokens: resp.usage.reasoning_tokens,
-            cost_usd: account.cost_usd,
-            latency_s: account.latency_s,
+            model: model.to_string(),
+            reported: usage.reported,
+            input_tokens: usage.input_tokens,
+            cached_tokens: usage.cached_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cost_usd,
+            latency_s,
             total: UsageTotals::from(&self.session.meta),
         });
-        Ok(account.cost_usd)
     }
 
     /// Records that the API accepted the first `sent` items of the history.
@@ -4910,7 +4942,8 @@ mod tests {
             .unwrap();
         let now = agent.store.estimate_tokens();
         let over = |agent: &mut Agent, tokens| {
-            agent.measured = Some((tokens, now));
+            agent.session.meta.last_context_tokens = tokens;
+            agent.session.meta.last_context_estimate = now;
             agent.is_over_compaction_limit()
         };
         assert!(!over(&mut agent, 183_000));

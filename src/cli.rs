@@ -2837,7 +2837,7 @@ async fn command(
             try_eprintln!("barehand: usage: /edit");
             Command::Continue
         }
-        Builtin::Compact if args.is_empty() => compact_command(ui, agent, signals).await,
+        Builtin::Compact if args.is_empty() => compact_command(ui, agent, input, signals).await,
         Builtin::Compact => {
             try_eprintln!("barehand: usage: /compact");
             Command::Continue
@@ -3004,7 +3004,12 @@ async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signal
 }
 
 /// `/compact`: replaces the older part of the history with a summary. `Ctrl-C` stops it.
-async fn compact_command(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> Command {
+async fn compact_command(
+    ui: &Ui,
+    agent: &mut Agent,
+    input: &Input,
+    signals: &mut Signals,
+) -> Command {
     let cancel = agent.cancel_token();
     let mut stopped: Option<Sig> = None;
     try_eprintln!("barehand: writing a summary; Ctrl-C stops it");
@@ -3022,6 +3027,7 @@ async fn compact_command(ui: &Ui, agent: &mut Agent, signals: &mut Signals) -> C
                         stopped = Some(sig);
                     }
                     cancel.cancel();
+                    input.drop_keys();
                 }
             }
         }

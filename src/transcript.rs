@@ -171,6 +171,30 @@ pub struct Recovered {
 
 type CrashHook = Box<dyn FnMut(CrashPoint) -> bool + Send>;
 
+/// What [`TranscriptStore::undo_compaction`] brings back.
+#[derive(Clone)]
+struct BeforeCompaction {
+    items: Vec<Value>,
+    /// How much of the tail these items include.
+    tail_len: usize,
+    pending: bool,
+    grew_context: bool,
+    tried_with_tail: bool,
+    cache_anchors: Vec<usize>,
+    prev_cache_anchors: Vec<usize>,
+    baseline_tokens: Option<u64>,
+}
+
+/// What [`TranscriptStore::replace_items`] changed.
+struct Replaced {
+    items: Vec<Value>,
+    meta: Meta,
+    saved_len: usize,
+    baseline_tokens: Option<u64>,
+    context_est: Option<u64>,
+    earlier: Option<BeforeCompaction>,
+}
+
 pub struct TranscriptStore {
     pub path: PathBuf,
     pub last_good_path: PathBuf,
@@ -190,6 +214,8 @@ pub struct TranscriptStore {
     /// How many of the unsaved items (`items[saved_len..]`) are already in `tail`, or in
     /// `last_good` when an acceptance left an edit made during the request on disk.
     tail_recorded: usize,
+    /// Until a request with the compacted history is accepted. Memory only, like the tail.
+    before_compaction: Option<BeforeCompaction>,
     /// An adoption pinned snapshots that `transcript.json` does not hold yet, so its disk copy
     /// lacks `snapshot` fields that memory has.
     pins_unsaved: bool,
@@ -217,6 +243,7 @@ impl TranscriptStore {
             context_est: None,
             tail: Vec::new(),
             tail_recorded: 0,
+            before_compaction: None,
             pins_unsaved: false,
             baseline_tokens: None,
             unfinished_switch: None,
@@ -369,7 +396,7 @@ impl TranscriptStore {
             // Once `last_good` holds the tail's items, a later Stage 1 must not add them
             // again, also if this save fails: here after the rename, or further on.
             if written.is_ok() || std::fs::read(&self.last_good_path).is_ok_and(|b| b == bytes) {
-                self.tail.clear();
+                self.clear_tail();
             }
             written?;
             self.checkpoint(CrashPoint::LastGood)?;
@@ -401,7 +428,7 @@ impl TranscriptStore {
         self.saved_len = items.len();
         self.saved_bytes = raw.len();
         self.items = items;
-        self.tail.clear();
+        self.clear_tail();
         self.tail_recorded = 0;
         self.pins_unsaved = false;
         self.baseline_tokens = None;
@@ -493,12 +520,19 @@ impl TranscriptStore {
         if meta.transcript_edit_pending {
             self.record_tail();
         }
-        rewrite(&mut self.tail);
         let len_after = |items: &[Value]| {
             let mut items = items.to_vec();
             rewrite(&mut items);
             items.len()
         };
+        if let Some(before) = &mut self.before_compaction {
+            before.tail_len = len_after(&self.tail[..before.tail_len.min(self.tail.len())]);
+            let old = before.items.clone();
+            rewrite(&mut before.items);
+            let (first_changed_idx, _) = common_ends(&old, &before.items, false);
+            prune_cache_anchors(&mut before.cache_anchors, TranscriptIdx(first_changed_idx));
+        }
+        rewrite(&mut self.tail);
         let unsaved = &self.items[self.saved_len.min(self.items.len())..];
         let unsaved_len = len_after(unsaved);
         let unrecorded_len = len_after(&unsaved[self.tail_recorded.min(unsaved.len())..]);
@@ -511,23 +545,81 @@ impl TranscriptStore {
         true
     }
 
-    /// Replaces the history, whose context is `tokens_before` large, `fixed_tokens` of them for the
-    /// prompt and the tools, with `items`, a shorter
-    /// version of it made by the harness, and returns the estimated size of its context. It counts
-    /// as an edit that is still to be accepted: if the API rejects it, a rollback restores
-    /// `last_good` and everything added since, as they were before.
+    /// Replaces the history with `items`, a shorter version of it made by the harness, and saves
+    /// that as a pending edit. Its context is `tokens_before` large, `fixed_tokens` of them for the
+    /// prompt and the tools. Returns the estimated size of the new context.
+    ///
+    /// `transcript.json` is compared with what this store last read or wrote right before it is
+    /// replaced. If it was edited, nothing changes, the file stays, and this returns `None`: load
+    /// the edit then.
+    pub(crate) fn compact(
+        &mut self,
+        meta: &mut Meta,
+        meta_path: &Path,
+        items: Vec<Value>,
+        tokens_before: u64,
+        fixed_tokens: u64,
+    ) -> Result<Option<u64>, SessionError> {
+        self.undo_unfinished_switch()?;
+        let bytes = Self::serialize_items(&items)?;
+        self.record_tail();
+        let before = self.replace_items(meta, items, tokens_before, fixed_tokens);
+        // The order of a pending save, see `save_files`.
+        meta.transcript_sha.clear();
+        self.save_meta(meta, meta_path)?;
+        let unedited = || {
+            let now = switch_undo::read_if_exists(&self.path)?;
+            Ok(now.is_none_or(|raw| sha256_hex(&raw) == self.transcript_sha))
+        };
+        if !write_bytes_atomic_if(&self.path, &bytes, unedited)? {
+            self.items = before.items;
+            self.saved_len = before.saved_len;
+            self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
+            self.baseline_tokens = before.baseline_tokens;
+            self.context_est = before.context_est;
+            self.before_compaction = before.earlier;
+            *meta = before.meta;
+            self.save_meta(meta, meta_path)?;
+            return Ok(None);
+        }
+        self.transcript_written(&bytes)?;
+        meta.transcript_sha = self.transcript_sha.clone();
+        self.save_meta(meta, meta_path)?;
+        self.clear_inflight()?;
+        Ok(self.context_est)
+    }
+
+    /// The part of [`Self::compact`] in memory. Returns what was there before.
     ///
     /// Of an edit that was pending already, the Stage 1 marker stays, and so does the fact that it
-    /// grew the context, unless the context is now smaller than the accepted one. The caller has
-    /// checked `transcript.json` for edits, and calls `commit` before anything else reads it.
-    pub(crate) fn replace_items(
+    /// grew the context, unless the context is now smaller than the accepted one.
+    fn replace_items(
         &mut self,
         meta: &mut Meta,
         items: Vec<Value>,
         tokens_before: u64,
         fixed_tokens: u64,
-    ) -> u64 {
-        self.record_tail();
+    ) -> Replaced {
+        let earlier = self.before_compaction.take();
+        let replaced = Replaced {
+            items: self.items.clone(),
+            meta: meta.clone(),
+            saved_len: self.saved_len,
+            baseline_tokens: self.baseline_tokens,
+            context_est: self.context_est,
+            earlier: earlier.clone(),
+        };
+        // Of several compactions in a row, a rejection takes all back.
+        self.before_compaction = Some(earlier.unwrap_or_else(|| BeforeCompaction {
+            items: self.items.clone(),
+            tail_len: self.tail.len(),
+            pending: meta.transcript_edit_pending,
+            grew_context: meta.edit_grew_context,
+            tried_with_tail: meta.rollback_tried_with_tail,
+            cache_anchors: meta.cache_anchors.clone(),
+            prev_cache_anchors: meta.prev_cache_anchors.clone(),
+            baseline_tokens: self.baseline_tokens,
+        }));
         let was_pending = meta.transcript_edit_pending;
         let prev_cache_anchors = if was_pending {
             meta.prev_cache_anchors.clone()
@@ -536,7 +628,7 @@ impl TranscriptStore {
             meta.cache_anchors.clone()
         };
         // The prompt and the tools do not shrink with the history.
-        let fixed = fixed_tokens.min(tokens_before);
+        let fixed = fixed_part(fixed_tokens, tokens_before);
         let tokens = fixed + scale_tokens(tokens_before - fixed, &self.items, &items);
         let grew_context = was_pending
             && meta.edit_grew_context
@@ -553,7 +645,43 @@ impl TranscriptStore {
         self.saved_len = self.items.len();
         self.tail_recorded = 0;
         self.context_est = Some(tokens);
-        tokens
+        replaced
+    }
+
+    /// Takes back the compactions since the last accepted request, for one that the API rejected:
+    /// the history from before is there again, followed by what was added since, and so is an edit
+    /// that was pending then. Returns `false`, without a change, if there were none, or if the
+    /// transcript was edited after them. Like the tail, this does not survive a restart. Persist the
+    /// result with `commit(false, ...)`.
+    pub(crate) fn undo_compaction(&mut self, meta: &mut Meta) -> bool {
+        self.record_tail();
+        let Some(before) = self.before_compaction.take() else {
+            return false;
+        };
+        self.items = before.items;
+        self.items
+            .extend_from_slice(&self.tail[before.tail_len.min(self.tail.len())..]);
+        meta.cache_anchors = before.cache_anchors;
+        meta.set_edit_state(if before.pending {
+            EditState::Pending {
+                grew_context: before.grew_context,
+                tried_with_tail: before.tried_with_tail,
+                prev_cache_anchors: before.prev_cache_anchors,
+            }
+        } else {
+            EditState::Clean
+        });
+        self.baseline_tokens = before.baseline_tokens;
+        self.context_est = None;
+        self.saved_len = self.items.len();
+        self.tail_recorded = 0;
+        true
+    }
+
+    /// Empties the tail, which `last_good` has now or nothing can use any more.
+    fn clear_tail(&mut self) {
+        self.tail.clear();
+        self.before_compaction = None;
     }
 
     /// Why `transcript.json` cannot be used as it is on disk now; `None` if it can, or if it
@@ -688,6 +816,8 @@ impl TranscriptStore {
 
         let new_items = parsed.clone();
         self.tail = tail;
+        // The user has seen the compacted history and decided what to make of it.
+        self.before_compaction = None;
         self.saved_bytes = bytes_after;
         self.saved_len = parsed.len();
         self.items = parsed;
@@ -751,11 +881,12 @@ impl TranscriptStore {
             meta.rollback_tried_with_tail = true;
             self.items = [good, self.tail.clone()].concat();
         } else {
-            self.tail.clear();
+            self.clear_tail();
             self.baseline_tokens = None;
             self.items = good;
             meta.set_edit_state(EditState::Clean);
         }
+        self.before_compaction = None;
         // The restored transcript replaces the file rather than extending it.
         self.saved_len = self.items.len();
         self.tail_recorded = 0;
@@ -869,6 +1000,7 @@ impl TranscriptStore {
         let old_items = std::mem::replace(&mut self.items, converted);
         let old_meta = meta.clone();
         let old_tail = std::mem::take(&mut self.tail);
+        let old_before = self.before_compaction.take();
         let old_sha = self.transcript_sha.clone();
         let old_saved = (self.saved_len, self.saved_bytes);
         let (old_recorded, old_pins) = (self.tail_recorded, self.pins_unsaved);
@@ -906,6 +1038,7 @@ impl TranscriptStore {
         if let Err(cause) = switched {
             self.items = old_items;
             self.tail = old_tail;
+            self.before_compaction = old_before;
             self.transcript_sha = old_sha;
             (self.saved_len, self.saved_bytes) = old_saved;
             (self.tail_recorded, self.pins_unsaved) = (old_recorded, old_pins);
@@ -1131,7 +1264,7 @@ impl TranscriptStore {
             }
         };
         if live != self.items || last_good.as_ref() == Some(&live) {
-            self.tail.clear();
+            self.clear_tail();
         }
         snapshot_path_images(&mut live, workdir, &self.images_dir, max_image_bytes);
 
@@ -1371,6 +1504,12 @@ pub(crate) fn estimate_items_tokens(items: &[Value]) -> u64 {
     stripped_chars(items) / CHARS_PER_TOKEN + IMAGE_TOKEN_ESTIMATE * count_images(items) as u64
 }
 
+/// `estimate` for the prompt and the tools, as a part of a context of `total` tokens. 0 if it cannot
+/// be right, since the API counted less.
+pub(crate) fn fixed_part(estimate: u64, total: u64) -> u64 {
+    if estimate < total { estimate } else { 0 }
+}
+
 /// Scales the prior context estimate by the ratio of image-stripped JSON lengths, then adds
 /// the fixed per-image estimate.
 pub(crate) fn scale_tokens(prior_total: u64, old: &[Value], new: &[Value]) -> u64 {
@@ -1547,4 +1686,260 @@ fn read_snapshot_capped(file: &Path, max_bytes: usize) -> std::io::Result<Vec<u8
         return Err(std::io::Error::other("file grew past the size cap"));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    fn user(text: &str) -> Value {
+        serde_json::json!({"type": "message", "role": "user", "content": text})
+    }
+
+    fn texts(items: &[Value]) -> Vec<&str> {
+        items
+            .iter()
+            .map(|i| i["content"].as_str().unwrap())
+            .collect()
+    }
+
+    /// A session whose accepted history has 1,000 tokens in the context, with a longer or shorter
+    /// edit that is still to be accepted.
+    struct Pending {
+        dir: tempfile::TempDir,
+        store: TranscriptStore,
+        meta: Meta,
+    }
+
+    impl Pending {
+        fn new(edit: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = TranscriptStore::new(dir.path());
+            let mut meta = Meta::new("s".into(), "k".into(), 0.0, None);
+            store.items = vec![user("task"), user(&"b".repeat(400)), user("c")];
+            meta.cache_anchors = vec![1, 2, 3];
+            let mut this = Self { dir, store, meta };
+            this.save(true);
+            this.store.context_est = Some(1_000);
+            this.edit(&[user("task"), user(edit), user("c")]);
+            this
+        }
+
+        fn meta_path(&self) -> PathBuf {
+            self.dir.path().join(".state/meta.json")
+        }
+
+        fn save(&mut self, good: bool) {
+            let path = self.meta_path();
+            self.store.commit(good, &mut self.meta, &path).unwrap();
+        }
+
+        /// The user changes the file to `items`, and that is adopted and saved.
+        fn edit(&mut self, items: &[Value]) {
+            let raw = TranscriptStore::serialize_items(items).unwrap();
+            std::fs::write(&self.store.path, raw).unwrap();
+            let dir = self.dir.path().to_path_buf();
+            let seen = self
+                .store
+                .load_if_edited(&mut self.meta, &dir, 1_000, "between turns");
+            assert!(matches!(seen.unwrap(), EditOutcome::Adopted { .. }));
+            self.save(false);
+        }
+
+        fn compact(&mut self, items: &[Value], tokens_before: u64) -> Option<u64> {
+            let path = self.meta_path();
+            self.store
+                .compact(&mut self.meta, &path, items.to_vec(), tokens_before, 0)
+                .unwrap()
+        }
+
+        fn on_disk(&self) -> (Vec<Value>, Meta) {
+            let items = parse_items(&std::fs::read(&self.store.path).unwrap()).unwrap();
+            let meta = serde_json::from_slice(&std::fs::read(self.meta_path()).unwrap()).unwrap();
+            (items, meta)
+        }
+    }
+
+    /// Above the accepted size, an overflow still reverts the edit. Below it, it does not.
+    #[test]
+    fn a_compacted_edit_grew_the_context_only_above_the_accepted_size() {
+        for (summary, grew) in [("s".repeat(3_000), true), ("s".to_string(), false)] {
+            let mut t = Pending::new(&"e".repeat(4_000));
+            assert!(t.meta.edit_grew_context);
+            t.meta.rollback_tried_with_tail = true;
+            let before = t.store.context_est.unwrap();
+            let after = t.compact(&[user("task"), user(&summary)], before).unwrap();
+            assert_eq!(after > 1_000, grew, "{after}");
+
+            let (items, meta) = t.on_disk();
+            assert_eq!(items, t.store.items);
+            for meta in [&t.meta, &meta] {
+                assert!(meta.transcript_edit_pending);
+                assert_eq!(meta.edit_grew_context, grew);
+                assert!(meta.rollback_tried_with_tail);
+                assert_eq!(meta.prev_cache_anchors, [1, 2, 3]);
+                assert_eq!(meta.cache_anchors, [1]);
+            }
+
+            // Stage 1 was tried, so a rollback of everything takes Stage 2.
+            assert!(!t.store.rollback_pending(&mut t.meta).unwrap());
+            assert_eq!(t.store.items[1], user(&"b".repeat(400)));
+            assert_eq!(t.meta.cache_anchors, [1, 2, 3]);
+            assert!(!t.meta.transcript_edit_pending && !t.meta.edit_grew_context);
+            assert!(!t.store.undo_compaction(&mut t.meta), "it is gone too");
+        }
+    }
+
+    #[test]
+    fn undoing_a_compaction_brings_back_the_pending_edit() {
+        for tried in [false, true] {
+            let mut t = Pending::new("EDIT");
+            t.store.append_pending_tail(&user("queued"));
+            t.save(false);
+            t.meta.rollback_tried_with_tail = tried;
+            let old = t.meta.clone();
+            t.compact(&[user("task"), user("s1")], 1_000).unwrap();
+            t.store.append_pending_tail(&user("said later"));
+            t.save(false);
+            // Of two compactions in a row, both are taken back.
+            t.compact(&[user("task"), user("s2")], 1_000).unwrap();
+            t.store.append_pending_tail(&user("note"));
+
+            assert!(t.store.undo_compaction(&mut t.meta));
+            t.save(false);
+            let (items, meta) = t.on_disk();
+            let expected = ["task", "EDIT", "c", "queued", "said later", "note"];
+            assert_eq!(texts(&items), expected);
+            assert_eq!(items, t.store.items);
+            assert!(meta.transcript_edit_pending);
+            assert_eq!(meta.edit_grew_context, old.edit_grew_context);
+            assert_eq!(meta.rollback_tried_with_tail, tried);
+            assert_eq!(meta.cache_anchors, old.cache_anchors);
+            assert_eq!(meta.prev_cache_anchors, [1, 2, 3]);
+
+            // If the API rejects the edit as well, it is rolled back as before.
+            let kept = t.store.rollback_pending(&mut t.meta).unwrap();
+            assert_eq!(kept, !tried);
+            let long = "b".repeat(400);
+            let mut expected = vec!["task", long.as_str(), "c"];
+            if !tried {
+                expected.extend(["queued", "said later", "note"]);
+            }
+            assert_eq!(texts(&t.store.items), expected);
+        }
+    }
+
+    #[test]
+    fn a_repair_also_reaches_what_an_undo_brings_back() {
+        let mut t = Pending::new("EDIT");
+        t.store.append_pending_tail(&user("bad"));
+        t.save(false);
+        t.compact(&[user("task"), user("s"), user("bad")], 1_000)
+            .unwrap();
+        t.store.append_pending_tail(&user("later"));
+        t.save(false);
+        let changed = t
+            .store
+            .rewrite_items(&mut t.meta, |items| items.retain(|i| i["content"] != "bad"));
+        assert!(changed && t.store.undo_compaction(&mut t.meta));
+        assert_eq!(texts(&t.store.items), ["task", "EDIT", "c", "later"]);
+    }
+
+    #[test]
+    fn a_later_edit_or_an_acceptance_ends_the_undo() {
+        let mut t = Pending::new("EDIT");
+        t.compact(&[user("task"), user("s")], 1_000).unwrap();
+        t.edit(&[user("task"), user("another")]);
+        assert!(!t.store.undo_compaction(&mut t.meta));
+
+        let mut t = Pending::new("EDIT");
+        t.compact(&[user("task"), user("s")], 1_000).unwrap();
+        let path = t.meta_path();
+        t.store.confirm_accepted(&mut t.meta, &path).unwrap();
+        assert!(!t.store.undo_compaction(&mut t.meta));
+        assert_eq!(texts(&t.store.items), ["task", "s"]);
+    }
+
+    /// The file changes after `meta.json` was written for the compacted history.
+    #[test]
+    fn an_edit_right_before_the_compacted_history_is_written_wins() {
+        let mut t = Pending::new("EDIT");
+        t.store.append_pending_tail(&user("queued"));
+        t.save(false);
+        let old = (t.store.items.clone(), t.meta.clone(), t.store.tail.clone());
+        let edited = [user("task"), user("LAST MOMENT")];
+        let raw = TranscriptStore::serialize_items(&edited).unwrap();
+        let (path, bytes) = (t.store.path.clone(), raw.clone());
+        let mut first = true;
+        t.store.set_crash_hook(move |point| {
+            if point == CrashPoint::Meta && std::mem::take(&mut first) {
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            false
+        });
+        assert_eq!(t.compact(&[user("task"), user("s")], 1_000), None);
+        t.store.clear_crash_hook();
+        assert_eq!(std::fs::read(&t.store.path).unwrap(), raw);
+        assert_eq!(t.store.items, old.0);
+        assert_eq!(t.store.tail, old.2);
+        let (_, meta) = t.on_disk();
+        for meta in [&t.meta, &meta] {
+            assert_eq!(
+                serde_json::to_value(meta).unwrap(),
+                serde_json::to_value(&old.1).unwrap()
+            );
+        }
+        let dir = t.dir.path().to_path_buf();
+        let seen = t.store.load_if_edited(&mut t.meta, &dir, 1_000, "mid-turn");
+        assert!(matches!(seen.unwrap(), EditOutcome::Adopted { .. }));
+        assert_eq!(t.store.items, edited);
+    }
+
+    /// After a failed write the process lives on, and what is said then has to join the tail.
+    #[test]
+    fn a_compaction_that_cannot_be_saved_keeps_the_boundary_of_the_tail() {
+        let mut t = Pending::new("EDIT");
+        t.store.set_crash_hook(|point| point == CrashPoint::Meta);
+        let path = t.meta_path();
+        let items = vec![user("task"), user("s")];
+        let failed = t.store.compact(&mut t.meta, &path, items, 1_000, 0);
+        assert!(failed.is_err());
+        t.store.clear_crash_hook();
+        t.store.items.push(user("later"));
+        t.save(false);
+        assert_eq!(texts(t.store.pending_tail()), ["later"]);
+        assert!(t.store.undo_compaction(&mut t.meta));
+        assert_eq!(texts(&t.store.items), ["task", "EDIT", "c", "later"]);
+    }
+
+    /// Whatever write is the last, a restart finds the compacted history or the one from before,
+    /// as an edit that is still to be accepted.
+    #[test]
+    fn a_crash_while_an_undo_is_saved_loses_nothing() {
+        for crash in 0..3 {
+            let mut t = Pending::new("EDIT");
+            t.compact(&[user("task"), user("s")], 1_000).unwrap();
+            assert!(t.store.undo_compaction(&mut t.meta));
+            let mut left = crash;
+            t.store.set_crash_hook(move |_| {
+                left -= 1;
+                left < 0
+            });
+            let path = t.meta_path();
+            assert!(t.store.commit(false, &mut t.meta, &path).is_err());
+
+            let (_, mut meta) = t.on_disk();
+            let mut store = TranscriptStore::new(t.dir.path());
+            store
+                .recover_on_start(&mut meta, &path, t.dir.path(), 1_000)
+                .unwrap();
+            let found = texts(&store.items);
+            assert!(
+                found == ["task", "s"] || found == ["task", "EDIT", "c"],
+                "{found:?}"
+            );
+            assert!(meta.transcript_edit_pending, "{crash}");
+            assert_eq!(meta.prev_cache_anchors, [1, 2, 3]);
+        }
+    }
 }

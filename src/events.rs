@@ -119,7 +119,8 @@ pub enum AgentEvent {
         error: String,
         delay_ms: u64,
     },
-    /// Usage of one model call, and the session totals after it.
+    /// Usage of one model call, and the session totals after it. Also of a summary for compaction,
+    /// whose input is not the context of the session.
     Usage {
         turn: u64,
         model: String,

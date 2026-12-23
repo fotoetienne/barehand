@@ -87,6 +87,7 @@ export const step = (action, from, to) => {
     case "EndCompactionEditWon":
       return "the edit wins: throw the summary away";
     case "EndCompactionFailed":
+      if (to.status === "stopped_max_cost") return "no usable summary, max_cost_usd reached";
       return to.status === "context_full"
         ? "no usable summary: context_full"
         : "no usable summary: go on as before";
@@ -100,6 +101,8 @@ export const step = (action, from, to) => {
       return "unreadable transcript.json is repaired";
     case "ErrStep3SendNewEdit":
       return "Step 3: send the edit the server has not seen";
+    case "ErrStep3UndoCompaction":
+      return "Step 3: undo the compaction";
     case "ErrStep3RollbackStage1":
       return "Step 3: Stage 1 rollback (keep tail)";
     case "ErrStep3RollbackStage2":

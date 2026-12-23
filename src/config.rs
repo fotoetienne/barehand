@@ -365,6 +365,10 @@ pub struct Meta {
     #[serde(default)]
     pub usage_pending: bool,
     pub last_context_tokens: u64,
+    /// What the harness estimated for the history in that request, without the prompt and the
+    /// tools. 0 if that is unknown.
+    #[serde(default)]
+    pub last_context_estimate: u64,
     pub last_cached_tokens: u64,
     pub last_cache_write_tokens: u64,
     pub last_call_ts: f64,
@@ -490,6 +494,7 @@ impl Meta {
             usage_complete: true,
             usage_pending: false,
             last_context_tokens: 0,
+            last_context_estimate: 0,
             last_cached_tokens: 0,
             last_cache_write_tokens: 0,
             last_call_ts: 0.0,
@@ -1363,13 +1368,17 @@ impl Config {
     /// The configuration for a request that asks for a title.
     #[cfg(feature = "cli")]
     pub(crate) fn for_title(&self) -> Self {
-        self.for_aside(TITLE_MAX_OUTPUT_TOKENS)
+        self.for_aside(TITLE_MAX_OUTPUT_TOKENS, false)
     }
 
     /// The configuration for a request of its own, with at most `max_output` tokens of output: the
     /// same model and endpoint, without what is about the conversation of the session, and with
     /// little thinking.
-    pub(crate) fn for_aside(&self, max_output: u64) -> Self {
+    ///
+    /// If `request_extra` asks for thinking, which only stays on Chat, `max_output` is not applied,
+    /// since that may need more. With `strict` it always is, and settings for more thinking than
+    /// that are dropped.
+    pub(crate) fn for_aside(&self, max_output: u64, strict: bool) -> Self {
         use crate::providers::anthropic::is_effort_off;
         let mut cfg = self.clone();
         let chat = self.provider == ProviderKind::OpenaiChat;
@@ -1388,9 +1397,16 @@ impl Config {
         if !is_effort_off(&cfg.reasoning_effort) && cfg.reasoning_effort != "minimal" {
             cfg.reasoning_effort = "low".to_string();
         }
-        // The thinking the user asked for may need more.
+        if strict {
+            cfg.request_extra.retain(|key, value| {
+                let budget = ["budget_tokens", "max_tokens"]
+                    .iter()
+                    .find_map(|field| value.get(field)?.as_u64());
+                !(THINKING_KEYS.contains(&key.as_str()) && budget.is_some_and(|b| b >= max_output))
+            });
+        }
         let thinks = |key: &&str| cfg.request_extra.contains_key(*key);
-        if !THINKING_KEYS.iter().any(thinks) {
+        if strict || !THINKING_KEYS.iter().any(thinks) {
             let max = cfg.max_output_tokens.unwrap_or(max_output);
             cfg.max_output_tokens = Some(max.min(max_output));
             // They win over it. The key stays, because a host may need that spelling.
@@ -2702,6 +2718,21 @@ mod tests {
         assert_eq!(title.max_output_tokens, Some(9_000));
         cfg.reasoning_effort = "none".into();
         assert_eq!(cfg.for_title().reasoning_effort, "none");
+
+        // A summary has to fit in what is left of the window.
+        cfg.max_output_tokens = None;
+        cfg.request_extra = BTreeMap::from([
+            ("reasoning_effort".to_string(), json!("high")),
+            (
+                "thinking".to_string(),
+                json!({"type": "enabled", "budget_tokens": 30_000}),
+            ),
+            ("max_tokens".to_string(), json!(64_000)),
+        ]);
+        let summary = cfg.for_aside(4_000, true);
+        assert_eq!(keys(&summary), ["max_tokens", "reasoning_effort"]);
+        assert_eq!(summary.max_output_tokens, Some(4_000));
+        assert_eq!(summary.request_extra["max_tokens"], 4_000);
 
         // An output limit in `request_extra` replaces the generated one, so it is capped too.
         for key in OUTPUT_LIMIT_KEYS {
