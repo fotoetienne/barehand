@@ -78,9 +78,9 @@ check: fmt-check lint test build
 kani:
     cargo kani -p barehand-core
 
-# Run mutation testing on barehand-core (requires cargo-mutants)
+# Run mutation testing on barehand-core (requires cargo-mutants; exclusions are in .cargo/mutants.toml)
 mutants:
-    cargo mutants -p barehand-core --exclude-re 'proofs::'
+    cargo mutants -p barehand-core
 
 # Run TLA+ state-machine checks via /statechart into scratch directories
 tla:
@@ -97,8 +97,8 @@ tla:
         --view verification/tla/RecoveryCascade.view.mjs \
         --out "$OUT_BASE/recovery"
 
-# Full verification gate: check + deny + Kani + mutants + TLA+
-verify: check test-crash deny kani mutants tla
+# Full verification gate: check + deny + Kani + TLA+ + mutants
+verify: check test-crash deny kani tla mutants
     @echo "All verification gates passed!"
 
 # Clean build artifacts

@@ -71,8 +71,9 @@ fn select_into(
     anchors: &[usize],
     transcript_to_wire: &[Option<usize>],
 ) -> ([usize; 3], usize) {
-    let add_top_level = usize::from(existing_count < MAX_MARKERS);
-    let budget = MAX_MARKERS.saturating_sub(add_top_level.saturating_add(existing_count));
+    // One marker is kept for the top level. With `MAX_MARKERS` or more already there, no
+    // top-level marker is added, and the budget is 0 either way.
+    let budget = MAX_MARKERS.saturating_sub(existing_count.saturating_add(1));
     if wire_len < 2 || budget == 0 {
         return ([0; 3], 0);
     }
@@ -301,6 +302,10 @@ mod tests {
         assert_eq!(a, vec![3, 5]);
         prune_cache_anchors(&mut a, TranscriptIdx(0));
         assert!(a.is_empty());
+        // Every anchor has to move all the way to the front.
+        let mut a = vec![4, 3, 2, 1];
+        prune_cache_anchors(&mut a, TranscriptIdx(5));
+        assert_eq!(a, vec![1, 2, 3, 4]);
     }
 
     #[test]

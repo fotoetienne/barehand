@@ -253,23 +253,61 @@ mod tests {
         }
     }
 
+    /// More errors than any test here needs. The loops stop there, so that a retry that never
+    /// ends fails the test instead of hanging it.
+    const MANY: u32 = 20;
+
+    /// Retries allowed until the first refusal, at most `MANY`.
+    fn count_retries(st: &mut RetryState, err: RetryErrorClass, started: bool) -> u32 {
+        for retries in 0..MANY {
+            match st.on_error(err, started, 0) {
+                RetryDecision::Retry { emit_reset, .. } => assert_eq!(emit_reset, started),
+                RetryDecision::Fail(_) => return retries,
+            }
+        }
+        MANY
+    }
+
     #[test]
     fn request_and_stream_caps_are_independent() {
         let mut st = RetryState::new(limits(4, 5));
-        let mut retries = 0;
-        while let RetryDecision::Retry { .. } = st.on_error(RetryErrorClass::Transient, false, 0) {
-            retries += 1;
-        }
-        assert_eq!(retries, 4);
+        assert_eq!(count_retries(&mut st, RetryErrorClass::Transient, false), 4);
         // Stream budget is untouched by the request retries.
-        let mut retries = 0;
-        while let RetryDecision::Retry { emit_reset, .. } =
-            st.on_error(RetryErrorClass::Transient, true, 0)
-        {
-            assert!(emit_reset);
-            retries += 1;
+        assert_eq!(count_retries(&mut st, RetryErrorClass::Transient, true), 5);
+    }
+
+    #[test]
+    fn getters_report_each_counter() {
+        let mut st = RetryState::new(RetryLimits {
+            unbounded_connection: true,
+            ..limits(4, 5)
+        });
+        // JSON errors retry only once, so that counter is read at both 0 and 1.
+        assert_eq!(st.json_retries(), 0);
+        for (err, started, times) in [
+            (RetryErrorClass::Transient, false, 2),
+            (RetryErrorClass::Transient, true, 3),
+            (RetryErrorClass::NetworkDown, false, 4),
+            (RetryErrorClass::Json, false, 1),
+        ] {
+            for _ in 0..times {
+                st.on_error(err, started, 0);
+            }
         }
-        assert_eq!(retries, 5);
+        assert_eq!(st.request_retries(), 2);
+        assert_eq!(st.stream_retries(), 3);
+        assert_eq!(st.connection_retries(), 4);
+        assert_eq!(st.json_retries(), 1);
+    }
+
+    #[test]
+    fn network_down_uses_the_request_cap_unless_unbounded() {
+        let mut st = RetryState::new(limits(4, 5));
+        assert_eq!(
+            count_retries(&mut st, RetryErrorClass::NetworkDown, false),
+            4
+        );
+        assert_eq!(st.connection_retries(), 0);
     }
 
     #[test]
@@ -353,15 +391,17 @@ mod tests {
             ..limits(0, 0)
         });
         let mut elapsed = 0;
-        loop {
+        let mut refused = None;
+        for _ in 0..MANY {
             match st.on_error(RetryErrorClass::NetworkDown, false, elapsed) {
                 RetryDecision::Retry { sleep_ms, .. } => elapsed += sleep_ms,
                 RetryDecision::Fail(r) => {
-                    assert_eq!(r, FailReason::BudgetExceeded);
+                    refused = Some(r);
                     break;
                 }
             }
         }
+        assert_eq!(refused, Some(FailReason::BudgetExceeded));
         assert!(elapsed <= 30_000);
     }
 
