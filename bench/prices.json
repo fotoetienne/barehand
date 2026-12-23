@@ -1,5 +1,5 @@
 {
-  "about": "USD per million tokens. `report` in bench/dev_slice.py applies these rates to the tokens of every harness. Model ids are exact, with the vendor.",
+  "about": "USD per million tokens. `report` in bench/dev_slice.py applies these rates to the tokens of every harness, and `run` gives them to FreeHand for its cost limit. Model ids are exact, with the vendor.",
   "models": {
     "anthropic/claude-sonnet-5-5": {
       "input": 2.0, "cached_input": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4.0, "output": 10.0,
