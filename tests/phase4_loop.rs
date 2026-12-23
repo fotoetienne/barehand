@@ -4762,7 +4762,7 @@ async fn no_tools_sends_no_tool_definitions_and_a_tool_free_prompt() {
     with_tools.no_tools = false;
     let block =
         barehand::session::build_context_block(&env.work(), None, &env.home(), false, &with_tools);
-    for hint in ["bash", "shell:", "<mcp_servers>", "<skills>"] {
+    for hint in ["bash", "shell:", "<skills>"] {
         assert!(block.contains(hint), "{hint} not in {block}");
     }
     let (out, agent) = run(&env, cfg).await;
@@ -4966,14 +4966,21 @@ async fn no_tools_rejects_provider_hosted_calls() {
 async fn resuming_with_no_tools_drops_saved_tool_hints_from_the_request_only() {
     let env = Env::new(vec![say("ok")]).await;
     let mut cfg = env.cfg();
-    cfg.mcp_servers
-        .insert("srv".into(), json!({"command": "x"}));
     let (_, agent) = run(&env, cfg.clone()).await;
     let dir = agent.session().dir.clone();
-    let first = agent.items()[0].clone();
+    drop(agent);
+    // Earlier versions also wrote a section about MCP servers.
+    let path = dir.join("transcript.json");
+    let mut transcript: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let first = &mut transcript["items"][0];
+    let text = first["content"][0]["text"].as_str().unwrap();
+    let section = "\n\n<mcp_servers>\nConfigured servers: srv\n</mcp_servers>\n</context>";
+    let text = text.replacen("\n</context>", section, 1);
+    first["content"][0]["text"] = text.into();
+    let first = first.clone();
     assert!(first.to_string().contains("commands run in bash"));
     assert!(first.to_string().contains("<mcp_servers>"));
-    drop(agent);
+    std::fs::write(&path, transcript.to_string()).unwrap();
 
     cfg.no_tools = true;
     let mut agent = Agent::open(&dir)
