@@ -650,6 +650,8 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         }
     }
     body.insert("stream".into(), json!(stream));
+    // The model that gets the request, which `request_extra` can replace.
+    let model = cfg.request_model();
     let mut effort = cfg.reasoning_effort.as_str();
     if is_effort_off(effort) && always_thinks(model) {
         // The least thinking these models allow. Without it they think at their default effort.

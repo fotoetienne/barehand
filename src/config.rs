@@ -1348,7 +1348,7 @@ impl Config {
     /// Says so when `reasoning_effort` asks for no thinking and the model cannot turn it off.
     pub fn effort_warning(&self) -> Option<String> {
         use crate::providers::anthropic::{always_thinks, is_effort_off};
-        let (effort, model) = (&self.reasoning_effort, self.effective_model());
+        let (effort, model) = (&self.reasoning_effort, self.request_model());
         (self.provider == ProviderKind::Anthropic && is_effort_off(effort) && always_thinks(model))
             .then(|| {
                 format!(

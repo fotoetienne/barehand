@@ -705,6 +705,15 @@ mod anthropic {
         let own = json!({"type": "adaptive", "display": "summarized"});
         c.request_extra.insert("thinking".into(), own.clone());
         assert_eq!(body_for(&c, &items, &[], &[])["thinking"], own);
+
+        // The model in `request_extra` is the one that has to accept the field.
+        c.request_extra.remove("thinking");
+        c.request_extra
+            .insert("model".into(), json!("claude-opus-5-6"));
+        let b = body_for(&c, &items, &[], &[]);
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(b["output_config"]["effort"], "low");
+        assert!(c.effort_warning().unwrap().contains("claude-opus-5-6"));
     }
 
     #[test]
