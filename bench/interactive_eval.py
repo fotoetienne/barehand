@@ -359,7 +359,12 @@ class Proxy:
         self._upstream, self._key, self._model = urllib.parse.urlsplit(upstream), key, model
         self._limit, self._rolling = limit, rolling
         self._ends: list[int] = []
+        # The provider's cache belongs to the API key. Without a mark of its own, a session could read what
+        # another one has written, and be kept warm by it during its pause.
+        self._mark = f"\n[session {uuid.uuid4().hex[:8]}]"
         self._lock = threading.Lock()
+        self._running: dict[int, tuple[dict[str, Any], float]] = {}  # calls with their upper bound
+        self._closed = False
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -380,6 +385,19 @@ class Proxy:
     def __exit__(self, *exc: Any) -> None:
         self._server.shutdown()
         self._server.server_close()
+
+    def finish(self, patience: float = 60) -> None:
+        """Waits for the calls that the agent left running, whose tokens are billed all the same. Those that take
+        longer count as lost."""
+        end = time.monotonic() + patience
+        while self._running and time.monotonic() < end:
+            time.sleep(0.05)
+        with self._lock:
+            self._closed = True
+            for call, bound in self._running.values():
+                self.spent += bound
+                self.calls.append({**call, "status": 0, "error": "still running at the end of the session"})
+            self._running.clear()
 
     def restarted(self) -> None:
         """FreeHand keeps the ends of its last requests in memory only."""
@@ -414,7 +432,11 @@ class Proxy:
         if metered:
             if self._rolling:
                 roll_breakpoints(body, self._ends)
-                raw = json.dumps(body, ensure_ascii=False).encode()
+            for tool in body.get("tools") or []:
+                if "description" in tool:  # the first one is where the prompt starts
+                    tool["description"] += self._mark
+                    break
+            raw = json.dumps(body, ensure_ascii=False).encode()
             found = blocks_of(body)
             markers = [b["cache_control"] for b in [body, *found] if b.get("cache_control")]
             call.update(tools=len(body.get("tools") or []), images=sum(b.get("type") == "image" for b in found),
@@ -422,6 +444,11 @@ class Proxy:
         # What the call can cost at most, in case its usage gets lost: at least 3 bytes make a token.
         rate = PRICES[f"anthropic/{self._model}"]
         bound = (len(raw) / 3 * rate["cache_write_1h"] + (body.get("max_tokens") or 0) * rate["output"]) / 1e6
+        with self._lock:
+            if self._closed:
+                return
+            if metered:
+                self._running[id(call)] = (call, bound)
         try:
             status, out = self._forward(client, raw)
         except (OSError, http.client.HTTPException) as e:
@@ -429,18 +456,21 @@ class Proxy:
             self._answer(client, 502, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
             status, out = 0, b""
             call["error"] = f"{type(e).__name__}: {e}"
-        call.update(status=status, seconds=round(time.time() - call["ts"], 3))
+        done = {**call, "status": status, "seconds": round(time.time() - call["ts"], 3)}
+        cost: float | None = 0.0
         if status >= 400:
-            call["error"] = out[:500].decode(errors="replace")
+            done["error"] = out[:500].decode(errors="replace")
         elif metered:
             usage, whole = read_usage(out)
             cost = price(usage, rate) if whole else None
-            call.update(usage=usage, cost=cost)
-            with self._lock:
-                self.spent += bound if cost is None else cost
-                if cost is not None:
-                    self._ends = [*self._ends, len(body["messages"])][-3:]
-        self._record(call)
+            done.update(usage=usage, cost=cost)
+        with self._lock:
+            if metered and self._running.pop(id(call), None) is None:
+                return  # `finish` has counted it
+            self.spent += bound if cost is None else cost
+            if done.get("cost") is not None:
+                self._ends = [*self._ends, len(body["messages"])][-3:]
+            self.calls.append(done)
 
     def _record(self, call: dict[str, Any]) -> None:
         with self._lock:
@@ -575,11 +605,11 @@ class Agent:
         """The next message that matches."""
         end = time.monotonic() + self.timeout
         while not STOP.is_set():
+            if time.monotonic() > end:
+                raise AgentError(f"timeout: no end of the turn after {self.timeout:g} s")
             try:
                 message = self.lines.get(timeout=0.5)
             except queue.Empty:
-                if time.monotonic() > end:
-                    raise AgentError(f"timeout: no end of the turn after {self.timeout:g} s") from None
                 continue
             if message is None:
                 assert self.proc
@@ -831,8 +861,9 @@ def play(arm: Arm, task: Task, agent: Agent, proxy: Proxy, mock: bool) -> dict[s
                 agent.start(resume=True)
             if STOP.is_set():
                 raise AgentError("interrupted")
-    except AgentError as e:
-        found["error"] = "cost limit" if proxy.limited else str(e)
+    except Exception as e:  # noqa: BLE001 - an answer that no driver expects is an error of the harness, too
+        reason = str(e) if isinstance(e, AgentError) else f"{type(e).__name__}: {e}"
+        found["error"] = "cost limit" if proxy.limited else reason
     finally:
         agent.stop()
     return found
@@ -869,8 +900,12 @@ def run_session(name: str, task: Task, repo: Path, folder: Path, settings: Setti
                 if isinstance(agent, Barehand):
                     agent.lead = 2 * 3600  # longer than the cache lives: asks for the savepoint at once
             found = play(arm, task, agent, proxy, settings.mock is not None)
+            proxy.finish(10 if STOP.is_set() else 60)
             calls = list(proxy.calls)
-        wrong = grade(task, root / "work")
+        try:
+            wrong = grade(task, root / "work")
+        except Exception as e:  # noqa: BLE001 - what the agent left can be anything, and the cost must be saved
+            wrong = f"cannot check: {type(e).__name__}: {e}"
         result = {"arm": name, "task": task.name, "model": settings.model, "effort": settings.effort,
                   "passed": not wrong, "wrong": wrong, **found, "problems": problems_of(arm, calls, found),
                   "started": started, "seconds": round(time.time() - started, 1), "charged": proxy.spent, "calls": calls}
@@ -1011,7 +1046,7 @@ def metered(r: dict[str, Any], step: str = "") -> list[dict[str, Any]]:
 
 def cost_of(r: dict[str, Any]) -> float | None:
     """The cost of a session, or None if a call has no known cost."""
-    known = [c.get("cost") for c in r["calls"] if "usage" in c or c["status"] == 0]
+    known = [c.get("cost") for c in r["calls"] if "usage" in c or (c["status"] == 0 and c["path"] == "/v1/messages")]
     return None if None in known else sum(known)
 
 
@@ -1076,11 +1111,12 @@ def report(args: argparse.Namespace) -> int:
 
     tasks = list(dict.fromkeys(r["task"] for sessions in results.values() for r in sessions))
     if len(results) > 1:
-        # Totals over different sessions cannot be compared. A task run more than once counts with its mean.
-        costs = {name: {t: [cost_of(r) for r in sessions if r["task"] == t] for t in tasks}
+        # Totals over different sessions cannot be compared, and one that broke off is cheap for the wrong reason. A
+        # task run more than once counts with its mean.
+        costs = {name: {t: [None if r["error"] else cost_of(r) for r in sessions if r["task"] == t] for t in tasks}
                  for name, sessions in results.items()}
         both = [t for t in tasks if all(c[t] and None not in c[t] for c in costs.values())]
-        print(f"\nCost of the {len(both)} of {len(tasks)} tasks whose cost is known in every arm:")
+        print(f"\nCost of the {len(both)} of {len(tasks)} tasks with whole sessions of known cost in every arm:")
         table([[f"  {name}", f"${sum(sum(c[t]) / len(c[t]) for t in both):.3f}"] for name, c in costs.items()])
         if len(both) < len(tasks):
             print(f"  left out: {', '.join(t for t in tasks if t not in both)}")

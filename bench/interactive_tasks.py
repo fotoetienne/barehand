@@ -310,9 +310,10 @@ assert inflection.pluralize("post") == "posts"
          "one. The default of size is the number shown in the screenshot screen.png, so look at that image first.",
          "I also need the way back. Add ungroup_token(text), which takes a str or bytes and returns the token as bytes, "
          "like the other functions here. And let both take a keyword argument sep, ' ' by default.",
-         "Now make it robust: in both functions, a sep that is empty or has a character of the URL-safe base64 alphabet "
-         "or a '.' raises ValueError, because the token could not be restored. So does a size below 1. Export both "
-         "functions from the package, as it does with base64_encode." + NOTE),
+         "Now make it robust: in both functions, a sep that is empty or has a character of the URL-safe base64 alphabet, "
+         "a '=', or a '.' raises ValueError, because the token could not be restored. So does a size below 1. Export both "
+         "functions from the package, as it does with base64_encode. Finally, write one release note, for group_token, "
+         "as the release-note skill says."),
         ('''
 
 def group_token(token: str | bytes, size: int = NUMBER) -> str:

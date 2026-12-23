@@ -267,6 +267,28 @@ class SessionTest(Case):
         self.assertNotIn("To look at", out)
 
 
+    def test_a_surprise_in_a_driver_or_the_check_keeps_the_result(self):
+        with mock.patch.object(ie.Pi, "prompt", side_effect=KeyError("x")), \
+                mock.patch.object(ie, "grade", side_effect=FileNotFoundError("gone")):
+            r = self.session("pi-5m")
+        self.assertEqual((r["passed"], r["error"], r["calls"]), (False, "KeyError: 'x'", []))
+        self.assertIn("cannot check", r["wrong"])
+
+
+class AgentTest(Case):
+    def test_output_does_not_put_off_the_timeout(self):
+        (self.tmp / "work").mkdir()
+        chatty = f"{sys.executable} -u -c \"import time\nwhile True: print('{{}}'); time.sleep(0.05)\""
+        with mock.patch.dict(os.environ, {"PI_BIN": chatty}):
+            agent = ie.Pi(ie.ARMS["pi-5m"], self.tmp, "http://127.0.0.1:1", MODEL, "high", timeout=1)
+            self.addCleanup(agent.stop)
+            agent.spawn()
+            with self.assertRaisesRegex(ie.AgentError, "timeout"):
+                agent.wait(lambda m: False)
+            with mock.patch.object(ie.STOP, "is_set", return_value=True):  # it would not end by itself
+                agent.stop()
+
+
 class RunTest(Case):
     def test_without_spend_nothing_runs(self):
         with mock.patch.object(ie, "run_session") as session, mock.patch.object(ie, "fetch") as fetch:
@@ -318,7 +340,7 @@ class RunTest(Case):
 class Upstream:
     """An API that gives one prepared answer and keeps the requests."""
 
-    def __init__(self, status, body, cut=False):
+    def __init__(self, status, body, cut=False, delay=0.0):
         self.requests = requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -327,7 +349,9 @@ class Upstream:
                 self.send_response(status)
                 self.send_header("content-length", str(len(body) + (100 if cut else 0)))
                 self.end_headers()
-                self.wfile.write(body)
+                time.sleep(delay)
+                with contextlib.suppress(OSError):
+                    self.wfile.write(body)
 
             def log_message(self, *args):
                 pass
@@ -389,6 +413,44 @@ class ProxyTest(unittest.TestCase):
         self.assertIsNone(proxy.calls[0]["cost"])
         self.assertGreater(proxy.spent, 10 * RATE["output"] / 1e6)
         self.assertIsNone(ie.cost_of({"calls": proxy.calls}))
+
+    def test_a_call_that_the_agent_left_running_still_counts(self):
+        for patience, cost in ((30, COST), (0, None)):
+            with self.subTest(patience=patience), \
+                    Upstream(200, json.dumps({"usage": USAGE}).encode(), delay=1) as upstream, \
+                    ie.Proxy(upstream.url, "k", MODEL, 1.0) as proxy:
+                body = json.dumps({"model": MODEL, "max_tokens": 10, "messages": []})
+                connection = http.client.HTTPConnection(proxy.url.split("//")[1], timeout=30)
+                connection.request("POST", "/v1/messages", body)
+                while not upstream.requests:
+                    time.sleep(0.01)
+                connection.close()
+                proxy.finish(patience)
+                self.assertEqual(len(proxy.calls), 1)
+                got = ie.cost_of({"calls": proxy.calls})
+                if cost is None:
+                    self.assertIsNone(got)
+                    self.assertGreater(proxy.spent, 0)
+                    time.sleep(1.5)
+                    self.assertEqual(len(proxy.calls), 1)  # its late end changes nothing
+                else:
+                    self.assertAlmostEqual(got, cost)
+                    self.assertAlmostEqual(proxy.spent, cost)
+
+    def test_each_session_has_a_prefix_of_its_own(self):
+        seen = []
+        for _ in range(2):
+            upstream = Upstream(200, json.dumps({"usage": USAGE}).encode())
+            self.send(upstream, *[{"tools": [{"name": "a", "description": "A"}, {"name": "b", "description": "B"}]}] * 2)
+            sent = [json.loads(raw)["tools"] for _, raw in upstream.requests]
+            self.assertEqual(sent[0], sent[1])
+            self.assertEqual(sent[0][1]["description"], "B")
+            seen.append(sent[0][0]["description"])
+        self.assertRegex(seen[0], r"^A\n\[session \w+\]$")
+        self.assertNotEqual(*seen)
+
+    def test_a_lost_token_count_costs_nothing(self):
+        self.assertEqual(ie.cost_of({"calls": [{"path": "/v1/messages/count_tokens", "status": 0}]}), 0)
 
     def test_a_rejected_call_is_free_and_noted(self):
         proxy, answers = self.send(Upstream(529, b'{"type":"error"}'), {"tools": [{"name": "bash"}]})
@@ -456,15 +518,17 @@ class ReportTest(Case):
             self.write("r", "barehand-1h", task)
         self.write("r", "freehand", "a", passed=False, error="timeout", cost=2)
         self.write("r", "freehand", "b", cost=None, problems=["no call had the screenshot"])
-        code, out, _ = self.main("report", self.plan("r", ["barehand-1h", "freehand"], ["a", "b", "c"]))
+        for arm in ("barehand-1h", "freehand"):
+            self.write("r", arm, "d", cost=0.25)
+        code, out, _ = self.main("report", self.plan("r", ["barehand-1h", "freehand"], ["a", "b", "c", "d"]))
         self.assertEqual(code, 0)
         # 1,800 of 2,100 tokens, and without the first call 1,800 of 2,000.
-        self.assertRegex(out, r"barehand-1h +2/2 +0 +85\.7% +90\.0% +\$1\.000 +\$0\.500\n")
-        self.assertRegex(out, r"freehand +1/2 +1 +85\.7% +90\.0% +\$2\.000 \(1 of 2\) +-\n")
+        self.assertRegex(out, r"barehand-1h +3/3 +0 +85\.7% +90\.0% +\$1\.250 +\$0\.417\n")
+        self.assertRegex(out, r"freehand +2/3 +1 +85\.7% +90\.0% +\$2\.250 \(2 of 3\) +\$2\.250\n")
         self.assertRegex(out, r"barehand-1h +0\.0% +90\.0% +90\.0%")
-        # Only task a has a known cost in both.
-        self.assertRegex(out, r"1 of 2 tasks whose cost is known in every arm:\n  barehand-1h +\$0\.500\n"
-                              r"  freehand +\$2\.000\n  left out: b")
+        # One session of a broke off, and one of b has no known cost.
+        self.assertRegex(out, r"1 of 3 tasks with whole sessions of known cost in every arm:\n"
+                              r"  barehand-1h +\$0\.250\n  freehand +\$0\.250\n  left out: a, b")
         self.assertRegex(out, r"\na +passed +failed\nb +passed +passed\n")
         for note in ("freehand a: error: timeout", "freehand b: no call had the screenshot",
                      "freehand b: cost unknown", "freehand c: no result", RATE["source"]):
