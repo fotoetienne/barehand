@@ -8,10 +8,12 @@ exclude_re = [
     'proofs::',
 
     # Same behaviour as the code: these join bytes or bit fields that never overlap, so `|` and `^`
-    # give the same number.
+    # give the same number. The pattern matches by function name, so check this again when one of
+    # these functions gets a new `|`.
     'replace \| with \^ in (be16|le16|be32|le24|parse_webp)$',
 
-    # `parse_jpeg` then loops forever, so the unit tests hang instead of failing.
+    # `jpeg_segment_end_boundaries` fails on it, but `parse_jpeg` then loops forever in other unit
+    # tests, so the run hangs and counts as a timeout instead of caught.
     # Caught by the Kani proof `verify_image_parse_jpeg_sof_terminates`.
     'replace jpeg_segment_end -> Option<usize> with Some\(0\)$',
 ]

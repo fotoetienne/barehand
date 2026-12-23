@@ -55,10 +55,10 @@ This skill runs Kani bounded proofs and mutation tests against the zero-dependen
 
 ## Mutants that `just mutants` leaves out
 
-`just mutants` runs only the unit tests of the crate. It exits with an error if a mutant is missed or makes the tests hang, and `just verify` then fails. `.cargo/mutants.toml` excludes the 9 mutants that no unit test can catch, with the reason for each:
+`just mutants` runs only the unit tests of the crate. It exits with an error if a mutant is missed or makes the tests hang, and `just verify` then fails. `.cargo/mutants.toml` excludes the 9 mutants that the unit tests cannot report as caught, with the reason for each:
 
 - **Same behaviour as the code (8):** `|` replaced by `^` in `be16`, `le16`, `be32`, `le24` and `parse_webp`, where the bits never overlap.
-- **Caught by Kani (1):** `jpeg_segment_end` replaced by `Some(0)` makes `parse_jpeg` loop forever, so the unit tests hang. `verify_image_parse_jpeg_sof_terminates` fails on it.
+- **Caught by Kani (1):** `jpeg_segment_end` replaced by `Some(0)` fails the unit test `jpeg_segment_end_boundaries`, but it also makes `parse_jpeg` loop forever in other tests, so the run hangs and counts as a timeout. `verify_image_parse_jpeg_sof_terminates` fails on it.
 
 For any other mutant that is missed or hangs, add a unit test, with a limit on its loops. Exclude it only if it behaves like the code or another check catches it. Confirm that with a scratch break, and name the check in the file.
 
