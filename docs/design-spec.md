@@ -326,7 +326,7 @@ Load defaults first and overlay keys from `config.json`. If `config.json` is inv
 |---|---|---|
 | `provider` | `"openai-responses"` | Active wire format: `"openai-responses"`, `"anthropic"`, or `"openai-chat"`. In a session whose provider was switched, the one recorded in `meta.json` replaces it, so editing it there does not change the provider, and nothing reports that unless other settings are left over (see Cross-provider transcript conversion). |
 | `model` | provider default | Logical model identifier sent to the API. |
-| `default_models` | `{}` | Written by barehand to the `config.json` of a new session without a `model`: the default model of its provider at that time, by provider name. The session uses it for that provider instead of the current default, and another provider (`--provider`, `/model`) gets its own default. Sessions without it follow the current default. Ignored in `$BAREHAND_HOME/config.json`. |
+| `default_models` | `{}` | Written by barehand to the `config.json` of a new session without a `model`: the default model of its provider at that time, by provider name. A fresh session that continues another takes over what that one recorded. The session uses it for that provider instead of the current default, and another provider (`--provider`, `/model`) gets its own default. Sessions without it follow the current default. Has no effect in `$BAREHAND_HOME/config.json`. |
 | `api_base` | provider default | Base URL including version prefix where required. |
 | `api_key_env` | provider default | Environment variable holding the API key. |
 | `auth` | `"api_key"` | Credential mode in v1: `"api_key"` (env var or `auth.json`) or `"none"`. |

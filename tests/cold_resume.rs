@@ -1002,6 +1002,10 @@ async fn a_provider_switch_continues_in_a_fresh_session_with_the_new_provider() 
     assert_eq!(config["model"], "claude-new");
     assert_eq!(config["api_base"], env.server.root());
     assert_eq!(config["auth"], "none");
+    // Going back to the first provider brings back the first model, also if the default changes.
+    let first = barehand::config::ProviderKind::OpenaiResponses.default_model();
+    assert_eq!(env.server.requests()[0].json()["model"], first);
+    assert_eq!(config["default_models"]["openai-responses"], first);
     let saved = meta(&fresh);
     assert_eq!(
         saved["prior_cost_usd"],

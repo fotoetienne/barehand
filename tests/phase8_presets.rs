@@ -728,14 +728,10 @@ async fn a_reopened_session_after_switch_api_uses_the_default_of_the_new_provide
 
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_the_provider_and_back_restores_the_first_model() {
+    use barehand::ModelSwitch;
     for chosen in [None, Some("my-model")] {
-        let env = Env::new(vec![
-            say("one"),
-            say_anthropic("two"),
-            say("three"),
-            say("four"),
-        ])
-        .await;
+        let env = Env::new(vec![say("one"), say_anthropic("two"), say("three")]).await;
+        env.configure("auth", "none".into());
         let first = match chosen {
             Some(model) => {
                 env.request(&["-m", model]).await;
@@ -747,20 +743,27 @@ async fn switching_the_provider_and_back_restores_the_first_model() {
                 "gpt-old"
             }
         };
-        // In two processes, as the default changes with the version of barehand.
-        let away = format!(
-            "/model anthropic {}\nsecond\n",
-            env.anthropic_flags().join(" ")
-        );
-        let (code, _, err) = env.run(&["-c"], &away).await;
-        assert_eq!(code, 0, "{err}");
+        // Opened anew for each switch, as the default changes with the version of barehand. Only
+        // the library can change the provider without naming a model.
+        let switch = |to: ModelSwitch| {
+            let mut agent = barehand::Agent::open(env.session())
+                .barehand_home(env.home())
+                .build()
+                .unwrap();
+            agent.switch(to).unwrap();
+        };
+        switch(ModelSwitch {
+            provider: Some(ProviderKind::Anthropic),
+            api_base: Some(env.server.root()),
+            no_key: true,
+            ..ModelSwitch::default()
+        });
         let default = ProviderKind::Anthropic.default_model();
-        assert_eq!(env.last_request()["model"], default);
-        let back = "/model openai-responses\nthird\n";
-        let (code, _, err) = env.run(&["-c"], back).await;
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(env.server.request_count(), 3);
-        assert_eq!(env.last_request()["model"], first);
+        assert_eq!(env.request(&["-c"]).await["model"], default);
+        switch(ModelSwitch {
+            provider: Some(ProviderKind::OpenaiResponses),
+            ..ModelSwitch::default()
+        });
         assert_eq!(env.request(&["-c"]).await["model"], first);
     }
 }
