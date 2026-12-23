@@ -25,6 +25,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -142,7 +143,26 @@ def run(args: argparse.Namespace) -> int:
     return status
 
 
-def normalized(model: str | None, usage: dict) -> tuple[float | None, str]:
+# A line of FreeHand's log about a call whose usage is lost, though it may be billed: the process
+# crashed, or the call is sent again. An HTTP error, or no connection at all, costs nothing.
+FREEHAND_LOST_CALL = re.compile(r"^\S+ (crash:|model call failed \((?!HTTP \d|the connection was refused|"
+                                r"the service's address could not be found))", re.MULTILINE)
+
+
+def freehand_incomplete(status: str | None, trial: Path) -> str:
+    """Why FreeHand's counts may lack a call, which it does not save with them, or ""."""
+    if status == "running":
+        return "incomplete usage: FreeHand was stopped"
+    try:
+        log = (trial / "agent/harness/log/harness.log").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        # FreeHand makes the file only when it has something to log.
+        saved = (trial / "agent/harness/log/journal.jsonl").is_file()
+        return "" if saved else "FreeHand's log is missing, so lost calls cannot be ruled out"
+    return "incomplete usage: FreeHand lost a call" if FREEHAND_LOST_CALL.search(log) else ""
+
+
+def normalized(model: str | None, usage: dict, trial: Path) -> tuple[float | None, str]:
     """The cost of a trial at the rates of bench/prices.json, or None and why it has no price."""
     rate, meta = PRICES.get(model), usage.get("metadata") or {}
     if rate is None:
@@ -150,10 +170,10 @@ def normalized(model: str | None, usage: dict) -> tuple[float | None, str]:
     total, cached, out = (usage.get(f"n_{kind}_tokens") for kind in ("input", "cache", "output"))
     if not total or cached is None or out is None:
         return None, "no usage"
-    # FreeHand does not mark a call that was cut off, but its status then stays at "running".
-    if meta.get("usage_complete") is False or meta.get("usage_pending") or (
-            meta.get("harness") == "freehand" and meta.get("status") == "running"):
+    if meta.get("usage_complete") is False or meta.get("usage_pending"):
         return None, "incomplete usage"
+    if meta.get("harness") == "freehand" and (why := freehand_incomplete(meta.get("status"), trial)):
+        return None, why
     written = meta.get("cache_write_tokens")
     if meta.get("harness") == "freehand" and meta.get("version") == MANIFEST["freehand"]["version"]:
         # It saves only the sum, but this version never asks for the 1h cache.
@@ -182,7 +202,7 @@ def trials(folder: Path) -> dict[str, dict]:
         status = (usage.get("metadata") or {}).get("status")
         exception = (r.get("exception_info") or {}).get("exception_type")
         model = ((r.get("config") or {}).get("agent") or {}).get("model_name")
-        price, unpriced = normalized(model, usage)
+        price, unpriced = normalized(model, usage, path.parent)
         found[r["task_name"].split("/")[-1]] = {
             "model": model, "normalized": price, "unpriced": unpriced,
             "reward": rewards.get("reward"), "exception": exception,
@@ -192,6 +212,15 @@ def trials(folder: Path) -> dict[str, dict]:
             "in": usage.get("n_input_tokens"), "cached": usage.get("n_cache_tokens"),
             "out": usage.get("n_output_tokens"), "cost": usage.get("cost_usd"), "status": status}
     return found
+
+
+def without_result(folder: Path) -> int:
+    """How many trials Harbor planned that left no result."""
+    planned = 0
+    for path in [folder / "result.json", *folder.glob("*/result.json")]:
+        if path.is_file():
+            planned += json.loads(path.read_text(encoding="utf-8")).get("n_total_trials") or 0
+    return max(planned - len(trials(folder)), 0)
 
 
 def cell(r: dict | None) -> str:
@@ -216,6 +245,8 @@ def report(args: argparse.Namespace) -> int:
     # By the path as given: two folders can have the same name.
     jobs = {job: trials(Path(job)) for job in args.jobs}
     for name, rows in jobs.items():
+        if not rows:
+            sys.exit(f"dev_slice: no trials in {name}")
         def total(key: str, rows: dict = rows) -> float:
             return sum(r[key] or 0 for r in rows.values())
         print(f"{name}\n  passed {sum(r['reward'] == 1 for r in rows.values())}/{len(rows)}, "
@@ -223,6 +254,8 @@ def report(args: argparse.Namespace) -> int:
               f"cached {total('cached') / max(total('in'), 1):.0%} of {total('in'):,} input tokens, "
               f"{total('out'):,} output tokens")
         print(f"  logged cost: {costs(rows, 'cost')}\n  normalized cost: {costs(rows, 'normalized')}")
+        if missing := without_result(Path(name)):
+            print(f"  not in any cost: {missing} trials that left no result")
         for task, r in rows.items():
             if r["unpriced"]:
                 print(f"  not priced: {task} ({r['unpriced']})")

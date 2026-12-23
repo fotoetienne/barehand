@@ -55,10 +55,19 @@ def trial(folder: Path, task: str, reward, status, exception=None, model="anthro
     path = folder / task / "result.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({
-        "task_name": f"set/{task}", "config": {"agent": {"model_name": model}}, "exception_info": exception and {"exception_type": exception},
+        "task_name": f"set/{task}", "config": {"agent": {"model_name": model}},
+        "exception_info": exception and {"exception_type": exception},
         "agent_result": {"n_input_tokens": 10, "n_cache_tokens": 5, "n_output_tokens": 1, "cost_usd": cost,
                          "metadata": {"status": status, **meta}, **usage},
         "verifier_result": None if reward is None else {"rewards": {"reward": reward}}}))
+    if meta.get("harness") == "freehand":
+        freehand_log(path.parent, "12:00:00 done\n")
+
+
+def freehand_log(folder: Path, text: str) -> None:
+    path = folder / "agent/harness/log/harness.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
 
 
 class Case(unittest.TestCase):
@@ -188,7 +197,7 @@ class NormalizedCostTest(Case):
         return out
 
     def price(self, meta: dict, model="anthropic/claude-sonnet-5-5", **usage):
-        return dev_slice.normalized(model, {**self.MILLIONS, "metadata": meta, **usage})
+        return dev_slice.normalized(model, {**self.MILLIONS, "metadata": meta, **usage}, self.tmp)
 
     def test_every_kind_of_token_is_charged_once(self):
         meta = {"harness": "barehand", "cache_write_tokens": 3_000_000, "cache_write_5m_tokens": 1_000_000,
@@ -207,7 +216,36 @@ class NormalizedCostTest(Case):
         self.assertIn("logged cost: $0.700, $0.700 per solved", out)
         self.assertEqual(out.count("normalized cost: $22.000, $22.000 per solved task\n"), 2)
 
+    def test_a_freehand_trial_that_lost_a_call_is_not_priced(self):
+        self.assertIn("log is missing", self.price(FREEHAND)[1])
+        retry = "12:00:00 model call failed ({}); retrying in 1s (stream retry 1)\n"
+        for text, whole in (("12:00:00 done\n", True),
+                            (retry.format("HTTP 529"), True),
+                            (retry.format("the connection was refused (is the service running?)"), True),
+                            (retry.format("the service's address could not be found (DNS)"), True),
+                            (retry.format("the service did not answer in time"), False),
+                            (retry.format("HTTP 529") + retry.format("the response could not be read"), False),
+                            ("12:00:00 crash:\nTraceback\n", False)):
+            with self.subTest(text):
+                freehand_log(self.tmp, text)
+                cost, why = self.price({**FREEHAND, "status": "done"})
+                self.assertEqual(cost is not None, whole)
+                self.assertEqual("lost a call" in why, not whole)
+
+    def test_a_freehand_that_logged_nothing_is_priced(self):
+        (self.tmp / "agent/harness/log").mkdir(parents=True)
+        (self.tmp / "agent/harness/log/journal.jsonl").touch()
+        self.assertIsNotNone(self.price(FREEHAND)[0])
+
+    def test_trials_without_a_result_are_mentioned(self):
+        trial(self.tmp / "b/1-set", "a", 1, "done")
+        (self.tmp / "b/1-set/result.json").write_text('{"n_total_trials": 3}')
+        self.assertIn("not in any cost: 2 trials", self.report("b"))
+        self.assertIn("not in any cost: 2 trials", self.report("b/1-set"))
+        self.assertIn("no trials in", self.main("report", str(self.tmp / "nothing"))[0])
+
     def test_what_cannot_be_priced_says_why(self):
+        freehand_log(self.tmp, "12:00:00 done\n")
         for reason, meta, usage in (
                 ("no usage", BAREHAND, {"n_input_tokens": None}),
                 ("no usage", FREEHAND, {"n_input_tokens": 0, "n_cache_tokens": 0, "n_output_tokens": 0}),
