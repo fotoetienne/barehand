@@ -139,7 +139,8 @@ impl ChatProvider {
             run_with_retry(&retry_cfg, call.observer, &call.cancel, async |started| {
                 let err = match self.attempt(&call, &bytes, &started).await {
                     Ok(resp) => return Ok(resp),
-                    Err(err) => err,
+                    // Here and not at the end, so that a retry reports it too.
+                    Err(err) => err.with_sent_images(&body),
                 };
                 // Only the generated field can be dropped: one from `request_extra` stays.
                 if single
@@ -160,7 +161,9 @@ impl ChatProvider {
                 if let Some(trace) = trace.as_deref_mut() {
                     let _ = trace.record_value(&body, &bytes);
                 }
-                self.attempt(&call, &bytes, &started).await
+                self.attempt(&call, &bytes, &started)
+                    .await
+                    .map_err(|e| e.with_sent_images(&body))
             })
             .await;
         if let Ok(resp) = &mut retried.result

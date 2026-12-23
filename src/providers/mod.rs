@@ -494,11 +494,99 @@ pub enum ModelErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelError {
     pub kind: ModelErrorKind,
+    /// The images in the refused request, if it was refused for its size and had any.
+    pub sent_images: Option<SentImages>,
+}
+
+/// The images whose data was part of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentImages {
+    pub count: usize,
+    /// The size of their data together, as sent (base64-encoded).
+    pub encoded_bytes: usize,
+}
+
+impl SentImages {
+    /// Counts the images in `body`, the final body of a request to any provider. An image that
+    /// is only referred to, by a URL or a file id, adds nothing to the size and is left out.
+    fn in_body(body: &Value) -> Option<Self> {
+        let mut found = Self {
+            count: 0,
+            encoded_bytes: 0,
+        };
+        for key in ["messages", "input"] {
+            found.add(body.get(key));
+        }
+        (found.count > 0).then_some(found)
+    }
+
+    /// Only looks where a provider takes images, so not at the arguments of tool calls.
+    fn add(&mut self, parts: Option<&Value>) {
+        for part in parts.and_then(Value::as_array).into_iter().flatten() {
+            if let Some(data) = inline_image_data(part) {
+                self.count += 1;
+                self.encoded_bytes += data.len();
+            } else {
+                // Of a message or a `tool_result`, and of a `function_call_output`.
+                self.add(part.get("content"));
+                self.add(part.get("output"));
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for SentImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MB: usize = 1024 * 1024;
+        let Self {
+            count,
+            encoded_bytes,
+        } = *self;
+        let (images, together) = if count == 1 {
+            ("image", "")
+        } else {
+            ("images", " together")
+        };
+        write!(f, "{count} {images} of ")?;
+        if encoded_bytes < MB {
+            write!(f, "{} KB", encoded_bytes.div_ceil(1024))?;
+        } else {
+            let tenths = (encoded_bytes * 10).div_ceil(MB);
+            write!(f, "{}.{} MB", tenths / 10, tenths % 10)?;
+        }
+        write!(f, "{together} (base64-encoded)")
+    }
+}
+
+/// The data of an image part in the wire format of any provider.
+fn inline_image_data(part: &Value) -> Option<&str> {
+    match part.get("type")?.as_str()? {
+        "image" => part.pointer("/source/data")?.as_str(),
+        "input_image" | "image_url" => {
+            let wrapper = part.get("image_url")?;
+            let url = wrapper.as_str().or_else(|| wrapper.get("url")?.as_str())?;
+            let (scheme, rest) = url.split_once(':')?;
+            let (_, data) = rest.split_once(',')?;
+            scheme.eq_ignore_ascii_case("data").then_some(data)
+        }
+        _ => None,
+    }
 }
 
 impl ModelError {
     pub fn new(kind: ModelErrorKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            sent_images: None,
+        }
+    }
+
+    /// Adds what the user needs to know about the images in `body`, the request that failed.
+    pub(crate) fn with_sent_images(mut self, body: &Value) -> Self {
+        if self.is_request_too_large() {
+            self.sent_images = SentImages::in_body(body);
+        }
+        self
     }
 
     pub fn cancelled() -> Self {
@@ -512,15 +600,6 @@ impl ModelError {
     /// Whether the request was refused because it did not fit the model's context window.
     /// Rate limits (a token-per-minute rejection also says "too large") never count.
     pub fn is_context_overflow(&self) -> bool {
-        const MARKERS: &[&str] = &[
-            "context_length_exceeded",
-            "maximum context length",
-            "context window",
-            "prompt is too long",
-            "exceeds the context",
-            "reduce the length of the messages",
-            "request_too_large",
-        ];
         let status_ok = match &self.kind {
             ModelErrorKind::HttpStatus { status, .. } => matches!(status, 400 | 413 | 422),
             ModelErrorKind::StreamFailure { .. } => true,
@@ -533,9 +612,28 @@ impl ModelError {
             return false;
         }
         // 413 is a size rejection whatever the body says, also as a code inside a stream.
-        matches!(&self.kind, ModelErrorKind::HttpStatus { status: 413, .. })
-            || matches!(&self.kind, ModelErrorKind::StreamFailure { code: Some(c), .. } if c == "413")
-            || MARKERS.iter().any(|m| text.contains(m))
+        self.is_413() || text.contains(REQUEST_TOO_LARGE) || names_context_window(&text)
+    }
+
+    /// Whether [`Self::is_context_overflow`] is about the size of the request in bytes, which
+    /// images add to, and not about the tokens in the context window. Some APIs report the
+    /// latter with a 413 too, so wording about tokens decides.
+    pub fn is_request_too_large(&self) -> bool {
+        self.is_context_overflow()
+            // Not `text`, which has the prompt when a failed response echoes it.
+            && self.kind.error_text().is_some_and(|text| {
+                // GitHub Models: "Request body too large", but the limit is in tokens.
+                let tokens = names_context_window(&text) || text.contains("tokens_limit_reached");
+                !tokens && (self.is_413() || text.contains(REQUEST_TOO_LARGE))
+            })
+    }
+
+    fn is_413(&self) -> bool {
+        match &self.kind {
+            ModelErrorKind::HttpStatus { status, .. } => *status == 413,
+            ModelErrorKind::StreamFailure { code, .. } => code.as_deref() == Some("413"),
+            _ => false,
+        }
     }
 
     /// Lowercased error text: the body, plus the code for a stream failure.
@@ -826,6 +924,22 @@ impl ModelErrorKind {
     }
 }
 
+/// The error type of a request with too many bytes.
+const REQUEST_TOO_LARGE: &str = "request_too_large";
+
+/// Whether lowercased error text says that the context window of the model is too small.
+fn names_context_window(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "prompt is too long",
+        "exceeds the context",
+        "reduce the length of the messages",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
 /// Quota wording that Gemini also uses for limits that clear within a minute.
 const AMBIGUOUS_QUOTA: &str = "exceeded your current quota";
 
@@ -1002,9 +1116,34 @@ fn names_content_schema_problem(body: &str, param: Option<&str>) -> bool {
         .any(|path| path.before.is_empty() && fits(path, message.trim_start()))
 }
 
+impl ModelError {
+    /// The error for a note to the model: with the numbers of [`Self::sent_images`], but without
+    /// the advice to the user.
+    pub(crate) fn note_text(&self) -> String {
+        let error = self.kind.to_string();
+        match &self.sent_images {
+            Some(images) => format!(
+                "{}; the request had {images}",
+                error.trim_end_matches(['.', ':', ' '])
+            ),
+            None => error,
+        }
+    }
+}
+
 impl std::fmt::Display for ModelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.kind {
+        f.write_str(&self.note_text())?;
+        if self.sent_images.is_some() {
+            f.write_str(". To go on, remove images from transcript.json or start a new session.")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for ModelErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
             ModelErrorKind::HttpStatus { status, body, .. } => {
                 write!(f, "HTTP {status}: {}", error_detail(body))
             }
@@ -1064,6 +1203,8 @@ fn inner_message(value: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod overflow_tests {
+    use serde_json::json;
+
     use super::*;
 
     fn http(status: u16, body: &str) -> ModelError {
@@ -1133,6 +1274,115 @@ mod overflow_tests {
         ];
         for (name, err, want) in cases {
             assert_eq!(err.is_context_overflow(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_request_with_too_many_bytes_counts_its_images() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}}]}]});
+        for (err, want) in [
+            (http(413, "Request Entity Too Large"), true),
+            (http(413, ""), true),
+            (http(400, r#"{"error":{"type":"request_too_large"}}"#), true),
+            (stream(Some("request_too_large"), "too big"), true),
+            (stream(Some("413"), "too big"), true),
+            // Tokens, not bytes.
+            (http(413, "Prompt is too long"), false),
+            (
+                http(
+                    413,
+                    r#"{"error":{"type":"request_too_large","message":"Prompt is too long"}}"#,
+                ),
+                false,
+            ),
+            (
+                http(
+                    413,
+                    r#"{"error":{"code":"tokens_limit_reached","message":"Request body too large for gpt-4o model. Max size: 8000 tokens."}}"#,
+                ),
+                false,
+            ),
+            (stream(Some("413"), "exceeds the context window"), false),
+            (http(400, "context_length_exceeded"), false),
+            (stream(Some("context_length_exceeded"), ""), false),
+            (http(413, "rate limit exceeded"), false),
+            (http(500, "request_too_large"), false),
+        ] {
+            let before = err.to_string();
+            let err = err.with_sent_images(&body);
+            assert_eq!(err.sent_images.is_some(), want, "{before}");
+            assert_eq!(err.to_string() != before, want, "{before}");
+        }
+        assert_eq!(
+            http(413, "").with_sent_images(&body).note_text(),
+            "HTTP 413; the request had 1 image of 1 KB (base64-encoded)"
+        );
+    }
+
+    #[test]
+    fn an_echoed_prompt_does_not_decide_whether_a_request_was_too_large() {
+        let failed = |code: &str, instructions: &str| {
+            let body = json!({"type": "response.failed", "response": {
+                "instructions": instructions, "error": {"code": code, "message": "Refused"}}});
+            stream(Some(code), &body.to_string())
+        };
+        for code in ["413", "request_too_large"] {
+            assert!(failed(code, "Mind the context window").is_request_too_large());
+        }
+        let tokens = failed("context_length_exceeded", "Explain request_too_large");
+        assert!(tokens.is_context_overflow() && !tokens.is_request_too_large());
+        let other = failed("server_error", "Explain request_too_large");
+        assert!(!other.is_request_too_large());
+    }
+
+    #[test]
+    fn images_are_counted_in_every_wire_format() {
+        let count = |body: Value| SentImages::in_body(&body).map(|i| (i.count, i.encoded_bytes));
+        let anthropic = json!({"type": "image", "source": {"type": "base64", "data": "AAAA"}});
+        let body = json!({"messages": [
+            {"role": "user", "content": [anthropic, {"type": "text", "text": "x"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "input": {"content": [anthropic]}}]},
+            {"role": "user", "content": [{"type": "tool_result", "content": [anthropic]}]},
+        ]});
+        assert_eq!(count(body), Some((2, 8)));
+        let url = "data:image/png;base64,AAAAAAAA";
+        let chat = json!({"type": "image_url", "image_url": {"url": url}});
+        let body = json!({"messages": [{"role": "user", "content": [chat]},
+                                       {"role": "user", "content": "data:image/png;base64,AAAA"}]});
+        assert_eq!(count(body), Some((1, 8)));
+        let responses = json!({"type": "input_image", "image_url": url});
+        let body = json!({"input": [{"role": "user", "content": [responses]},
+                                    {"type": "function_call_output", "output": [responses]}]});
+        assert_eq!(count(body), Some((2, 16)));
+        // These add nothing to the size of the request.
+        let body = json!({"input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": "https://a.b/c,d.png"},
+            {"type": "input_image", "file_id": "f"},
+            {"type": "image", "source": {"type": "url", "url": "https://a.b/c.png"}},
+        ]}]});
+        assert_eq!(count(body), None);
+        assert_eq!(count(json!({"input": "hi"})), None);
+    }
+
+    #[test]
+    fn the_size_of_the_images_is_readable() {
+        const MB: usize = 1024 * 1024;
+        for (count, encoded_bytes, want) in [
+            (1, 4, "1 image of 1 KB (base64-encoded)"),
+            (2, MB - 1, "2 images of 1024 KB together (base64-encoded)"),
+            (2, MB, "2 images of 1.0 MB together (base64-encoded)"),
+            (
+                14,
+                129 * MB + 1,
+                "14 images of 129.1 MB together (base64-encoded)",
+            ),
+        ] {
+            let images = SentImages {
+                count,
+                encoded_bytes,
+            };
+            assert_eq!(images.to_string(), want);
         }
     }
 }

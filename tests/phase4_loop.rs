@@ -3977,6 +3977,94 @@ async fn context_overflow_after_a_growth_edit_rolls_back() {
     assert!(!body_json(&env, 2).contains("grow grow"));
 }
 
+const TOO_LARGE: &str = r#"{"error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes."}}"#;
+
+#[tokio::test]
+async fn a_request_too_large_names_its_images() {
+    let in_stream = sse(
+        "response.failed",
+        json!({"id": "r", "status": "failed",
+               "error": {"code": "request_too_large", "message": "Too many bytes"}}),
+    );
+    for (reply, error) in [
+        (
+            http_error(413, TOO_LARGE),
+            "HTTP 413: Request exceeds the maximum allowed number of bytes",
+        ),
+        (
+            in_stream,
+            "stream failure (request_too_large): Too many bytes",
+        ),
+    ] {
+        let env = Env::new(vec![reply]).await;
+        let dir = saved_session(&env, &[image_message(), image_message()]);
+        let mut agent = env.reopen(&dir, env.cfg());
+        let out = agent.run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::ContextFull);
+        assert_eq!(out.exit_code, 2);
+        assert_eq!(env.server.request_count(), 1);
+        let want = format!(
+            "{error}; the request had 2 images of 1 KB together (base64-encoded). To go on, remove images from transcript.json or start a new session."
+        );
+        assert_eq!(out.summary, want);
+        let result = std::fs::read_to_string(dir.join("log/result.md")).unwrap();
+        assert_eq!(result, format!("# context_full\n\n{want}\n"));
+        let events = journal(&agent);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "model_error" && e["error"] == want.as_str())
+        );
+        // No image is dropped.
+        assert_eq!(flat(agent.items()).matches("base64,AAAA").count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_overflow_that_images_did_not_cause_does_not_mention_them() {
+    for (status, body, item, want) in [
+        (
+            413,
+            TOO_LARGE,
+            user_text("task"),
+            "HTTP 413: Request exceeds the maximum allowed number of bytes.",
+        ),
+        (
+            400,
+            r#"{"error":{"message":"prompt is too long: 9 tokens > 8 maximum"}}"#,
+            image_message(),
+            "HTTP 400: prompt is too long: 9 tokens > 8 maximum",
+        ),
+    ] {
+        let env = Env::new(vec![http_error(status, body)]).await;
+        let dir = saved_session(&env, &[item]);
+        let out = env.reopen(&dir, env.cfg()).run_headless().await.unwrap();
+        assert_eq!(out.status, SessionStatus::ContextFull);
+        assert_eq!(out.summary, want);
+    }
+}
+
+#[tokio::test]
+async fn a_growth_edit_with_too_large_images_rolls_back_with_their_size() {
+    let big = user_text(&"grow ".repeat(2000));
+    let (env, out, agent) = edited_run(
+        &[user_text("task")],
+        &[user_text("task"), big, image_message()],
+        vec![http_error(413, TOO_LARGE), say("recovered")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    assert!(!body_json(&env, 2).contains("base64,AAAA"));
+    let text = flat(agent.items());
+    assert!(
+        text.contains("rejected your transcript edit (HTTP 413: Request exceeds the maximum allowed number of bytes; the request had 1 image of 1 KB (base64-encoded)). The edit was reverted"),
+        "{text}"
+    );
+    // That is advice for the user.
+    assert!(!text.contains("start a new session"), "{text}");
+}
+
 #[tokio::test]
 async fn context_overflow_after_a_shrink_edit_is_context_full() {
     let big = user_text(&"grow ".repeat(2000));
@@ -4539,6 +4627,36 @@ async fn an_edit_made_during_a_rejected_request_is_sent_before_it_can_be_rolled_
         };
         assert_eq!(*actions.lock().unwrap(), expected);
     }
+}
+
+#[tokio::test]
+async fn the_note_about_an_edit_made_during_a_too_large_request_has_the_size_of_its_images() {
+    let env = Env::new(vec![http_error(413, TOO_LARGE), say("done")]).await;
+    let dir = saved_session(&env, &[image_message()]);
+    let path = dir.join("transcript.json");
+    let once = std::sync::Once::new();
+    let mut agent = Agent::open(&dir)
+        .barehand_home(env.home())
+        .config(env.cfg())
+        .on_event(move |ev| {
+            if matches!(ev, barehand::events::AgentEvent::Error { .. }) {
+                once.call_once(|| {
+                    let doc = json!({"items": [user_text("EDITED")]});
+                    std::fs::write(&path, doc.to_string()).unwrap();
+                });
+            }
+        })
+        .build()
+        .unwrap();
+    let out = agent.run_headless().await.unwrap();
+    assert_eq!(out.status, SessionStatus::Done, "{}", out.summary);
+    let resent = body_json(&env, 1);
+    assert!(resent.contains("EDITED"), "{resent}");
+    assert!(
+        resent.contains("rejected the previous request (HTTP 413: Request exceeds the maximum allowed number of bytes; the request had 1 image of 1 KB (base64-encoded)). transcript.json was edited"),
+        "{resent}"
+    );
+    assert!(!resent.contains("start a new session"), "{resent}");
 }
 
 /// `last_good` holds an image that the server now refuses: after a strip and a rollback it is

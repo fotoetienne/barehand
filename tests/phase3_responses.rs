@@ -968,6 +968,31 @@ mod responses {
         b
     }
 
+    #[tokio::test]
+    async fn a_retry_after_a_request_too_large_reports_its_images() {
+        let failed = json!({"type": "response.failed", "response": {"status": "failed",
+            "error": {"code": "request_too_large", "message": "Too big"}}});
+        let sse = format!("event: response.failed\ndata: {failed}\n\n");
+        let reply = Reply::sse_bytes(sse.as_bytes());
+        let server = MockServer::start(vec![reply.clone(), reply]).await;
+        let mut cfg = cfg_for(&server);
+        cfg.stream_max_retries = 1;
+        let items = [json!({"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}]})];
+        let harness = Harness::new();
+        let sent = harness
+            .send(&cfg, &items, &[], CancellationToken::new(), None)
+            .await;
+        let last = sent.result.unwrap_err().to_string();
+        assert!(last.contains("the request had 1 image of 1 KB"), "{last}");
+        assert!(
+            harness
+                .events()
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Retrying { error, .. } if *error == last))
+        );
+    }
+
     // -- replay ------------------------------------------------------------
 
     #[tokio::test]
