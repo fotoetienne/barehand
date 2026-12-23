@@ -2626,6 +2626,7 @@ disable-model-invocation: false
         let count = format!("Skills left out of this list: {}. ", 900 - listed);
         assert!(section.contains(&count), "{section}");
         assert!(section.contains("`barehand skill list` shows all of them"));
+        assert!(section.contains("`barehand skill list <name>...`"));
 
         // One that never fits does not take the place of others.
         let mut skills = some_skills("s", 2, 10, false);

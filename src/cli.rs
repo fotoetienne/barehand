@@ -2112,13 +2112,19 @@ fn print_result(result: Result<Vec<u8>, String>) -> i32 {
 
 /// Prints the skills the model may start, with their paths and whole descriptions: those called
 /// `names`, or all if there are none. In a command of a session (`BAREHAND_SESSION`) they are those
-/// of its working directory, wherever the command runs. Only reads. Returns the exit code.
+/// of its working directory, wherever the command runs, if the session has the absolute path. Only
+/// reads. Returns the exit code.
 pub fn print_skills(home: &Path, names: &[String]) -> i32 {
     let session = std::env::var_os("BAREHAND_SESSION").map(PathBuf::from);
     let list = Config::load(home, session.as_deref(), true)
         .map_err(|e| e.to_string())
         .and_then(|loaded| {
-            let cfg = loaded.config;
+            let mut cfg = loaded.config;
+            // A session saves a relative one as it is, but its commands already start in it.
+            if session.is_some() && cfg.workdir.is_relative() {
+                cfg.workdir = std::env::current_dir()
+                    .map_err(|e| format!("cannot find the current directory: {e}"))?;
+            }
             let places = SkillPlaces {
                 trust_root: trusted_root(&cfg),
                 workdir: cfg.workdir,

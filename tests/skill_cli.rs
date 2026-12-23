@@ -326,4 +326,21 @@ fn list_inside_a_session_shows_the_skills_of_its_folder() {
         .output()
         .unwrap();
     assert!(stdout(&out).starts_with("- p ("));
+
+    // A relative folder is where the command starts, not one below it.
+    std::fs::write(session.join("config.json"), r#"{"workdir": "work"}"#).unwrap();
+    let out = env
+        .list(&["p"])
+        .env("BAREHAND_SESSION", &session)
+        .output()
+        .unwrap();
+    assert!(stdout(&out).starts_with("- p ("));
+}
+
+#[test]
+fn list_prints_no_control_sequences() {
+    let env = Skills::new();
+    let path = env.add("home/skills", "s", "description: a\x1b[2Jb");
+    let out = env.list(&[]).output().unwrap();
+    assert_eq!(stdout(&out), format!("- s ({path}): ab\n"));
 }
