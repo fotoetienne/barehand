@@ -54,14 +54,23 @@ fn record(requests: &[Value]) -> (TempDir, TraceReader) {
     (dir, reader)
 }
 
-/// A request that was cached whole.
+/// A request that was cached whole and read nothing.
 fn call(request: usize, sent_at: f64, tokens: u64) -> AcceptedCall {
     AcceptedCall {
         request,
         sent_at,
         input_tokens: tokens,
         cached_tokens: tokens,
+        read_tokens: 0,
         min_cache_tokens: 0,
+    }
+}
+
+/// The same, but its first `read` tokens were read.
+fn reading(request: usize, sent_at: f64, tokens: u64, read: u64) -> AcceptedCall {
+    AcceptedCall {
+        read_tokens: read,
+        ..call(request, sent_at, tokens)
     }
 }
 
@@ -79,7 +88,7 @@ fn an_entry_lives_for_its_ttl_after_the_last_request_with_a_breakpoint_there() {
     let (_dir, trace) = record(&[
         request(&all[..1], &[], Some(FIVE_MIN)),
         request(&all[..3], &[(0, FIVE_MIN)], Some(FIVE_MIN)),
-        // Reads the longer prefix only, which is taken not to refresh message 0.
+        // Has no breakpoint at message 0, and reads nothing.
         request(&all[..5], &[(2, FIVE_MIN)], Some(FIVE_MIN)),
     ]);
     let calls = [
@@ -102,6 +111,211 @@ fn an_entry_lives_for_its_ttl_after_the_last_request_with_a_breakpoint_there() {
     assert!(at(1500.0).is_empty());
     // A clock that was set back does not make them live longer.
     assert_eq!(at(0.0)[0].2, 300.0);
+}
+
+/// `(message, secs_left)` of each entry.
+fn left(trace: &TraceReader, calls: &[AcceptedCall], now: f64) -> Vec<(Option<usize>, f64)> {
+    let live = live_entries(trace, calls, now).unwrap();
+    live.iter().map(|e| (e.message, e.secs_left)).collect()
+}
+
+/// Requests that end with the messages 0, 2, 4 and 6. Each has a breakpoint at the end of the one
+/// before it, but none further back.
+fn growing() -> (TempDir, TraceReader) {
+    let all = texts(0..7);
+    record(&[
+        request(&all[..1], &[], Some(FIVE_MIN)),
+        request(&all[..3], &[(0, FIVE_MIN)], Some(FIVE_MIN)),
+        request(&all[..5], &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+        request(&all[..7], &[(4, FIVE_MIN)], Some(FIVE_MIN)),
+    ])
+}
+
+#[test]
+fn reading_a_longer_prefix_refreshes_the_live_entries_inside_it() {
+    let (_dir, trace) = growing();
+    let mut calls = vec![
+        call(0, 1000.0, 100),
+        reading(1, 1100.0, 300, 100),
+        reading(2, 1200.0, 500, 300),
+        reading(3, 1450.0, 700, 500),
+    ];
+    // Message 0 was last read directly at 1100, but lives on through requests 2 and 3.
+    let all = [0, 2, 4, 6].map(|message| (Some(message), 200.0));
+    assert_eq!(left(&trace, &calls, 1550.0), all);
+    let live = live_entries(&trace, &calls, 1550.0).unwrap();
+    // Its last breakpoint and its size stay those of the direct read.
+    assert_eq!((live[0].request, live[0].prefix_tokens), (1, 100));
+    assert!(live_entries(&trace, &calls, 1750.0).unwrap().is_empty());
+    // A clock that was set back does not make them live longer.
+    assert_eq!(left(&trace, &calls, 0.0)[0], (Some(0), 300.0));
+
+    // Request 3 read only up to message 2. It wrote the entry at its breakpoint at message 4 anew.
+    calls[3].read_tokens = 300;
+    assert_eq!(left(&trace, &calls, 1550.0), all);
+    // It is not certain that it read all of message 2.
+    calls[3].read_tokens = 299;
+    let without_2 = [0, 4, 6].map(|message| (Some(message), 200.0));
+    assert_eq!(left(&trace, &calls, 1550.0), without_2);
+    calls[3].read_tokens = 0;
+    let written = [4, 6].map(|message| (Some(message), 200.0));
+    assert_eq!(left(&trace, &calls, 1550.0), written);
+}
+
+#[test]
+fn reading_a_longer_prefix_does_not_bring_back_an_expired_entry() {
+    let (_dir, trace) = growing();
+    let calls = |last: f64| {
+        [
+            call(0, 1000.0, 100),
+            // Read nothing, so that message 0 expires before the longer entries.
+            call(2, 1200.0, 500),
+            reading(3, last, 700, 500),
+        ]
+    };
+    let messages = |last: f64| {
+        let left = left(&trace, &calls(last), last + 1.0);
+        left.iter().map(|(m, _)| m.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(messages(1299.0), [0, 2, 4, 6]);
+    // Exactly at the end of its TTL it is gone.
+    assert_eq!(messages(1300.0), [2, 4, 6]);
+}
+
+#[test]
+fn after_a_cut_or_an_edit_only_the_entries_in_what_was_read_are_refreshed() {
+    let old = texts(0..7);
+    let mut edited = texts(0..5);
+    edited[3] = text("a summary");
+    // Both go on from message 2, which they read without a breakpoint before it.
+    for new in [old[..4].to_vec(), edited] {
+        let (_dir, trace) = record(&[
+            request(&old[..1], &[], Some(FIVE_MIN)),
+            request(&old[..3], &[(0, FIVE_MIN)], Some(FIVE_MIN)),
+            request(&old[..5], &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+            request(&new, &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+        ]);
+        let calls = [
+            call(0, 1000.0, 100),
+            reading(1, 1010.0, 300, 100),
+            reading(2, 1020.0, 500, 300),
+            reading(3, 1220.0, 450, 300),
+        ];
+        let mut expected = vec![
+            (Some(0), 290.0),
+            (Some(2), 290.0),
+            (Some(new.len() - 1), 290.0),
+            // Behind the cut, or on the other branch.
+            (Some(4), 90.0),
+        ];
+        let mut got = left(&trace, &calls, 1230.0);
+        for list in [&mut expected, &mut got] {
+            list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        }
+        assert_eq!(got, expected);
+        // By then the old branch has expired.
+        let old_branch = live_entries(&trace, &calls, 1330.0).unwrap();
+        assert!(old_branch.iter().all(|e| e.in_history), "{old_branch:?}");
+    }
+}
+
+#[test]
+fn a_read_with_another_frame_refreshes_no_message_entries() {
+    let all = texts(0..5);
+    let secs_left = |key: &str, value: Value| {
+        let mut bodies = [
+            request(&all[..1], &[], Some(FIVE_MIN)),
+            request(&all[..3], &[], Some(FIVE_MIN)),
+            request(&all[..5], &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+        ];
+        for body in &mut bodies[1..] {
+            body[key] = value.clone();
+        }
+        let (_dir, trace) = record(&bodies);
+        let calls = [
+            call(0, 1000.0, 100),
+            call(1, 1010.0, 300),
+            reading(2, 1200.0, 500, 300),
+        ];
+        left(&trace, &calls, 1210.0)[0]
+    };
+    assert_eq!(secs_left("max_tokens", json!(5)), (Some(0), 290.0));
+    for (key, value) in [
+        ("model", json!("claude-opus-4-6")),
+        ("thinking", json!({"type": "adaptive"})),
+        ("output_config", json!({"effort": "low"})),
+    ] {
+        assert_eq!(secs_left(key, value), (Some(0), 90.0), "{key}");
+    }
+}
+
+/// The tools and the system prompt stay cached when `thinking` changes.
+#[test]
+fn a_read_with_other_thinking_refreshes_the_system_prompt() {
+    let all = texts(0..5);
+    let mut bodies = [
+        request(&all[..1], &[], Some(FIVE_MIN)),
+        request(&all[..3], &[], Some(FIVE_MIN)),
+        request(&all[..5], &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+    ];
+    bodies[0]["system"] = json!([{"type": "text", "text": "be brief",
+                                  "cache_control": {"type": "ephemeral"}}]);
+    for body in &mut bodies[1..] {
+        body["system"] = json!([{"type": "text", "text": "be brief"}]);
+        body["thinking"] = json!({"type": "adaptive"});
+    }
+    let (_dir, trace) = record(&bodies);
+    let calls = [
+        call(0, 1000.0, 100),
+        call(1, 1010.0, 300),
+        reading(2, 1200.0, 500, 300),
+    ];
+    let got = left(&trace, &calls, 1210.0);
+    assert_eq!(got[..2], [(None, 290.0), (Some(0), 90.0)]);
+}
+
+#[test]
+fn a_refresh_through_a_longer_read_keeps_the_ttl() {
+    let all = texts(0..5);
+    let first_left = |first: &str, later: &str| {
+        let (_dir, trace) = record(&[
+            request(&all[..1], &[], Some(first)),
+            request(&all[..3], &[], Some(later)),
+            request(&all[..5], &[(2, later)], Some(later)),
+        ]);
+        let calls = [
+            call(0, 1000.0, 100),
+            call(1, 1010.0, 300),
+            reading(2, 1200.0, 500, 300),
+        ];
+        left(&trace, &calls, 1210.0)[0]
+    };
+    assert_eq!(first_left(FIVE_MIN, ONE_HOUR), (Some(0), 290.0));
+    assert_eq!(first_left(ONE_HOUR, ONE_HOUR), (Some(0), 3590.0));
+    // Whether a 5m breakpoint starts a 1h timer again is not documented.
+    assert_eq!(first_left(ONE_HOUR, FIVE_MIN), (Some(0), 3390.0));
+}
+
+#[test]
+fn a_miss_of_an_entry_that_longer_reads_kept_alive_is_a_surprise() {
+    let all = texts(0..7);
+    let (_dir, trace) = record(&[
+        request(&all[..1], &[], Some(FIVE_MIN)),
+        request(&all[..3], &[(0, FIVE_MIN)], Some(FIVE_MIN)),
+        request(&all[..5], &[(2, FIVE_MIN)], Some(FIVE_MIN)),
+        request(&[all[0].clone(), text("edited")], &[], Some(FIVE_MIN)),
+    ]);
+    let cause = |read: u64| {
+        let calls = [
+            call(0, 1000.0, 100),
+            reading(1, 1010.0, 300, 100),
+            reading(2, 1200.0, 500, read),
+        ];
+        let miss = explain_edit_miss(&trace, &calls, 3, 1400.0, 0).unwrap();
+        miss.unwrap().cause
+    };
+    assert_eq!(cause(300), MissCause::Unexpected);
+    assert_eq!(cause(0), MissCause::Expired);
 }
 
 #[test]
@@ -132,6 +346,7 @@ fn rejected_requests_make_and_refresh_no_entries() {
                 sent_at: 990.0,
                 input_tokens: 100,
                 cached_tokens: 100,
+                read_tokens: 0,
                 min_cache_tokens: 1,
             },
             AcceptedCall {
@@ -139,6 +354,7 @@ fn rejected_requests_make_and_refresh_no_entries() {
                 sent_at: 1200.0,
                 input_tokens: 200,
                 cached_tokens: 190,
+                read_tokens: 100,
                 min_cache_tokens: 1,
             },
         ]
