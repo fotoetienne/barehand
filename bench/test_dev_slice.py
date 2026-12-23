@@ -352,6 +352,7 @@ class NormalizedCostTest(Case):
         args = SimpleNamespace(agent="freehand", effort="high", max_cost=3, concurrent=1)
         want = {"anthropic/claude-sonnet-5-5": {"input": 2, "cached_input": 0.1, "cache_write": 2.5, "output": 10},
                 "openai/gpt-5.4": {"input": 2.5, "cached_input": 0.25, "cache_write": 2.5, "output": 15}}
+        # On purpose: a model added to bench/prices.json needs its rates here too, written out by hand.
         self.assertEqual(set(want), set(dev_slice.PRICES))
         with mock.patch.dict(os.environ, {"FREEHAND_UV": "/uv"}):
             for args.model, rates in want.items():
