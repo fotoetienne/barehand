@@ -620,7 +620,8 @@ impl ModelError {
     /// latter with a 413 too, so wording about tokens decides.
     pub fn is_request_too_large(&self) -> bool {
         self.is_context_overflow()
-            && self.text().is_some_and(|text| {
+            // Not `text`, which has the prompt when a failed response echoes it.
+            && self.kind.error_text().is_some_and(|text| {
                 // GitHub Models: "Request body too large", but the limit is in tokens.
                 let tokens = names_context_window(&text) || text.contains("tokens_limit_reached");
                 !tokens && (self.is_413() || text.contains(REQUEST_TOO_LARGE))
@@ -1317,6 +1318,22 @@ mod overflow_tests {
             http(413, "").with_sent_images(&body).note_text(),
             "HTTP 413; the request had 1 image of 1 KB (base64-encoded)"
         );
+    }
+
+    #[test]
+    fn an_echoed_prompt_does_not_decide_whether_a_request_was_too_large() {
+        let failed = |code: &str, instructions: &str| {
+            let body = json!({"type": "response.failed", "response": {
+                "instructions": instructions, "error": {"code": code, "message": "Refused"}}});
+            stream(Some(code), &body.to_string())
+        };
+        for code in ["413", "request_too_large"] {
+            assert!(failed(code, "Mind the context window").is_request_too_large());
+        }
+        let tokens = failed("context_length_exceeded", "Explain request_too_large");
+        assert!(tokens.is_context_overflow() && !tokens.is_request_too_large());
+        let other = failed("server_error", "Explain request_too_large");
+        assert!(!other.is_request_too_large());
     }
 
     #[test]

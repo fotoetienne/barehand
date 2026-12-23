@@ -750,6 +750,29 @@ mod anthropic {
         }
     }
 
+    #[tokio::test]
+    async fn a_retry_after_a_request_too_large_reports_its_images() {
+        let error =
+            json!({"type": "error", "error": {"type": "request_too_large", "message": "Too big"}});
+        let event = format!("event: error\ndata: {error}\n\n");
+        let reply = Reply::sse_bytes(event.as_bytes());
+        let server = MockServer::start(vec![reply.clone(), reply]).await;
+        let mut cfg = cfg_for(&server, "claude-sonnet-4-5");
+        cfg.stream_max_retries = 1;
+        let items = [json!({"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}]})];
+        let harness = Harness::new();
+        let sent = harness.send(&cfg, &items, None).await;
+        let last = sent.result.unwrap_err().to_string();
+        assert!(last.contains("the request had 1 image of 1 KB"), "{last}");
+        assert!(
+            harness
+                .events()
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Retrying { error, .. } if *error == last))
+        );
+    }
+
     #[test]
     fn path_images_materialize_in_messages_bare_items_and_tool_results() {
         let dir = TempDir::new().unwrap();
@@ -2201,6 +2224,28 @@ mod chat {
         let images = sent.result.unwrap_err().sent_images.unwrap();
         assert_eq!(images.count, 2);
         assert_eq!(images.encoded_bytes, png.len().div_ceil(3) * 4 + 4);
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_request_too_large_reports_its_images() {
+        let error = json!({"error": {"code": "request_too_large", "message": "Too big"}});
+        let sse = format!("data: {error}\n\n");
+        let reply = Reply::sse_bytes(sse.as_bytes());
+        let server = MockServer::start(vec![reply.clone(), reply]).await;
+        let mut c = cfg_for(&server);
+        c.stream_max_retries = 1;
+        let items = [json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]})];
+        let harness = Harness::new();
+        let sent = harness.send_items(&c, &items, None).await;
+        let last = sent.result.unwrap_err().to_string();
+        assert!(last.contains("the request had 1 image of 1 KB"), "{last}");
+        assert!(
+            harness
+                .events()
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Retrying { error, .. } if *error == last))
+        );
     }
 
     #[tokio::test]

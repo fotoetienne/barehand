@@ -119,75 +119,79 @@ impl AnthropicProvider {
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
         let user_agent = format!("barehand/{}", env!("CARGO_PKG_VERSION"));
 
-        let mut retried = run_with_retry(&retry_cfg, observer, &cancel, async |started| {
-            let mut req = self
-                .client
-                .post(&url)
-                .header(CONTENT_TYPE, "application/json")
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header(USER_AGENT, &user_agent)
-                .header(
-                    ACCEPT,
-                    if stream {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    },
-                )
-                .body(bytes.clone());
-            if let Some(key) = &self.api_key {
-                req = req.header("x-api-key", key);
-            }
-            // Last, so a custom header replaces a generated one with the same name.
-            req = req.headers(headers.clone());
-            let (resp, billable) =
-                send_billable(req, first_byte_wait, loopback, on_abandoned).await?;
-            let status = resp.status();
-            if !status.is_success() {
-                billable.settle();
-                let retry_after = resp
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| parse_retry_after(v, SystemTime::now()));
-                let body = match tokio::time::timeout(idle, resp.text()).await {
-                    Ok(Ok(text)) => text,
-                    Ok(Err(e)) => format!("failed to read error body: {}", e.without_url()),
-                    Err(_) => format!("failed to read error body: stalled for {idle:?}"),
-                };
-                let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
-                return Err(ModelError::new(ModelErrorKind::HttpStatus {
-                    status: status.as_u16(),
-                    body,
-                    retry_after,
-                }));
-            }
-            let is_sse = match content_kind(resp.headers().get(CONTENT_TYPE)) {
-                Some(kind) => kind == ContentKind::Sse,
-                None => stream,
-            };
-            let parsed = if is_sse {
-                read_stream(resp, cfg, &cancel, observer, &started, ttl).await?
-            } else {
-                let bytes = within(first_byte_wait, "response body", resp.bytes())
-                    .await?
-                    .map_err(|e| {
-                        ModelError::new(ModelErrorKind::StreamInterrupted {
-                            message: format!("reading response body: {}", e.without_url()),
-                        })
-                    })?;
-                let parsed = parse_non_stream(&bytes, ttl)?;
-                if let Some(obs) = observer {
-                    obs(StreamEvent::Completed);
+        run_with_retry(&retry_cfg, observer, &cancel, async |started| {
+            let attempt = async {
+                let mut req = self
+                    .client
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header(USER_AGENT, &user_agent)
+                    .header(
+                        ACCEPT,
+                        if stream {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .body(bytes.clone());
+                if let Some(key) = &self.api_key {
+                    req = req.header("x-api-key", key);
                 }
-                parsed
+                // Last, so a custom header replaces a generated one with the same name.
+                req = req.headers(headers.clone());
+                let (resp, billable) =
+                    send_billable(req, first_byte_wait, loopback, on_abandoned).await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    billable.settle();
+                    let retry_after = resp
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| parse_retry_after(v, SystemTime::now()));
+                    let body = match tokio::time::timeout(idle, resp.text()).await {
+                        Ok(Ok(text)) => text,
+                        Ok(Err(e)) => format!("failed to read error body: {}", e.without_url()),
+                        Err(_) => format!("failed to read error body: stalled for {idle:?}"),
+                    };
+                    let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
+                    return Err(ModelError::new(ModelErrorKind::HttpStatus {
+                        status: status.as_u16(),
+                        body,
+                        retry_after,
+                    }));
+                }
+                let is_sse = match content_kind(resp.headers().get(CONTENT_TYPE)) {
+                    Some(kind) => kind == ContentKind::Sse,
+                    None => stream,
+                };
+                let parsed = if is_sse {
+                    read_stream(resp, cfg, &cancel, observer, &started, ttl).await?
+                } else {
+                    let bytes = within(first_byte_wait, "response body", resp.bytes())
+                        .await?
+                        .map_err(|e| {
+                            ModelError::new(ModelErrorKind::StreamInterrupted {
+                                message: format!("reading response body: {}", e.without_url()),
+                            })
+                        })?;
+                    let parsed = parse_non_stream(&bytes, ttl)?;
+                    if let Some(obs) = observer {
+                        obs(StreamEvent::Completed);
+                    }
+                    parsed
+                };
+                billable.settle();
+                Ok(parsed)
             };
-            billable.settle();
-            Ok(parsed)
+            // Here and not at the end, so that a retry reports it too.
+            attempt
+                .await
+                .map_err(|e: ModelError| e.with_sent_images(&body))
         })
-        .await;
-        retried.result = retried.result.map_err(|e| e.with_sent_images(&body));
-        retried
+        .await
     }
 
     /// Items the loop appends to the transcript (one `assistant` message), the runnable
