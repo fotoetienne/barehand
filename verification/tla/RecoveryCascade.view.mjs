@@ -57,7 +57,9 @@ export const step = (action, from, to) => {
     case "ApiReplyDone":
       return "model finishes cleanly";
     case "ApiToolCallTurn":
-      return "model runs bash tool";
+      return to.status === "error"
+        ? "tool call refused: transcript.json is unreadable"
+        : "model runs bash tool";
     case "ApiRefusal":
       return "safety refusal (terminal)";
     case "ApiEmptyReply":
@@ -77,6 +79,8 @@ export const step = (action, from, to) => {
       return "request fails: thinking lost its prefix";
     case "AdoptEditInFlight":
       return "request fails; edit made meanwhile is adopted";
+    case "RepairUnreadable":
+      return "unreadable transcript.json is repaired";
     case "ErrStep3SendNewEdit":
       return "Step 3: send the edit the server has not seen";
     case "ErrStep3RollbackStage1":

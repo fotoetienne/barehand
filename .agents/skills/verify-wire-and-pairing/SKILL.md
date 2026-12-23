@@ -41,10 +41,10 @@ This skill runs the generated-input and failpoint tests under `tests/`. It start
 ### Phase 2: the tail of every save, and edits in the old format
 - **Property:** Every save adds what it saves to the tail, and so does acceptance, until a request is accepted. So a message whose request failed survives the rollback of a later edit, and accepted items are never restored twice. After a provider switch, an edit still in the old provider's format is not adopted: once it is found, it is copied to `.state/stale_edit.<hash>.json`, and the store's own history is saved again. `inflight.json` and the pending edit stay as they are, and the tail loses nothing. What the store saved itself is never taken for such an edit.
 - **Harm:** A rollback loses a user message or a started call, or a request goes out in a mix of two formats, or a user's edit disappears.
-- **Bounds and exclusions:** Example tests, not generated ones: the state machine has no operation for an edit in an old format. `TranscriptLifecycle.tla` covers the crash states (`StaleEditKept`, `SetAsideKeepsHistory`).
+- **Bounds and exclusions:** For the tail, the state machine generates saves, recoveries and acceptances (`Saved`, `Recovered`, `Accept`), but no acceptance that fails; the example tests below cover that. Edits in an old format have only example tests, since the state machine has no operation for them; `TranscriptLifecycle.tla` covers their crash states (`StaleEditKept`, `SetAsideKeepsHistory`).
 - **Scratch breaks (each verified to fail, then reverted):**
   - In the save, run `record_tail` only while an edit is pending. The state machine, `items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit`, and `a_rejected_edit_keeps_a_user_message_whose_request_failed` fail.
-  - In `TranscriptStore::confirm_accepted`, skip `record_tail`. The first of these fails.
+  - In `TranscriptStore::confirm_accepted`, skip `record_tail`. `items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit` fails.
   - Keep the tail when `last_good` is promoted. `an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice`, the state machine, and two tests in `tests/phase4_loop.rs` fail.
   - Let `SetAside` remove `inflight.json`, or skip the copy. `an_edit_in_the_old_format_is_set_aside_and_the_history_is_saved_again` fails.
   - Check the store's own save for an old format too. `a_restart_does_not_question_what_was_saved` fails.

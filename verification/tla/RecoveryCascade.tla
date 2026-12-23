@@ -30,6 +30,8 @@ VARIABLES
     edit_grew,               \* meta.edit_grew_context
     tried_s1,                \* meta.rollback_tried_with_tail
     has_pending_tail,        \* in-memory pending tail non-empty
+    unreadable,              \* transcript.json still holds an edit found to be unusable
+                             \* (Agent::holding_unreadable_edit)
     edit_unsent,             \* The edit was adopted after the rejected request went out
     err_bound,               \* The request failed because thinking lost its prefix ("bound to a
                              \* different conversation"), and no step has handled that yet
@@ -44,7 +46,7 @@ VARIABLES
 vars == <<
     interactive, status, turn, cost, tool_turns_left,
     inner_recoveries, empty_replies, incomplete_streak,
-    edited_pending, edit_grew, tried_s1, has_pending_tail, edit_unsent, err_bound,
+    edited_pending, edit_grew, tried_s1, has_pending_tail, unreadable, edit_unsent, err_bound,
     compacted_this_turn, has_unpaired, has_images, has_reasoning,
     refusal_pure, precedence_ok, last_was_recovery
 >>
@@ -86,6 +88,7 @@ Init ==
     /\ edit_grew \in (IF edited_pending THEN {TRUE, FALSE} ELSE {FALSE})
     /\ tried_s1 = FALSE
     /\ has_pending_tail \in (IF edited_pending THEN {TRUE, FALSE} ELSE {FALSE})
+    /\ unreadable \in BOOLEAN
     /\ edit_unsent = FALSE
     /\ compacted_this_turn = FALSE
     /\ has_unpaired \in {TRUE, FALSE}
@@ -104,6 +107,28 @@ CanCall ==
 \* A request whose edits, if any, were all in it.
 CanReply == CanCall /\ ~edit_unsent /\ ~err_bound
 
+\* Agent::confirm_accepted: an accepted request settles the edit in it. While transcript.json holds
+\* an unusable edit, that is skipped, since it would replace the file. An earlier pending edit then
+\* stays pending, and a later rejection can still roll it back.
+SettleEdit ==
+    IF unreadable
+    THEN UNCHANGED <<edited_pending, edit_grew, tried_s1>>
+    ELSE edited_pending' = FALSE /\ edit_grew' = FALSE /\ tried_s1' = FALSE
+
+\* The look at transcript.json after a reply or a failed request may find an unusable edit.
+MayFindUnreadable == unreadable' \in {unreadable, TRUE}
+
+RepairUnreadable ==
+    \* Someone repairs or replaces the file. (If it is an edit, see AdoptEditInFlight.)
+    /\ status = "running"
+    /\ unreadable
+    /\ unreadable' = FALSE
+    /\ last_was_recovery' = FALSE
+    /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left, inner_recoveries,
+                   empty_replies, incomplete_streak, edited_pending, edit_grew,
+                   tried_s1, has_pending_tail, edit_unsent, err_bound, compacted_this_turn,
+                   has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok>>
+
 \* ---------------------------------------------------------------------------
 \* Budget stop checks (Step 1)
 \* ---------------------------------------------------------------------------
@@ -119,7 +144,7 @@ StopMaxTurns ==
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 StopMaxCost ==
     /\ status = "running"
@@ -131,7 +156,7 @@ StopMaxCost ==
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 \* ---------------------------------------------------------------------------
 \* Accepted API outcomes (Steps 5-11)
@@ -147,14 +172,12 @@ ApiReplyDone ==
     /\ inner_recoveries' = 0
     /\ empty_replies' = 0
     /\ incomplete_streak' = 0
-    /\ edited_pending' = FALSE
-    /\ edit_grew' = FALSE
-    /\ tried_s1' = FALSE
-    /\ has_pending_tail' = FALSE
+    /\ SettleEdit
+    /\ has_pending_tail' = (unreadable /\ has_pending_tail)
     /\ compacted_this_turn' = FALSE
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, tool_turns_left, has_unpaired, has_images,
-                   has_reasoning, refusal_pure, precedence_ok>>
+                   has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 ApiToolCallTurn ==
     /\ CanReply
@@ -163,17 +186,19 @@ ApiToolCallTurn ==
     /\ tool_turns_left > 0
     /\ turn' = turn + 1
     /\ cost' = cost + 1
-    /\ tool_turns_left' = tool_turns_left - 1
+    \* While the history cannot be saved, no command runs: the turn ends here.
+    /\ IF unreadable
+       THEN status' = "error" /\ UNCHANGED tool_turns_left
+       ELSE status' = status /\ tool_turns_left' = tool_turns_left - 1
     /\ inner_recoveries' = 0
     /\ empty_replies' = 0
     /\ incomplete_streak' = 0
-    /\ edited_pending' = FALSE
-    /\ edit_grew' = FALSE
-    /\ tried_s1' = FALSE
-    /\ has_pending_tail' = FALSE
+    /\ SettleEdit
+    /\ has_pending_tail' = (unreadable /\ has_pending_tail)
+    /\ MayFindUnreadable
     /\ compacted_this_turn' = FALSE
     /\ last_was_recovery' = FALSE
-    /\ UNCHANGED <<interactive, status, has_unpaired, has_images,
+    /\ UNCHANGED <<interactive, has_unpaired, has_images,
                    has_reasoning, refusal_pure, precedence_ok>>
 
 ApiRefusal ==
@@ -183,15 +208,13 @@ ApiRefusal ==
     /\ err_bound' = FALSE
     /\ status' = "stopped_refusal"
     /\ refusal_pure' = TRUE
-    /\ edited_pending' = FALSE  \* the request was accepted, and the edit in it
-    /\ edit_grew' = FALSE
-    /\ tried_s1' = FALSE
-    /\ has_pending_tail' = FALSE
+    /\ SettleEdit
+    /\ has_pending_tail' = (unreadable /\ has_pending_tail)
     /\ cost' \in {cost, cost + 1}
     /\ last_was_recovery' = FALSE
     /\ UNCHANGED <<interactive, turn, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, precedence_ok>>
+                   has_images, has_reasoning, precedence_ok, unreadable>>
 
 ApiEmptyReply ==
     \* Step 8: inner retry up to 2 times without incrementing turn; 3rd -> error.
@@ -201,10 +224,9 @@ ApiEmptyReply ==
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
     /\ empty_replies' = empty_replies + 1
-    /\ edited_pending' = FALSE  \* the request was accepted, and the edit in it
-    /\ edit_grew' = FALSE
-    /\ tried_s1' = FALSE
-    /\ has_pending_tail' = FALSE
+    /\ SettleEdit
+    /\ has_pending_tail' = (unreadable /\ has_pending_tail)
+    /\ MayFindUnreadable
     /\ cost' \in {cost, cost + 1}
     /\ status' = IF cost' >= MaxCost THEN "stopped_max_cost"
                   ELSE IF empty_replies < MaxEmptyRetries THEN "running"
@@ -221,10 +243,10 @@ ApiIncompleteNoTools ==
     /\ err_bound' = FALSE
     /\ empty_replies' = 0
     /\ inner_recoveries' = 0
-    /\ edited_pending' = FALSE
-    /\ edit_grew' = FALSE
-    /\ tried_s1' = FALSE
-    /\ has_pending_tail' = FALSE
+    /\ SettleEdit
+    \* The output kept from the reply joins the tail of an edit that stays pending.
+    /\ has_pending_tail' \in (IF unreadable THEN {has_pending_tail, edited_pending} ELSE {FALSE})
+    /\ MayFindUnreadable
     /\ compacted_this_turn' = FALSE
     /\ last_was_recovery' = FALSE
     /\ cost' \in {cost, cost + 1}
@@ -255,11 +277,12 @@ ErrStep1Config400 ==
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 ErrStep2OverflowCompactOrStop ==
     \* Overflow when NOT (edited_pending /\ edit_grew): compact once or stop context_full.
     /\ CanCall
+    /\ MayFindUnreadable
     /\ ~err_bound
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
@@ -289,7 +312,7 @@ ApiBoundThinkingError ==
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, edit_unsent, compacted_this_turn,
-                   has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_unpaired, has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 AdoptEditInFlight ==
     \* A request failed, and transcript.json was edited while it ran: the cascade adopts the
@@ -298,6 +321,7 @@ AdoptEditInFlight ==
     /\ ~edit_unsent
     /\ edit_unsent' = TRUE
     /\ edited_pending' = TRUE
+    /\ unreadable' = FALSE
     /\ edit_grew' \in BOOLEAN
     /\ tried_s1' = FALSE
     /\ has_pending_tail' \in BOOLEAN
@@ -324,11 +348,12 @@ ErrStep3SendNewEdit ==
     /\ UNCHANGED <<interactive, status, turn, cost, tool_turns_left,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, compacted_this_turn, has_images, has_reasoning,
-                   refusal_pure, precedence_ok>>
+                   refusal_pure, precedence_ok, unreadable>>
 
 ErrStep3RollbackStage1 ==
     \* History rejection or growth-edit overflow with pending_tail: Stage 1 rollback.
     /\ CanCall
+    /\ MayFindUnreadable
     /\ ~err_bound
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
@@ -352,6 +377,7 @@ ErrStep3RollbackStage1 ==
 ErrStep3RollbackStage2 ==
     \* History rejection or growth-edit overflow when Stage 1 tried or tail empty: Stage 2.
     /\ CanCall
+    /\ MayFindUnreadable
     /\ ~err_bound
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
@@ -379,6 +405,7 @@ ErrStep3RollbackStage2 ==
 
 ErrStep4RepairToolPairs ==
     /\ CanCall
+    /\ MayFindUnreadable
     /\ ~err_bound
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
@@ -396,6 +423,7 @@ ErrStep4RepairToolPairs ==
 
 ErrStep5StripImages ==
     /\ CanCall
+    /\ MayFindUnreadable
     /\ ~err_bound
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
@@ -414,6 +442,7 @@ ErrStep5StripImages ==
 
 ErrStep6StripReasoning ==
     /\ CanCall
+    /\ MayFindUnreadable
     /\ ~edit_unsent
     /\ edit_unsent' = FALSE
     /\ err_bound' = FALSE
@@ -439,7 +468,7 @@ ErrStep7Quota ==
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 ErrStep8OtherOrRecoveryCap ==
     /\ CanCall
@@ -451,7 +480,7 @@ ErrStep8OtherOrRecoveryCap ==
     /\ UNCHANGED <<interactive, turn, cost, tool_turns_left, inner_recoveries,
                    empty_replies, incomplete_streak, edited_pending, edit_grew,
                    tried_s1, has_pending_tail, compacted_this_turn, has_unpaired,
-                   has_images, has_reasoning, refusal_pure, precedence_ok>>
+                   has_images, has_reasoning, refusal_pure, precedence_ok, unreadable>>
 
 Done ==
     /\ status \in TerminalStatuses
@@ -469,6 +498,7 @@ Next ==
     \/ ErrStep2OverflowCompactOrStop
     \/ ApiBoundThinkingError
     \/ AdoptEditInFlight
+    \/ RepairUnreadable
     \/ ErrStep3SendNewEdit
     \/ ErrStep3RollbackStage1
     \/ ErrStep3RollbackStage2
@@ -489,6 +519,7 @@ FairSpec == Spec /\ WF_vars(Next)
 TypeOK ==
     /\ interactive \in BOOLEAN
     /\ err_bound \in BOOLEAN
+    /\ unreadable \in BOOLEAN
     /\ status \in ({"running"} \cup TerminalStatuses)
     /\ turn \in 0..MaxTurnsHeadless
     /\ cost \in 0..MaxCost
@@ -544,6 +575,14 @@ BoundThinkingKeepsEdit ==
          => /\ last_was_recovery'
             /\ ~has_reasoning'
             /\ UNCHANGED <<edited_pending, edit_grew, tried_s1, has_images>>]_vars
+
+\* Action property: while transcript.json holds an unusable edit, only a recovery step changes an
+\* earlier pending edit (a rollback), and no command runs.
+UnreadableKeepsEdit ==
+    [][(unreadable /\ unreadable') =>
+          /\ tool_turns_left' = tool_turns_left
+          /\ ~last_was_recovery' => UNCHANGED <<edited_pending, edit_grew, tried_s1>>
+          /\ (~last_was_recovery' /\ has_pending_tail) => has_pending_tail']_vars
 
 \* Liveness property: every run (including interactive mode with max_turns = null)
 \* eventually reaches a terminal status under weak fairness.

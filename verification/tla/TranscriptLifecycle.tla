@@ -401,14 +401,16 @@ StaleEdit ==
     /\ phase \in {"idle", "bash_running", "committed", "ready_api"}
     /\ d_tr' = Stale
     /\ d_aside' = FALSE  \* another edit than any that was set aside before
-    \* self.items: after a batch, with the calls and their results, which join the tail.
+    \* self.items: after a batch, with the calls and their results. They are not in the tail yet.
     /\ mem_tr' = IF phase = "bash_running" THEN V1 ELSE mem_tr
-    /\ mem_pt' = IF phase = "bash_running" THEN mem_pt \cup {"call"} ELSE mem_pt
     /\ aside_next' = IF phase = "bash_running" THEN "saving_good_tr" ELSE phase
     /\ phase' = "aside_copy"
-    /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all, metaVars, mem_grew,
+    /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, mem_grew,
                    mem_prev_anchor, call_started, call_in_doubt, sideFxVars, procBVars,
                    anchors_dropped, accepted>>
+
+\* record_tail, with which save_files starts: only after the copy, before the first write.
+TailWithUnsaved == IF aside_next = "saving_good_tr" THEN mem_pt \cup {"call"} ELSE mem_pt
 
 SaveStaleCopy ==
     \* set_edit_aside. (Its list of unreported edits, written just before, is not modelled.)
@@ -425,8 +427,9 @@ AsideBlankMeta ==
     /\ lock_holder = "procA"
     /\ phase = "aside_blank"
     /\ d_meta_sha' = BlankSha
+    /\ mem_pt' = TailWithUnsaved
     /\ phase' = "aside_tr"
-    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, d_inflight, d_report_all,
                    d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor,
                    d_meta_prev_anchor, memVars, call_started, call_in_doubt, sideFxVars,
                    procBVars, anchors_dropped, accepted, asideVars>>
@@ -435,8 +438,9 @@ AsideWriteTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "aside_tr"
     /\ d_tr' = mem_tr
+    /\ mem_pt' = TailWithUnsaved
     /\ phase' = "aside_meta"
-    /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
+    /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all, metaVars, memVars,
                    call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
                    accepted, asideVars>>
 
@@ -941,11 +945,12 @@ FinishedCallsNeverReported ==
     (phase = "resume_finish" /\ d_lg.calls > 0) => (mem_tr.note = 0 /\ "note" \notin mem_pt)
 
 \* 14. Neither adopting an edit nor setting a stale one aside removes anything from the tail, and
-\*     a call that ran before a stale edit was found joins it.
+\*     a call that ran before a stale edit was found joins it in the save that writes the
+\*     history back.
 EditKeepsTail ==
     [][/\ (\/ phase' \in {"saving_pend_meta"} \cup AsidePhases
            \/ phase \in AsidePhases /\ phase' # "crashed") => mem_pt \subseteq mem_pt'
-       /\ (phase = "bash_running" /\ phase' = "aside_copy") => "call" \in mem_pt']_vars
+       /\ (phase = "aside_tr" /\ phase' = "aside_meta" /\ aside_next = "saving_good_tr") => "call" \in mem_pt']_vars
 
 \* 15. The harness never replaces a file that it found in the old provider's format before a copy
 \*     of it is on disk. (Whoever made the edit may replace it: EditAfterCrash.)
