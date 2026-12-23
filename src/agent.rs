@@ -323,8 +323,8 @@ fn report_edits(
             ),
             EditKind::Replaced => (
                 REPLACED_EDIT,
-                "transcript.json was edited just before the session saved its history there. The \
-                 save replaces that edit, unless it failed; a copy of the edit was saved as",
+                "transcript.json was edited just before the session saved its history there, which \
+                 may have replaced that edit; a copy of the edit was saved as",
             ),
         };
         events(AgentEvent::Recovery {
@@ -3454,9 +3454,12 @@ impl Agent {
         // Acceptance rewrites `transcript.json` and `last_good`; an unreadable edit
         // must not be replaced by that.
         if !self.holding_unreadable_edit() {
-            self.store
-                .confirm_accepted(&mut self.session.meta, &meta_path)?;
+            let accepted = self
+                .store
+                .confirm_accepted(&mut self.session.meta, &meta_path);
+            // Also if it failed: that can be after an edit was replaced.
             self.report_edits_set_aside();
+            accepted?;
             self.stripped_images = false;
             self.stripped_reasoning = false;
         }
@@ -3548,10 +3551,10 @@ impl Agent {
             self.store.persist_meta(&self.session.meta, &meta_path)?;
             return Ok(());
         }
-        self.store
-            .commit(good, &mut self.session.meta, &meta_path)?;
+        let saved = self.store.commit(good, &mut self.session.meta, &meta_path);
+        // Also if it failed: that can be after an edit was replaced.
         self.report_edits_set_aside();
-        Ok(())
+        Ok(saved?)
     }
 
     /// Appends `item`, also to the pending tail while an edit is pending. Without one, the
@@ -6659,6 +6662,56 @@ mod tests {
             assert!(unreported_edits(&state).unwrap().is_empty());
             // It is not adopted later either.
             assert!(!agent.sync_transcript("between turns").unwrap());
+        }
+    }
+
+    /// `transcript.json` is replaced, but the next write fails, so the caller gets an error.
+    #[tokio::test]
+    async fn a_replaced_edit_is_reported_when_the_save_fails_afterwards() {
+        for accept in [false, true] {
+            let session = session_with_two_turns();
+            let state = session.dir.join(".state");
+            let mut agent = reopen(&session);
+            let path = agent.store.path.clone();
+            let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = messages.clone();
+            agent.events = Some(Arc::new(move |event| {
+                if let AgentEvent::Recovery {
+                    action: REPLACED_EDIT,
+                    message,
+                    ..
+                } = event
+                {
+                    sink.lock().unwrap().push(message);
+                }
+            }));
+            // Acceptance leaves an edit alone that is there when it begins.
+            let (target, mut first) = (path.clone(), true);
+            failpoint::watch(Some(Box::new(move || {
+                if std::mem::take(&mut first) {
+                    std::fs::write(&target, "{late").unwrap();
+                }
+            })));
+            // Writes: an attempt, the list, the copy, `transcript.json`, and then `last_good` or
+            // `meta.json`.
+            failpoint::arm(Some(4), usize::MAX);
+            let sent = agent.items().len();
+            let saved = match accept {
+                true => agent.confirm_accepted(sent),
+                false => agent.commit(false),
+            };
+            failpoint::disarm();
+            failpoint::watch(None);
+            saved.unwrap_err();
+            assert_eq!(items_of(&std::fs::read(&path).unwrap()), agent.items());
+            {
+                let messages = messages.lock().unwrap();
+                assert_eq!(messages.len(), 1, "{messages:?}");
+                assert!(messages[0].contains("may have replaced"), "{messages:?}");
+            }
+            assert!(unreported_edits(&state).unwrap().is_empty());
+            agent.commit(false).unwrap();
+            assert_eq!(messages.lock().unwrap().len(), 1);
         }
     }
 

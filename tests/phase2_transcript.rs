@@ -2400,6 +2400,19 @@ fn unsaved_adoption_reformat_keeps_pinned_snapshot() {
     .unwrap();
     assert_eq!(env.load("between turns"), EditOutcome::NoOpReformat);
     assert_eq!(env.store.items[1]["snapshot"], pinned);
+
+    // Another reformat, and a save without a look at it: that is no edit to keep a copy of.
+    env.external_write(&edited);
+    env.commit(false).unwrap();
+    let saved = read_items(&env.dir().join("transcript.json"));
+    assert_eq!(saved[1]["snapshot"], pinned);
+    let copies = fs::read_dir(env.dir().join(".state"))
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("replaced_edit")
+        });
+    assert_eq!(copies.count(), 0);
 }
 
 #[test]
