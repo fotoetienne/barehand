@@ -2322,7 +2322,7 @@ mod late_edit_tests {
     #[test]
     fn an_older_version_that_is_put_back_is_an_edit() {
         type Attempt = fn(&mut Saved);
-        let cases: [(&str, Attempt); 4] = [
+        let cases: [(&str, Attempt); 5] = [
             ("never written", |t| {
                 failpoint::arm(Some(0), usize::MAX);
                 t.commit().unwrap_err();
@@ -2343,6 +2343,14 @@ mod late_edit_tests {
                 failpoint::disarm();
                 t.write(TranscriptStore::serialize_items(&[user("edited")]).unwrap());
                 assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+            }),
+            ("written, then an edit was seen there", |t| {
+                t.commit().unwrap();
+                t.write("{other");
+                // The edit cannot be copied, so it stays, and is not loaded.
+                failpoint::arm(Some(1), usize::MAX);
+                t.commit().unwrap_err();
+                failpoint::disarm();
             }),
             ("a compaction that an edit stopped", |t| {
                 let compacted = t.store.items.clone();
