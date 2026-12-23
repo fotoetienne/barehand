@@ -794,6 +794,37 @@ mod smaller_copies {
     }
 
     #[test]
+    fn a_png_that_would_grow_a_lot_becomes_a_jpeg() {
+        for (alpha, want) in [(255, "image/jpeg"), (254, "image/png")] {
+            // Eight colors, so the file is small, but the copy has many more.
+            let mut dots = noise(3700, 250, alpha);
+            for pixel in dots.pixels_mut() {
+                for channel in &mut pixel.0[..3] {
+                    *channel = if *channel < 128 { 0 } else { 255 };
+                }
+            }
+            let mut original = Vec::new();
+            let encoder = PngEncoder::new_with_quality(
+                &mut original,
+                CompressionType::Default,
+                FilterType::NoFilter,
+            );
+            dots.write_with_encoder(encoder).unwrap();
+            let env = Env::new();
+            let block = block(&env, "a.png", &original);
+            let first = env.mat(&block, ProviderKind::Anthropic, MAX);
+            let (mime, copy) = sent(&first);
+            assert_eq!(mime, want);
+            assert_eq!(parse_image_dimensions(&copy), Some((3000, 203)));
+            if alpha == 254 {
+                // Otherwise the opaque one would not have been over the fixed size either.
+                assert!(copy.len() > original.len().max(1024 * 1024));
+            }
+            assert_eq!(env.mat(&block, ProviderKind::Anthropic, MAX), first);
+        }
+    }
+
+    #[test]
     fn transparent_pixels_do_not_darken_the_edges_next_to_them() {
         let env = Env::new();
         let half = RgbaImage::from_fn(6000, 4, |x, _| {

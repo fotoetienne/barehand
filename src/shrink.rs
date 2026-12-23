@@ -23,6 +23,9 @@ pub(crate) const MAX_SENT_SIDE: u32 = 3000;
 /// together it can be a bit over 1 GB.
 const MAX_DECODER_BYTES: u64 = 512 * 1024 * 1024;
 
+/// A PNG up to this size is kept even if it is larger than the original.
+const SMALL_PNG_BYTES: usize = 1024 * 1024;
+
 /// Tried in this order until the file is small enough.
 const JPEG_QUALITIES: [u8; 3] = [90, 75, 50];
 
@@ -109,16 +112,31 @@ fn shrink(
             PngEncoder::new_with_quality(&mut png, CompressionType::Default, PngFilter::Adaptive);
         small.write_with_encoder(encoder).ok()?;
         if png.len() <= max_bytes {
+            // Resizing adds colors, so an image that had few of them can grow a lot, and it is
+            // sent with every request.
+            let grew = png.len() > bytes.len() && png.len() > SMALL_PNG_BYTES;
+            if grew
+                && !small.color().has_alpha()
+                && let Some(jpeg) = encode_jpeg(&small, JPEG_QUALITIES[0])
+                && jpeg.len() < png.len()
+            {
+                return Some((jpeg, ImageMime::Jpeg));
+            }
             return Some((png, ImageMime::Png));
         }
     }
     let small = on_white(small);
     JPEG_QUALITIES.into_iter().find_map(|quality| {
-        let mut jpeg = Vec::new();
-        let encoder = JpegEncoder::new_with_quality(&mut jpeg, quality);
-        small.write_with_encoder(encoder).ok()?;
+        let jpeg = encode_jpeg(&small, quality)?;
         (jpeg.len() <= max_bytes).then_some((jpeg, ImageMime::Jpeg))
     })
+}
+
+fn encode_jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut jpeg, quality);
+    image.write_with_encoder(encoder).ok()?;
+    Some(jpeg)
 }
 
 /// Gray, RGB, or, if a pixel is transparent, RGBA, with 8 bits per channel.
