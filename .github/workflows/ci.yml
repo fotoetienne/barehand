@@ -129,6 +129,9 @@ jobs:
       - name: Build static ${{ matrix.target }} binary
         env:
           TARGET: ${{ matrix.target }}
+          # setup-zig points these at `.zig-cache` in the checkout, which marks the version `-dirty`.
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-cache
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-cache
         run: cargo zigbuild --release --locked --target "$TARGET"
       - name: Verify static binary
         env:
@@ -151,6 +154,19 @@ jobs:
             echo "::error::Expected 'statically linked' in file output: ${INFO}" >&2
             exit 1
           fi
+      # Reads the text from the file, because the aarch64 binary does not run here.
+      - name: Verify that the version names the commit without -dirty
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          EXPECTED="($(git log -1 --format='%h %cs'))"
+          if ! grep -aFq -- "$EXPECTED" "target/${TARGET}/release/barehand"; then
+            echo "::error::The binary does not have '${EXPECTED}' in its version. Changes in the checkout:" >&2
+            git status --porcelain --untracked-files=normal >&2
+            exit 1
+          fi
+          echo "The version has ${EXPECTED}"
       # The Python suites skip the tests that need the binary when it is missing. They run here to
       # use the release binary that this job has already built.
       - name: Run the bench and Harbor adapter tests
