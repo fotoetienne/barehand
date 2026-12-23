@@ -87,6 +87,8 @@ use crate::switch_undo::{self, EditKind, FileUndo, SwitchUndo, set_edit_aside};
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1500;
 /// Rough characters per token for image-stripped JSON.
 pub(crate) const CHARS_PER_TOKEN: u64 = 4;
+/// How many edits one save copies before it gives up, see [`TranscriptStore::write_transcript`].
+const MAX_REPLACED_EDITS: usize = 5;
 /// Maximum text added alongside a new image for the edit to still count as a view.
 const VIEW_LABEL_CHARS: usize = 400;
 
@@ -308,11 +310,13 @@ impl TranscriptStore {
     }
 
     /// Replaces `transcript.json`. An edit that was not loaded is copied first, see
-    /// [`EditKind::Replaced`]: a save can happen where it cannot be adopted.
+    /// [`EditKind::Replaced`]: a save can happen where it cannot be adopted. Fails, and leaves the
+    /// file as it is, if another program keeps changing it.
     fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         // If this fails after the rename, the file is not an edit for the next save.
         self.replaceable.push(sha256_hex(bytes));
         let mut copied = None;
+        let mut copies = 0;
         loop {
             let mut edit = None;
             let unedited = || {
@@ -324,6 +328,12 @@ impl TranscriptStore {
             }
             // Compared again after the copy, which takes a while.
             if let Some(raw) = edit {
+                if copies == MAX_REPLACED_EDITS {
+                    return Err(SessionError::Io(std::io::Error::other(
+                        "another program keeps changing transcript.json, so it was not saved",
+                    )));
+                }
+                copies += 1;
                 self.set_edit_aside(EditKind::Replaced, &raw)?;
                 copied = Some(sha256_hex(&raw));
             }
@@ -2198,6 +2208,76 @@ mod late_edit_tests {
             t.commit().unwrap();
             t.assert_saved();
             assert_eq!(t.copies(), [edit]);
+        }
+    }
+
+    /// Another program changes the file before each attempt of a save to replace it.
+    #[test]
+    fn a_save_gives_up_on_a_file_that_keeps_changing() {
+        for changes in [MAX_REPLACED_EDITS, MAX_REPLACED_EDITS + 1] {
+            let mut t = Saved::new();
+            let history = t.store.items.clone();
+            let edit = |n: usize| TranscriptStore::serialize_items(&[user(&n.to_string())]);
+            let (path, mut writes) = (t.store.path.clone(), 0);
+            failpoint::watch(Some(Box::new(move || {
+                // An attempt, the list and the copy make one round.
+                if writes % 3 == 0 && writes / 3 < changes {
+                    std::fs::write(&path, edit(writes / 3).unwrap()).unwrap();
+                }
+                writes += 1;
+            })));
+            let saved = t.commit();
+            failpoint::watch(None);
+            let copied: Vec<_> = (0..MAX_REPLACED_EDITS).map(|n| edit(n).unwrap()).collect();
+            assert_eq!(t.copies(), copied);
+            assert_eq!(t.store.items, history);
+            if changes == MAX_REPLACED_EDITS {
+                saved.unwrap();
+                t.assert_saved();
+            } else {
+                let error = saved.unwrap_err().to_string();
+                assert!(error.contains("keeps changing"), "{error}");
+                let last = edit(MAX_REPLACED_EDITS).unwrap();
+                assert_eq!(std::fs::read(&t.store.path).unwrap(), last);
+                assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+            }
+        }
+    }
+
+    /// The file loses its read permission after the last look. An edit in it could not be copied,
+    /// so the save fails, whether there is one or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, bits| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        for edited in [false, true] {
+            let mut t = Saved::new();
+            assert_eq!(t.load(), EditOutcome::Unchanged);
+            if edited {
+                t.write(TranscriptStore::serialize_items(&[user("edited")]).unwrap());
+            }
+            let before = std::fs::read(&t.store.path).unwrap();
+            mode(&t.store.path, 0o200);
+            if std::fs::read(&t.store.path).is_ok() {
+                return; // running as root: permissions do not apply
+            }
+            t.store.items.push(user("later"));
+            let error = t.commit().unwrap_err();
+            assert!(
+                matches!(&error, SessionError::Io(e) if e.kind() == ErrorKind::PermissionDenied),
+                "{error}"
+            );
+            mode(&t.store.path, 0o600);
+            assert_eq!(std::fs::read(&t.store.path).unwrap(), before);
+            assert!(t.copies().is_empty());
+
+            t.commit().unwrap();
+            t.assert_saved();
+            let expected: &[Vec<u8>] = if edited { &[before] } else { &[] };
+            assert_eq!(t.copies(), expected);
         }
     }
 
