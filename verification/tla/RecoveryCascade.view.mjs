@@ -61,6 +61,7 @@ export const step = (action, from, to) => {
     case "ApiRefusal":
       return "safety refusal (terminal)";
     case "ApiEmptyReply":
+      if (to.status === "stopped_max_cost") return "empty reply reaches max_cost_usd";
       return to.status === "error" ? "3rd empty reply fails" : "retry empty reply";
     case "ApiIncompleteNoTools":
       return to.status === "stopped_incomplete"
