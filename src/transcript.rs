@@ -30,6 +30,10 @@
 //!   pending, a clean `meta.json` with a blank SHA goes between `transcript.json` and
 //!   `last_good`, so `last_good` never changes while `meta.json` on disk is pending (a
 //!   pending `meta.json` would otherwise carry `prev_cache_anchors` for the old `last_good`).
+//!
+//!   In all of these, `transcript.json` is compared right before it is replaced with what this
+//!   store last read or wrote. An edit found then is copied to `replaced_edit.<hash>.json`, and
+//!   the save goes on. Only one made between that comparison and the rename is lost.
 //! - provider switch, `switch_api`: `switch_undo.json` → `prompt.md` (when switched by the
 //!   agent) → `transcript.json` → `last_good` → `meta.json`, then remove `switch_undo.json`.
 //!   While that record exists the switch did not happen, and recovery restores the original
@@ -224,6 +228,12 @@ pub struct TranscriptStore {
     /// A provider switch still to be undone, and the path of `meta.json`. The history files
     /// are not used until that is done. Also on disk, as `.state/switch_undo.json`.
     unfinished_switch: Option<(SwitchUndo, PathBuf)>,
+    /// Hashes of what `transcript.json` may hold, besides `transcript_sha`, without that being an
+    /// edit that a save has to keep: what a write that failed may have left there, and what
+    /// recovery read or [`Self::load_if_edited`] set aside. Empty again once the file is written.
+    replaceable: Vec<String>,
+    /// The hash of `transcript.json` when it was last read, and the state of the file then.
+    last_read: Option<(FileStamp, String)>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -247,6 +257,8 @@ impl TranscriptStore {
             pins_unsaved: false,
             baseline_tokens: None,
             unfinished_switch: None,
+            replaceable: Vec::new(),
+            last_read: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -295,9 +307,71 @@ impl TranscriptStore {
         Ok(out)
     }
 
+    /// Replaces `transcript.json`. An edit that was not loaded is copied first, see
+    /// [`EditKind::Replaced`]: a save can happen where it cannot be adopted.
     fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
-        write_bytes_atomic(&self.path, bytes)?;
+        // If this fails after the rename, the file is not an edit for the next save.
+        self.replaceable.push(sha256_hex(bytes));
+        let mut copied = None;
+        loop {
+            let mut edit = None;
+            let unedited = || {
+                edit = self.edit_to_keep(copied.as_deref())?;
+                Ok(edit.is_none())
+            };
+            if write_bytes_atomic_if(&self.path, bytes, unedited)? {
+                break;
+            }
+            // Compared again after the copy, which takes a while.
+            if let Some(raw) = edit {
+                self.set_edit_aside(EditKind::Replaced, &raw)?;
+                copied = Some(sha256_hex(&raw));
+            }
+        }
         self.transcript_written(bytes)
+    }
+
+    /// The content of `transcript.json` if this store neither read nor wrote it, and it is not the
+    /// one with the hash `copied`. A mere reformat holds nothing new.
+    fn edit_to_keep(&self, copied: Option<&str>) -> Result<Option<Vec<u8>>, SessionError> {
+        let known = |sha: &str| {
+            sha == self.transcript_sha
+                || copied == Some(sha)
+                || self.replaceable.iter().any(|known| known == sha)
+        };
+        // Usually the file was read a moment ago, and need not be read again.
+        if let Some((stamp, sha)) = &self.last_read
+            && known(sha)
+            && FileStamp::of(&self.path).as_ref() == Some(stamp)
+        {
+            return Ok(None);
+        }
+        // Anything else than a file holds no edit, and reading a pipe could wait forever.
+        if std::fs::metadata(&self.path).is_ok_and(|meta| !meta.is_file()) {
+            return Ok(None);
+        }
+        let Some(raw) = switch_undo::read_if_exists(&self.path)? else {
+            return Ok(None);
+        };
+        if known(&sha256_hex(&raw)) {
+            return Ok(None);
+        }
+        if let Ok(items) = parse_items(&raw)
+            && known(&sha256_hex(&Self::serialize_items(&items)?))
+        {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    /// Reads `transcript.json` and returns its hash, too.
+    fn read_live(&mut self) -> std::io::Result<(Vec<u8>, String)> {
+        // Taken first: if the file changes before it is read, the stamp is out of date.
+        let stamp = FileStamp::of(&self.path);
+        let raw = std::fs::read(&self.path)?;
+        let sha = sha256_hex(&raw);
+        self.last_read = stamp.map(|stamp| (stamp, sha.clone()));
+        Ok((raw, sha))
     }
 
     /// Records that `transcript.json` now holds `bytes`, the serialized `self.items`.
@@ -308,6 +382,7 @@ impl TranscriptStore {
         self.saved_bytes = bytes.len();
         self.tail_recorded = 0;
         self.pins_unsaved = false;
+        self.replaceable.clear();
         Ok(())
     }
 
@@ -324,6 +399,9 @@ impl TranscriptStore {
     }
 
     /// Saves `self.items` and `meta` in crash-safe order and clears `inflight.json`.
+    ///
+    /// An edit of `transcript.json` that was not loaded yet is replaced, but copied to
+    /// `.state/replaced_edit.<hash>.json` before.
     ///
     /// Items added since the tail was last extended join it first, so Stage 1 of a rollback
     /// keeps them; with `good`, writing `last_good` empties the tail again.
@@ -564,6 +642,8 @@ impl TranscriptStore {
         let bytes = Self::serialize_items(&items)?;
         self.record_tail();
         let before = self.replace_items(meta, items, tokens_before, fixed_tokens);
+        // As in `write_transcript`.
+        self.replaceable.push(sha256_hex(&bytes));
         // The order of a pending save, see `save_files`.
         meta.transcript_sha.clear();
         self.save_meta(meta, meta_path)?;
@@ -704,11 +784,9 @@ impl TranscriptStore {
         Ok(parse_edit(raw, meta).err().map(|e| e.message))
     }
 
-    /// Saves `raw`, a `transcript.json` in the format of the provider used before a switch, in a
-    /// file of its own.
-    fn set_stale_edit_aside(&self, raw: &[u8]) -> Result<PathBuf, SessionError> {
-        let state_dir = self.session_dir().join(".state");
-        set_edit_aside(&state_dir, EditKind::Stale, raw)
+    /// Saves `raw`, a `transcript.json` that is about to be replaced, in a file of its own.
+    fn set_edit_aside(&self, kind: EditKind, raw: &[u8]) -> Result<PathBuf, SessionError> {
+        set_edit_aside(&self.session_dir().join(".state"), kind, raw)
     }
 
     /// Detects an external edit of `transcript.json` and adopts it when it matters.
@@ -725,8 +803,8 @@ impl TranscriptStore {
         when: &str,
     ) -> Result<EditOutcome, SessionError> {
         self.undo_unfinished_switch()?;
-        let raw = match std::fs::read(&self.path) {
-            Ok(raw) => raw,
+        let (raw, sha) = match self.read_live() {
+            Ok(read) => read,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let sha = sha256_hex(b"");
                 if self.transcript_sha == sha {
@@ -739,14 +817,14 @@ impl TranscriptStore {
             }
             Err(e) => return Err(e.into()),
         };
-        let sha = sha256_hex(&raw);
         if sha == self.transcript_sha {
             return Ok(EditOutcome::Unchanged);
         }
         let mut parsed = match parse_edit(&raw, meta) {
             Ok(items) => items,
             Err(e) if e.stale => {
-                let saved_as = self.set_stale_edit_aside(&raw)?;
+                let saved_as = self.set_edit_aside(EditKind::Stale, &raw)?;
+                self.replaceable.push(sha);
                 // `inflight.json` stays: the results of a running batch are not among the items.
                 let meta_path = self.session_dir().join(".state").join("meta.json");
                 self.save_files(false, meta, &meta_path)?;
@@ -1002,6 +1080,7 @@ impl TranscriptStore {
         let old_tail = std::mem::take(&mut self.tail);
         let old_before = self.before_compaction.take();
         let old_sha = self.transcript_sha.clone();
+        let old_replaceable = self.replaceable.clone();
         let old_saved = (self.saved_len, self.saved_bytes);
         let (old_recorded, old_pins) = (self.tail_recorded, self.pins_unsaved);
         let old_tokens = (self.baseline_tokens, self.context_est);
@@ -1040,6 +1119,7 @@ impl TranscriptStore {
             self.tail = old_tail;
             self.before_compaction = old_before;
             self.transcript_sha = old_sha;
+            self.replaceable = old_replaceable;
             (self.saved_len, self.saved_bytes) = old_saved;
             (self.tail_recorded, self.pins_unsaved) = (old_recorded, old_pins);
             (self.baseline_tokens, self.context_est) = old_tokens;
@@ -1126,10 +1206,9 @@ impl TranscriptStore {
         self.record_tail();
         // A file holding exactly `self.items` is this store's own write (an earlier attempt
         // failed after its rename), not an edit; rewriting it refreshes the bookkeeping.
-        let edited_in_flight = match std::fs::read(&self.path) {
-            Ok(raw) => {
-                sha256_hex(&raw) != self.transcript_sha
-                    && raw != Self::serialize_items(&self.items)?
+        let edited_in_flight = match self.read_live() {
+            Ok((raw, sha)) => {
+                sha != self.transcript_sha && raw != Self::serialize_items(&self.items)?
             }
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
@@ -1187,9 +1266,10 @@ impl TranscriptStore {
         let last_good = self.read_last_good()?;
         let interrupted = self.read_inflight()?.unwrap_or_default();
         let mut stale = None;
-        let disk = match std::fs::read(&self.path) {
-            Ok(raw) => {
-                let sha = sha256_hex(&raw);
+        let disk = match self.read_live() {
+            Ok((raw, sha)) => {
+                // Whatever it is, the branch below decides what becomes of it.
+                self.replaceable.push(sha.clone());
                 // What this store saved is not questioned.
                 if sha == meta.transcript_sha {
                     parse_items(&raw).ok().map(|items| (sha, items))
@@ -1216,7 +1296,7 @@ impl TranscriptStore {
                     ))
                 })?;
                 if let Some(raw) = stale {
-                    self.set_stale_edit_aside(&raw)?;
+                    self.set_edit_aside(EditKind::Stale, &raw)?;
                 }
                 // Anchors that fit inside `last_good` stay; a crashed save that shortened
                 // the history can leave longer ones behind.
@@ -1329,6 +1409,49 @@ struct UnusableEdit {
     message: String,
     /// It is a transcript, but for another provider.
     stale: bool,
+}
+
+/// The state of a file. As long as it is the same, so is the content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    /// Seconds and nanoseconds. No program can set `changed`, so an edit that restores `modified`
+    /// shows there.
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    /// Longer than the steps in which file systems count time.
+    #[cfg(unix)]
+    const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// `None` if the file changed so recently that another change could have the same time, or
+    /// if its state is not known.
+    #[cfg(unix)]
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::time::SystemTime::now();
+        let meta = std::fs::metadata(path).ok()?;
+        let this = Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        };
+        let latest = this.modified.0.max(this.changed.0);
+        let latest = std::time::Duration::from_secs(u64::try_from(latest).ok()? + 1);
+        let now = now.duration_since(std::time::UNIX_EPOCH).ok()?;
+        (now >= latest + Self::SETTLED).then_some(this)
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &Path) -> Option<Self> {
+        None
+    }
 }
 
 fn read_item_file(path: &Path) -> Result<Option<Vec<Value>>, SessionError> {
@@ -1941,5 +2064,174 @@ mod compaction_tests {
             assert!(meta.transcript_edit_pending, "{crash}");
             assert_eq!(meta.prev_cache_anchors, [1, 2, 3]);
         }
+    }
+}
+
+#[cfg(test)]
+mod late_edit_tests {
+    use super::*;
+    use crate::session::failpoint;
+
+    fn user(text: &str) -> Value {
+        serde_json::json!({"role": "user", "content": text})
+    }
+
+    struct Saved {
+        dir: tempfile::TempDir,
+        store: TranscriptStore,
+        meta: Meta,
+    }
+
+    impl Saved {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = TranscriptStore::new(dir.path());
+            store.items = vec![user("a"), user("b")];
+            let meta = Meta::new("s".into(), "k".into(), 0.0, None);
+            let mut this = Self { dir, store, meta };
+            this.commit().unwrap();
+            this
+        }
+
+        fn commit(&mut self) -> Result<(), SessionError> {
+            let path = self.dir.path().join(".state/meta.json");
+            self.store.commit(false, &mut self.meta, &path)
+        }
+
+        fn load(&mut self) -> EditOutcome {
+            let dir = self.dir.path();
+            self.store
+                .load_if_edited(&mut self.meta, dir, 1_000, "between turns")
+                .unwrap()
+        }
+
+        fn write(&self, raw: impl AsRef<[u8]>) {
+            std::fs::write(&self.store.path, raw).unwrap();
+        }
+
+        fn copies(&self) -> Vec<Vec<u8>> {
+            switch_undo::unreported_edits(&self.dir.path().join(".state"))
+                .unwrap()
+                .iter()
+                .map(|path| std::fs::read(path).unwrap())
+                .collect()
+        }
+
+        fn assert_saved(&self) {
+            let raw = std::fs::read(&self.store.path).unwrap();
+            assert_eq!(parse_items(&raw).unwrap(), self.store.items);
+        }
+    }
+
+    #[test]
+    fn a_save_copies_nothing_that_is_not_an_edit() {
+        type Change = fn(&mut Saved);
+        let cases: [(&str, Change); 5] = [
+            ("untouched", |_| {}),
+            ("missing", |t| std::fs::remove_file(&t.store.path).unwrap()),
+            ("reformatted", |t| {
+                t.write(serde_json::to_vec(&t.store.items).unwrap());
+            }),
+            ("known to be unusable", |t| {
+                t.write("{broken");
+                assert!(matches!(t.load(), EditOutcome::Invalid { .. }));
+            }),
+            ("adopted", |t| {
+                t.write(TranscriptStore::serialize_items(&[user("edited")]).unwrap());
+                assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+            }),
+        ];
+        for (case, change) in cases {
+            let mut t = Saved::new();
+            change(&mut t);
+            t.store.items.push(user("later"));
+            t.commit().unwrap();
+            t.assert_saved();
+            assert!(t.copies().is_empty(), "{case}");
+        }
+    }
+
+    /// The history has grown when the save is tried again.
+    #[test]
+    fn what_a_failed_save_left_is_not_an_edit() {
+        let mut t = Saved::new();
+        t.store.items.push(user("c"));
+        failpoint::arm_after_rename(0, usize::MAX);
+        t.commit().unwrap_err();
+        failpoint::disarm();
+        // This one fails before the rename, so the file is still from the one before.
+        t.store.items.push(user("d"));
+        failpoint::arm(Some(0), usize::MAX);
+        t.commit().unwrap_err();
+        failpoint::disarm();
+        t.store.items.push(user("e"));
+        t.commit().unwrap();
+        t.assert_saved();
+        assert!(t.copies().is_empty());
+    }
+
+    /// The copy cannot be written: the edit stays, and is found again.
+    #[test]
+    fn an_edit_that_cannot_be_copied_is_not_replaced() {
+        for fail_at in [1, 2] {
+            let mut t = Saved::new();
+            let edit = TranscriptStore::serialize_items(&[user("edited")]).unwrap();
+            t.write(&edit);
+            failpoint::arm(Some(fail_at), usize::MAX);
+            t.commit().unwrap_err();
+            failpoint::disarm();
+            assert_eq!(std::fs::read(&t.store.path).unwrap(), edit);
+            assert!(t.copies().is_empty());
+            t.commit().unwrap();
+            t.assert_saved();
+            assert_eq!(t.copies(), [edit]);
+        }
+    }
+
+    /// Recovery reads the file and then saves it: `meta.json` first for a pending edit.
+    #[test]
+    fn an_edit_right_before_recovery_saves_is_copied() {
+        let t = Saved::new();
+        t.write(TranscriptStore::serialize_items(&[user("pending")]).unwrap());
+        let mut store = TranscriptStore::new(t.dir.path());
+        let (path, mut first) = (store.path.clone(), true);
+        store.set_crash_hook(move |point| {
+            if point == CrashPoint::Meta && std::mem::take(&mut first) {
+                std::fs::write(&path, "{late").unwrap();
+            }
+            false
+        });
+        let mut meta = t.meta.clone();
+        let meta_path = t.dir.path().join(".state/meta.json");
+        store
+            .recover_on_start(&mut meta, &meta_path, t.dir.path(), 1_000)
+            .unwrap();
+        assert_eq!(store.items, [user("pending")]);
+        assert_eq!(t.copies(), [b"{late"]);
+    }
+
+    /// The state of the file is enough only once it is older than the steps of its clock. An edit
+    /// of the same length with the old modification time still shows.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_that_restores_the_modification_time_is_found() {
+        let mut t = Saved::new();
+        t.load();
+        assert!(t.store.last_read.is_none(), "written just now");
+        std::thread::sleep(std::time::Duration::from_millis(3_100));
+        t.load();
+        let (stamp, _) = t.store.last_read.clone().unwrap();
+        assert_eq!(FileStamp::of(&t.store.path), Some(stamp));
+        assert_eq!(t.store.edit_to_keep(None).unwrap(), None);
+
+        let old = std::fs::read(&t.store.path).unwrap();
+        let modified = std::fs::metadata(&t.store.path).unwrap().modified();
+        let edit = String::from_utf8(old).unwrap().replace("\"b\"", "\"X\"");
+        t.write(&edit);
+        let file = std::fs::File::options().write(true).open(&t.store.path);
+        file.unwrap().set_modified(modified.unwrap()).unwrap();
+        t.commit().unwrap();
+        t.assert_saved();
+        assert_eq!(t.copies(), [edit.into_bytes()]);
     }
 }

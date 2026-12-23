@@ -311,6 +311,9 @@ pub(crate) enum EditKind {
     Undone,
     /// It is in the format of the provider used before a switch: `stale_edit.<hash>.json`.
     Stale,
+    /// It was found right before a save replaced it, when it could not be loaded any more:
+    /// `replaced_edit.<hash>.json`.
+    Replaced,
 }
 
 impl EditKind {
@@ -318,17 +321,17 @@ impl EditKind {
         match self {
             Self::Undone => "switch_edit",
             Self::Stale => "stale_edit",
+            Self::Replaced => "replaced_edit",
         }
     }
 
     /// Of the edit saved as `path`.
     pub(crate) fn of(path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name.starts_with(Self::Stale.prefix()) {
-            Self::Stale
-        } else {
-            Self::Undone
-        }
+        [Self::Stale, Self::Replaced]
+            .into_iter()
+            .find(|kind| name.starts_with(kind.prefix()))
+            .unwrap_or(Self::Undone)
     }
 }
 
