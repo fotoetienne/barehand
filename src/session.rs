@@ -1385,13 +1385,16 @@ fn truncate_instruction(content: &str, path: &Path) -> String {
     )
 }
 
+/// The skills in `dir`, sorted by the names of their folders.
 fn scan_skills_dir(dir: &Path) -> Vec<SkillSummary> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let mut folders: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    folders.sort();
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let skill_md = entry.path().join("SKILL.md");
+    for folder in folders {
+        let skill_md = folder.join("SKILL.md");
         if !skill_md.is_file() {
             continue;
         }
@@ -2298,6 +2301,20 @@ disable-model-invocation: false
         let path = write_skill(&dirs[3], "same", "disable-model-invocation: true\n");
         assert_eq!(places.find("same"), Some(path));
         assert!(!context().contains("- same ("));
+    }
+
+    #[test]
+    fn of_skills_with_one_name_in_a_directory_the_last_folder_counts() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let skills = dir.path().join("skills");
+        // Not created in sorted order, and enough that the file system's order is not the sorted one.
+        for i in (0..20).rev() {
+            let folder = skills.join(format!("s{i:02}"));
+            std::fs::create_dir_all(&folder).expect("mkdir");
+            std::fs::write(folder.join("SKILL.md"), "---\nname: same\n---\n").expect("write");
+        }
+        let found = find_skills(None, dir.path(), None);
+        assert_eq!(found["same"].path, skills.join("s19/SKILL.md"));
     }
 
     #[test]
