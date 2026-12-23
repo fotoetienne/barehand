@@ -601,10 +601,10 @@ mod tests {
         Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
     }
 
-    /// Compares the CPU time for a text with that for one 8 times as long, so the speed of the
-    /// machine does not matter. A linear scan takes 8 times as long, a quadratic one up to 64 times.
+    /// Compares the CPU time for a text with that for one 8 times as long, so a slow machine does not
+    /// matter. A linear scan takes 8 times as long, a quadratic one up to 64 times.
     #[test]
-    fn a_long_text_without_spaces_takes_no_time() {
+    fn a_long_text_without_spaces_takes_linear_time() {
         const SHORT: usize = 40_000;
         const GROWTH: usize = 8;
         const LIMIT: f64 = 24.0;
@@ -615,11 +615,11 @@ mod tests {
                 assert!(image_paths(&text, Path::new("/")).is_empty());
                 (cpu_time() - started).as_secs_f64()
             };
-            // Other work can only make a scan slower, so the fastest one is the most exact.
-            let short = (0..3).map(|_| scan(SHORT)).fold(f64::INFINITY, f64::min);
-            // One long scan that is fast enough shows that the growth is not quadratic.
+            // Other work, or a slower CPU core, can make a scan take longer. So one try with a low
+            // growth is enough.
             let mut growth = f64::INFINITY;
             for _ in 0..3 {
+                let short = (0..3).map(|_| scan(SHORT)).fold(f64::INFINITY, f64::min);
                 growth = growth.min(scan(SHORT * GROWTH) / short);
                 if growth < LIMIT {
                     break;
