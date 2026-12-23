@@ -69,7 +69,9 @@ class FreehandAgent(upstream.FreehandAgent):
         # Trials of one job share this module, but the note is read before the first await that
         # could let another trial in.
         upstream.ENV_NOTE = "<environment>\ncwd: %s (the task's container; you are {user})\n</environment>\n\n" % self._cwd
-        # From the host's environment, as in the barehand adapter: Harbor saves `--ae` values.
+        # As in the barehand adapter: `--ae` values, and the key from the host's environment if it
+        # is not one of them. The host's is better, since Harbor saves `--ae` values.
         name = str(self.overrides.get("api_key_env", "OPENAI_API_KEY"))
-        env = {name: os.environ[name]} if name in os.environ and name not in self.extra_env else {}
+        key = self.extra_env.get(name) or os.environ.get(name)
+        env = {**self.extra_env, **({name: key} if key else {})}
         await super().run(instruction, _Environment(environment, self.root, env), context)

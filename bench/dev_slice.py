@@ -3,18 +3,24 @@
 
     dev_slice.py smoke --model anthropic/claude-sonnet-5-5 --spend    # one task, barehand only
     dev_slice.py run --agent freehand --model openai/gpt-5.4 --spend  # the whole slice
-    dev_slice.py report JOB_DIR JOB_DIR                               # paired results, free
+    dev_slice.py report RUN_DIR RUN_DIR                               # paired results, free
 
 `smoke` and `run` make paid model calls. Without --spend they print the command and stop. Needs
 Docker, `harbor` on the PATH, and the provider's API key in the environment. BAREHAND_MUSL_BIN is
 the static x86_64 binary. For FreeHand, set FREEHAND_SRC to its checkout's src directory and
-FREEHAND_UV to a static Linux `uv`.
+FREEHAND_UV to a static Linux `uv`. Harbor and FreeHand must have the versions of the manifest.
+
+A run stays within --max-total: it starts only as many tasks at a time as could all reach
+--max-cost, and then continues with what is left. Both harnesses stop after the call that reaches
+the limit of a task, so a run can end slightly above it. A trial without a known cost counts with
+its full limit.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -39,9 +45,30 @@ def need(name: str) -> str:
     return value
 
 
-def command(args: argparse.Namespace, dataset: str, tasks: list[str], name: str) -> list[str]:
+def output(*cmd: str) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as e:
+        sys.exit(f"dev_slice: {shlex.join(cmd)} failed: {e}")
+
+
+def check_versions(agent: str) -> None:
+    """Stops unless the installed versions are those of the manifest."""
+    found = output("harbor", "--version").split()[-1:]
+    if found != [MANIFEST["harbor"]]:
+        sys.exit(f"dev_slice: needs harbor {MANIFEST['harbor']}, found {' '.join(found) or 'none'}")
+    if agent == "freehand":
+        src, want = need("FREEHAND_SRC"), MANIFEST["freehand"]["commit"]
+        commit = output("git", "-C", src, "rev-parse", "HEAD")
+        if commit != want:
+            sys.exit(f"dev_slice: needs FreeHand at {want}, FREEHAND_SRC is at {commit}")
+        if output("git", "-C", src, "status", "--porcelain", "--", "."):
+            sys.exit("dev_slice: FREEHAND_SRC has local changes")
+
+
+def command(args: argparse.Namespace, dataset: str, tasks: list[str], jobs: Path, name: str) -> list[str]:
     vendor = args.model.split("/", 1)[0]
-    cmd = ["harbor", "run", "-d", dataset, "-m", args.model, "-n", str(args.concurrent), "-o", args.jobs,
+    cmd = ["harbor", "run", "-d", dataset, "-m", args.model, "-n", str(args.concurrent), "-o", str(jobs),
            "--job-name", name, "--max-retries", "0", "-y", "--ak", f"reasoning_effort={args.effort}",
            "--ak", f"max_cost_usd={args.max_cost}"]
     for task in tasks:
@@ -74,53 +101,93 @@ def run(args: argparse.Namespace) -> int:
     env["PYTHONPATH"] = os.pathsep.join(path)
     # The images are x86_64 only, and Docker on an ARM host does not look for them by itself.
     env.setdefault("DOCKER_DEFAULT_PLATFORM", "linux/amd64")
-    status = 0
+    if args.spend:
+        need(KEYS[vendor])  # both adapters read it from this environment
+        check_versions(args.agent)
+    folder = Path(args.jobs) / f"{args.action}-{args.agent}-{args.model.split('/')[-1]}-{int(time.time())}"
+    status, spent, batch = 0, 0.0, 0
     for dataset, tasks in jobs.items():
-        name = f"{args.action}-{args.agent}-{args.model.split('/')[-1]}-{dataset.split('@')[0]}-{int(time.time())}"
-        cmd = command(args, dataset, tasks, name)
-        print(shlex.join(cmd), flush=True)
-        if args.spend:
-            need(KEYS[vendor])  # both adapters read it from this environment
-            status |= subprocess.run(cmd, env=env, check=False).returncode
-    if not args.spend:
-        print("\nNothing was run. Add --spend to make these paid model calls.")
+        while tasks:
+            fits = math.floor((args.max_total - spent) / args.max_cost + 1e-9)
+            if fits < 1:
+                print(f"dev_slice: stopped at ${spent:.2f}, another task could exceed ${args.max_total:g}. "
+                      f"Not run: {', '.join(tasks)}", file=sys.stderr)
+                status = 1
+                break
+            now, tasks = tasks[:fits], tasks[fits:]
+            batch += 1
+            name = f"{batch}-{dataset.split('@')[0]}"
+            cmd = command(args, dataset, now, folder, name)
+            print(shlex.join(cmd), flush=True)
+            if args.spend:
+                code = subprocess.run(cmd, env=env, check=False).returncode
+                rows = trials(folder / name)
+                # A trial that left no result may have spent money too.
+                costs = [r["cost"] for r in rows.values()] + [None] * (len(now) - len(rows))
+                spent += sum(args.max_cost if c is None else c for c in costs)
+                print(f"dev_slice: about ${spent:.2f} of ${args.max_total:g} spent", flush=True)
+                if code:
+                    print(f"dev_slice: harbor exited with {code}, stopping", file=sys.stderr)
+                    return code
+    if args.spend:
+        print(f"\nResults: {folder}")
+    else:
+        print(f"\nNothing was run. Add --spend to make these paid model calls, for at most ${args.max_total:g}. "
+              "With a batch size that depends on the earlier costs, the later commands can differ.")
     return status
 
 
-def trials(job: Path) -> dict[str, dict]:
+def trials(folder: Path) -> dict[str, dict]:
+    """The trials of a run, or of one of its jobs."""
     found = {}
-    for path in sorted(job.glob("*/result.json")):
+    for path in sorted([*folder.glob("*/result.json"), *folder.glob("*/*/result.json")]):
         r = json.loads(path.read_text(encoding="utf-8"))
+        if "task_name" not in r:
+            continue  # the summary of a whole job
         usage = r.get("agent_result") or {}
         rewards = (r.get("verifier_result") or {}).get("rewards") or {}
-        error = r.get("exception_info") or {}
+        status = (usage.get("metadata") or {}).get("status")
+        exception = (r.get("exception_info") or {}).get("exception_type")
         found[r["task_name"].split("/")[-1]] = {
-            "reward": rewards.get("reward"), "error": error.get("exception_type"),
+            "reward": rewards.get("reward"), "exception": exception,
+            # FreeHand's adapter ignores the exit code, which is an error for these two. barehand's
+            # raises an exception instead.
+            "error": bool(exception) or status in ("error", "stopped_usage_limit"),
             "in": usage.get("n_input_tokens"), "cached": usage.get("n_cache_tokens"),
-            "out": usage.get("n_output_tokens"), "cost": usage.get("cost_usd"),
-            "status": (usage.get("metadata") or {}).get("status")}
+            "out": usage.get("n_output_tokens"), "cost": usage.get("cost_usd"), "status": status}
     return found
 
 
+def cell(r: dict | None) -> str:
+    if r is None:
+        return "not run"
+    reward = "no reward" if r["reward"] is None else f"{r['reward']:g}"
+    return f"{reward} ({', '.join(filter(None, [r['status'], r['exception']])) or 'no status'})"
+
+
 def report(args: argparse.Namespace) -> int:
-    jobs = {Path(j).name: trials(Path(j)) for j in args.jobs}
+    # By the path as given: two folders can have the same name.
+    jobs = {job: trials(Path(job)) for job in args.jobs}
     for name, rows in jobs.items():
         def total(key: str, rows: dict = rows) -> float:
             return sum(r[key] or 0 for r in rows.values())
         unpriced = sum(r["cost"] is None for r in rows.values())
         print(f"{name}\n  passed {sum(r['reward'] == 1 for r in rows.values())}/{len(rows)}, "
-              f"errors {sum(bool(r['error']) for r in rows.values())}, cost ${total('cost'):.2f} as logged"
+              f"errors {sum(r['error'] for r in rows.values())}, cost ${total('cost'):.2f} as logged"
               f"{f' ({unpriced} trials without a price)' if unpriced else ''}, "
               f"cached {total('cached') / max(total('in'), 1):.0%} of {total('in'):,} input tokens, "
               f"{total('out'):,} output tokens")
     print("\ntask | " + " | ".join(jobs))
     for task in sorted(set().union(*jobs.values())):
-        cells = []
-        for rows in jobs.values():
-            r = rows.get(task)
-            cells.append("not run" if r is None else r["error"] or f"{r['reward']} ({r['status']})")
-        print(f"{task} | " + " | ".join(cells))
+        print(f"{task} | " + " | ".join(cell(rows.get(task)) for rows in jobs.values()))
     return 0
+
+
+def usd(text: str) -> float:
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError("must be a positive amount")
+    return value
 
 
 def main() -> int:
@@ -131,13 +198,14 @@ def main() -> int:
         p.add_argument("--agent", choices=["barehand", "freehand"], default="barehand")
         p.add_argument("--model", required=True, help="vendor/model, the exact id")
         p.add_argument("--effort", default="high")
-        p.add_argument("--max-cost", default="3", help="USD limit of one task (default: 3)")
+        p.add_argument("--max-cost", type=usd, default=3.0, help="USD limit of one task (default: 3)")
+        p.add_argument("--max-total", type=usd, default=50.0, help="USD limit of the whole run (default: 50)")
         p.add_argument("--concurrent", type=int, default=3)
         p.add_argument("--jobs", default="bench/results", help="where Harbor writes (default: bench/results)")
         p.add_argument("--spend", action="store_true", help="make the paid model calls")
         p.set_defaults(func=run)
     p = sub.add_parser("report")
-    p.add_argument("jobs", nargs="+", metavar="JOB_DIR")
+    p.add_argument("jobs", nargs="+", metavar="RUN_DIR")
     p.set_defaults(func=report)
     args = parser.parse_args()
     return args.func(args)
