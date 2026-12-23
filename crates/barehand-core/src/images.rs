@@ -353,6 +353,11 @@ mod tests {
             parse_image_dimensions(&webp_lossless(321, 123)),
             Some((321, 123))
         );
+        // Heights above 1024 use the top four bits, which sit in the last header byte.
+        assert_eq!(
+            parse_image_dimensions(&webp_lossless(5, 11_000)),
+            Some((5, 11_000))
+        );
         assert_eq!(
             parse_image_dimensions(&webp_extended(4000, 3000)),
             Some((4000, 3000))
@@ -431,6 +436,14 @@ mod tests {
         v.extend(segment(0xC0, &[8, 0, 1]));
         v.extend(sof(0xC0, 7, 7));
         assert_eq!(parse_image_dimensions(&v), None);
+    }
+
+    #[test]
+    fn jpeg_shortest_sof_with_dimensions() {
+        // Length 7: the length field, precision, height, and width, with no components.
+        let mut v = vec![0xFF, 0xD8];
+        v.extend(segment(0xC0, &[8, 0x02, 0x58, 0x03, 0x20]));
+        assert_eq!(parse_image_dimensions(&v), Some((800, 600)));
     }
 
     #[test]

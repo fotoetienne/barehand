@@ -366,6 +366,27 @@ mod tests {
     }
 
     #[test]
+    fn retry_ending_exactly_at_budget_is_allowed() {
+        let mut st = RetryState::new(RetryLimits {
+            budget_ms: Some(1_000),
+            ..limits(4, 5)
+        });
+        // The first request backoff is 200 ms: one past the budget fails, and leaves
+        // the counters alone, so the same backoff then fits exactly.
+        assert_eq!(
+            st.on_error(RetryErrorClass::Transient, false, 801),
+            RetryDecision::Fail(FailReason::BudgetExceeded)
+        );
+        assert_eq!(
+            st.on_error(RetryErrorClass::Transient, false, 800),
+            RetryDecision::Retry {
+                sleep_ms: 200,
+                emit_reset: false
+            }
+        );
+    }
+
+    #[test]
     fn json_retries_once() {
         let mut st = RetryState::new(limits(4, 5));
         assert!(matches!(
