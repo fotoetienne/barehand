@@ -743,6 +743,36 @@ fn acceptance_retry_after_its_own_rename_is_not_an_edit() {
     assert_eq!(env.store.items, [sent, vec![assistant("reply")]].concat());
 }
 
+/// While the request ran, another program saved exactly the history that was sent. The hash this
+/// store knows is still the one of its own last save.
+#[test]
+fn an_acceptance_does_not_take_an_equal_file_of_another_writer_for_an_edit() {
+    for pending in [false, true] {
+        let mut env = Env::standard();
+        if pending {
+            env.external_write(&[user("a"), user("edited")]);
+            adopted(env.load("between turns"));
+            env.commit(false).unwrap();
+        }
+        env.store.items.push(assistant("call"));
+        env.store.items.push(user("result"));
+        let sent = env.store.items.clone();
+        let raw = TranscriptStore::serialize_items(&sent).unwrap();
+        fs::write(&env.store.path, &raw).unwrap();
+        assert_ne!(env.store.transcript_sha, sha256_hex(&raw));
+
+        env.accept().unwrap();
+        assert_eq!(env.last_good(), sent, "pending={pending}");
+        assert_eq!(env.store.saved_len, sent.len(), "pending={pending}");
+        assert!(env.tail().is_empty(), "pending={pending}");
+        assert_eq!(env.disk_meta().transcript_sha, sha256_hex(&raw));
+        env.store.items.push(assistant("reply"));
+        assert_eq!(env.load("mid-turn"), EditOutcome::Unchanged);
+        assert_eq!(env.store.items, [sent, vec![assistant("reply")]].concat());
+        assert!(!env.meta.transcript_edit_pending, "pending={pending}");
+    }
+}
+
 #[test]
 fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
     for pending in [false, true] {

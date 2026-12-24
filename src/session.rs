@@ -117,7 +117,11 @@ pub(crate) fn replace_file_if(
     if !replace()? {
         return Ok(false);
     }
+    #[cfg(test)]
+    failpoint::before_rename()?;
     tmp.persist(target).map_err(|e| e.error)?;
+    #[cfg(test)]
+    failpoint::after_rename()?;
     Ok(true)
 }
 
@@ -168,13 +172,25 @@ pub(crate) mod failpoint {
         seen: usize,
         fail_at: Option<usize>,
         crash_at: usize,
-        /// `fail_at` fails after its rename, as when the directory cannot be synced.
-        renamed: bool,
+        /// Where `fail_at` fails.
+        place: Place,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Place {
+        Start,
+        /// The rename itself. Nothing took place.
+        Rename,
+        /// The rename took place, but its reply was lost, as a network file system can do.
+        Reply,
+        /// After the rename, as when the directory cannot be synced.
+        Sync,
     }
 
     thread_local! {
         static PLAN: Cell<Option<Plan>> = const { Cell::new(None) };
         static WATCH: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+        static AT_RENAME: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
     /// Calls `f` before every atomic write of the current thread, until `None` is passed.
@@ -188,14 +204,30 @@ pub(crate) mod failpoint {
             seen: 0,
             fail_at,
             crash_at,
-            renamed: false,
+            place: Place::Start,
         }));
     }
 
     /// [`arm`], but write `fail_at` replaces its file before it fails.
     pub(crate) fn arm_after_rename(fail_at: usize, crash_at: usize) {
         arm(Some(fail_at), crash_at);
-        PLAN.set(PLAN.get().map(|p| Plan { renamed: true, ..p }));
+        fail_in(Place::Sync);
+    }
+
+    /// [`arm`], but the rename of write `fail_at` fails. It `took_place` nevertheless, or not.
+    /// Someone does `then` right after it.
+    pub(crate) fn arm_rename(fail_at: usize, took_place: bool, then: impl FnOnce() + 'static) {
+        arm(Some(fail_at), usize::MAX);
+        fail_in(if took_place {
+            Place::Reply
+        } else {
+            Place::Rename
+        });
+        AT_RENAME.set(Some(Box::new(then)));
+    }
+
+    fn fail_in(place: Place) {
+        PLAN.set(PLAN.get().map(|p| Plan { place, ..p }));
     }
 
     /// Lets writes through again and returns how many were attempted.
@@ -215,16 +247,38 @@ pub(crate) mod failpoint {
         let n = plan.seen;
         plan.seen += 1;
         PLAN.set(Some(plan));
-        if n >= plan.crash_at || (plan.fail_at == Some(n) && !plan.renamed) {
+        if n >= plan.crash_at || (plan.fail_at == Some(n) && plan.place == Place::Start) {
             return Err(std::io::Error::other("failpoint"));
         }
         Ok(())
     }
 
+    pub(super) fn before_rename() -> std::io::Result<()> {
+        fail_at_rename(Place::Rename)
+    }
+
+    pub(super) fn after_rename() -> std::io::Result<()> {
+        fail_at_rename(Place::Reply)
+    }
+
+    fn fail_at_rename(place: Place) -> std::io::Result<()> {
+        let failed = fail(place);
+        if failed.is_err()
+            && let Some(then) = AT_RENAME.take()
+        {
+            then();
+        }
+        failed
+    }
+
     pub(super) fn after_write() -> std::io::Result<()> {
+        fail(Place::Sync)
+    }
+
+    fn fail(place: Place) -> std::io::Result<()> {
         match PLAN.get() {
-            Some(p) if p.renamed && p.fail_at == Some(p.seen - 1) => {
-                Err(std::io::Error::other("failpoint after the rename"))
+            Some(p) if p.place == place && p.fail_at == Some(p.seen - 1) => {
+                Err(std::io::Error::other("failpoint at or after the rename"))
             }
             _ => Ok(()),
         }
