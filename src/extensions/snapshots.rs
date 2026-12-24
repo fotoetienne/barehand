@@ -71,8 +71,7 @@ impl Stamp {
     }
 }
 
-/// The files of the working directory at one time. Paths are relative to it. One that is not UTF-8
-/// is left out without a word.
+/// The files of the working directory at one time. Paths are relative to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Snapshot {
     tree: String,
@@ -80,9 +79,16 @@ struct Snapshot {
     large: BTreeMap<String, Stamp>,
     /// Other git repositories in the working directory, as `name/`.
     repositories: BTreeSet<String>,
-    /// What git ignores, and what cannot be read. Folders end with `/`.
+    /// What git ignores, and what cannot be read. Folders end with `/`, and [`EVERYTHING`] is the
+    /// working directory itself.
     skipped: BTreeSet<String>,
+    /// Names that are not UTF-8, as well as they can be shown. These files are left out.
+    not_utf8: BTreeSet<String>,
+    /// Not there, although `skipped` says that nothing is known. Only for [`Take::include`].
+    absent: BTreeSet<String>,
 }
+
+const EVERYTHING: &str = "./";
 
 impl Snapshot {
     /// Whether `path` could have been there although the tree does not have it.
@@ -92,7 +98,8 @@ impl Snapshot {
 
     fn skips(&self, path: &str) -> bool {
         let has = |name: &str| self.skipped.contains(name) || self.repositories.contains(name);
-        has(path)
+        has(EVERYTHING)
+            || has(path)
             || has(&format!("{path}/"))
             || path
                 .match_indices('/')
@@ -104,6 +111,7 @@ impl Snapshot {
         match (blob, self.large.get(path)) {
             (Some(blob), _) => Some(State::File(blob)),
             (None, Some(stamp)) => Some(State::Large(stamp)),
+            (None, None) if self.absent.contains(path) => Some(State::Absent),
             (None, None) => (!self.skips(path)).then_some(State::Absent),
         }
     }
@@ -157,6 +165,9 @@ struct Step {
     undone: bool,
     /// The step that this one, a `/undo --force`, has taken back.
     undid: Option<String>,
+    /// The trees with the files that `/undo` was about to change when it took this one back, so
+    /// that nothing it does is final.
+    replaced: Vec<String>,
 }
 
 impl Step {
@@ -175,8 +186,9 @@ fn id_ms(id: &str) -> Option<u64> {
 }
 
 /// The step to take back next, for a session that has run `calls` commands. `steps` are its own,
-/// oldest first.
-fn next_step(steps: &[Step], mut calls: u64) -> Result<&Step, String> {
+/// oldest first. With `force` it is a turn: only without it, an earlier `/undo --force` is taken
+/// back.
+fn next_step(steps: &[Step], mut calls: u64, force: bool) -> Result<&Step, String> {
     for step in steps.iter().rev() {
         let fits = match step.calls_end {
             Some(end) => end == calls,
@@ -186,7 +198,7 @@ fn next_step(steps: &[Step], mut calls: u64) -> Result<&Step, String> {
         if !fits {
             break;
         }
-        if !step.undone {
+        if !(step.undone || force && step.undid.is_some()) {
             return Ok(step);
         }
         calls = step.calls;
@@ -267,6 +279,7 @@ fn git_in(cwd: &Path) -> std::process::Command {
         }
     }
     cmd.args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.hooksPath=/dev/null"])
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         // In a partial clone, git could run a command from the configuration of the repository.
@@ -364,9 +377,10 @@ impl Project {
         }
         let root = Path::new(root);
         if root != workdir && workdir.starts_with(root) {
-            // In a folder that the project ignores, its rules would leave out everything.
+            // In a folder that the project ignores, its rules would leave out everything. That it
+            // has a file of the folder nevertheless makes no difference.
             let mut ask = git_in(workdir);
-            ask.args(["check-ignore", "-q", "."]);
+            ask.args(["check-ignore", "--no-index", "-q", "."]);
             if output(ask, Vec::new()).await?.status.success() {
                 return Ok(project);
             }
@@ -398,6 +412,8 @@ struct Store {
     workdir: PathBuf,
     /// Directories in it that belong to barehand, and are never in a snapshot.
     private: Vec<PathBuf>,
+    /// See [`ignores_case`].
+    ignore_case: bool,
 }
 
 /// Characters of the hash that names a store.
@@ -415,6 +431,7 @@ impl Store {
             private: private
                 .filter(|p| *p != workdir && p.starts_with(&workdir))
                 .collect(),
+            ignore_case: ignores_case(&workdir),
             workdir,
         })
     }
@@ -486,14 +503,21 @@ impl Store {
         // Contents are kept as they are, whatever the `.gitattributes` of the project say.
         write(
             "info/attributes",
-            "* -text -ident -filter !eol !working-tree-encoding\n",
+            "* -text -ident -filter !eol !working-tree-encoding -export-ignore -export-subst\n",
         )?;
         write("info/exclude", &project.exclude)?;
-        // Stays if the project is gone. What was borrowed may be somewhere else then, but not here.
+        // Earlier snapshots may have borrowed from another repository, such as that of a folder
+        // above, before this folder got its own.
         if let Some(objects) = project.objects.as_ref().and_then(|p| p.to_str())
             && !objects.contains('\n')
         {
-            write("objects/info/alternates", &format!("{objects}\n"))?;
+            let old = read_text(&git_dir.join("objects/info/alternates"));
+            let mut lines = vec![objects];
+            lines.extend(
+                old.lines()
+                    .filter(|l| *l != objects && Path::new(l).is_dir()),
+            );
+            write("objects/info/alternates", &(lines.join("\n") + "\n"))?;
         }
         Ok(())
     }
@@ -540,7 +564,7 @@ impl Store {
         let lock = self.lock().await?;
         let project = Project::of(&self.workdir).await?;
         self.prepare(&project).await?;
-        let before = self.repo(&project.root).take(true).await?;
+        let before = self.repo(&project.root).take(&Take::before()).await?;
         let step = Step {
             id: self.new_id(),
             session,
@@ -551,6 +575,7 @@ impl Store {
             after: After::Same,
             undone: false,
             undid: None,
+            replaced: Vec::new(),
         };
         self.save(&step)?;
         Ok((step, lock))
@@ -559,7 +584,7 @@ impl Store {
     /// Takes the snapshot from after the turn of `step`.
     async fn finish(&self, step: &mut Step) -> Result<(), Failure> {
         let _lock = self.lock().await?;
-        step.after = After::Files(self.repo(&step.root).take(false).await?);
+        step.after = After::Files(self.repo(&step.root).take(&Take::after()).await?);
         self.save(step)
     }
 
@@ -609,6 +634,7 @@ impl Store {
             if let After::Files(after) = &step.after {
                 prune.arg(&after.tree);
             }
+            prune.args(&step.replaced);
         }
         let _ = limited(CLEAN_LIMIT, output(prune, Vec::new())).await;
         true
@@ -638,6 +664,42 @@ impl Store {
                 let _ = std::fs::remove_dir_all(&store.dir);
             }
         }
+    }
+}
+
+/// Whether names in `dir` that only differ in case are the same file. git finds that out where its
+/// own directory is, which can be on another file system.
+fn ignores_case(dir: &Path) -> bool {
+    let is_same = |path: &Path| {
+        let name = path.file_name()?.to_str()?;
+        let has_letter = |c: char| c.is_ascii_alphabetic();
+        name.contains(has_letter).then(|| {
+            let flip = |c: char| match c.is_ascii_lowercase() {
+                true => c.to_ascii_uppercase(),
+                false => c.to_ascii_lowercase(),
+            };
+            let other = path.with_file_name(name.chars().map(flip).collect::<String>());
+            is_same_file(path, &other)
+        })
+    };
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .find_map(|path| is_same(&path))
+        .or_else(|| is_same(dir))
+        .unwrap_or(false)
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        #[cfg(unix)]
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt;
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        #[cfg(not(unix))]
+        (Ok(_), Ok(_)) => true,
+        _ => false,
     }
 }
 
@@ -677,6 +739,42 @@ struct Repo<'a> {
 const GONE: &str = "the snapshot cannot be read. It had borrowed contents from the project's git \
                     repository, and they may be gone from there";
 
+/// How [`Repo::take`] takes a snapshot.
+#[derive(Default)]
+struct Take {
+    /// The index still has files that git has ignored since the last one. Leave them out. Not in
+    /// the snapshot after a turn, because a turn can change what is ignored.
+    drop_ignored: bool,
+    /// Make sure that all contents are there. A borrowed one can be gone, and git does not look
+    /// for those of files that have not changed.
+    verify: bool,
+    /// Take these files also if git ignores them, and find out whether they are there.
+    include: BTreeSet<String>,
+}
+
+impl Take {
+    fn before() -> Self {
+        Self {
+            drop_ignored: true,
+            verify: true,
+            ..Self::default()
+        }
+    }
+
+    fn after() -> Self {
+        Self::default()
+    }
+
+    /// For the files as they are when `/undo` starts.
+    fn now(include: BTreeSet<String>) -> Self {
+        Self {
+            verify: true,
+            include,
+            ..Self::default()
+        }
+    }
+}
+
 /// What [`Repo::take`] does with the files that are new or have changed.
 #[derive(Default)]
 struct Sorted {
@@ -685,6 +783,17 @@ struct Sorted {
     large: BTreeMap<String, Stamp>,
     repositories: BTreeSet<String>,
     unreadable: BTreeSet<String>,
+    /// See [`Snapshot`].
+    absent: BTreeSet<String>,
+}
+
+/// What git lists.
+#[derive(Default)]
+struct Listed {
+    names: Vec<String>,
+    /// See [`Snapshot`].
+    not_utf8: BTreeSet<String>,
+    warnings: String,
 }
 
 impl Repo<'_> {
@@ -696,7 +805,9 @@ impl Repo<'_> {
 
     fn command(&self, args: &[&str]) -> std::process::Command {
         let mut cmd = git_in(&self.store.workdir);
-        cmd.args(args)
+        cmd.arg("-c")
+            .arg(format!("core.ignorecase={}", self.store.ignore_case))
+            .args(args)
             .env("GIT_DIR", self.store.git_dir())
             .env("GIT_WORK_TREE", self.root)
             .env("GIT_INDEX_FILE", self.index());
@@ -718,8 +829,8 @@ impl Repo<'_> {
         }
     }
 
-    /// Lists files. `kinds` are options of `git ls-files`. Also returns its warnings.
-    async fn list(&self, kinds: &[&str]) -> Result<(Vec<String>, String), Failure> {
+    /// Lists files. `kinds` are options of `git ls-files`.
+    async fn list(&self, kinds: &[&str]) -> Result<Listed, Failure> {
         let mut cmd = self.command(&["ls-files", "-z", "--exclude-standard"]);
         cmd.args(kinds);
         for folder in CACHE_FOLDERS {
@@ -740,48 +851,61 @@ impl Repo<'_> {
             cmd.args(["-x", &format!("{pattern}/")]);
         }
         let output = output(cmd, Vec::new()).await?;
-        let warnings = String::from_utf8_lossy(&output.stderr).into_owned();
-        let names = from_nul_separated(&checked("ls-files", output)?).collect();
-        Ok((names, warnings))
+        let mut listed = Listed {
+            warnings: String::from_utf8_lossy(&output.stderr).into_owned(),
+            ..Listed::default()
+        };
+        for name in checked("ls-files", output)?.split(|b| *b == 0) {
+            match std::str::from_utf8(name) {
+                Ok("") => {}
+                Ok(name) => listed.names.push(name.to_string()),
+                Err(_) => {
+                    let name = String::from_utf8_lossy(name).into_owned();
+                    listed.not_utf8.insert(name);
+                }
+            }
+        }
+        Ok(listed)
     }
 
-    /// Takes a snapshot of the files as they are now. The index still has files that git has
-    /// ignored since the last one: with `drop_ignored` they are left out. The one after a turn has
-    /// to have them, because a turn can change what is ignored.
-    async fn take(&self, drop_ignored: bool) -> Result<Snapshot, Failure> {
+    async fn ignored(&self) -> Result<Listed, Failure> {
+        self.list(&["--others", "--ignored", "--directory"]).await
+    }
+
+    /// Takes a snapshot of the files as they are now.
+    async fn take(&self, how: &Take) -> Result<Snapshot, Failure> {
         let index = self.index();
         // Left by a git that was killed, since the store is locked.
         let mut lock = index.clone().into_os_string();
         lock.push(".lock");
         let _ = std::fs::remove_file(lock);
-        match self.try_take(drop_ignored).await {
+        match self.try_take(how).await {
             Err(Failure::Other(_)) if index.exists() => {
                 // It can name contents that were borrowed and are gone. Without it, all files are
                 // read again.
                 std::fs::remove_file(&index)?;
-                self.try_take(drop_ignored).await
+                self.try_take(how).await
             }
             taken => taken,
         }
     }
 
-    async fn try_take(&self, drop_ignored: bool) -> Result<Snapshot, Failure> {
+    async fn try_take(&self, how: &Take) -> Result<Snapshot, Failure> {
         let prefix = self.prefix()?;
-        let ((changed, warnings), (ignored, _), (dropped, _)) = tokio::try_join!(
+        let (changed, mut ignored, dropped) = tokio::try_join!(
             self.list(&["--others", "--modified", "--deleted"]),
-            self.list(&["--others", "--ignored", "--directory"]),
+            self.ignored(),
             async {
-                match drop_ignored {
+                match how.drop_ignored {
                     true => self.list(&["--cached", "--ignored"]).await,
-                    false => Ok(Default::default()),
+                    false => Ok(Listed::default()),
                 }
             },
         )?;
-        let mut skipped = without_parents(ignored);
-        skipped.extend(unreadable_folders(&warnings, &prefix));
-        let workdir = self.store.workdir.clone();
-        let sorted = on_thread(move || sort_out(&workdir, changed, dropped)).await?;
-        skipped.extend(sorted.unreadable);
+        let has_dropped = !dropped.names.is_empty();
+        let (workdir, include) = (self.store.workdir.clone(), how.include.clone());
+        let sorted =
+            on_thread(move || sort_out(&workdir, changed.names, dropped.names, &include)).await?;
         if !sorted.remove.is_empty() {
             let args = ["update-index", "-z", "--force-remove", "--stdin"];
             self.git(&args, nul_separated(&sorted.remove)).await?;
@@ -798,12 +922,39 @@ impl Repo<'_> {
             ];
             self.git(&args, nul_separated(&sorted.add)).await?;
         }
+        if has_dropped {
+            // Git does not list them as ignored while the index has them.
+            ignored = self.ignored().await?;
+        }
+        let mut skipped = without_parents(ignored.names);
+        skipped.extend(unreadable_folders(&changed.warnings, &prefix));
+        skipped.extend(sorted.unreadable);
+        let mut not_utf8 = changed.not_utf8;
+        not_utf8.extend(ignored.not_utf8);
+        let tree = self.write_tree(&prefix).await?;
+        if how.verify {
+            self.verify(&tree).await?;
+        }
         Ok(Snapshot {
-            tree: self.write_tree(&prefix).await?,
+            tree,
             large: sorted.large,
             repositories: sorted.repositories,
             skipped,
+            not_utf8,
+            absent: sorted.absent,
         })
+    }
+
+    /// Fails if a part of `tree` is gone.
+    async fn verify(&self, tree: &str) -> Result<(), Failure> {
+        let args = ["ls-tree", "--full-tree", "-r", "-z", tree];
+        let files = self.git(&args, Vec::new()).await?;
+        let sha = |file: String| {
+            let (about, _) = file.split_once('\t')?;
+            Some(about.rsplit_once(' ')?.1.to_string())
+        };
+        self.check(from_nul_separated(&files).filter_map(sha).collect())
+            .await
     }
 
     async fn write_tree(&self, prefix: &str) -> Result<String, Failure> {
@@ -852,12 +1003,12 @@ impl Repo<'_> {
         Ok(diff)
     }
 
-    /// Fails if one of `blobs` is gone, as a borrowed one can be.
-    async fn check(&self, blobs: impl Iterator<Item = &Blob>) -> Result<(), Failure> {
-        let names: String = blobs.map(|b| format!("{}\n", b.sha)).collect();
-        if names.is_empty() {
+    /// Fails if one of these contents is gone, as a borrowed one can be.
+    async fn check(&self, shas: BTreeSet<String>) -> Result<(), Failure> {
+        if shas.is_empty() {
             return Ok(());
         }
+        let names: String = shas.iter().map(|sha| format!("{sha}\n")).collect();
         let found = self
             .git(&["cat-file", "--batch-check"], names.into_bytes())
             .await?;
@@ -896,9 +1047,16 @@ fn unreadable_folders(warnings: &str, prefix: &str) -> impl Iterator<Item = Stri
 }
 
 /// Decides what to do with each of the `changed` files. The `dropped` ones leave the index.
-fn sort_out(workdir: &Path, changed: Vec<String>, dropped: Vec<String>) -> Sorted {
+/// `include` is that of [`Take`].
+fn sort_out(
+    workdir: &Path,
+    changed: Vec<String>,
+    dropped: Vec<String>,
+    include: &BTreeSet<String>,
+) -> Sorted {
     let dropped: BTreeSet<String> = dropped.into_iter().collect();
-    let changed: BTreeSet<String> = changed.into_iter().collect();
+    let mut changed: BTreeSet<String> = changed.into_iter().collect();
+    changed.extend(include.iter().cloned());
     let mut sorted = Sorted::default();
     let mut folders = Folders::new(workdir);
     for path in changed {
@@ -938,9 +1096,13 @@ fn sort_out(workdir: &Path, changed: Vec<String>, dropped: Vec<String>) -> Sorte
         };
         if add {
             sorted.add.push(path);
-        } else {
-            sorted.remove.push(path);
+            continue;
         }
+        let is_there = sorted.large.contains_key(&path) || sorted.unreadable.contains(&path);
+        if include.contains(&path) && !is_there {
+            sorted.absent.insert(path.clone());
+        }
+        sorted.remove.push(path);
     }
     sorted.remove.extend(dropped);
     sorted
@@ -991,14 +1153,22 @@ pub enum UndoOutcome {
     /// `/undo` is about the turn before it.
     NothingToUndo(NotCovered),
     /// These files would be restored, but they have changed since the turn ended.
-    Changed {
-        files: Vec<String>,
-        /// There is no snapshot from the end of the turn, so all of them could have.
-        end_unknown: bool,
-    },
+    Changed(Changed),
     /// This is why.
     Unavailable(String),
     Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub files: Vec<String>,
+    /// Those of them that `force` leaves as they are too, and why.
+    pub kept: Vec<(String, String)>,
+    /// There is no snapshot from the end of the turn, so all of them could have.
+    pub end_unknown: bool,
+    /// If this was about to take back an undo with `force`: the command that brings back what
+    /// that has saved. `force` is no help then: it goes one turn further back.
+    pub saved_by_force: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1011,10 +1181,16 @@ pub struct Undone {
     pub age_s: u64,
     /// How many turns were undone before this one, and not repeated.
     pub turns_before: usize,
-    /// The state before this was saved, and the next `/undo` brings it back.
+    /// The next undo without `force` brings back the files as they were before this.
     pub forced: bool,
-    /// This was not about a turn, but took back a `/undo --force`.
+    /// This was not about a turn, but took back an undo with `force`.
     pub took_back: bool,
+    /// The command that writes the files as they were before this to a folder.
+    pub get_back: String,
+    /// Files that were replaced, but which `get_back` does not have.
+    pub not_saved: Vec<String>,
+    /// Why the note for the model could not be saved. The next request has it nevertheless.
+    pub note_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1044,10 +1220,13 @@ pub struct NotCovered {
     /// Files that the turn has changed, and that only the snapshot after it has. They are not
     /// new, so they stay.
     pub without_earlier_contents: Vec<String>,
+    /// What the snapshot from before the turn had left out, and is gone now. The turn may have
+    /// moved it: a new file can be all that is left of it.
+    pub gone: Vec<String>,
 }
 
 impl NotCovered {
-    fn new(before: &Snapshot, after: Option<&Snapshot>, without: Vec<String>) -> Self {
+    fn new(before: &Snapshot, after: Option<&Snapshot>) -> Self {
         let after = after.unwrap_or(before);
         let names: BTreeSet<&String> = before.large.keys().chain(after.large.keys()).collect();
         let mut large: Vec<(String, bool)> = names
@@ -1064,7 +1243,7 @@ impl NotCovered {
         Self {
             large,
             repositories: repositories.cloned().collect(),
-            without_earlier_contents: without,
+            ..Self::default()
         }
     }
 
@@ -1077,8 +1256,14 @@ impl NotCovered {
             text += &indented(names.map(|path| shown(path)));
             text += "\n";
         }
+        if !self.gone.is_empty() {
+            let names = self.gone.iter().map(|path| shown(path));
+            text += "gone since before the turn, and in no snapshot: ";
+            text += &listed(names, MAX_LARGE_NAMED, ", ");
+            text += "\n";
+        }
         text += "not covered: what .gitignore names, node_modules/, .venv/, and __pycache__/ \
-                 folders, and files over 1 MB";
+                 folders, names that are not UTF-8, and files over 1 MB";
         if !self.large.is_empty() {
             let names = self.large.iter().map(|(name, changed)| {
                 let note = if *changed { " (changed)" } else { "" };
@@ -1120,6 +1305,53 @@ fn indented(names: impl ExactSizeIterator<Item = String>) -> String {
     format!("\n  {}", listed(names, MAX_NAMED, "\n  "))
 }
 
+fn with_reasons(files: &[(String, String)]) -> String {
+    let line = |(path, why): &(String, String)| format!("{}: {why}", shown(path));
+    indented(files.iter().map(line))
+}
+
+/// `text` as one word for a shell.
+fn shell_word(text: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+    if text.chars().all(is_plain) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+impl Changed {
+    fn report(&self) -> String {
+        let why = match (&self.saved_by_force, self.end_unknown) {
+            (Some(_), _) => "these files have changed since /undo --force",
+            (None, true) => {
+                "it is not known how the turn left these files, so they may have changed since"
+            }
+            (None, false) => "these files have changed since the turn ended",
+        };
+        let files = indented(self.files.iter().map(|path| shown(path)));
+        let mut text = format!("nothing was undone: {why}:{files}\n");
+        if let Some(command) = &self.saved_by_force {
+            text += &format!(
+                "to write what /undo --force saved to a folder: {command}\n/undo --force goes one \
+                 more turn back"
+            );
+            return text;
+        }
+        if self.kept.len() < self.files.len() {
+            text += "/undo --force restores them anyway, and saves them as they are now first";
+        }
+        if !self.kept.is_empty() {
+            text += if self.kept.len() < self.files.len() {
+                ". But not these:"
+            } else {
+                "/undo --force does not restore them either:"
+            };
+            text += &with_reasons(&self.kept);
+        }
+        text
+    }
+}
+
 impl Undone {
     fn file_list(&self) -> String {
         indented(self.files.iter().map(|file| {
@@ -1153,12 +1385,29 @@ impl Undone {
             text += &self.file_list();
         }
         if !self.failed.is_empty() {
-            let failed = self.failed.iter();
             text += "\nnot restored:";
-            text += &indented(failed.map(|(path, why)| format!("{}: {why}", shown(path))));
+            text += &with_reasons(&self.failed);
         }
+        text += "\n";
         if self.forced {
-            text += "\nthe files as they were until now are saved; the next /undo brings them back";
+            text += "the files as they were until now are saved: the next /undo brings them back, \
+                     and /undo --force goes one more turn back";
+        } else {
+            text += &format!(
+                "what this replaced is saved. To write it to a folder: {}",
+                self.get_back
+            );
+        }
+        if !self.not_saved.is_empty() {
+            let names = self.not_saved.iter().map(|path| shown(path));
+            let names = listed(names, MAX_LARGE_NAMED, ", ");
+            text += &format!("\nreplaced, but not saved (over 1 MB, or unreadable): {names}");
+        }
+        if let Some(why) = &self.note_error {
+            text += &format!(
+                "\nthe model will be told with your next message, but if you leave before that, it \
+                 will not know, because the note could not be saved: {why}"
+            );
         }
         format!("{text}\n{}", self.not_covered.report())
     }
@@ -1199,18 +1448,7 @@ impl UndoOutcome {
                  before already; the next /undo goes one turn further back\n{}",
                 not_covered.report()
             ),
-            Self::Changed { files, end_unknown } => {
-                let why = if *end_unknown {
-                    "it is not known how the turn left these files, so they may have changed since"
-                } else {
-                    "these files have changed since the turn ended"
-                };
-                format!(
-                    "nothing was undone: {why}:{}\n/undo --force restores them anyway, and saves \
-                     them as they are now first",
-                    indented(files.iter().map(|path| shown(path)))
-                )
-            }
+            Self::Changed(changed) => changed.report(),
             Self::Unavailable(why) => format!("cannot undo: {why}"),
             Self::Cancelled => "stopped; nothing was undone".to_string(),
         }
@@ -1220,8 +1458,14 @@ impl UndoOutcome {
 /// What [`Store::plan`] decided.
 enum Plan {
     /// Nothing is to be restored.
-    Over(UndoOutcome),
+    Over(Box<UndoOutcome>),
     Restore(Box<Restore>),
+}
+
+impl Plan {
+    fn over(outcome: UndoOutcome) -> Self {
+        Self::Over(Box::new(outcome))
+    }
 }
 
 struct Restore {
@@ -1229,16 +1473,20 @@ struct Restore {
     turns_before: usize,
     /// The files as they are now.
     now: Snapshot,
-    /// What is to be at each path, if anything.
-    files: Vec<(String, Option<Blob>)>,
-    /// Changed since the turn, but not in `now`, and why. They stay as they are.
-    unsaved: Vec<(String, String)>,
+    files: Files,
+    /// These stay as they are, and why.
+    kept: Vec<(String, String)>,
+    /// Those of `files` that are not in `now`.
+    not_saved: Vec<String>,
     not_covered: NotCovered,
 }
 
+/// What is to be at each path, if anything.
+type Files = Vec<(String, Option<Blob>)>;
+
 /// `/undo --force` promises that nothing is lost.
-const NOT_SAVED: &str = "it has changed since, and is now over 1 MB, ignored, or unreadable, so it \
-                         cannot be saved first. Move it away to restore it";
+const NOT_SAVED: &str = "it is over 1 MB or cannot be read, so it cannot be saved first. Move it \
+                         away to restore it";
 
 /// For [`Store::undo`].
 struct Request {
@@ -1266,7 +1514,7 @@ impl Store {
         };
         // From here on it is not stopped halfway.
         match plan {
-            Plan::Over(outcome) => Ok(outcome),
+            Plan::Over(outcome) => Ok(*outcome),
             Plan::Restore(restore) => self.restore(*restore, request).await,
         }
     }
@@ -1274,26 +1522,24 @@ impl Store {
     async fn plan(&self, request: &Request) -> Result<Plan, Failure> {
         let mut own = self.steps();
         own.retain(|step| step.session == request.session && step.age() <= MAX_AGE);
-        let step = match next_step(&own, request.calls) {
+        let step = match next_step(&own, request.calls, request.force) {
             Ok(step) => step.clone(),
-            Err(why) => return Ok(Plan::Over(UndoOutcome::Unavailable(why))),
+            Err(why) => return Ok(Plan::over(UndoOutcome::Unavailable(why))),
         };
         let is_turn = |s: &&Step| s.undone && s.undid.is_none() && s.id > step.id;
         let turns_before = own.iter().filter(is_turn).count();
         let nothing = |mut step: Step, not_covered| {
             self.set_undone(&mut step)?;
-            Ok(Plan::Over(UndoOutcome::NothingToUndo(not_covered)))
+            Ok(Plan::over(UndoOutcome::NothingToUndo(not_covered)))
         };
         if step.after == After::Same {
-            let not_covered = NotCovered::new(&step.before, None, Vec::new());
+            let not_covered = NotCovered::new(&step.before, None);
             return nothing(step, not_covered);
         }
         if !self.git_dir().is_dir() {
             return Err(Failure::Other("the snapshots are gone".to_string()));
         }
         let repo = self.repo(&step.root);
-        let now = repo.take(false).await?;
-        let to_now = repo.diff(&step.before.tree, &now.tree).await?;
         let (after, by_turn) = match &step.after {
             After::Files(after) => {
                 let diff = repo.diff(&step.before.tree, &after.tree).await?;
@@ -1301,9 +1547,14 @@ impl Store {
             }
             After::Same | After::Unknown => (None, None),
         };
-        let mut files = Vec::new();
-        let mut changed = Vec::new();
-        let mut unsaved = Vec::new();
+        // Also if git ignores them by now, so that they can be compared and saved.
+        let include = by_turn.iter().flat_map(|diff| diff.keys().cloned());
+        let now = repo.take(&Take::now(include.collect())).await?;
+        let to_now = repo.diff(&step.before.tree, &now.tree).await?;
+
+        let mut files = Files::new();
+        let mut changed = BTreeSet::new();
+        let mut not_saved = Vec::new();
         let mut without = Vec::new();
         for (path, (old, new)) in to_now {
             let left = by_turn.as_ref().map(|diff| diff.get(&path));
@@ -1321,34 +1572,75 @@ impl Store {
                 .and_then(|(_, left)| after.as_ref()?.state(&path, left.as_ref()));
             let is = now.state(&path, new.as_ref());
             if left.is_none() || left != is {
-                changed.push(path.clone());
-                if !matches!(is, Some(State::File(_) | State::Absent)) {
-                    unsaved.push((path, NOT_SAVED.to_string()));
-                    continue;
-                }
+                changed.insert(path.clone());
+            }
+            if !matches!(is, Some(State::File(_) | State::Absent)) {
+                not_saved.push(path.clone());
             }
             files.push((path, old));
         }
+        let left_out = step.before.clone();
+        let workdir = self.workdir.clone();
+        let (files, in_the_way, mut gone) = on_thread(move || {
+            let in_the_way = in_the_way(&workdir, &files);
+            (files, in_the_way, gone(&workdir, &left_out))
+        })
+        .await?;
+        gone.extend(step.before.not_utf8.difference(&now.not_utf8).cloned());
+
+        // Not known until the turn is over, whatever else is in the way.
+        let mut kept: BTreeMap<String, String> = not_saved
+            .iter()
+            .map(|path| (path.clone(), NOT_SAVED.to_string()))
+            .collect();
+        changed.extend(in_the_way.keys().cloned());
+        kept.extend(in_the_way);
         if !changed.is_empty() && !request.force {
-            return Ok(Plan::Over(UndoOutcome::Changed {
-                files: changed,
+            kept.retain(|path, _| changed.contains(path));
+            return Ok(Plan::over(UndoOutcome::Changed(Changed {
+                files: changed.into_iter().collect(),
+                kept: kept.into_iter().collect(),
                 end_unknown: after.is_none(),
-            }));
+                saved_by_force: step
+                    .undid
+                    .is_some()
+                    .then(|| self.get_back(&step.before.tree)),
+            })));
         }
-        let not_covered = NotCovered::new(&step.before, after.as_ref().or(Some(&now)), without);
-        if files.is_empty() && unsaved.is_empty() {
+        let mut files = files;
+        if request.force {
+            files.retain(|(path, _)| !kept.contains_key(path));
+            not_saved.clear();
+        } else {
+            // The turn has made them like that, and that is what the user wants undone.
+            kept.clear();
+        }
+        let not_covered = NotCovered {
+            without_earlier_contents: without,
+            gone,
+            ..NotCovered::new(&step.before, after.as_ref().or(Some(&now)))
+        };
+        if files.is_empty() && kept.is_empty() {
             return nothing(step, not_covered);
         }
-        repo.check(files.iter().filter_map(|(_, blob)| blob.as_ref()))
+        let old = files.iter().filter_map(|(_, blob)| blob.as_ref());
+        repo.check(old.map(|blob| blob.sha.clone()).collect())
             .await?;
         Ok(Plan::Restore(Box::new(Restore {
             step,
             turns_before,
             now,
             files,
-            unsaved,
+            kept: kept.into_iter().collect(),
+            not_saved,
             not_covered,
         })))
+    }
+
+    /// The command that writes the files in `tree` to a folder.
+    fn get_back(&self, tree: &str) -> String {
+        let git_dir = shell_word(&self.git_dir().to_string_lossy());
+        format!("git --git-dir={git_dir} archive {tree} | tar -x -C <folder>")
     }
 
     /// The next `/undo` is about the step before `step`, or about what that had taken back.
@@ -1366,6 +1658,7 @@ impl Store {
 
     async fn restore(&self, restore: Restore, request: Request) -> Result<UndoOutcome, Failure> {
         let mut step = restore.step;
+        let saved = restore.now.tree.clone();
         let mut forced = None;
         if request.force {
             let saved = Step {
@@ -1375,24 +1668,29 @@ impl Store {
                 before: restore.now,
                 after: After::Unknown,
                 undid: Some(step.id.clone()),
+                replaced: Vec::new(),
                 ..step.clone()
             };
             self.save(&saved)?;
             forced = Some(saved);
+        } else {
+            step.replaced.push(saved.clone());
+            self.save(&step)?;
         }
         let root = step.root.clone();
         let repo = self.repo(&root);
         let cat = repo.command(&["cat-file", "--batch"]);
         let (workdir, files) = (self.workdir.clone(), restore.files);
+        let touched = files.iter().map(|(path, _)| path.clone()).collect();
         let (files, mut failed) = on_thread(move || restore_files(&workdir, cat, files)).await?;
-        failed.extend(restore.unsaved);
+        failed.extend(restore.kept);
         // What follows is for the next `/undo`. If it fails, that asks for `--force`, or finds that
         // there is nothing left to restore.
         if failed.is_empty() {
             let _ = self.set_undone(&mut step);
         }
         if let Some(saved) = &mut forced
-            && let Ok(after) = limited(BEFORE_LIMIT, repo.take(false)).await
+            && let Ok(after) = limited(BEFORE_LIMIT, repo.take(&Take::now(touched))).await
         {
             saved.after = After::Files(after);
             let _ = self.save(saved);
@@ -1405,19 +1703,88 @@ impl Store {
             turns_before: restore.turns_before,
             forced: forced.is_some(),
             took_back: step.undid.is_some(),
+            get_back: self.get_back(&saved),
+            not_saved: restore.not_saved,
+            note_error: None,
         }))
     }
+}
+
+/// What makes it impossible to put one of `files` back without losing something else, by path.
+/// Asks the file system, since a snapshot does not know of everything that can be there.
+fn in_the_way(workdir: &Path, files: &Files) -> BTreeMap<String, String> {
+    let goes = |path: &str| {
+        let found = files.binary_search_by(|(other, _)| other.as_str().cmp(path));
+        found.is_ok_and(|n| files[n].1.is_none())
+    };
+    let what = |path: &str| -> Option<String> {
+        for (slash, _) in path.match_indices('/') {
+            let folder = &path[..slash];
+            match std::fs::symlink_metadata(workdir.join(folder)) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) if goes(folder) => return None,
+                Ok(_) => return Some(no_folder(folder)),
+                Err(e) if is_gone(&e) => return None,
+                Err(e) => return Some(e.to_string()),
+            }
+        }
+        match std::fs::symlink_metadata(workdir.join(path)) {
+            Ok(meta) if meta.is_dir() => has_other_files(workdir, path, &goes)
+                .then(|| "a folder with other files is in its place".to_string()),
+            Ok(meta) if meta.is_file() || meta.is_symlink() => None,
+            Ok(_) => Some("something that is no file is in its place".to_string()),
+            Err(e) if is_gone(&e) => None,
+            Err(e) => Some(e.to_string()),
+        }
+    };
+    let old = files.iter().filter(|(_, blob)| blob.is_some());
+    old.filter_map(|(path, _)| Some((path.clone(), what(path)?)))
+        .collect()
+}
+
+fn no_folder(path: &str) -> String {
+    format!("{} is no folder any more", shown(path))
+}
+
+/// Whether there is anything but folders, and files that go, in the folder at `path`.
+fn has_other_files(workdir: &Path, path: &str, goes: &impl Fn(&str) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(workdir.join(path)) else {
+        return true;
+    };
+    entries.into_iter().any(|entry| {
+        let entry = entry.and_then(|e| Ok((e.file_name(), e.file_type()?)));
+        let Ok((name, kind)) = entry else { return true };
+        let Some(name) = name.to_str() else {
+            return true;
+        };
+        let path = format!("{path}/{name}");
+        match kind.is_dir() {
+            true => has_other_files(workdir, &path, goes),
+            false => !goes(&path),
+        }
+    })
+}
+
+/// What `snapshot` left out and is not there any more.
+fn gone(workdir: &Path, snapshot: &Snapshot) -> Vec<String> {
+    let left_out = snapshot.large.keys().chain(&snapshot.repositories);
+    let mut gone: Vec<String> = left_out
+        .chain(&snapshot.skipped)
+        .filter(|path| {
+            let meta = std::fs::symlink_metadata(workdir.join(path));
+            meta.is_err_and(|e| is_gone(&e))
+        })
+        .cloned()
+        .collect();
+    gone.sort();
+    gone
 }
 
 type Outcomes = (Vec<RestoredFile>, Vec<(String, String)>);
 
 /// Puts each of `files` back. `cat` is `git cat-file --batch`. Also returns those that failed, and
 /// why.
-fn restore_files(
-    workdir: &Path,
-    cat: std::process::Command,
-    files: Vec<(String, Option<Blob>)>,
-) -> Outcomes {
+fn restore_files(workdir: &Path, cat: std::process::Command, files: Files) -> Outcomes {
     let mut done = Outcomes::default();
     let mut add = |path: String, result: std::io::Result<Restored>| match result {
         Ok(change) => done.0.push(RestoredFile { path, change }),
@@ -1460,7 +1827,7 @@ fn remove_file(workdir: &Path, path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes `dir` if there are no files in it.
+/// Removes `dir`, which has only folders in it.
 fn remove_empty_folders(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -1478,10 +1845,7 @@ fn create_folders(workdir: &Path, path: &str) -> std::io::Result<()> {
         let folder = workdir.join(&path[..slash]);
         match std::fs::symlink_metadata(&folder) {
             Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                let what = format!("{} is no folder any more", shown(&path[..slash]));
-                return Err(Error::other(what));
-            }
+            Ok(_) => return Err(Error::other(no_folder(&path[..slash]))),
             Err(e) if is_gone(&e) => std::fs::create_dir(&folder)?,
             Err(e) => return Err(e),
         }
@@ -1495,8 +1859,10 @@ fn write_file(workdir: &Path, path: &str, mode: &str, bytes: &[u8]) -> std::io::
     create_folders(workdir, path)?;
     let old = match std::fs::symlink_metadata(&file) {
         Ok(meta) if meta.is_dir() => {
-            remove_empty_folders(&file)
-                .map_err(|e| Error::new(e.kind(), format!("a folder is in its place: {e}")))?;
+            if has_other_files(workdir, path, &|_| false) {
+                return Err(Error::other("a folder with other files is in its place"));
+            }
+            remove_empty_folders(&file)?;
             None
         }
         Ok(meta) => Some(meta),
@@ -1658,14 +2024,13 @@ impl Agent {
     /// Takes back what the commands of the last turn did to the files of the working directory. If
     /// it was called before, goes one turn further back. Call it while no turn runs.
     /// [`Agent::cancel_token`] stops it, but not once it changes files, and then has to be replaced
-    /// with [`Agent::rearm`].
+    /// with [`Agent::rearm`]. An error means that nothing was undone.
     ///
     /// Needs [`AgentBuilder::undo_snapshots`](crate::agent::AgentBuilder::undo_snapshots). Without
     /// `force`, nothing is restored if one of the files has changed since the turn ended. With it,
-    /// the files as they are now are saved first, and the next call brings them back.
+    /// the files as they are now are saved first, and the next call without it brings them back.
     ///
-    /// The history stays, and gets a note for the model that lists the files. An error means that
-    /// this note could not be saved. It is in the next request nevertheless.
+    /// The history stays, and gets a note for the model that lists the files.
     pub async fn undo(&mut self, force: bool) -> Result<UndoOutcome, AgentError> {
         // Another process may have worked on the files.
         self.sync_with_disk()?;
@@ -1689,18 +2054,19 @@ impl Agent {
         {
             *why = format!("the last turn has no snapshot from before it: {missing}");
         }
-        if let UndoOutcome::Undone(done) = &outcome {
+        if let UndoOutcome::Undone(done) = &mut outcome {
             self.journal(
                 "undo",
                 json!({
                     "files": done.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
                     "failed": done.failed.len(),
                     "force": force,
+                    "get_back": done.get_back,
                 }),
             );
             if !done.files.is_empty() {
                 let note = done.note(&self.config().workdir);
-                self.add_note(note)?;
+                done.note_error = self.add_note(note).err().map(|e| e.to_string());
             }
         }
         Ok(outcome)
@@ -1909,6 +2275,8 @@ mod tests {
                 .collect(),
             repositories: BTreeSet::from(["repo/".to_string()]),
             skipped: skipped.iter().map(ToString::to_string).collect(),
+            not_utf8: BTreeSet::new(),
+            absent: BTreeSet::new(),
         }
     }
 
@@ -1923,12 +2291,13 @@ mod tests {
             after: After::Unknown,
             undone,
             undid: None,
+            replaced: Vec::new(),
         }
     }
 
     #[test]
     fn the_next_step_is_the_last_one_that_was_not_undone() {
-        let next = |steps: &[Step], calls| next_step(steps, calls).map(|s| s.id.clone());
+        let next = |steps: &[Step], calls| next_step(steps, calls, false).map(|s| s.id.clone());
         let ok = |id: &str| Ok(id.to_string());
         let mut steps = vec![
             step("1", 0, Some(2), false),
