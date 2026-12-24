@@ -9,7 +9,7 @@
 //! after it. Contents that the project's repository has are borrowed from there. Nothing is ever
 //! written to that repository, so what it borrows is gone if the user removes it there.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
@@ -21,11 +21,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentError};
 use crate::events::{AgentEvent, SNAPSHOT_FAILED};
-use crate::resume::format_age;
+use crate::resume::{earlier_sessions, format_age};
 use crate::session::{LockedFile, sha256_hex, write_bytes_atomic, write_json_atomic};
 
 /// How the note about files that `/undo` restored starts.
@@ -46,6 +47,13 @@ const BEFORE_LIMIT: Duration = Duration::from_secs(30);
 const AFTER_LIMIT: Duration = Duration::from_secs(10);
 /// How long git can look for contents that nothing needs any more, while snapshots wait for it.
 const CLEAN_LIMIT: Duration = Duration::from_secs(5);
+/// How long a snapshot can wait for another one and still count as slow by itself.
+const SHORT_WAIT: Duration = Duration::from_secs(1);
+
+/// How many files git adds to the index at a time, and about how many bytes. It saves the index
+/// only at the end, so this is the most that a snapshot loses when its time is up.
+const MAX_BATCH: usize = 2_000;
+const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How many files a report names, and how many large ones.
 const MAX_NAMED: usize = 50;
@@ -184,6 +192,8 @@ fn id_ms(id: &str) -> Option<u64> {
     id.split_once('-')?.0.parse().ok()
 }
 
+const NO_EARLIER_TURN: &str = "there is no earlier turn in this session";
+
 /// The step to take back next, for a session that has run `calls` commands. `steps` are its own,
 /// oldest first. With `force` it is a turn: only without it, an earlier `/undo --force` is taken
 /// back.
@@ -203,7 +213,7 @@ fn next_step(steps: &[Step], mut calls: u64, force: bool) -> Result<&Step, Strin
         calls = step.calls;
     }
     Err(if calls == 0 {
-        "there is no earlier turn in this session".to_string()
+        NO_EARLIER_TURN.to_string()
     } else {
         format!(
             "there is no snapshot from before the last commands of this session. Snapshots are \
@@ -217,7 +227,10 @@ fn next_step(steps: &[Step], mut calls: u64, force: bool) -> Result<&Step, Strin
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Failure {
+    /// The snapshot itself is slow.
     TimedOut(Duration),
+    /// The time went by while it waited for another one.
+    Busy(Duration),
     Other(String),
 }
 
@@ -227,6 +240,12 @@ impl Display for Failure {
             Self::TimedOut(limit) => {
                 write!(f, "it took more than {} seconds", limit.as_secs())
             }
+            Self::Busy(limit) => write!(
+                f,
+                "it was not done after {} seconds, because the snapshots of this folder were in \
+                 use",
+                limit.as_secs()
+            ),
             Self::Other(why) => f.write_str(why),
         }
     }
@@ -474,6 +493,29 @@ impl Store {
         }
     }
 
+    /// Does `work` once the task `previous` is over and no other session uses the store, all of it
+    /// within `limit`.
+    async fn locked<T>(
+        &self,
+        limit: Duration,
+        previous: Option<JoinHandle<()>>,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<(T, LockedFile), Failure> {
+        let start = Instant::now();
+        let ready = async {
+            wait_for(previous).await;
+            self.lock().await
+        };
+        let ready = tokio::time::timeout(limit, ready).await;
+        let lock = ready.unwrap_or(Err(Failure::Busy(limit)))?;
+        let waited = start.elapsed();
+        match tokio::time::timeout(limit.saturating_sub(waited), work).await {
+            Ok(done) => Ok((done?, lock)),
+            Err(_) if waited > SHORT_WAIT => Err(Failure::Busy(limit)),
+            Err(_) => Err(Failure::TimedOut(limit)),
+        }
+    }
+
     /// Makes the private git directory, and tells it about `project`.
     async fn prepare(&self, project: &Project) -> Result<(), Failure> {
         let git_dir = self.git_dir();
@@ -558,9 +600,8 @@ impl Store {
         format!("{ms:015}-{:08x}", rand::random::<u32>())
     }
 
-    /// Takes the snapshot from before a turn. The lock is for [`Store::clean`].
-    async fn begin(&self, session: PathBuf, calls: u64) -> Result<(Step, LockedFile), Failure> {
-        let lock = self.lock().await?;
+    /// Takes the snapshot from before a turn. Needs the lock.
+    async fn begin(&self, session: PathBuf, calls: u64) -> Result<Step, Failure> {
         let project = Project::of(&self.workdir).await?;
         self.prepare(&project).await?;
         let before = self.repo(&project.root).take(&Take::before()).await?;
@@ -576,12 +617,11 @@ impl Store {
             undid: None,
         };
         self.save(&step)?;
-        Ok((step, lock))
+        Ok(step)
     }
 
-    /// Takes the snapshot from after the turn of `step`.
+    /// Takes the snapshot from after the turn of `step`. Needs the lock.
     async fn finish(&self, step: &mut Step) -> Result<(), Failure> {
-        let _lock = self.lock().await?;
         step.after = After::Files(self.repo(&step.root).take(&Take::after()).await?);
         self.save(step)
     }
@@ -591,12 +631,15 @@ impl Store {
     }
 
     /// Removes the steps over the limits, and the contents that only they had. Needs the lock.
-    /// Returns whether any step is left. The index for `root` stays.
+    /// The index for `root` stays, or else the last one that was in use. Returns whether the store
+    /// is still needed: it has a step, or a snapshot whose time was up has left an index there
+    /// within [`MAX_AGE`], from which the next one goes on.
     async fn clean(&self, root: Option<&Path>) -> bool {
         let ids = self.step_ids();
         let steps = self.steps();
-        let turns = steps.iter().rev().filter(|step| step.undid.is_none());
-        let first = turns.take(MAX_STEPS).last().map(|step| &step.id);
+        let mut turns = steps.iter().rev().filter(|step| step.undid.is_none());
+        // `None`, which is less than any id, while there are not that many.
+        let first = turns.nth(MAX_STEPS - 1).map(|step| &step.id);
         let oldest = now_ms().saturating_sub(MAX_AGE.as_millis() as u64);
         let is_over =
             |id: &String| Some(id) < first || id_ms(id).is_none_or(|started| started < oldest);
@@ -605,23 +648,21 @@ impl Store {
             let _ = std::fs::remove_file(self.step_path(id));
         }
         let steps = self.steps();
-        if over.is_empty() || steps.is_empty() {
-            return !steps.is_empty();
+        let indexes = self.indexes();
+        let last = indexes.iter().max_by_key(|(_, written)| *written);
+        let is_old = |written: &SystemTime| written.elapsed().is_ok_and(|age| age > MAX_AGE);
+        let is_needed = !steps.is_empty() || last.is_some_and(|(_, written)| !is_old(written));
+        if over.is_empty() || !is_needed {
+            return is_needed;
         }
-        let index = match root {
-            Some(root) => self.repo(root).index(),
-            None => self.git_dir().join("no-index"),
+        let index = match (root, last) {
+            (Some(root), _) => self.repo(root).index(),
+            (None, Some((last, _))) => last.clone(),
+            (None, None) => self.git_dir().join("no-index"),
         };
         // The others refer to contents that go now.
-        for entry in std::fs::read_dir(self.git_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let is_index = entry.file_name().to_string_lossy().starts_with("index.");
-            if is_index && entry.path() != index {
-                let _ = std::fs::remove_file(entry.path());
-            }
+        for (other, _) in indexes.iter().filter(|(path, _)| *path != index) {
+            let _ = std::fs::remove_file(other);
         }
         // The working directory of another store may be gone.
         let mut prune = git_in(&self.dir);
@@ -640,7 +681,23 @@ impl Store {
         true
     }
 
-    /// Does the same for the stores of all other working directories. One that is empty then goes.
+    /// The indexes in the store, and when each was written.
+    fn indexes(&self) -> Vec<(PathBuf, SystemTime)> {
+        let entries = std::fs::read_dir(self.git_dir());
+        let entries = entries.into_iter().flatten().flatten();
+        entries
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // `Repo::take` removes a lock that was left.
+                name.starts_with("index.") && !name.ends_with(".lock")
+            })
+            .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?.modified().ok()?)))
+            .collect()
+    }
+
+    /// Does the same for the stores of all other working directories, and removes those that are
+    /// not needed any more.
     async fn clean_others(&self) {
         let stores = self.dir.parent().map(std::fs::read_dir);
         for entry in stores.into_iter().flatten().flatten().flatten() {
@@ -778,6 +835,11 @@ impl Take {
 /// What [`Repo::take`] does with the files that are new or have changed.
 #[derive(Default)]
 struct Sorted {
+    /// Not looked at yet.
+    left: VecDeque<String>,
+    /// See [`Take`].
+    include: BTreeSet<String>,
+    /// For git to do before more files are looked at.
     add: Vec<String>,
     remove: Vec<String>,
     large: BTreeMap<String, Stamp>,
@@ -903,24 +965,44 @@ impl Repo<'_> {
             },
         )?;
         let has_dropped = !dropped.names.is_empty();
-        let (workdir, include) = (self.store.workdir.clone(), how.include.clone());
-        let sorted =
-            on_thread(move || sort_out(&workdir, changed.names, dropped.names, &include)).await?;
-        if !sorted.remove.is_empty() {
-            let args = ["update-index", "-z", "--force-remove", "--stdin"];
-            self.git(&args, nul_separated(&sorted.remove)).await?;
-        }
-        if !sorted.add.is_empty() {
-            let args = [
-                "update-index",
-                "-z",
-                "--add",
-                // It can be gone by now.
-                "--remove",
-                "--replace",
-                "--stdin",
-            ];
-            self.git(&args, nul_separated(&sorted.add)).await?;
+        let is_dropped: BTreeSet<&String> = dropped.names.iter().collect();
+        let mut left: BTreeSet<String> = changed.names.into_iter().collect();
+        left.extend(how.include.iter().cloned());
+        left.retain(|path| !is_dropped.contains(path));
+        let mut sorted = Sorted {
+            left: left.into_iter().collect(),
+            include: how.include.clone(),
+            remove: dropped.names,
+            ..Sorted::default()
+        };
+        loop {
+            let workdir = self.store.workdir.clone();
+            sorted = on_thread(move || {
+                sort_out(&workdir, &mut sorted);
+                sorted
+            })
+            .await?;
+            let remove = std::mem::take(&mut sorted.remove);
+            if !remove.is_empty() {
+                let args = ["update-index", "-z", "--force-remove", "--stdin"];
+                self.git(&args, nul_separated(&remove)).await?;
+            }
+            let add = std::mem::take(&mut sorted.add);
+            if !add.is_empty() {
+                let args = [
+                    "update-index",
+                    "-z",
+                    "--add",
+                    // It can be gone by now.
+                    "--remove",
+                    "--replace",
+                    "--stdin",
+                ];
+                self.git(&args, nul_separated(&add)).await?;
+            }
+            if sorted.left.is_empty() {
+                break;
+            }
         }
         if has_dropped {
             // Git does not list them as ignored while the index has them.
@@ -953,8 +1035,10 @@ impl Repo<'_> {
             let (about, _) = file.split_once('\t')?;
             Some(about.rsplit_once(' ')?.1.to_string())
         };
-        self.check(from_nul_separated(&files).filter_map(sha).collect())
-            .await
+        // No more than that they are there. Git would have to open each one, which alone takes
+        // longer than a snapshot can in a large folder.
+        let shas = from_nul_separated(&files).filter_map(sha).collect();
+        self.check("--batch-check=%(objectname)", shas).await
     }
 
     async fn write_tree(&self, prefix: &str) -> Result<String, Failure> {
@@ -1003,22 +1087,19 @@ impl Repo<'_> {
         Ok(diff)
     }
 
-    /// Fails if one of these contents is gone, as a borrowed one can be.
-    async fn check(&self, shas: BTreeSet<String>) -> Result<(), Failure> {
+    /// Fails if one of these contents is gone, as a borrowed one can be. `how` is the option for
+    /// `git cat-file`.
+    async fn check(&self, how: &str, shas: BTreeSet<String>) -> Result<(), Failure> {
         if shas.is_empty() {
             return Ok(());
         }
         let names: String = shas.iter().map(|sha| format!("{sha}\n")).collect();
-        let found = self
-            .git(&["cat-file", "--batch-check"], names.into_bytes())
-            .await?;
-        if String::from_utf8_lossy(&found)
-            .lines()
-            .all(|line| line.contains(" blob "))
-        {
-            return Ok(());
+        let found = self.git(&["cat-file", how], names.into_bytes()).await?;
+        let found = String::from_utf8_lossy(&found);
+        if found.lines().any(|line| line.ends_with(" missing")) {
+            return Err(Failure::Other(GONE.to_string()));
         }
-        Err(Failure::Other(GONE.to_string()))
+        Ok(())
     }
 }
 
@@ -1046,26 +1127,18 @@ fn unreadable_folders(warnings: &str, prefix: &str) -> impl Iterator<Item = Stri
     })
 }
 
-/// Decides what to do with each of the `changed` files. The `dropped` ones leave the index.
-/// `include` is that of [`Take`].
-fn sort_out(
-    workdir: &Path,
-    changed: Vec<String>,
-    dropped: Vec<String>,
-    include: &BTreeSet<String>,
-) -> Sorted {
-    let dropped: BTreeSet<String> = dropped.into_iter().collect();
-    let mut changed: BTreeSet<String> = changed.into_iter().collect();
-    changed.extend(include.iter().cloned());
-    let mut sorted = Sorted::default();
+/// Decides what to do with each of the files that are `left`, until [`MAX_BATCH`] of them, or
+/// [`MAX_BATCH_BYTES`], are to be added.
+fn sort_out(workdir: &Path, sorted: &mut Sorted) {
     let mut folders = Folders::new(workdir);
-    for path in changed {
+    let mut bytes = 0;
+    while sorted.add.len() < MAX_BATCH
+        && bytes < MAX_BATCH_BYTES
+        && let Some(path) = sorted.left.pop_front()
+    {
         // Git does not look into other repositories.
         if path.ends_with('/') {
             sorted.repositories.insert(path);
-            continue;
-        }
-        if dropped.contains(&path) {
             continue;
         }
         let file = workdir.join(&path);
@@ -1074,6 +1147,7 @@ fn sort_out(
             false => Err(ErrorKind::NotFound.into()),
             true => std::fs::symlink_metadata(&file),
         };
+        let size = meta.as_ref().map_or(0, Metadata::len);
         let add = match meta {
             Ok(meta) if meta.is_symlink() => true,
             Ok(meta) if meta.is_file() && meta.len() > MAX_FILE => {
@@ -1096,16 +1170,15 @@ fn sort_out(
         };
         if add {
             sorted.add.push(path);
+            bytes += size;
             continue;
         }
         let is_there = sorted.large.contains_key(&path) || sorted.unreadable.contains(&path);
-        if include.contains(&path) && !is_there {
+        if sorted.include.contains(&path) && !is_there {
             sorted.absent.insert(path.clone());
         }
         sorted.remove.push(path);
     }
-    sorted.remove.extend(dropped);
-    sorted
 }
 
 fn is_gone(e: &Error) -> bool {
@@ -1157,6 +1230,8 @@ pub enum UndoOutcome {
     Changed(Changed),
     /// This is why.
     Unavailable(String),
+    /// There is no earlier turn in this session, but in the one with this name, which it continues.
+    InEarlierSession(String),
     Cancelled,
 }
 
@@ -1462,6 +1537,11 @@ impl UndoOutcome {
             ),
             Self::Changed(changed) => changed.report(),
             Self::Unavailable(why) => format!("cannot undo: {why}"),
+            Self::InEarlierSession(id) => format!(
+                "cannot undo: {NO_EARLIER_TURN}. It continues session {id}, where /undo works for \
+                 the turns before it; to open that one, use: barehand --resume {} --full",
+                shell_word(id)
+            ),
             Self::Cancelled => "stopped; nothing was undone".to_string(),
         }
     }
@@ -1508,20 +1588,18 @@ struct Request {
     cancel: CancellationToken,
     /// See [`Snapshots`].
     last_task: Option<JoinHandle<()>>,
+    /// The directories of the sessions that this one continues, the last one first.
+    earlier: Vec<PathBuf>,
 }
 
 impl Store {
     async fn undo(&self, mut request: Request) -> Result<UndoOutcome, Failure> {
         let last = request.last_task.take();
-        let ready = async {
-            wait_for(last).await;
-            let lock = self.lock().await?;
-            Ok((self.plan(&request).await?, lock))
-        };
+        let ready = self.locked(BEFORE_LIMIT, last, self.plan(&request));
         let (plan, _lock) = tokio::select! {
             biased;
             () = request.cancel.cancelled() => return Ok(UndoOutcome::Cancelled),
-            ready = limited(BEFORE_LIMIT, ready) => ready?,
+            ready = ready => ready?,
         };
         // From here on it is not stopped halfway.
         match plan {
@@ -1531,11 +1609,28 @@ impl Store {
     }
 
     async fn plan(&self, request: &Request) -> Result<Plan, Failure> {
-        let mut own = self.steps();
-        own.retain(|step| step.session == request.session && step.age() <= MAX_AGE);
+        let mut steps = self.steps();
+        steps.retain(|step| step.age() <= MAX_AGE);
+        let of = |session: &Path| {
+            let steps = steps.iter().filter(|step| step.session == session);
+            steps.cloned().collect::<Vec<_>>()
+        };
+        let own = of(&request.session);
         let step = match next_step(&own, request.calls, request.force) {
             Ok(step) => step.clone(),
-            Err(why) => return Ok(Plan::over(UndoOutcome::Unavailable(why))),
+            Err(why) => {
+                // Those that only talked have nothing to take back.
+                let can_undo = |step: &Step| !step.undone && step.after != After::Same;
+                let has_turns = |dir: &&PathBuf| of(dir).iter().any(can_undo);
+                let earlier = match why == NO_EARLIER_TURN {
+                    true => request.earlier.iter().find(has_turns),
+                    false => None,
+                };
+                return Ok(Plan::over(match earlier.and_then(|dir| dir.file_name()) {
+                    Some(id) => UndoOutcome::InEarlierSession(id.to_string_lossy().into_owned()),
+                    None => UndoOutcome::Unavailable(why),
+                }));
+            }
         };
         let is_turn = |s: &&Step| s.undone && s.undid.is_none() && s.id > step.id;
         let turns_before = own.iter().filter(is_turn).count();
@@ -1649,7 +1744,7 @@ impl Store {
             return nothing(step, not_covered);
         }
         let old = files.iter().filter_map(|(_, blob)| blob.as_ref());
-        repo.check(old.map(|blob| blob.sha.clone()).collect())
+        repo.check("--batch-check", old.map(|blob| blob.sha.clone()).collect())
             .await?;
         Ok(Plan::Restore(Box::new(Restore {
             step,
@@ -2011,11 +2106,11 @@ pub(crate) struct Snapshots {
     /// Takes the snapshot from before the last turn. The next one waits for it, so that steps are
     /// in the order of their turns, and so does `/undo`, which would miss the last one.
     task: Option<JoinHandle<()>>,
-    /// Why there are no more in this session.
+    /// Why no more are taken in this session. `/undo` still works with those that there are.
     off: Option<String>,
     /// Why the last turn has no snapshot from before it.
     missing: Option<String>,
-    /// The last failure the user was told about.
+    /// The failure the user was told about, until a turn has both of its snapshots.
     told: Option<String>,
     /// The stores of other working directories were looked at.
     cleaned_others: bool,
@@ -2070,8 +2165,10 @@ impl Agent {
         if let Some(why) = self.no_snapshots() {
             return Ok(UndoOutcome::Unavailable(why));
         }
+        let session = self.session_path();
         let request = Request {
-            session: self.session_path(),
+            earlier: earlier_sessions(&session),
+            session,
             calls: self.meta().bash_calls,
             force,
             cancel: self.cancel_token(),
@@ -2105,12 +2202,12 @@ impl Agent {
         Ok(outcome)
     }
 
-    /// Why there are no snapshots in this session, whatever happens.
+    /// Why this session never has snapshots.
     fn no_snapshots(&self) -> Option<String> {
         let cfg = self.config();
-        let Some(snapshots) = &self.snapshots else {
+        if self.snapshots.is_none() {
             return Some("snapshots are not turned on".to_string());
-        };
+        }
         if cfg.no_tools {
             return Some("the model has no tools in this session".to_string());
         }
@@ -2129,7 +2226,7 @@ impl Agent {
         if real(self.home()).is_some_and(|home| home == workdir) {
             return Some("there are no snapshots of barehand's own folder".to_string());
         }
-        snapshots.off.clone()
+        None
     }
 
     /// See [`Step::session`].
@@ -2148,12 +2245,13 @@ impl Agent {
 
     /// Starts to take the snapshot from before a turn.
     pub(crate) fn start_snapshot(&mut self) {
-        let is_off = self.no_snapshots().is_some();
-        if let Some(snapshots) = &mut self.snapshots {
-            snapshots.turn = None;
-            snapshots.missing = None;
-        }
-        if is_off {
+        let has_none = self.no_snapshots().is_some();
+        let Some(snapshots) = &mut self.snapshots else {
+            return;
+        };
+        snapshots.turn = None;
+        snapshots.missing = snapshots.off.clone();
+        if has_none || snapshots.off.is_some() {
             return;
         }
         let store = match self.snapshot_store() {
@@ -2168,11 +2266,8 @@ impl Agent {
         let (done, tools_gate) = oneshot::channel();
         let (previous, task) = (snapshots.task.take(), store.clone());
         snapshots.task = Some(tokio::spawn(async move {
-            let begin = async {
-                wait_for(previous).await;
-                task.begin(session, calls).await
-            };
-            let (step, lock) = match limited(BEFORE_LIMIT, begin).await {
+            let begin = task.begin(session, calls);
+            let (step, lock) = match task.locked(BEFORE_LIMIT, previous, begin).await {
                 Ok(begun) => begun,
                 Err(e) => {
                     let _ = done.send(Err(e));
@@ -2246,16 +2341,21 @@ impl Agent {
             }
         };
         let result = tokio::select! {
-            result = limited(AFTER_LIMIT, store.finish(&mut step)) => result,
+            result = store.locked(AFTER_LIMIT, None, store.finish(&mut step)) => result,
             () = stopped => Err(Failure::Other("it was stopped".to_string())),
         };
-        if let Err(e) = result {
-            step.after = After::Unknown;
-            let _ = store.save(&step);
-            self.report_snapshot_failure(format!(
-                "/undo needs --force for this turn, because there is no snapshot from after it: {e}"
-            ));
-        }
+        let Err(e) = result else {
+            if let Some(snapshots) = &mut self.snapshots {
+                // The next failure is news again.
+                snapshots.told = None;
+            }
+            return;
+        };
+        step.after = After::Unknown;
+        let _ = store.save(&step);
+        self.report_snapshot_failure(format!(
+            "/undo needs --force for this turn, because there is no snapshot from after it: {e}"
+        ));
     }
 
     fn report_no_snapshot(&mut self, e: &Failure) {
@@ -2264,7 +2364,7 @@ impl Agent {
             if matches!(e, Failure::TimedOut(_)) {
                 // Every turn would wait as long.
                 why += ", and no more are taken until the session is opened again";
-                snapshots.off = Some(format!("the last snapshot failed: {why}"));
+                snapshots.off = Some(format!("an earlier one failed: {why}"));
             }
             snapshots.missing = Some(why.clone());
         }
@@ -2325,6 +2425,146 @@ mod tests {
             undone,
             undid: None,
         }
+    }
+
+    /// A store in `home`, without anything in it.
+    fn store(home: &Path, name: &str) -> Store {
+        let workdir = home.join(name);
+        std::fs::create_dir_all(&workdir).unwrap();
+        Store::new(&home.join("snapshots"), &workdir, &[]).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_snapshot_that_is_slow_by_itself_counts_as_slow() {
+        let home = tempfile::TempDir::new().unwrap();
+        let store = store(home.path(), "work");
+        let secs = Duration::from_secs;
+        for (waits, takes, expected) in [
+            (0, 29, Ok(())),
+            (0, 31, Err(Failure::TimedOut(BEFORE_LIMIT))),
+            (10, 19, Ok(())),
+            (10, 21, Err(Failure::Busy(BEFORE_LIMIT))),
+            (31, 0, Err(Failure::Busy(BEFORE_LIMIT))),
+        ] {
+            let previous = tokio::spawn(tokio::time::sleep(secs(waits)));
+            let work = async {
+                tokio::time::sleep(secs(takes)).await;
+                Ok(())
+            };
+            let start = Instant::now();
+            let result = store.locked(BEFORE_LIMIT, Some(previous), work).await;
+            let case = format!("waits {waits} s, takes {takes} s");
+            assert_eq!(result.map(|(done, _)| done), expected, "{case}");
+            assert!(start.elapsed() <= BEFORE_LIMIT + secs(1), "{case}");
+            assert!(store.lock_file().unwrap().is_some(), "{case}");
+        }
+    }
+
+    #[test]
+    fn batches_are_limited_by_files_and_by_bytes() {
+        let home = tempfile::TempDir::new().unwrap();
+        let of_1_mb = MAX_BATCH_BYTES / MAX_FILE;
+        let mut sorted = Sorted::default();
+        for i in 0..of_1_mb + 1 {
+            let name = format!("{i:03}");
+            let file = File::create(home.path().join(&name)).unwrap();
+            // Takes no space.
+            file.set_len(MAX_FILE).unwrap();
+            sorted.left.push_back(name);
+        }
+        let first = sorted.left[0].clone();
+        sorted.left.extend(vec![first; MAX_BATCH]);
+        sorted.left.push_back("gone".to_string());
+        let mut sizes = Vec::new();
+        while !sorted.left.is_empty() {
+            sort_out(home.path(), &mut sorted);
+            sizes.push(std::mem::take(&mut sorted.add).len());
+        }
+        assert_eq!(sizes[0] as u64, of_1_mb);
+        assert_eq!(
+            sizes.iter().sum::<usize>() as u64,
+            of_1_mb + 1 + MAX_BATCH as u64
+        );
+        assert_eq!(sorted.remove, ["gone"]);
+
+        File::create(home.path().join("empty")).unwrap();
+        sorted.left.extend(vec!["empty".to_string(); MAX_BATCH + 1]);
+        sort_out(home.path(), &mut sorted);
+        assert_eq!((sorted.add.len(), sorted.left.len()), (MAX_BATCH, 1));
+    }
+
+    /// The names in the index of `repo`.
+    async fn in_index(repo: &Repo<'_>) -> usize {
+        repo.list(&["--cached"]).await.unwrap().names.len()
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_is_not_done_leaves_its_part_to_the_next_one() {
+        let home = tempfile::TempDir::new().unwrap();
+        let store = store(home.path(), "work");
+        for i in 0..MAX_BATCH {
+            File::create(store.workdir.join(format!("{i:04}"))).unwrap();
+        }
+        // In the second batch.
+        std::fs::write(store.workdir.join("last"), "x\n").unwrap();
+        let project = Project::of(&store.workdir).await.unwrap();
+        store.prepare(&project).await.unwrap();
+        // Its contents cannot be saved, because this is no folder.
+        let sha = "587be6b4c3f93f93c489c0111bba5596147a26cb";
+        let in_the_way = store.git_dir().join("objects").join(&sha[..2]);
+        std::fs::write(&in_the_way, "").unwrap();
+        let repo = store.repo(&project.root);
+        repo.try_take(&Take::before()).await.unwrap_err();
+        assert_eq!(in_index(&repo).await, MAX_BATCH);
+
+        std::fs::remove_file(&in_the_way).unwrap();
+        let listed = repo.list(&["--others", "--modified", "--deleted"]);
+        assert_eq!(listed.await.unwrap().names, ["last"]);
+        repo.try_take(&Take::before()).await.unwrap();
+        assert_eq!(in_index(&repo).await, MAX_BATCH + 1);
+        assert!(in_the_way.join(&sha[2..]).is_file());
+    }
+
+    #[tokio::test]
+    async fn the_start_of_a_first_snapshot_is_kept_as_long_as_a_turn() {
+        let home = tempfile::TempDir::new().unwrap();
+        let days = |n: u64| SystemTime::now() - Duration::from_secs(n * 24 * 60 * 60);
+        let with_index = |name: &str, age| {
+            let store = store(home.path(), name);
+            std::fs::create_dir_all(store.git_dir()).unwrap();
+            let index = File::create(store.git_dir().join("index.0")).unwrap();
+            index.set_modified(days(age)).unwrap();
+            store
+        };
+        let recent = with_index("recent", 6);
+        let old = with_index("old", 8);
+        let empty = store(home.path(), "empty");
+        std::fs::create_dir_all(empty.git_dir()).unwrap();
+        // A git that was killed before it had saved anything.
+        File::create(empty.git_dir().join("index.0.lock")).unwrap();
+        store(home.path(), "work").clean_others().await;
+        assert!(recent.git_dir().join("index.0").exists());
+        assert!(!old.dir.exists());
+        assert!(!empty.dir.exists());
+    }
+
+    #[tokio::test]
+    async fn the_last_index_of_another_folder_stays_when_its_old_turns_go() {
+        let home = tempfile::TempDir::new().unwrap();
+        let other = store(home.path(), "other");
+        std::fs::create_dir_all(other.git_dir()).unwrap();
+        let day = 24 * 60 * 60 * 1_000;
+        for days in [8, 1] {
+            let id = format!("{:015}-00000000", now_ms() - days * day);
+            other.save(&step(&id, 0, Some(1), false)).unwrap();
+            let index = File::create(other.git_dir().join(format!("index.{days}"))).unwrap();
+            let written = SystemTime::now() - Duration::from_millis(days * day);
+            index.set_modified(written).unwrap();
+        }
+        store(home.path(), "work").clean_others().await;
+        assert_eq!(other.step_ids().len(), 1);
+        assert!(other.git_dir().join("index.1").exists());
+        assert!(!other.git_dir().join("index.8").exists());
     }
 
     #[test]

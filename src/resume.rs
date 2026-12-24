@@ -230,9 +230,10 @@ pub fn continued_in(session_dir: &Path) -> Option<String> {
     linked(session_dir, CONTINUED_IN)
 }
 
-/// Follows the links in `keys` from the session in `dir` to the last one that exists.
-fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
-    let mut seen = vec![dir];
+/// The session in `dir`, and those that the links in `keys` lead to from there, as far as they
+/// exist.
+fn chain(dir: &Path, keys: &[&str]) -> Vec<PathBuf> {
+    let mut seen = vec![dir.to_path_buf()];
     loop {
         let last = &seen[seen.len() - 1];
         let next = keys
@@ -243,15 +244,28 @@ fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
             .filter(|next| next.join(".state").join("meta.json").is_file() && !seen.contains(next));
         match next {
             Some(next) => seen.push(next),
-            None => return last.clone(),
+            None => return seen,
         }
     }
+}
+
+/// Follows the links in `keys` from the session in `dir` to the last one that exists.
+fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
+    chain(&dir, keys).pop().unwrap_or(dir)
 }
 
 /// The end of the chain of sessions that starts with the one in `dir`.
 pub fn end_of_chain(dir: PathBuf) -> PathBuf {
     follow(dir, &[CONTINUED_IN])
 }
+
+/// The directories of the sessions that the one in `dir` continues, the last one first.
+pub(crate) fn earlier_sessions(dir: &Path) -> Vec<PathBuf> {
+    chain(dir, &[RESUMED_FROM]).split_off(1)
+}
+
+/// The link to the session that this one continues.
+pub(crate) const RESUMED_FROM: &str = "resumed_from";
 
 /// The link to the session that continues this one.
 const CONTINUED_IN: &str = "continued_in";

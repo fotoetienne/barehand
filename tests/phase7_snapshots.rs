@@ -11,6 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -690,39 +691,114 @@ async fn a_failed_snapshot_is_reported_and_the_turn_goes_on() {
     assert_eq!(read(&work, "f"), "3\n");
 }
 
+/// An agent whose clock jumps ahead while a command waits for the snapshot, when the flag is set.
+fn agent_that_skips_time(env: &Env) -> (Agent, Arc<AtomicBool>) {
+    let builder = Agent::create(env.root.path().join("sessions"), env.cfg());
+    let events = env.events.clone();
+    let is_slow = Arc::new(AtomicBool::new(false));
+    let flag = is_slow.clone();
+    let on_event = move |event| {
+        match &event {
+            AgentEvent::ToolCall { .. } if flag.load(Ordering::Relaxed) => tokio::time::pause(),
+            AgentEvent::Recovery { .. } => tokio::time::resume(),
+            _ => {}
+        }
+        events.lock().unwrap().push(event);
+    };
+    let builder = env.customize(builder).on_event(on_event);
+    (builder.build().unwrap(), is_slow)
+}
+
+/// Makes every git that lists the files of `work` wait forever, until the file that this returns
+/// is removed: nobody writes to that pipe.
+fn make_git_hang(work: &Path) -> PathBuf {
+    let rules = work.join(".gitignore");
+    let status = Command::new("mkfifo").arg(&rules).status().unwrap();
+    assert!(status.success());
+    rules
+}
+
 #[tokio::test]
 async fn a_snapshot_that_takes_too_long_is_given_up_with_all_later_ones() {
     let env = Env::new(turns(&["echo 2 > f", "echo 3 > f"])).await;
     let work = env.work();
-    let builder = Agent::create(env.root.path().join("sessions"), env.cfg());
-    let events = env.events.clone();
-    let mut agent = env
-        .customize(builder)
-        .on_event(move |event| {
-            // The clock jumps ahead when all that is left is to wait for the snapshot.
-            match &event {
-                AgentEvent::ToolCall { turn: 1, .. } => tokio::time::pause(),
-                AgentEvent::Recovery { .. } => tokio::time::resume(),
-                _ => {}
-            }
-            events.lock().unwrap().push(event);
-        })
-        .build()
-        .unwrap();
-    let held = env.hold_store();
+    let (mut agent, is_slow) = agent_that_skips_time(&env);
+    let slow = make_git_hang(&work);
+    is_slow.store(true, Ordering::Relaxed);
     turn(&mut agent).await;
     assert_eq!(read(&work, "f"), "2\n");
     let [failure] = &env.failures()[..] else {
         panic!("{:?}", env.failures());
     };
     assert!(failure.contains("more than 30 seconds"), "{failure}");
+    assert!(failure.contains("no more are taken"), "{failure}");
     // Does not wait again.
+    is_slow.store(false, Ordering::Relaxed);
     turn(&mut agent).await;
     assert_eq!(read(&work, "f"), "3\n");
     assert_eq!(env.failures().len(), 1);
-    drop(held);
+    std::fs::remove_file(slow).unwrap();
     let said = unavailable(undo(&mut agent).await);
     assert!(said.contains("more than 30 seconds"), "{said}");
+}
+
+#[tokio::test]
+async fn a_wait_for_another_session_does_not_stop_later_snapshots() {
+    let commands = ["echo 2 > f", "echo 3 > f", "echo 4 > f"];
+    let env = Env::new(turns(&commands)).await;
+    let work = env.work();
+    let (mut agent, is_slow) = agent_that_skips_time(&env);
+    let held = env.hold_store();
+    is_slow.store(true, Ordering::Relaxed);
+    turn(&mut agent).await;
+    assert_eq!(read(&work, "f"), "2\n");
+    let [failure] = &env.failures()[..] else {
+        panic!("{:?}", env.failures());
+    };
+    assert!(failure.contains("were in use"), "{failure}");
+    assert!(!failure.contains("no more are taken"), "{failure}");
+    drop(held);
+
+    is_slow.store(false, Ordering::Relaxed);
+    turn(&mut agent).await;
+    assert_eq!(env.failures().len(), 1);
+    undone(undo(&mut agent).await);
+    assert_eq!(read(&work, "f"), "2\n");
+
+    // Is reported again, since there was a snapshot in between.
+    let held = env.hold_store();
+    is_slow.store(true, Ordering::Relaxed);
+    turn(&mut agent).await;
+    assert_eq!(read(&work, "f"), "4\n");
+    assert_eq!(env.failures().len(), 2);
+    drop(held);
+}
+
+#[tokio::test]
+async fn turns_from_before_a_slow_snapshot_can_be_undone() {
+    let slow = say("ok").delay(Duration::from_secs(32));
+    let env = Env::new([turns(&["echo 2 > f"]), vec![slow]].concat()).await;
+    let work = env.work();
+    write(&work, "f", "1\n");
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    let slow = make_git_hang(&work);
+    let watch = async {
+        after_request(&env, 3).await;
+        // Jumps past the limit, and then waits for the reply.
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        tokio::time::resume();
+    };
+    tokio::join!(turn(&mut agent), watch);
+    let [failure] = &env.failures()[..] else {
+        panic!("{:?}", env.failures());
+    };
+    assert!(failure.contains("no more are taken"), "{failure}");
+    std::fs::remove_file(slow).unwrap();
+    // The last turn ran no command.
+    undone(undo(&mut agent).await);
+    assert_eq!(read(&work, "f"), "1\n");
 }
 
 // ----- files changed after the turn -----
@@ -1337,6 +1413,40 @@ async fn undo_is_about_the_turns_of_its_own_session() {
 // ----- what the model is told -----
 
 #[tokio::test]
+async fn a_fresh_session_says_where_the_earlier_turns_can_be_undone() {
+    let replies = [turns(&["echo 2 > f"]), vec![say("hi")]].concat();
+    let env = Env::new(replies).await;
+    write(&env.work(), "f", "1\n");
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    let fresh = |agent: &mut Agent| {
+        let fresh = agent.continue_if_cold(ColdPolicy::Fresh, |b| env.customize(b));
+        fresh.unwrap().unwrap().0
+    };
+    let mut second = fresh(&mut agent);
+    turn(&mut second).await;
+    let mut third = fresh(&mut second);
+    let id = agent.session().dir.file_name().unwrap().to_str().unwrap();
+    // The one in between has only talked.
+    let outcome = undo(&mut third).await;
+    let said = outcome.report();
+    assert_eq!(outcome, UndoOutcome::InEarlierSession(id.to_string()));
+    assert!(said.contains("no earlier turn in this session"), "{said}");
+    assert!(said.contains(&format!("--resume {id} --full")), "{said}");
+    assert!(matches!(
+        undo(&mut second).await,
+        UndoOutcome::NothingToUndo(_)
+    ));
+    let outcome = undo(&mut second).await;
+    assert_eq!(outcome, UndoOutcome::InEarlierSession(id.to_string()));
+    assert_eq!(read(&env.work(), "f"), "2\n");
+    undone(undo(&mut agent).await);
+    // There is nothing left.
+    let said = unavailable(undo(&mut third).await);
+    assert!(said.contains("no earlier turn in this session"), "{said}");
+}
+
+#[tokio::test]
 async fn the_next_request_ends_with_a_note_and_is_otherwise_the_same() {
     let env = Env::new([turns(&["echo 2 > f; echo 2 > g"]), vec![say("ok"); 2]].concat()).await;
     write(&env.work(), "f", "1\n");
@@ -1490,7 +1600,7 @@ fn ms_ago(days: u64) -> u128 {
     (now - Duration::from_secs(days * 24 * 60 * 60)).as_millis()
 }
 
-/// Makes the only step of `store` this old.
+/// Makes the only step of `store` this old, and its index.
 fn make_older(store: &Path, days: u64) {
     let steps = store.join("turns");
     let [name] = &names(&steps)[..] else {
@@ -1498,6 +1608,12 @@ fn make_older(store: &Path, days: u64) {
     };
     let new = format!("{:015}-00000000.json", ms_ago(days));
     std::fs::rename(steps.join(name), steps.join(new)).unwrap();
+    let git = store.join("git");
+    for index in names(&git).iter().filter(|n| n.starts_with("index.")) {
+        let index = File::options().write(true).open(git.join(index)).unwrap();
+        let age = Duration::from_secs(days * 24 * 60 * 60);
+        index.set_modified(SystemTime::now() - age).unwrap();
+    }
 }
 
 /// Waits until the task that cleans up is over. It holds the lock of the store.
@@ -1600,7 +1716,7 @@ async fn snapshots_are_kept_for_7_days() {
 
 #[tokio::test]
 async fn what_an_undo_has_replaced_outlives_the_turn() {
-    let env = Env::new(turns(&["echo 2 > f", "true"])).await;
+    let env = Env::new(turns(&["echo 2 > f", "true", "true"])).await;
     let mut agent = env.agent();
     turn(&mut agent).await;
     // The undo comes just before its limit.
@@ -1614,6 +1730,8 @@ async fn what_an_undo_has_replaced_outlives_the_turn() {
     std::fs::rename(turns.join(old), turns.join(&older)).unwrap();
     turn(&mut agent).await;
     wait_for(|| !env.steps().contains(&older)).await;
+    // By now, all turns that are left are younger than the undo.
+    turn(&mut agent).await;
     // The lock is free once the clean-up is over.
     drop(env.hold_store());
     let folder = get_back(&done.get_back);

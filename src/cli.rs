@@ -1544,7 +1544,17 @@ async fn run_async(opts: Options) -> i32 {
         let mut skill = None;
         if let Some(cmd) = as_command(line, &reader).filter(|_| !is_initial) {
             let exact = resuming.exact();
-            match command(&ui, &mut agent, cmd, exact, &mut input, &mut signals).await {
+            let can_go_back = undo.is_some() && can_reopen(&agent);
+            let command = command(
+                &ui,
+                &mut agent,
+                cmd,
+                exact,
+                can_go_back,
+                &mut input,
+                &mut signals,
+            );
+            match command.await {
                 Command::Continue => {}
                 Command::Terminate(sig) => {
                     save_left_over(&mut agent);
@@ -2784,12 +2794,13 @@ fn open_listed(ui: &Ui, agent: &Agent, dir: PathBuf, exact: bool) -> Command {
     Command::Switch(Target::Dir(dir))
 }
 
-/// `exact` is [`Start::Resume`]'s, for `/resume`.
+/// `exact` is [`Start::Resume`]'s, for `/resume`. `can_go_back` is whether `/reopen` would work.
 async fn command(
     ui: &Ui,
     agent: &mut Agent,
     cmd: &str,
     exact: bool,
+    can_go_back: bool,
     input: &mut Input,
     signals: &mut Signals,
 ) -> Command {
@@ -2854,8 +2865,8 @@ async fn command(
             Command::Continue
         }
         Builtin::Undo => match args[..] {
-            [] => undo_command(ui, agent, false, input, signals).await,
-            ["--force"] => undo_command(ui, agent, true, input, signals).await,
+            [] => undo_command(ui, agent, false, can_go_back, input, signals).await,
+            ["--force"] => undo_command(ui, agent, true, can_go_back, input, signals).await,
             _ => {
                 try_eprintln!("barehand: usage: /undo [--force]");
                 Command::Continue
@@ -3055,6 +3066,7 @@ async fn undo_command(
     ui: &Ui,
     agent: &mut Agent,
     force: bool,
+    can_go_back: bool,
     input: &Input,
     signals: &mut Signals,
 ) -> Command {
@@ -3062,7 +3074,15 @@ async fn undo_command(
     let (result, stopped) = stoppable(agent.undo(force), &cancel, input, signals).await;
     match result {
         Ok(outcome @ UndoOutcome::Undone(_)) => ui.printer.line(&sanitize(&outcome.report())),
-        Ok(outcome) => try_eprintln!("barehand: {}", sanitize(&outcome.report())),
+        Ok(outcome) => {
+            try_eprintln!("barehand: {}", sanitize(&outcome.report()));
+            if can_go_back && matches!(outcome, UndoOutcome::InEarlierSession(_)) {
+                try_eprintln!(
+                    "barehand: /reopen goes back to the session before this one, but sends your \
+                     messages there again"
+                );
+            }
+        }
         Err(e) => try_eprintln!("barehand: /undo: {}", sanitize(&e.to_string())),
     }
     if let Some(sig) = stopped.filter(|sig| sig.ends_session()) {
