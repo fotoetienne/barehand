@@ -70,8 +70,8 @@ VARIABLES
     mem_pending,             \* After a failed save: an edit is pending in process A's memory (BOOL)
     facts,                   \* What process A would save in meta.json about transcript.json while its memory is
                              \* ahead of that file (saved_facts), or NoFacts
-    own_meta,                \* Process A knows that it may have left meta.json with the transcript_sha that is
-                             \* there now (is_own_save) (BOOL)
+    own_meta,                \* Process A knows that the meta.json that is there now may be from one of its own
+                             \* saves (is_own_save) (BOOL)
     status_saved,            \* Ghost: after a failed save, the last write of meta.json was that of `finish` (BOOL)
     foreign                  \* Ghost: transcript.json holds an edit that no save has replaced yet (BOOL)
 
@@ -560,8 +560,10 @@ AsideWriteMeta ==
 
 AgainPhases == {"save_failed", "again_tr", "again_meta", "again_clear"}
 
-\* The transcript_sha that process A may have left in meta.json (meta_shas), as far as it is there,
-\* once it has tried to write `shas`. Until such a write works, the one from before counts as well.
+\* The transcript_sha of the saves that process A may have left in meta.json (meta_saves), as far as
+\* it is there, once it has tried to write `shas`. Until such a write works, the one from before
+\* counts as well. The process tells saves apart by their save_id. The hash is enough here, where
+\* nobody else saves anything after a failed save.
 OwnShas(shas) == shas \cup (IF own_meta THEN {d_meta_sha} ELSE {})
 
 \* What the memory of process A says from a failed save on. `replaced`: transcript.json holds its
