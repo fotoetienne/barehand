@@ -19,6 +19,7 @@ use crate::agent::{Agent, AgentError, calls_of};
 use crate::config::ProviderKind;
 use crate::digest::{texts, tool_outputs, without_context};
 use crate::events::{AgentEvent, COMPACTED, COMPACTING, COMPACTION_FAILED};
+use crate::extensions::progress::REMINDER;
 use crate::meter::group_digits;
 use crate::session::{sha256_hex, write_bytes_atomic};
 use crate::transcript::{TranscriptStore, estimate_items_tokens, image_paths};
@@ -525,7 +526,8 @@ fn as_text(items: &[Value], max_output: usize) -> String {
             match role {
                 "assistant" => add("assistant", &middle_truncate_utf8(text, MAX_MESSAGE, CUT)),
                 "user" if text.starts_with(SUMMARY_MARKER) => add("earlier summary", text),
-                "user" if text.starts_with("[harness] turn ") => {}
+                // Status lines, and requests for a note that are long answered.
+                "user" if text.starts_with("[harness] turn ") || *text == REMINDER => {}
                 "user" => {
                     let text = match index {
                         0 => without_context(text, parts.len() == 1),
@@ -737,6 +739,7 @@ mod tests {
             }];
             let (mut items, _) = history(format, &steps);
             items.insert(1, user(format, &format!("{SUMMARY_MARKER} old facts")));
+            items.push(user(format, REMINDER));
             let text = conversation(&items, 100_000);
             for part in [
                 "[earlier summary]\n",
@@ -749,6 +752,7 @@ mod tests {
                 assert!(text.contains(part), "{format:?} {part}: {text}");
             }
             assert!(!text.contains("[harness] turn"), "{text}");
+            assert!(!text.contains(REMINDER), "{text}");
         }
     }
 

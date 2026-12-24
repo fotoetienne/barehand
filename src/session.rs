@@ -15,8 +15,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::{
-    Config, ConfigError, Meta, PromptOverride, append_to_prompt, parse_config_slice,
-    render_session_prompt, retarget_replacement, strip_appended, strip_user_level_keys,
+    CONFIG_VERSION, CONFIG_VERSION_KEY, Config, ConfigError, Meta, PromptOverride,
+    append_to_prompt, parse_config_slice, render_session_prompt, retarget_replacement,
+    strip_appended, strip_user_level_keys,
 };
 use crate::resume::{PriorSession, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json};
 use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
@@ -693,10 +694,16 @@ impl Session {
         let parent_config = match std::fs::read(parent_dir.join("config.json")) {
             Ok(bytes) => {
                 let mut value = parse_config_slice(&bytes)?;
-                if strip_user_level_keys(&mut value).is_empty() {
-                    Some(CopiedConfig::Verbatim(bytes))
-                } else {
+                let mut changed = !strip_user_level_keys(&mut value).is_empty();
+                // The fork is one that barehand creates, but what is set here, the user has set.
+                if !meta.created_by_barehand() && value.get(CONFIG_VERSION_KEY).is_none() {
+                    value[CONFIG_VERSION_KEY] = CONFIG_VERSION.into();
+                    changed = true;
+                }
+                if changed {
                     Some(CopiedConfig::Sanitized(value))
+                } else {
+                    Some(CopiedConfig::Verbatim(bytes))
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,

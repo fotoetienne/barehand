@@ -1266,22 +1266,12 @@ impl Env {
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_without_an_effect_give_one_warning_each() {
     let mcp = json!({"mcp_servers": {"demo-srv": {"command": "x", "env": {"K": "hunter2"}}}});
-    let cases: [(Value, &[&str], &[&str]); 7] = [
+    let cases: [(Value, &[&str], &[&str]); 5] = [
         (mcp.clone(), &[], &["mcp_servers"]),
         (mcp, &["--no-tools"], &[]),
         (json!({"mcp_servers": {}}), &[], &[]),
         (
             json!({"compaction": {"enabled": true}, "progress_updates": true}),
-            &[],
-            &["progress_updates"],
-        ),
-        (
-            json!({"progress_updates": true}),
-            &["--no-tools"],
-            &["progress_updates"],
-        ),
-        (
-            json!({"compaction": {"enabled": false}, "progress_updates": false}),
             &[],
             &[],
         ),
@@ -1319,7 +1309,7 @@ async fn settings_without_an_effect_give_one_warning_each() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_session_does_not_repeat_the_warning_about_a_setting_without_an_effect() {
     let env = Env::new(vec![]).await;
-    env.write_home_config_with(&json!({"progress_updates": true}));
+    env.write_home_config_with(&json!({"mcp_servers": {"demo-srv": {"command": "x"}}}));
     let mut p = env.spawn(&[]);
     p.wait_for("barehand: session ", 1).await;
     p.send("/new");

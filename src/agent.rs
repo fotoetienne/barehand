@@ -38,6 +38,7 @@ use crate::events::{
     UsageTotals, summarize_output,
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
+use crate::extensions::progress::{REMINDER, Silence};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
@@ -2230,6 +2231,7 @@ impl Agent {
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
+        let mut silence = Silence::new(Instant::now());
         self.session.meta.status = SessionStatus::Running;
         self.session.meta.finish_summary = None;
         let meta_path = self.session.meta_path();
@@ -2274,6 +2276,12 @@ impl Agent {
                     self.commit(false)?;
                     return self.stop_reporting(status, text);
                 }
+            }
+            // Last, so that it ends the request and does not count toward the compaction limit. Like
+            // a queued message, it is saved with the reply.
+            if self.wants_reminders() && silence.take_reminder(Instant::now()) {
+                let item = self.harness_message(REMINDER);
+                self.push_item(item);
             }
 
             // Steps 4 to 8: the bounded inner loop around the model call.
@@ -2428,6 +2436,7 @@ impl Agent {
                     text: reply_text.clone(),
                 });
             }
+            silence.after_reply(&reply_text, Instant::now());
             self.store.items.extend(new_items.iter().cloned());
             if resp.status == ResponseStatus::Incomplete {
                 let details = resp

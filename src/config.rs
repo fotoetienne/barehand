@@ -93,10 +93,11 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "presets",
 ];
 
-/// A key that barehand writes to the `config.json` of every session it creates, and that hardly
-/// anyone sets by hand. It tells such a file, which has the defaults in it, from one that the user
-/// wrote for a container.
-const SAVED_CONFIG_KEY: &str = "cache_stride";
+/// In the `config.json` of a session that barehand created: which defaults it saved there. Without
+/// it, an interactive session has `progress_updates: true`, whether or not the user set that. From
+/// [`CONFIG_VERSION`] 1 on, only the user turns it on.
+pub(crate) const CONFIG_VERSION_KEY: &str = "config_version";
+pub(crate) const CONFIG_VERSION: u64 = 1;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -124,9 +125,6 @@ pub struct LoadedConfig {
     /// The custom headers that may go to `config.provider`, as recorded when the session's
     /// provider was switched. Empty for a session that never switched.
     pub confirmed_headers: ConfirmedHeaders,
-    /// `config.progress_updates` is on because the user set it, not because it is the default of
-    /// interactive sessions.
-    pub progress_updates_set: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -474,6 +472,14 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// Whether barehand created the directory of the session, which it names after the session. One
+    /// that the user made for a container run has a name of its own.
+    pub(crate) fn created_by_barehand(&self) -> bool {
+        let transcript = self.prompt_transcript_path.as_ref().map(Path::new);
+        let dir = transcript.and_then(Path::parent).and_then(Path::file_name);
+        dir.is_some_and(|name| name == self.session_id.as_str())
+    }
+
     pub fn new(session_id: String, cache_key: String, now_ts: f64, auth: Option<String>) -> Self {
         Self {
             turn: 0,
@@ -929,6 +935,7 @@ pub struct Config {
     pub pricing_per_token: BTreeMap<String, PricingRate>,
     pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
     pub compaction: CompactionConfig,
+    /// Ask the model for a short note when it has written no text for a while.
     pub progress_updates: bool,
     pub request_max_retries: u32,
     pub stream_max_retries: u32,
@@ -1015,7 +1022,7 @@ impl Config {
             pricing_per_token: BTreeMap::new(),
             shell_environment_policy: None,
             compaction: CompactionConfig::default(),
-            progress_updates: interactive,
+            progress_updates: false,
             request_max_retries: 4,
             stream_max_retries: 5,
             unbounded_connection_retries: true,
@@ -1094,12 +1101,8 @@ impl Config {
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
         let mut base = Self::defaults(interactive);
-        let turns_on_progress = |overlay: &Value| overlay["progress_updates"] == true;
-        let mut progress_updates_set = false;
         if let Some(raw) = user_raw {
             let mut overlay = parse_config_object(raw)?;
-            // Also in a copy of a session's file: here the value is for every session.
-            progress_updates_set |= turns_on_progress(&overlay);
             // The file may be a copy of a session's. Removed before it is read, so that an invalid
             // value has no effect either.
             if let Some(map) = overlay.as_object_mut() {
@@ -1123,8 +1126,6 @@ impl Config {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();
                 }
-                progress_updates_set |=
-                    turns_on_progress(&overlay) && overlay.get(SAVED_CONFIG_KEY).is_none();
                 base.apply_json_overlay(overlay)?
             }
             None => base,
@@ -1132,7 +1133,6 @@ impl Config {
         // A safety setting: every session saves a value, and it must not undo the user's.
         config.no_tools |= user_no_tools;
         Ok(LoadedConfig {
-            progress_updates_set: progress_updates_set && config.progress_updates,
             config,
             warnings,
             switched_from: None,
@@ -1156,10 +1156,12 @@ impl Config {
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
         let user_raw = read_optional_file(&barehand_home.join("config.json"))?;
-        let session_raw = match session_dir {
-            Some(dir) => read_optional_file(&dir.join("config.json"))?,
-            None => None,
-        };
+        let mut session_raw = None;
+        if let Some(dir) = session_dir
+            && let Some(raw) = read_optional_file(&dir.join("config.json"))?
+        {
+            session_raw = Some(without_old_progress_default(raw, dir)?);
+        }
         let mut loaded =
             Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)?;
         if let Some(dir) = session_dir
@@ -1259,15 +1261,19 @@ impl Config {
         strip_user_level_keys(&mut value);
         if let Some(map) = value.as_object_mut() {
             map.shift_remove("extra_headers");
+            map.insert(CONFIG_VERSION_KEY.into(), CONFIG_VERSION.into());
         }
         Ok(value)
     }
 
-    /// The configuration for display by another program: [`Self::to_session_json`] plus the
-    /// names of `extra_headers`, with every value that may be a credential replaced by
+    /// The configuration for display by another program: the settings of [`Self::to_session_json`]
+    /// plus the names of `extra_headers`, with every value that may be a credential replaced by
     /// `<redacted>`.
     pub fn to_redacted_json(&self) -> Result<Value, ConfigError> {
         let mut value = self.to_session_json()?;
+        if let Some(map) = value.as_object_mut() {
+            map.shift_remove(CONFIG_VERSION_KEY);
+        }
         let headers = self.extra_headers.keys();
         value["extra_headers"] = headers
             .map(|name| (name.clone(), Value::from(REDACTED)))
@@ -1624,6 +1630,28 @@ pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
         }
     }
     stripped
+}
+
+/// `raw`, the `config.json` of the session in `dir`, without the `progress_updates: true` that an
+/// earlier version saved there as the default of interactive sessions. The user-level file then
+/// decides. In a directory that barehand did not create, the user wrote the file, so it stays.
+fn without_old_progress_default(raw: String, dir: &Path) -> Result<String, ConfigError> {
+    // An invalid file is reported when it is loaded.
+    let Ok(Value::Object(mut map)) = parse_config_object(&raw) else {
+        return Ok(raw);
+    };
+    if map.contains_key(CONFIG_VERSION_KEY)
+        || map.get("progress_updates") != Some(&Value::Bool(true))
+    {
+        return Ok(raw);
+    }
+    let meta = read_optional_file(&dir.join(".state").join("meta.json"))?;
+    let meta = meta.and_then(|meta| serde_json::from_str::<Meta>(&meta).ok());
+    if !meta.is_some_and(|meta| meta.created_by_barehand()) {
+        return Ok(raw);
+    }
+    map.shift_remove("progress_updates");
+    Ok(Value::Object(map).to_string())
 }
 
 /// Rejects an `extra_headers` that is not an object of strings. Serde would too, but its
@@ -2567,6 +2595,9 @@ mod tests {
         assert_eq!(v["request_extra"]["max_tokens"], 5);
         assert_eq!(v["request_extra"]["prompt_cache_key"], "k");
         assert_eq!(v["shell_environment_policy"]["inherit"], "core");
+        // Only for a session's file.
+        assert!(v.get("config_version").is_none(), "{v}");
+        assert_eq!(cfg.to_session_json().unwrap()["config_version"], 1);
 
         // An ordinary URL is shown as it was written.
         cfg.api_base = Some("http://127.0.0.1:1".into());
