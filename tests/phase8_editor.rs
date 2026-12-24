@@ -2308,7 +2308,7 @@ async fn unsaved_messages_are_saved_before_the_session_is_left() {
         let good = std::fs::read(&path).unwrap();
         std::fs::write(&path, "{oops").unwrap();
         term.keys(CTRL_C);
-        term.shows("queued messages could not be saved").await;
+        term.shows("messages could not be saved").await;
         term.prompt(2).await;
         if repaired {
             std::fs::write(&path, good).unwrap();

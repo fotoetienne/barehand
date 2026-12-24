@@ -1029,7 +1029,7 @@ async fn messages_behind_an_unreadable_edit_are_reported_and_kept() {
         p.send(json!({"type": "cancel"}));
         assert_eq!(p.idle(1).await["status"], "interrupted");
         let error = p.wait("error").await["message"].to_string();
-        assert!(error.contains("queued messages"), "{error}");
+        assert!(error.contains("messages could not be saved"), "{error}");
         if repaired {
             std::fs::write(&path, good).unwrap();
         }
@@ -1084,7 +1084,12 @@ async fn a_shutdown_that_cannot_save_queued_messages_exits_1() {
     assert_eq!(code, Some(1));
     let end = p.ended(1).await;
     assert_eq!(end["status"], "error");
-    assert!(end["summary"].as_str().unwrap().contains("queued messages"));
+    assert!(
+        end["summary"]
+            .as_str()
+            .unwrap()
+            .contains("messages could not be saved")
+    );
 }
 
 // ----- the same events as --json -----

@@ -28,8 +28,10 @@
 //!   `meta.json` (new SHA), then remove `inflight.json`.
 //! - acceptance, `confirm_accepted`: a clean save that promotes `last_good`. If an edit was
 //!   pending, a clean `meta.json` with a blank SHA goes between `transcript.json` and
-//!   `last_good`, so `last_good` never changes while `meta.json` on disk is pending (a
+//!   `last_good`, so `last_good` does not change while `meta.json` on disk is pending (a
 //!   pending `meta.json` would otherwise carry `prev_cache_anchors` for the old `last_good`).
+//!   After a rollback or an undone compaction that could not be saved, it can: the new
+//!   `last_good` then begins with the restored history, which these anchors fit.
 //!
 //!   In all of these, `transcript.json` is compared right before it is replaced with what this
 //!   store last read or wrote. An edit found then is copied to `replaced_edit.<hash>.json`, and
@@ -52,8 +54,8 @@
 //! `last_good`) lives only in memory. Before any edit it already collects every item this
 //! process saved since the last accepted transcript, so an edit adopted later rolls back to
 //! those items too. Adopting another process's turn ([`TranscriptStore::adopt_disk_transcript`])
-//! empties it, except for items that could not be saved, and so does a restart, so a rejected edit after a restart
-//! rolls back to `last_good` plus only what that restart's own recovery added (through
+//! empties it, and so does a restart, so a rejected edit after a restart rolls back to
+//! `last_good` plus only what that restart's own recovery added (through
 //! [`TranscriptStore::append_pending_tail`]). The store itself does not merge `inflight.json`:
 //! recovery returns the calls it records, and `Agent::start` then merges those the transcript
 //! lacks into the transcript and the tail, with their synthetic results and a harness note
@@ -178,6 +180,15 @@ pub struct Recovered {
     /// `Agent::start` merges the items the transcript lacks into the transcript and the
     /// pending tail and adds a harness note telling the model these commands may have run.
     pub interrupted: Vec<Value>,
+}
+
+/// The history that [`TranscriptStore::adopt_disk_transcript`] replaced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnHistory {
+    /// The part that counts as saved.
+    pub saved: Vec<Value>,
+    /// The items after that, which could not be saved.
+    pub unsaved: Vec<Value>,
 }
 
 type CrashHook = Box<dyn FnMut(CrashPoint) -> bool + Send>;
@@ -363,16 +374,16 @@ impl TranscriptStore {
         Ok(out)
     }
 
-    /// Replaces `transcript.json`. An edit that was not loaded is copied first, see
-    /// [`EditKind::Replaced`]: a save can happen where it cannot be adopted. Fails, and leaves the
-    /// file as it is, if another program keeps changing it.
-    fn write_transcript(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+    /// Replaces `transcript.json` with `bytes`, which have the hash `sha`. An edit that was not
+    /// loaded is copied first, see [`EditKind::Replaced`]: a save can happen where it cannot be
+    /// adopted. Fails, and leaves the file as it is, if another program keeps changing it.
+    fn write_transcript(&mut self, bytes: &[u8], sha: &str) -> Result<(), SessionError> {
         // Neither the copy of an edit nor what is about to be written has to be kept.
-        let mut kept = vec![sha256_hex(bytes)];
+        let mut kept = vec![sha.to_string()];
         let mut copies = 0;
         loop {
             let mut edit = None;
-            let written = self.replace_transcript(bytes, |store| {
+            let written = self.replace_transcript(bytes, sha, |store| {
                 edit = store.edit_to_keep(&kept)?;
                 Ok(edit.is_none())
             })?;
@@ -393,17 +404,18 @@ impl TranscriptStore {
         }
     }
 
-    /// Replaces `transcript.json` with `bytes`, the serialized `self.items`, if `unedited` says
-    /// right before that it may. Returns whether it did.
+    /// Replaces `transcript.json` with `bytes`, the serialized `self.items` with the hash `sha`, if
+    /// `unedited` says right before that it may. Returns whether it did.
     ///
     /// From the rename on, `self.items` count as saved, also if this fails after it: the file is
     /// this store's own then, and whatever someone else puts there is an edit of `bytes`.
     fn replace_transcript(
         &mut self,
         bytes: &[u8],
+        sha: &str,
         unedited: impl FnOnce(&mut Self) -> Result<bool, SessionError>,
     ) -> Result<bool, SessionError> {
-        let (path, sha) = (self.path.clone(), sha256_hex(bytes));
+        let (path, sha) = (self.path.clone(), sha.to_string());
         let mut renaming = false;
         let replaced = replace_file_if(&path, bytes, || {
             renaming = unedited(self)?;
@@ -618,6 +630,13 @@ impl TranscriptStore {
         self.meta_shas.iter().any(|own| own == sha)
     }
 
+    /// Whether the files hold the whole history, and `meta.json` describes `transcript.json`.
+    pub(crate) fn is_saved(&self, meta: &Meta) -> bool {
+        self.saved_len >= self.items.len()
+            && !meta.transcript_sha.is_empty()
+            && self.meta_shas == [meta.transcript_sha.as_str()]
+    }
+
     /// Saves `self.items` and `meta` in crash-safe order and clears `inflight.json`.
     ///
     /// An edit of `transcript.json` that was not loaded yet is replaced, but copied to
@@ -656,10 +675,11 @@ impl TranscriptStore {
         self.record_tail();
         if meta.transcript_edit_pending {
             let bytes = Self::serialize_items(&self.items)?;
+            let sha = sha256_hex(&bytes);
             self.leave_file(meta);
             self.save_meta(meta, meta_path)?;
-            let written = self.write_transcript(&bytes);
-            self.describe_file(meta, sha256_hex(&bytes));
+            let written = self.write_transcript(&bytes, &sha);
+            self.describe_file(meta, sha);
             written?;
             self.save_meta(meta, meta_path)?;
         } else {
@@ -669,7 +689,7 @@ impl TranscriptStore {
     }
 
     /// Clean save. If an edit is pending, which `good` accepts, a clean `meta.json` with a blank
-    /// SHA goes between `transcript.json` and `last_good`, so `last_good` never changes while
+    /// SHA goes between `transcript.json` and `last_good`, so `last_good` does not change while
     /// `meta.json` on disk is pending. The edit stays pending in `meta` until `last_good` holds
     /// it, so a retry after an error does the same again. Without `write_live`,
     /// `transcript.json` is left as it is and `meta.json` records the SHA of `self.items`,
@@ -685,7 +705,7 @@ impl TranscriptStore {
         let bytes = Self::serialize_items(&self.items)?;
         let sha = sha256_hex(&bytes);
         if write_live {
-            let written = self.write_transcript(&bytes);
+            let written = self.write_transcript(&bytes, &sha);
             self.describe_file(meta, sha.clone());
             written?;
         } else {
@@ -721,12 +741,12 @@ impl TranscriptStore {
     /// The tail is emptied, as on a restart: what the other process saved and no request
     /// accepted is in neither `last_good` nor the tail, so a later rollback drops it.
     ///
-    /// Returns the items that this process could not save, which would be lost now. The caller adds
-    /// those to the history again that the other process does not have in another form.
+    /// Returns the history of this process. What it could not save would be lost now, so the caller
+    /// adds those items again that the other process does not have.
     ///
     /// Fails while a provider switch is still to be undone, since `meta.json` then describes
     /// files that are about to be restored.
-    pub fn adopt_disk_transcript(&mut self) -> Result<Vec<Value>, SessionError> {
+    pub fn adopt_disk_transcript(&mut self) -> Result<OwnHistory, SessionError> {
         if self.unfinished_switch.is_some()
             || SwitchUndo::path(&self.session_dir().join(".state")).try_exists()?
         {
@@ -738,22 +758,19 @@ impl TranscriptStore {
         let (raw, sha) = self.read_live()?;
         let items = parse_items(&raw)
             .map_err(|e| SessionError::Io(std::io::Error::new(ErrorKind::InvalidData, e)))?;
-        self.record_tail();
-        let unsaved = self
-            .items
-            .split_off(self.items.len() - self.unsaved_in_tail());
+        let len = std::mem::replace(&mut self.saved_len, items.len());
+        let mut saved = std::mem::replace(&mut self.items, items);
+        let unsaved = saved.split_off(len.min(saved.len()));
         self.meta_shas = vec![sha.clone()];
         self.loaded(sha);
         self.unclear_write = None;
-        self.saved_len = items.len();
         self.saved_bytes = raw.len();
-        self.items = items;
         self.clear_tail();
         self.tail_recorded = 0;
         self.pins_unsaved = false;
         self.baseline_tokens = None;
         self.context_est = None;
-        Ok(unsaved)
+        Ok(OwnHistory { saved, unsaved })
     }
 
     /// Atomically writes `.state/inflight.json` before spawning `bash`.
@@ -804,20 +821,21 @@ impl TranscriptStore {
         self.tail_recorded = self.items.len().saturating_sub(self.saved_len);
     }
 
-    /// How many items at the end of the history are neither in `transcript.json` nor in `last_good`,
-    /// but in the tail, once [`Self::record_tail`] was called.
-    fn unsaved_in_tail(&self) -> usize {
-        let unsaved = &self.items[self.saved_len.min(self.items.len())..];
-        let both = unsaved.iter().rev().zip(self.tail.iter().rev());
-        both.take_while(|(item, in_tail)| item == in_tail).count()
-    }
-
-    /// Records that the history was replaced by one that ends with the last `unsaved` items of the
-    /// tail, which `transcript.json` still lacks. It replaces the file rather than extending it, but
-    /// if it cannot be saved, an edit of the file has to be followed by these.
-    fn replaced_history(&mut self, unsaved: usize) {
-        self.saved_len = self.items.len().saturating_sub(unsaved);
-        self.tail_recorded = unsaved;
+    /// Replaces the history with `items`, for a rollback. `transcript.json` still lacks what it has
+    /// of the items that were not saved before, which are then at its end: they came from the tail,
+    /// or from `last_good` if they were accepted while someone edited the file. It replaces the file
+    /// rather than extending it, but if it cannot be saved, an edit of the file has to be followed by
+    /// these.
+    fn restore_history(&mut self, items: Vec<Value>) {
+        let old = std::mem::replace(&mut self.items, items);
+        let unsaved = &old[self.saved_len.min(old.len())..];
+        // Without the tail, it has only the first of them.
+        let kept = (0..=unsaved.len())
+            .rev()
+            .find(|&n| self.items.ends_with(&unsaved[..n]))
+            .unwrap_or(0);
+        self.saved_len = self.items.len() - kept;
+        self.tail_recorded = kept;
     }
 
     /// Appends `item` to the transcript and to the pending tail, so a queued user message
@@ -898,6 +916,7 @@ impl TranscriptStore {
     ) -> Result<Option<u64>, SessionError> {
         self.undo_unfinished_switch()?;
         let bytes = Self::serialize_items(&items)?;
+        let sha = sha256_hex(&bytes);
         if self.unclear_write.is_some() {
             // Settles it while `self.items` is still the history it belongs to.
             self.look()?;
@@ -906,11 +925,11 @@ impl TranscriptStore {
         let before = self.replace_items(meta, items, tokens_before, fixed_tokens);
         // The order of a pending save, see `save_files`.
         self.save_meta(meta, meta_path)?;
-        let written = self.replace_transcript(&bytes, |store| {
+        let written = self.replace_transcript(&bytes, &sha, |store| {
             let now = store.look()?;
             Ok(now.is_none_or(|(_, sha)| sha == store.transcript_sha))
         });
-        self.describe_file(meta, sha256_hex(&bytes));
+        self.describe_file(meta, sha);
         if !written? {
             self.items = before.items;
             self.saved_len = before.saved_len;
@@ -999,8 +1018,7 @@ impl TranscriptStore {
         };
         self.leave_file(meta);
         let since = &self.tail[before.tail_len.min(self.tail.len())..];
-        let unsaved = self.unsaved_in_tail().min(since.len());
-        self.items = [&before.items, since].concat();
+        self.restore_history([&before.items, since].concat());
         meta.cache_anchors = before.cache_anchors;
         meta.set_edit_state(if before.pending {
             EditState::Pending {
@@ -1013,7 +1031,6 @@ impl TranscriptStore {
         });
         self.baseline_tokens = before.baseline_tokens;
         self.context_est = None;
-        self.replaced_history(unsaved);
         true
     }
 
@@ -1224,18 +1241,16 @@ impl TranscriptStore {
         meta.cache_anchors = meta.prev_cache_anchors.clone();
         self.context_est = None;
         let stage1 = !meta.rollback_tried_with_tail && !self.tail.is_empty();
-        let unsaved = if stage1 { self.unsaved_in_tail() } else { 0 };
         if stage1 {
             meta.rollback_tried_with_tail = true;
-            self.items = [good, self.tail.clone()].concat();
+            self.restore_history([good, self.tail.clone()].concat());
         } else {
             self.clear_tail();
             self.baseline_tokens = None;
-            self.items = good;
+            self.restore_history(good);
             meta.set_edit_state(EditState::Clean);
         }
         self.before_compaction = None;
-        self.replaced_history(unsaved);
         Ok(stage1)
     }
 
@@ -1373,7 +1388,7 @@ impl TranscriptStore {
             }
             // Compared again right before the rename, as other programs take no lock. A missing
             // file has no edit to lose.
-            let written = self.replace_transcript(&bytes, |store| {
+            let written = self.replace_transcript(&bytes, &sha256_hex(&bytes), |store| {
                 let now = switch_undo::read_if_exists(&store.path)?;
                 Ok(now.is_none_or(|raw| !undo.is_transcript_edit(&raw)))
             })?;
@@ -1474,13 +1489,8 @@ impl TranscriptStore {
         self.record_tail();
         // A file holding exactly `self.items` is not an edit; rewriting it refreshes the
         // bookkeeping.
-        let edited_in_flight = match self.read_live() {
-            Ok((raw, sha)) => {
-                sha != self.transcript_sha && raw != Self::serialize_items(&self.items)?
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
+        let own = sha256_hex(&Self::serialize_items(&self.items)?);
+        let edited_in_flight = self.edit_to_keep(&[own])?.is_some();
         self.commit_clean(true, !edited_in_flight, meta, meta_path)?;
         self.clear_inflight()
     }
@@ -1578,7 +1588,6 @@ impl TranscriptStore {
                 if let Some(raw) = stale {
                     self.set_edit_aside(EditKind::Stale, &raw)?;
                 }
-                self.leave_file(meta);
                 // Anchors that fit inside `last_good` stay; a crashed save that shortened
                 // the history can leave longer ones behind.
                 meta.set_edit_state(EditState::Clean);
@@ -1590,7 +1599,6 @@ impl TranscriptStore {
                     branch
                 } else if last_good.as_ref() == Some(&live) {
                     // `meta.json` describes another transcript, so its anchors may not fit.
-                    self.leave_file(meta);
                     meta.set_edit_state(EditState::Clean);
                     meta.cache_anchors.clear();
                     StartRecovery::CommittedLastGood
@@ -1611,7 +1619,6 @@ impl TranscriptStore {
                     if let Some(good) = &last_good {
                         prev_cache_anchors.retain(|&a| a <= good.len());
                     }
-                    self.leave_file(meta);
                     meta.cache_anchors.clear();
                     meta.set_edit_state(EditState::Pending {
                         grew_context,
@@ -2373,6 +2380,21 @@ mod late_edit_tests {
             self.store.commit(false, &mut self.meta, &path)
         }
 
+        /// Every write fails before its rename.
+        fn commit_fails(&mut self) {
+            failpoint::arm(None, 0);
+            self.commit().unwrap_err();
+            failpoint::disarm();
+        }
+
+        fn meta_path(&self) -> PathBuf {
+            self.dir.path().join(".state/meta.json")
+        }
+
+        fn saved_meta(&self) -> Meta {
+            serde_json::from_slice(&std::fs::read(self.meta_path()).unwrap()).unwrap()
+        }
+
         fn load(&mut self) -> EditOutcome {
             let dir = self.dir.path();
             self.store
@@ -2383,8 +2405,7 @@ mod late_edit_tests {
         /// As a new process does, with what is on disk.
         fn restart(&mut self) {
             self.store = TranscriptStore::new(self.dir.path());
-            let meta = std::fs::read(self.dir.path().join(".state/meta.json")).unwrap();
-            self.meta = serde_json::from_slice(&meta).unwrap();
+            self.meta = self.saved_meta();
         }
 
         fn recover(&mut self) -> Result<StartRecovery, SessionError> {
@@ -2743,6 +2764,165 @@ mod late_edit_tests {
             assert_eq!(t.meta.transcript_edit_pending, pending, "{case}");
             assert_eq!(t.store.items.len(), 2 + usize::from(took_place), "{case}");
         }
+    }
+
+    /// `m` was sent while someone edited `transcript.json`, so it is in `last_good`, but not in the
+    /// file. Then no save works.
+    fn accepted_during_an_edit() -> Saved {
+        let mut t = Saved::new();
+        let meta_path = t.meta_path();
+        t.store.commit(true, &mut t.meta, &meta_path).unwrap();
+        t.store.items.push(user("m"));
+        t.write_items(&[user("A"), user("b")]);
+        t.store.confirm_accepted(&mut t.meta, &meta_path).unwrap();
+        assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+        assert_eq!(texts(&t.store.items), ["A", "b", "m"]);
+        t.commit_fails();
+        t
+    }
+
+    #[test]
+    fn an_accepted_message_outlives_a_rollback_that_could_not_be_saved() {
+        for stage1 in [false, true] {
+            let mut t = accepted_during_an_edit();
+            let mut kept = vec!["m"];
+            if stage1 {
+                t.store.append_pending_tail(&user("n"));
+                kept.push("n");
+            }
+            assert_eq!(t.store.rollback_pending(&mut t.meta).unwrap(), stage1);
+            assert_eq!(texts(&t.store.items), [&["a", "b"], &kept[..]].concat());
+            t.commit_fails();
+            t.write_items(&[user("A"), user("B")]);
+            assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+            assert_eq!(texts(&t.store.items), [&["A", "B"], &kept[..]].concat());
+        }
+    }
+
+    #[test]
+    fn an_accepted_message_outlives_a_turn_of_another_process() {
+        let mut t = accepted_during_an_edit();
+        let ours = t.saved_meta().transcript_sha;
+        assert!(t.store.is_own_save(&ours));
+        t.write_items(&[user("A"), user("b"), user("o")]);
+        let unsaved = t.store.adopt_disk_transcript().unwrap().unsaved;
+        assert_eq!(texts(&t.store.items), ["A", "b", "o"]);
+        assert_eq!(texts(&unsaved), ["m"]);
+        // If the other process takes its turn back, that is a change of its own.
+        assert!(!t.store.is_own_save(&ours));
+    }
+
+    /// Only the items count, as for an edit at any other time.
+    #[test]
+    fn a_file_that_was_reformatted_during_a_request_is_saved_again() {
+        let mut t = Saved::new();
+        t.write(serde_json::to_vec(&t.store.items).unwrap());
+        t.store.items.push(user("m"));
+        let meta_path = t.meta_path();
+        t.store.confirm_accepted(&mut t.meta, &meta_path).unwrap();
+        t.assert_saved();
+        assert!(t.copies().is_empty());
+        assert_eq!(t.load(), EditOutcome::Unchanged);
+        t.restart();
+        assert_eq!(t.recover().unwrap(), StartRecovery::Consistent);
+        assert_eq!(texts(&t.store.items), ["a", "b", "m"]);
+    }
+
+    /// Someone else writes the very history that could not be saved.
+    #[test]
+    fn a_file_with_the_unsaved_history_is_no_edit_for_the_next_process() {
+        let mut t = Saved::new();
+        t.store.items.push(user("c"));
+        t.commit_fails();
+        t.write_items(&t.store.items);
+        assert_eq!(t.load(), EditOutcome::NoOpReformat);
+        let meta_path = t.meta_path();
+        t.store.persist_meta(&t.meta, &meta_path).unwrap();
+        t.restart();
+        assert_eq!(t.recover().unwrap(), StartRecovery::Consistent);
+        assert_eq!(texts(&t.store.items), ["a", "b", "c"]);
+    }
+
+    /// None of these saves the edit, so `meta.json` goes on to describe the file from before it,
+    /// which the user then puts back.
+    #[test]
+    fn an_edit_that_was_never_saved_leaves_no_trace_in_meta_json() {
+        type Step = fn(&mut Saved);
+        use StartRecovery::{CommittedLastGood, Consistent};
+        let cases: [(&str, StartRecovery, Step); 3] = [
+            ("a compaction that finds another edit", Consistent, |t| {
+                t.write_items(&[user("a"), user("B")]);
+                assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+                t.commit_fails();
+                t.write_items(&[user("a"), user("C")]);
+                let path = t.meta_path();
+                let short = vec![user("s")];
+                let compacted = t.store.compact(&mut t.meta, &path, short, 1_000, 0);
+                assert_eq!(compacted.unwrap(), None);
+            }),
+            ("a provider switch that is undone", Consistent, |t| {
+                t.write_items(&[user("a"), user("B")]);
+                assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+                t.commit_fails();
+                let path = t.meta_path();
+                // `meta.json` of the converted history is saved, but the switch is not completed.
+                t.store.set_crash_hook(|point| point == CrashPoint::Meta);
+                let kind = ProviderKind::OpenaiChat;
+                t.store
+                    .switch_api(kind, kind, &mut t.meta, &path)
+                    .unwrap_err();
+                t.store.clear_crash_hook();
+                assert!(t.store.is_own_save(&t.saved_meta().transcript_sha));
+            }),
+            // It had found an edit, which the next one has to report if it is still there.
+            (
+                "a start that fails after it replaced the file",
+                CommittedLastGood,
+                |t| {
+                    t.restart();
+                    t.write_items(&[user("a"), user("B")]);
+                    // `meta.json` comes first.
+                    failpoint::arm_after_rename(1, usize::MAX);
+                    t.recover().unwrap_err();
+                    failpoint::disarm();
+                    let path = t.meta_path();
+                    t.store.persist_meta(&t.meta, &path).unwrap();
+                },
+            ),
+        ];
+        for (case, found, step) in cases {
+            let mut t = Saved::new();
+            let meta_path = t.meta_path();
+            t.store.commit(true, &mut t.meta, &meta_path).unwrap();
+            let old = std::fs::read(&t.store.path).unwrap();
+            step(&mut t);
+            t.write(old);
+            t.restart();
+            assert_eq!(t.recover().unwrap(), found, "{case}");
+            assert!(!t.meta.transcript_edit_pending, "{case}");
+            assert_eq!(texts(&t.store.items), ["a", "b"], "{case}");
+        }
+    }
+
+    /// An adopted edit has pruned the cache anchors in memory, but `transcript.json` was replaced by
+    /// nobody but the user, who then puts the old one back.
+    #[test]
+    fn after_a_failed_save_meta_json_has_the_anchors_of_the_file() {
+        let mut t = Saved::new();
+        let meta_path = t.meta_path();
+        t.meta.cache_anchors = vec![1, 2];
+        t.store.commit(true, &mut t.meta, &meta_path).unwrap();
+        let old = std::fs::read(&t.store.path).unwrap();
+        t.write_items(&[user("a"), user("B")]);
+        assert!(matches!(t.load(), EditOutcome::Adopted { .. }));
+        assert_eq!(t.meta.cache_anchors, [1]);
+        t.commit_fails();
+        t.store.persist_meta(&t.meta, &meta_path).unwrap();
+        t.write(old);
+        t.restart();
+        assert_eq!(t.recover().unwrap(), StartRecovery::Consistent);
+        assert_eq!(t.meta.cache_anchors, [1, 2]);
+        assert!(!t.meta.transcript_edit_pending);
     }
 
     /// The history is replaced before the store can look at the file again.

@@ -438,7 +438,7 @@ async fn run_session(opts: Options, mut client: Client, signals: &mut Signals) -
 }
 
 fn unsaved(e: &AgentError) -> String {
-    format!("queued messages could not be saved: {e}")
+    format!("messages could not be saved: {e}")
 }
 
 const TRUST_SETTLED: &str = "no trust_required is waiting for an answer";
