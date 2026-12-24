@@ -19,7 +19,9 @@ use crate::config::{
     append_to_prompt, parse_config_slice, render_session_prompt, retarget_replacement,
     strip_appended, strip_user_level_keys,
 };
-use crate::resume::{PriorSession, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json};
+use crate::resume::{
+    PriorSession, RESUMED_FROM, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json,
+};
 use crate::switch_undo::{EditKind, SwitchUndo, listed_edits, set_edit_aside, unreported_path};
 use crate::transcript::CHARS_PER_TOKEN;
 
@@ -355,6 +357,12 @@ impl Drop for LockedFile {
     }
 }
 
+/// Whether `dir` is the directory of a session, also of one that another process just creates.
+pub(crate) fn is_session_dir(dir: &Path) -> bool {
+    let state = dir.join(".state");
+    state.join("session.lock").is_file() || state.join("meta.json").is_file()
+}
+
 /// Non-blocking exclusive advisory file lock on `.state/session.lock` backed by
 /// `std::fs::File::try_lock()` (stable in Rust 1.89).
 ///
@@ -599,7 +607,7 @@ impl Session {
                 prior.section.as_bytes(),
             )?;
             update_session_json(&dir, |map| {
-                map.insert("resumed_from".into(), dir_name(&prior.dir).into());
+                map.insert(RESUMED_FROM.into(), dir_name(&prior.dir).into());
                 if let Some(title) = title_of(&prior.dir) {
                     map.insert(TITLE.into(), title.into());
                 }

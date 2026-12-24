@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::agent::calls_of;
 use crate::extensions::compaction::SUMMARY_MARKER;
+use crate::extensions::snapshots::UNDO_MARKER;
 
 /// Characters kept of an assistant message, and of a tool error.
 const MAX_CHARS: usize = 2_000;
@@ -14,7 +15,7 @@ const MAX_CHARS: usize = 2_000;
 /// index of its item. Starts at item `from`.
 ///
 /// Leaves out what the harness wrote (the `<context>` block, status lines, and notes, but not the
-/// summary that compaction puts in place of older items), the
+/// summary that compaction puts in place of older items, or the files that `/undo` restored), the
 /// output of commands that succeeded, reasoning, and images.
 pub fn digest(items: &[Value], from: usize) -> String {
     let mut out = String::new();
@@ -35,6 +36,7 @@ pub fn digest(items: &[Value], from: usize) -> String {
                     }
                 }
                 "user" if text.starts_with(SUMMARY_MARKER) => add("summary: ", text),
+                "user" if text.starts_with(UNDO_MARKER) => add("undo: ", text),
                 "user" if !text.starts_with("[harness] ") => add("user: ", text),
                 _ => {}
             }

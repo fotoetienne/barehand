@@ -1189,7 +1189,8 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
         "projects": {
             "/work/safe": {"trusted": true}
         },
-        "prompt_history": false
+        "prompt_history": false,
+        "undo_snapshots": false
     });
     write_json_atomic(&home.join("config.json"), &user_json).expect("write user config");
     let expected_user =
@@ -1212,7 +1213,8 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
         "projects": {
             "/untrusted": {"trusted": true}
         },
-        "prompt_history": true
+        "prompt_history": true,
+        "undo_snapshots": true
     });
     write_json_atomic(&session_dir.join("config.json"), &session_override)
         .expect("write session config");
@@ -1222,6 +1224,7 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
     assert_eq!(loaded.config.mcp_servers, expected_user.mcp_servers);
     assert_eq!(loaded.config.projects, expected_user.projects);
     assert!(!loaded.config.prompt_history);
+    assert!(!loaded.config.undo_snapshots);
     assert_eq!(loaded.config.provider, ProviderKind::Anthropic);
     assert_eq!(loaded.config.model.as_deref(), Some("claude-sonnet-4-6"));
     assert_eq!(loaded.config.max_turns, Some(12));
@@ -1236,6 +1239,7 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
             "ignored mcp_servers in session config.json: set it in $BAREHAND_HOME/config.json",
             "ignored projects in session config.json: set it in $BAREHAND_HOME/config.json",
             "ignored prompt_history in session config.json: set it in $BAREHAND_HOME/config.json",
+            "ignored undo_snapshots in session config.json: set it in $BAREHAND_HOME/config.json",
         ]
     );
 
@@ -1265,7 +1269,7 @@ fn load_strips_user_level_keys_from_session_config_and_overlays_rest() {
     assert!(loaded_no_user.config.mcp_servers.is_empty());
     assert!(loaded_no_user.config.projects.is_empty());
     assert_eq!(loaded_no_user.config.max_turns, Some(12));
-    assert_eq!(loaded_no_user.warnings.len(), 4);
+    assert_eq!(loaded_no_user.warnings.len(), 5);
 
     // 4. Clean session config produces no warnings; invalid session values still fail validation.
     let clean = Config::load_from_json(

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
@@ -34,6 +35,7 @@ use crate::config::{
 use crate::digest::{digest, read_first_prompt};
 use crate::events::{print_diagnostic, try_eprintln};
 use crate::extensions::compaction::CompactionOutcome;
+use crate::extensions::snapshots::UndoOutcome;
 use crate::input::{Control, Ended, Input, Picked, Read, Typed, exit_now};
 use crate::journal::{now_ts, status_name};
 use crate::markdown::sanitize;
@@ -97,6 +99,7 @@ enum Builtin {
     Fork,
     Edit,
     Compact,
+    Undo,
     Reopen,
     Session,
     Context,
@@ -154,6 +157,13 @@ const BUILTINS: &[BuiltinHelp] = &[
         command: Builtin::Compact,
         names: &["compact"],
         help: "/compact                  replace the older part of the conversation with a summary",
+    },
+    BuiltinHelp {
+        command: Builtin::Undo,
+        names: &["undo"],
+        help: "\
+/undo                     put the files back to how they were before the last turn
+      --force             also those that have changed since; they are saved first",
     },
     BuiltinHelp {
         command: Builtin::Reopen,
@@ -1534,7 +1544,17 @@ async fn run_async(opts: Options) -> i32 {
         let mut skill = None;
         if let Some(cmd) = as_command(line, &reader).filter(|_| !is_initial) {
             let exact = resuming.exact();
-            match command(&ui, &mut agent, cmd, exact, &mut input, &mut signals).await {
+            let can_go_back = undo.is_some() && can_reopen(&agent);
+            let command = command(
+                &ui,
+                &mut agent,
+                cmd,
+                exact,
+                can_go_back,
+                &mut input,
+                &mut signals,
+            );
+            match command.await {
                 Command::Continue => {}
                 Command::Terminate(sig) => {
                     save_left_over(&mut agent);
@@ -1764,13 +1784,14 @@ fn attached(message: &UserMessage) -> Option<String> {
 }
 
 impl Ui {
-    /// Shows the events of the agent being built.
+    /// Shows the events of the agent being built, and lets `/undo` take back its turns.
     fn observe(&self, builder: AgentBuilder) -> AgentBuilder {
         let printer = Arc::new(SessionPrinter::new(self.printer.clone()));
         let reported = printer.clone();
         builder
             .on_event(move |ev| printer.event(ev))
             .confirm_events(move || reported.delivered())
+            .undo_snapshots()
     }
 }
 
@@ -2773,12 +2794,13 @@ fn open_listed(ui: &Ui, agent: &Agent, dir: PathBuf, exact: bool) -> Command {
     Command::Switch(Target::Dir(dir))
 }
 
-/// `exact` is [`Start::Resume`]'s, for `/resume`.
+/// `exact` is [`Start::Resume`]'s, for `/resume`. `can_go_back` is whether `/reopen` would work.
 async fn command(
     ui: &Ui,
     agent: &mut Agent,
     cmd: &str,
     exact: bool,
+    can_go_back: bool,
     input: &mut Input,
     signals: &mut Signals,
 ) -> Command {
@@ -2842,6 +2864,14 @@ async fn command(
             try_eprintln!("barehand: usage: /compact");
             Command::Continue
         }
+        Builtin::Undo => match args[..] {
+            [] => undo_command(ui, agent, false, can_go_back, input, signals).await,
+            ["--force"] => undo_command(ui, agent, true, can_go_back, input, signals).await,
+            _ => {
+                try_eprintln!("barehand: usage: /undo [--force]");
+                Command::Continue
+            }
+        },
         Builtin::New => Command::Switch(Target::New),
         Builtin::Fork => Command::Switch(Target::Fork {
             dir: agent.session().dir.clone(),
@@ -3003,6 +3033,68 @@ async fn edit_command(agent: &mut Agent, input: &mut Input, signals: &mut Signal
     Command::Continue
 }
 
+/// Runs `work` to its end. A signal cancels `cancel`, which stops it, and a second one ends the
+/// process. Also returns the signal, one that ends the session if there was one.
+async fn stoppable<T>(
+    work: impl Future<Output = T>,
+    cancel: &CancellationToken,
+    input: &Input,
+    signals: &mut Signals,
+) -> (T, Option<Sig>) {
+    let mut stopped: Option<Sig> = None;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return (result, stopped),
+            sig = signals.next() => {
+                if stopped.is_some() && sig != Sig::Hup {
+                    exit_now(sig.exit_code());
+                }
+                if !stopped.is_some_and(Sig::ends_session) {
+                    stopped = Some(sig);
+                }
+                cancel.cancel();
+                input.drop_keys();
+            }
+        }
+    }
+}
+
+/// `/undo`: restores the files of the working directory. `Ctrl-C` stops it until it starts to
+/// change them.
+async fn undo_command(
+    ui: &Ui,
+    agent: &mut Agent,
+    force: bool,
+    can_go_back: bool,
+    input: &Input,
+    signals: &mut Signals,
+) -> Command {
+    let cancel = agent.cancel_token();
+    let (result, stopped) = stoppable(agent.undo(force), &cancel, input, signals).await;
+    match result {
+        Ok(outcome @ UndoOutcome::Undone(_)) => ui.printer.line(&sanitize(&outcome.report())),
+        Ok(outcome) => {
+            try_eprintln!("barehand: {}", sanitize(&outcome.report()));
+            if can_go_back && matches!(outcome, UndoOutcome::InEarlierSession(_)) {
+                try_eprintln!(
+                    "barehand: /reopen goes back to the session before this one, but sends your \
+                     messages there again"
+                );
+            }
+        }
+        Err(e) => try_eprintln!("barehand: /undo: {}", sanitize(&e.to_string())),
+    }
+    if let Some(sig) = stopped.filter(|sig| sig.ends_session()) {
+        return Command::Terminate(sig);
+    }
+    if stopped.is_some() {
+        // A cancelled token stays cancelled.
+        agent.rearm();
+    }
+    Command::Continue
+}
+
 /// `/compact`: replaces the older part of the history with a summary. `Ctrl-C` stops it.
 async fn compact_command(
     ui: &Ui,
@@ -3011,27 +3103,8 @@ async fn compact_command(
     signals: &mut Signals,
 ) -> Command {
     let cancel = agent.cancel_token();
-    let mut stopped: Option<Sig> = None;
     try_eprintln!("barehand: writing a summary; Ctrl-C stops it");
-    let result = {
-        let compaction = agent.compact();
-        tokio::pin!(compaction);
-        loop {
-            tokio::select! {
-                result = &mut compaction => break result,
-                sig = signals.next() => {
-                    if stopped.is_some() && sig != Sig::Hup {
-                        exit_now(sig.exit_code());
-                    }
-                    if !stopped.is_some_and(Sig::ends_session) {
-                        stopped = Some(sig);
-                    }
-                    cancel.cancel();
-                    input.drop_keys();
-                }
-            }
-        }
-    };
+    let (result, stopped) = stoppable(agent.compact(), &cancel, input, signals).await;
     if let Some(sig) = stopped.filter(|sig| sig.ends_session()) {
         return Command::Terminate(sig);
     }

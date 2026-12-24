@@ -170,6 +170,7 @@ dependencies = [
  "reedline",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

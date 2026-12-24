@@ -39,6 +39,7 @@ use crate::events::{
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
 use crate::extensions::progress::{REMINDER, Silence};
+use crate::extensions::snapshots::Snapshots;
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
@@ -69,6 +70,7 @@ const MAX_EMPTY_REPLIES: u32 = 3;
 /// The 5th consecutive cutoff without a tool call stops the loop.
 const MAX_INCOMPLETE_CONTINUATIONS: u32 = 5;
 const EMPTY_RETRY_DELAY: Duration = Duration::from_millis(200);
+const UNREADABLE_EDIT: &str = "transcript.json was edited and cannot be read; repair it first";
 const INTERRUPTED_OUTPUT: &str = "[interrupted by the user before this finished]";
 
 #[derive(Debug, Error)]
@@ -380,6 +382,7 @@ pub struct AgentBuilder {
     context_skipped: Option<ContextSkipped>,
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
+    undo_snapshots: bool,
 }
 
 impl AgentBuilder {
@@ -398,6 +401,7 @@ impl AgentBuilder {
             context_skipped: None,
             provider: None,
             prior: None,
+            undo_snapshots: false,
         }
     }
 
@@ -499,6 +503,13 @@ impl AgentBuilder {
     /// Use this provider instead of building one from the configuration.
     pub fn provider(mut self, provider: AnyProvider) -> Self {
         self.provider = Some(provider);
+        self
+    }
+
+    /// Takes a snapshot of the working directory before and after each turn, which
+    /// [`Agent::undo`] needs. Not if `undo_snapshots` is off in the configuration.
+    pub fn undo_snapshots(mut self) -> Self {
+        self.undo_snapshots = true;
         self
     }
 
@@ -645,6 +656,10 @@ impl AgentBuilder {
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
         let store = TranscriptStore::new(&session.dir);
+        let snapshots = match self.undo_snapshots {
+            true => Some(Snapshots::new(&home)?),
+            false => None,
+        };
         // The agent reports them from here on.
         if let Some(report) = &mut on_failure {
             report.events = None;
@@ -683,6 +698,7 @@ impl AgentBuilder {
             compact_above: 0,
             stripped_images: false,
             stripped_reasoning: false,
+            snapshots,
             signal: Arc::new(AtomicI32::new(0)),
             signal_task: std::sync::Mutex::new(None),
             _lock: lock,
@@ -1053,6 +1069,8 @@ pub struct Agent {
     /// `last_good`, which still has it, so it is stripped again.
     stripped_images: bool,
     stripped_reasoning: bool,
+    /// See [`AgentBuilder::undo_snapshots`].
+    pub(crate) snapshots: Option<Snapshots>,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
@@ -1174,6 +1192,11 @@ impl Agent {
 
     pub(crate) fn journal(&mut self, kind: &str, fields: Value) {
         self.journal.emit(self.session.meta.turn, kind, fields);
+    }
+
+    /// Where the journal is, if anything is written to it.
+    pub(crate) fn journal_path(&self) -> Option<&Path> {
+        self.journal.is_on().then(|| self.journal.path())
     }
 
     /// Takes over what a chain has cost from `last`, the end of the chain this session is part
@@ -1428,9 +1451,7 @@ impl Agent {
         self.sync_transcript("between turns")?;
         // `commit` would save only `meta.json` and report success.
         if self.holding_unreadable_edit() {
-            return Err(AgentError::Other(
-                "transcript.json was edited and cannot be read; repair it first".to_string(),
-            ));
+            return Err(AgentError::Other(UNREADABLE_EDIT.to_string()));
         }
         self.unsaved_messages = true;
         let lost = self.drain_queue();
@@ -2215,19 +2236,20 @@ impl Agent {
     /// `run_turn` without resetting the failure flag, so `run_headless` does not record a
     /// failure twice.
     async fn run_turn_recording(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
-        match self.run_turn_inner(interactive).await {
-            Ok(outcome) => Ok(outcome),
-            Err(err) => {
-                self.note_failure(&err);
-                Err(err)
-            }
+        let result = self.run_turn_inner(interactive).await;
+        if let Err(err) = &result {
+            self.note_failure(err);
         }
+        self.finish_snapshot().await;
+        result
     }
 
     async fn run_turn_inner(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
         self.start()?;
         // Also for a run without a new message, which spends too.
         self.leave_chain()?;
+        // One whose caller did not wait for it.
+        self.finish_undo().await;
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
@@ -2236,6 +2258,7 @@ impl Agent {
         self.session.meta.finish_summary = None;
         let meta_path = self.session.meta_path();
         self.store.persist_meta(&self.session.meta, &meta_path)?;
+        self.start_snapshot();
 
         loop {
             // Step 1: budget and cancellation.
@@ -2491,6 +2514,14 @@ impl Agent {
                             self.tool_error(turn, &tc.name, &error)
                         }
                         Ok(args) => {
+                            if !self.pass_tools_gate().await {
+                                self.event(failed(INTERRUPTED_OUTPUT));
+                                return self.interrupted();
+                            }
+                            if let Err(e) = self.note_uncovered(start_turn) {
+                                self.event(failed(&e.to_string()));
+                                return Err(e);
+                            }
                             if !inflight_written {
                                 if let Err(e) = self.store.write_inflight(&new_items) {
                                     self.event(failed(&e.to_string()));
@@ -2578,6 +2609,10 @@ impl Agent {
                     } else {
                         SessionStatus::Done
                     };
+                    // A hook can change files too.
+                    if !self.cfg.hooks.post_turn.is_empty() && !self.pass_tools_gate().await {
+                        return self.interrupted();
+                    }
                     self.run_post_turn(status, &reply_text).await;
                     // Deliberate: a signal that lands while the hook runs ends the run as
                     // `interrupted` (130/143), even though the reply was complete.
@@ -3587,6 +3622,27 @@ impl Agent {
         }
     }
 
+    /// Queues a note for the model, like those of the loop.
+    pub(crate) fn queue_note(&mut self, note: String) {
+        self.notes.push(note);
+    }
+
+    /// Adds a note for the model to the end of the history and saves it, so that it also lasts if
+    /// no message follows. After an error, the next request has it nevertheless.
+    pub(crate) fn add_note(&mut self, note: String) -> Result<(), AgentError> {
+        self.queue_note(note);
+        self.sync_transcript("between turns")?;
+        self.flush_notes();
+        self.unsaved_messages = true;
+        self.commit(false)?;
+        // Then `commit` has saved only `meta.json`.
+        if self.holding_unreadable_edit() {
+            return Err(AgentError::Other(UNREADABLE_EDIT.to_string()));
+        }
+        self.unsaved_messages = false;
+        Ok(())
+    }
+
     fn report_lost_images(&self, messages: Vec<String>) {
         for message in messages {
             self.event(AgentEvent::Recovery {
@@ -3957,6 +4013,18 @@ impl Agent {
                 "actual_cached_tokens": usage.cached_tokens,
             }),
         );
+    }
+
+    /// Before a command starts in a run that began at `start_turn`: notes in `meta.json` if there is
+    /// no snapshot from before it. Not later, because the process can be killed while it runs, and
+    /// then nothing else shows that `/undo` must not go back past it.
+    fn note_uncovered(&mut self, start_turn: u64) -> Result<(), AgentError> {
+        if self.session.meta.uncovered_turn > start_turn || self.is_covered() {
+            return Ok(());
+        }
+        self.session.meta.uncovered_turn = self.session.meta.turn;
+        let meta_path = self.session.meta_path();
+        Ok(self.store.persist_meta(&self.session.meta, &meta_path)?)
     }
 
     /// Step 11's observational `post_turn` hook: its failure never fails the turn.

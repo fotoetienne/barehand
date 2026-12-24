@@ -191,6 +191,7 @@ pub struct Meta {
     pub throttle_wait_s: f64,
     pub tool_calls: u64,
     pub bash_calls: u64,
+    pub uncovered_turn: u64,              // `turn` when a command last started without an undo snapshot
     pub transcript_edits: u64,
     pub crashes: u64,
     pub transcript_sha: String,
@@ -517,7 +518,7 @@ Implement behind modular structs so core headless runs stay untouched. Until the
 
 1. **Compaction (done):** `src/extensions/compaction.rs`: Opt-in rolling summarization (`enabled: false` default) with tool-pair-safe boundary splitting, isolated no-tool summary call, concurrent-edit SHA guard, archive to `log/outputs/compaction-*.json`, and size-reduction check. The behavior is in [design-spec.md](design-spec.md#9-optional-extensions-outside-the-core-loop).
 2. **Progress reminders (done):** `src/extensions/progress.rs`: Opt-in silence-budget reminders (5 tool-only turns or 60s, max 3 per user turn) riding existing requests.
-3. `src/extensions/snapshots.rs`: Private shared git store per `workdir` borrowing project objects via `objects/info/alternates`, excluding `.gitignore`, >1 MB files, and cache dirs, running pre-turn checkpoints asynchronously behind `tools_gate`.
+3. **Undo snapshots (done):** `src/extensions/snapshots.rs` and `src/extensions/snapshots/restore.rs`: Private shared git store per `workdir` borrowing project objects via `objects/info/alternates`, excluding `.gitignore`, >1 MB files, and cache dirs, running pre-turn checkpoints asynchronously behind `tools_gate`, restoring files relative to open folders, and `/undo [--force]` in interactive mode. The behavior is in [design-spec.md](design-spec.md#9-optional-extensions-outside-the-core-loop).
 4. `src/extensions/mcp.rs`: `barehand mcp tools|call` over stdio (with optional 0600 Unix-socket idle daemon) and streamable HTTP, `${VAR}` expansion, and `^[a-z0-9]{1,10}$` MIME extension sanitization.
 5. OAuth and Google Cloud ADC auth (with 401 token refresh and official-host guard) plus optional WebSocket mid-turn steering inside `src/providers/responses.rs` via `tokio-tungstenite` with automatic HTTPS SSE fallback.
 6. `bench/interactive_eval.py`: Tier 3 scripted multi-turn interactive caching benchmark (4K-token `AGENTS.md` prefix, pauses over 5 minutes, session resumes, and screenshot updates) comparing `barehand`, FreeHand, Pi, and Claude Code per [docs/benchmark-plan.md](benchmark-plan.md).

@@ -11,9 +11,22 @@ use serde_json::{Map, Value, json};
 use crate::agent::{Agent, AgentBuilder, AgentError};
 use crate::calltrace::default_trace_dir;
 use crate::config::{Meta, read_optional_file};
+use crate::digest::texts;
+use crate::extensions::snapshots::UNDO_MARKER;
 use crate::journal::now_ts;
 use crate::meter;
 use crate::session::{Session, SessionError, SessionLock, utc_timestamp, write_json_atomic};
+
+/// The notes of `/undo` after the last reply: the model of a fresh session does not know of them.
+fn last_undo_notes(items: &[Value]) -> Vec<&str> {
+    // Calls of the Responses API and their outputs have no role. What a command did after a note
+    // may make it wrong.
+    let last = items.iter().rposition(|item| item["role"] != "user");
+    let after_reply = &items[last.map_or(0, |last| last + 1)..];
+    // An item can have several.
+    let texts = after_reply.iter().flat_map(texts);
+    texts.filter(|text| text.starts_with(UNDO_MARKER)).collect()
+}
 
 /// The first line of a reply that is a savepoint.
 pub const SAVEPOINT_MARKER: &str = "<!-- savepoint -->";
@@ -215,9 +228,10 @@ pub fn continued_in(session_dir: &Path) -> Option<String> {
     linked(session_dir, CONTINUED_IN)
 }
 
-/// Follows the links in `keys` from the session in `dir` to the last one that exists.
-fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
-    let mut seen = vec![dir];
+/// The session in `dir`, and those that the links in `keys` lead to from there, as far as they
+/// exist.
+fn chain(dir: &Path, keys: &[&str]) -> Vec<PathBuf> {
+    let mut seen = vec![dir.to_path_buf()];
     loop {
         let last = &seen[seen.len() - 1];
         let next = keys
@@ -228,15 +242,28 @@ fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
             .filter(|next| next.join(".state").join("meta.json").is_file() && !seen.contains(next));
         match next {
             Some(next) => seen.push(next),
-            None => return last.clone(),
+            None => return seen,
         }
     }
+}
+
+/// Follows the links in `keys` from the session in `dir` to the last one that exists.
+fn follow(dir: PathBuf, keys: &[&str]) -> PathBuf {
+    chain(&dir, keys).pop().unwrap_or(dir)
 }
 
 /// The end of the chain of sessions that starts with the one in `dir`.
 pub fn end_of_chain(dir: PathBuf) -> PathBuf {
     follow(dir, &[CONTINUED_IN])
 }
+
+/// The directories of the sessions that the one in `dir` continues, the last one first.
+pub(crate) fn earlier_sessions(dir: &Path) -> Vec<PathBuf> {
+    chain(dir, &[RESUMED_FROM]).split_off(1)
+}
+
+/// The link to the session that this one continues.
+pub(crate) const RESUMED_FROM: &str = "resumed_from";
 
 /// The link to the session that continues this one.
 const CONTINUED_IN: &str = "continued_in";
@@ -416,7 +443,10 @@ impl Agent {
             .user_home(self.user_home().map(Path::to_path_buf))
             .interactive(self.is_interactive())
             .continues(self.as_prior_session()?);
-        let fresh = customize(builder).build()?;
+        let mut fresh = customize(builder).build()?;
+        for note in last_undo_notes(self.items()) {
+            fresh.queue_note(note.to_string());
+        }
         let fresh_dir = fresh.session().dir.clone();
         if let Err(e) = update_session_json(&dir, |map| {
             map.insert(CONTINUED_IN.into(), dir_name(&fresh_dir).into());
@@ -502,6 +532,24 @@ pub(crate) fn dir_name(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_notes_stay_in_their_order() {
+        let note = |n: u32| format!("{UNDO_MARKER} {n}");
+        let text = |text: String| json!({"type": "text", "text": text});
+        let items = [
+            json!({"role": "user", "content": note(0)}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": note(1)}),
+            // A switch to another provider joins messages.
+            json!({"role": "user", "content": [
+                text(note(2)), text("hi".to_string()), text(note(3))]}),
+            json!({"role": "user", "content": note(4)}),
+        ];
+        assert_eq!(last_undo_notes(&items), [1, 2, 3, 4].map(note));
+        assert_eq!(last_undo_notes(&items[..1]), [note(0)]);
+        assert!(last_undo_notes(&items[..2]).is_empty());
+    }
 
     #[test]
     fn finds_the_latest_savepoint_in_every_format() {

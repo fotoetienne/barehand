@@ -399,6 +399,61 @@ async fn reopen_works_after_an_interrupt() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn undo_in_a_fresh_session_says_how_to_undo_the_turns_before_it() {
+    let command = call("c1", "echo new > f");
+    let env = Env::new(vec![
+        command,
+        say("one"),
+        say("two"),
+        call("c2", "true"),
+        say("three"),
+    ])
+    .await;
+    std::fs::write(env.work().join("f"), "old\n").unwrap();
+    let mut p = env.spawn(&["--", "old prompt"]);
+    p.wait_for("one").await;
+    p.finish().await;
+    let old = env.other_session(&[]);
+    expire(&old);
+
+    let mut p = env.spawn(&["-c", "--", "new prompt"]);
+    p.wait_for("two").await;
+    let advice = format!("--resume {} --full", id_of(&old));
+    // The first one is about the new prompt.
+    p.send("/undo");
+    p.send("/undo");
+    p.wait_for(&advice).await;
+    p.wait_for("/reopen goes back to the session before this one")
+        .await;
+    // After a command, `/reopen` would refuse to.
+    p.send("run it");
+    p.wait_for("three").await;
+    p.send("/undo");
+    p.send("/undo");
+    let count = |text: &str| p.text().matches(text).count();
+    for _ in 0..3_000 {
+        if count(&advice) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(&advice), 2, "{}", p.text());
+    p.finish().await;
+    let way_back = "/reopen goes back to the session before this one";
+    assert_eq!(p.text().matches(way_back).count(), 1);
+
+    // It works, and without a request.
+    let requests = env.server.request_count();
+    let mut p = env.spawn(&["--resume", &id_of(&old), "--full"]);
+    p.send("/undo");
+    p.wait_for("1 file is as before it").await;
+    p.finish().await;
+    let restored = std::fs::read_to_string(env.work().join("f")).unwrap();
+    assert_eq!(restored, "old\n");
+    assert_eq!(env.server.request_count(), requests);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reopen_is_refused_after_a_tool_call() {
     let env = Env::new(vec![say("one"), call("c1", "true"), say("two")]).await;
     let old = env.cold_session().await;

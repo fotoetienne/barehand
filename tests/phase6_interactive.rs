@@ -7,6 +7,7 @@
 mod mock_server;
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -1362,6 +1363,178 @@ async fn compact_replaces_the_older_part_of_the_conversation() {
         "{last}"
     );
     assert!(!last.contains("another long prompt"), "{last}");
+}
+
+/// git reads the default file only if nothing else is set, and so do the snapshots.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_uses_the_excludes_file_that_git_uses() {
+    for (is_set, covered, left_out) in [(true, "a.default", "a.set"), (false, "a.set", "a.default")]
+    {
+        let command = "echo 2 > a.default; echo 2 > a.set";
+        let env = Env::new(vec![call("c1", command), say("answer")]).await;
+        env.write_home_config(true);
+        let work = env.work();
+        let user = env.home().with_file_name("user");
+        let config = user.join("config");
+        std::fs::create_dir_all(config.join("git")).unwrap();
+        std::fs::write(config.join("git/ignore"), "*.default\n").unwrap();
+        std::fs::write(user.join("set"), "*.set\n").unwrap();
+        let settings = if is_set {
+            "[core]\nexcludesFile = ~/set\n"
+        } else {
+            ""
+        };
+        std::fs::write(user.join(".gitconfig"), settings).unwrap();
+        for name in [covered, left_out] {
+            std::fs::write(work.join(name), "1\n").unwrap();
+        }
+        let mut cmd = env.command(&work, &env.home(), &[]);
+        cmd.env("XDG_CONFIG_HOME", &config);
+        let mut p = Interactive::start(cmd);
+        p.read_stdout();
+        p.send("go on");
+        p.wait_for("> ", 2).await;
+        p.send("/undo");
+        p.wait_for("1 file is as before it", 1).await;
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+        let read = |name: &str| std::fs::read_to_string(work.join(name)).unwrap();
+        assert_eq!([read(covered), read(left_out)], ["1\n", "2\n"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_restores_the_files_and_tells_the_model() {
+    let env = Env::new(vec![
+        call("c1", "echo 2 >a; echo 2 >b"),
+        say("first answer"),
+        say("second answer"),
+    ])
+    .await;
+    env.write_home_config(true);
+    let work = env.work();
+    std::fs::write(work.join("a"), "1\n").unwrap();
+    let project = work.join(".git");
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.args(args).current_dir(&work);
+        assert!(git.status().unwrap().success(), "{args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "a"]);
+    let index = std::fs::read(project.join("index")).unwrap();
+    let mut cmd = env.command(&work, &env.home(), &[]);
+    // As if a git hook had started it.
+    cmd.env("GIT_DIR", &project)
+        .env("GIT_WORK_TREE", &work)
+        .env("GIT_INDEX_FILE", project.join("index"));
+    let mut p = Interactive::start(cmd);
+    p.read_stdout();
+    p.send("/undo");
+    p.wait_for("cannot undo: there is no earlier turn", 1).await;
+    p.send("/undo it");
+    p.wait_for("usage: /undo [--force]", 1).await;
+    p.send("go on");
+    // Until the prompt is back, changes count as those of the turn.
+    p.wait_for("> ", 4).await;
+
+    std::fs::write(work.join("b"), "mine\n").unwrap();
+    p.send("/undo");
+    p.wait_for("/undo --force restores them anyway", 1).await;
+    assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "2\n");
+    p.send("/undo --force");
+    p.wait_for("  b (removed: it was not there before)", 1)
+        .await;
+    p.wait_for("outside this folder", 1).await;
+    assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "1\n");
+    assert!(!work.join("b").exists());
+    p.send("/undo");
+    p.wait_for("as before /undo --force again:", 1).await;
+    assert_eq!(std::fs::read_to_string(work.join("b")).unwrap(), "mine\n");
+
+    p.send("and now?");
+    p.wait_for("second answer", 1).await;
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let last = env.server.requests()[2].json()["input"].to_string();
+    assert_eq!(last.matches("[harness] the user ran /undo").count(), 2);
+    assert_eq!(std::fs::read(project.join("index")).unwrap(), index);
+    assert_eq!(p.stderr().matches("snapshot").count(), 0, "{}", p.stderr());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_that_fails_to_take_a_snapshot_is_reported_once() {
+    let env = Env::new(vec![
+        call("c1", "echo 2 > a"),
+        say("first answer"),
+        call("c2", "echo 3 > a"),
+        say("second answer"),
+    ])
+    .await;
+    env.write_home_config(true);
+    let bin = env.root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *write-tree*) echo 'fatal: disk full' >&2; exit 128;; esac\n\
+         PATH='{path}' exec git \"$@\"\n"
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), PermissionsExt::from_mode(0o755)).unwrap();
+    let mut cmd = env.command(&env.work(), &env.home(), &[]);
+    cmd.env("PATH", format!("{}:{path}", bin.display()));
+    let mut p = Interactive::start(cmd);
+    p.read_stdout();
+    p.send("go on");
+    p.wait_for("first answer", 1).await;
+    p.send("go on");
+    p.wait_for("second answer", 1).await;
+    p.send("/undo");
+    p.wait_for(
+        "cannot undo: the last turn has no snapshot from before it",
+        1,
+    )
+    .await;
+    let written = std::fs::read_to_string(env.work().join("a")).unwrap();
+    assert_eq!(written, "3\n");
+    let err = p.stderr();
+    assert_eq!(err.matches("/undo will not work").count(), 1, "{err}");
+    assert!(err.contains("git write-tree failed: fatal: disk full"));
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_stops_an_undo_that_still_waits() {
+    let env = Env::new(vec![call("c1", "echo 2 >a"), say("first answer")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.send("go on");
+    p.wait_for("> ", 2).await;
+    // Another session uses the snapshots.
+    let stores = std::fs::read_dir(env.home().join("snapshots")).unwrap();
+    let mut files = stores.map(|e| e.unwrap().path());
+    let lock = files.find(|p| p.extension().is_some_and(|e| e == "lock"));
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(lock.unwrap())
+        .unwrap();
+    lock.lock().unwrap();
+    p.send("/undo");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.signal(libc::SIGINT);
+    p.wait_for("stopped; nothing was undone", 1).await;
+    assert!(env.work().join("a").exists());
+
+    lock.unlock().unwrap();
+    p.send("/undo");
+    p.wait_for("undid the last turn", 1).await;
+    assert!(!env.work().join("a").exists());
+    lock.lock().unwrap();
+    p.send("/undo");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.signal(libc::SIGTERM);
+    assert_eq!(p.exit_code().await, Some(143));
 }
 
 /// `-c` first looks at the configuration for new sessions, which has tools.
