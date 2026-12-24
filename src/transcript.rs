@@ -1297,7 +1297,8 @@ impl TranscriptStore {
     /// - `transcript.json` missing, unparsable, or in the format of the provider used before a
     ///   switch: restore `last_good`, clean. In the last case the file is saved first, as
     ///   `.state/stale_edit.<hash>.json`.
-    /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`.
+    /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`. Also if this store
+    ///   wrote the file in an earlier recovery that then failed, unless an edit is pending.
     /// - otherwise, if it equals `last_good`: clean, with cache anchors cleared.
     /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
     ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
@@ -1371,7 +1372,10 @@ impl TranscriptStore {
                 // Saves hash the canonical serialization, so a whitespace-only reformat of a
                 // saved file still matches.
                 let canon = sha256_hex(&Self::serialize_items(&live)?);
-                let branch = if sha == meta.transcript_sha || canon == meta.transcript_sha {
+                // What an earlier recovery of this store wrote before it failed.
+                let own = sha == self.transcript_sha && !meta.transcript_edit_pending;
+                let described = sha == meta.transcript_sha || canon == meta.transcript_sha;
+                let branch = if own || described {
                     StartRecovery::Consistent
                 } else if last_good.as_ref() == Some(&live) {
                     // `meta.json` describes another transcript, so its anchors may not fit.

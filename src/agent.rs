@@ -5667,6 +5667,11 @@ mod tests {
                 }
                 started.unwrap_err();
                 agent.start().unwrap();
+                // What the first attempt wrote is not an edit.
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                if !edited {
+                    assert_eq!(agent.meta().cache_anchors, [1, 3], "{case}");
+                }
                 assert_a_rollback_keeps_c1_once(&mut agent, &case);
             }
         }
@@ -6715,28 +6720,40 @@ mod tests {
         }
     }
 
-    /// A turn that cannot save its message ends with an error, and saves the history once more.
+    /// After an error, the agent loads `transcript.json` if that was edited, and saves again.
     #[tokio::test]
     async fn a_message_whose_save_failed_is_there_once() {
         let session = session_with_two_turns();
-        for renamed in [false, true] {
-            // Write 0 is `meta.json`, 1 `transcript.json`, and 2 `meta.json` again.
-            for fail_at in [1, 2] {
-                let case = format!("failed write {fail_at} (renamed: {renamed})");
+        // Write 0 is `transcript.json`, and 1 `meta.json`.
+        for (fail_at, renamed) in [(0, false), (0, true), (1, false), (1, true)] {
+            for edited in [false, true] {
+                let case = format!("failed write {fail_at} (renamed: {renamed}), edited: {edited}");
                 let mut agent = reopen(&session);
-                agent.queue_user_message("say this once");
+                let message = agent.harness_message("say this once");
+                agent.push_item(message.clone());
+                let mut expected = agent.items().to_vec();
                 arm_switch(fail_at, renamed, usize::MAX);
-                let error = agent.run_turn(false).await.unwrap_err().to_string();
+                let error = agent.commit(false).unwrap_err();
                 failpoint::disarm();
-                assert!(error.contains("failpoint"), "{case}: {error}");
+                let replaced = (fail_at, renamed) != (0, false);
+                let saved = items_of(&std::fs::read(&agent.store.path).unwrap());
+                assert_eq!(saved.contains(&message), replaced, "{case}");
+                if edited {
+                    append_to_file(&agent, "edited");
+                    expected = items_of(&std::fs::read(&agent.store.path).unwrap());
+                    if !replaced {
+                        expected.push(message);
+                    }
+                }
 
-                let text = json!(agent.items()).to_string();
-                assert_eq!(text.matches("say this once").count(), 1, "{case}: {text}");
+                agent.note_failure(&error);
+                assert_eq!(agent.items(), expected, "{case}");
                 let saved = std::fs::read(&agent.store.path).unwrap();
-                assert_eq!(items_of(&saved), agent.items(), "{case}");
-                assert_eq!(agent.meta().transcript_edits, 0, "{case}");
-                assert!(!agent.meta().transcript_edit_pending, "{case}");
-                assert!(agent.notes.is_empty(), "{case}: {:?}", agent.notes);
+                assert_eq!(items_of(&saved), expected, "{case}");
+                let edits = usize::from(edited);
+                assert_eq!(agent.meta().transcript_edits as usize, edits, "{case}");
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                assert_eq!(agent.notes.len(), edits, "{case}: {:?}", agent.notes);
             }
         }
     }

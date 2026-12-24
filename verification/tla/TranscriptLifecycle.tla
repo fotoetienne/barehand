@@ -1148,10 +1148,13 @@ LateEditKept ==
 
 \* 18. After a save that failed, the process takes the file for an edit exactly if someone else
 \*     changed it, also if that put an older version back. Its history is then the edit, with the
-\*     call added only if the file never held that.
+\*     call added only if the file never held that. What it wrote itself, it just saves again.
 FailedSaveIsNoEdit ==
     [][(phase = "save_failed" /\ phase' \notin {"save_failed", "crashed"}) =>
-          mem_tr' = IF ~late THEN mem_tr
-                    ELSE IF call_started /\ d_tr.calls = 0 THEN AddCall(d_tr) ELSE d_tr]_vars
+          IF late
+          THEN /\ mem_tr' = IF call_started /\ d_tr.calls = 0 THEN AddCall(d_tr) ELSE d_tr
+               /\ phase' = "saving_pend_meta"
+          ELSE /\ UNCHANGED memVars
+               /\ phase' = IF d_meta_pending THEN "saving_pend_meta" ELSE "again_tr"]_vars
 
 =============================================================================
