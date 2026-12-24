@@ -1517,36 +1517,50 @@ fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
 }
 
 #[test]
-fn progress_updates_count_as_set_only_if_the_user_set_them() {
-    // A session saves the default of the mode it was created in.
-    let saved = |interactive| {
-        let cfg = Config::defaults(interactive);
-        cfg.to_session_json().expect("session json").to_string()
+fn progress_updates_are_on_only_if_the_user_set_them() {
+    for interactive in [true, false] {
+        assert!(!Config::defaults(interactive).progress_updates);
+    }
+    let saved = |on| {
+        let mut cfg = Config::defaults(true);
+        cfg.progress_updates = on;
+        cfg.to_session_json().expect("session json")
     };
-    let (interactive, headless) = (saved(true), saved(false));
+    // What versions before `config_version` saved in every interactive session.
+    let mut old = saved(true);
+    old.as_object_mut().unwrap().remove("config_version");
+    let mut old_headless = old.clone();
+    old_headless["progress_updates"] = json!(false);
+    let [set, unset, old, old_headless] =
+        [saved(true), saved(false), old, old_headless].map(|v| v.to_string());
+    let (set, unset) = (Some(set.as_str()), Some(unset.as_str()));
+    let (old, old_headless) = (Some(old.as_str()), Some(old_headless.as_str()));
     let (on, off) = (
-        r#"{"progress_updates": true}"#,
-        r#"{"progress_updates": false}"#,
+        Some(r#"{"progress_updates": true}"#),
+        Some(r#"{"progress_updates": false}"#),
     );
     for (user, session, expected) in [
         (None, None, false),
-        (Some(on), None, true),
-        (Some(off), None, false),
-        (None, Some(interactive.as_str()), false),
-        (Some(off), Some(interactive.as_str()), false),
-        (Some(on), Some(interactive.as_str()), true),
-        // A copy of a session's file, which now is for every session.
-        (Some(interactive.as_str()), None, true),
-        // It is off in this session.
-        (Some(on), Some(headless.as_str()), false),
+        (on, None, true),
+        (off, None, false),
+        // A session keeps what it was created with.
+        (None, set, true),
+        (off, set, true),
+        (on, unset, false),
+        // The old default was nobody's choice.
+        (None, old, false),
+        (off, old, false),
+        (on, old, true),
+        (old, None, false),
+        (on, old_headless, false),
         // Written by hand, for a container.
-        (None, Some(on), true),
-        (Some(on), Some(off), false),
+        (None, on, true),
+        (on, off, false),
     ] {
         for mode in [true, false] {
             let loaded = Config::load_from_json(user, session, mode).expect("load");
             assert_eq!(
-                loaded.progress_updates_set, expected,
+                loaded.config.progress_updates, expected,
                 "{user:?} {session:?} {mode}"
             );
             assert!(loaded.warnings.is_empty());

@@ -98,6 +98,12 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
 /// wrote for a container.
 const SAVED_CONFIG_KEY: &str = "cache_stride";
 
+/// In the `config.json` of a session: which defaults barehand saved there. Without it, an
+/// interactive session has `progress_updates: true`, whether or not the user set that. From
+/// [`CONFIG_VERSION`] 1 on, only the user turns it on.
+const CONFIG_VERSION_KEY: &str = "config_version";
+const CONFIG_VERSION: u64 = 1;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("I/O error reading config: {0}")]
@@ -124,9 +130,6 @@ pub struct LoadedConfig {
     /// The custom headers that may go to `config.provider`, as recorded when the session's
     /// provider was switched. Empty for a session that never switched.
     pub confirmed_headers: ConfirmedHeaders,
-    /// `config.progress_updates` is on because the user set it, not because it is the default of
-    /// interactive sessions.
-    pub progress_updates_set: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -929,6 +932,7 @@ pub struct Config {
     pub pricing_per_token: BTreeMap<String, PricingRate>,
     pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
     pub compaction: CompactionConfig,
+    /// Ask the model for a short note when it has written no text for a while.
     pub progress_updates: bool,
     pub request_max_retries: u32,
     pub stream_max_retries: u32,
@@ -1015,7 +1019,7 @@ impl Config {
             pricing_per_token: BTreeMap::new(),
             shell_environment_policy: None,
             compaction: CompactionConfig::default(),
-            progress_updates: interactive,
+            progress_updates: false,
             request_max_retries: 4,
             stream_max_retries: 5,
             unbounded_connection_retries: true,
@@ -1094,12 +1098,8 @@ impl Config {
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
         let mut base = Self::defaults(interactive);
-        let turns_on_progress = |overlay: &Value| overlay["progress_updates"] == true;
-        let mut progress_updates_set = false;
         if let Some(raw) = user_raw {
             let mut overlay = parse_config_object(raw)?;
-            // Also in a copy of a session's file: here the value is for every session.
-            progress_updates_set |= turns_on_progress(&overlay);
             // The file may be a copy of a session's. Removed before it is read, so that an invalid
             // value has no effect either.
             if let Some(map) = overlay.as_object_mut() {
@@ -1123,8 +1123,6 @@ impl Config {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();
                 }
-                progress_updates_set |=
-                    turns_on_progress(&overlay) && overlay.get(SAVED_CONFIG_KEY).is_none();
                 base.apply_json_overlay(overlay)?
             }
             None => base,
@@ -1132,7 +1130,6 @@ impl Config {
         // A safety setting: every session saves a value, and it must not undo the user's.
         config.no_tools |= user_no_tools;
         Ok(LoadedConfig {
-            progress_updates_set: progress_updates_set && config.progress_updates,
             config,
             warnings,
             switched_from: None,
@@ -1259,6 +1256,7 @@ impl Config {
         strip_user_level_keys(&mut value);
         if let Some(map) = value.as_object_mut() {
             map.shift_remove("extra_headers");
+            map.insert(CONFIG_VERSION_KEY.into(), CONFIG_VERSION.into());
         }
         Ok(value)
     }
@@ -1283,8 +1281,9 @@ impl Config {
         Ok(value)
     }
 
-    fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
+    fn apply_json_overlay(&self, mut overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
+        drop_old_progress_default(&mut overlay);
         check_header_types(&overlay)?;
         if overlay.get("presets").is_some_and(|p| !p.is_object()) {
             return Err(ConfigError::Validation(
@@ -1624,6 +1623,21 @@ pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
         }
     }
     stripped
+}
+
+/// Removes the `progress_updates: true` that an earlier version saved as the default of interactive
+/// sessions, so that the next lower layer decides. A file that the user wrote for a container keeps
+/// it, see [`SAVED_CONFIG_KEY`].
+fn drop_old_progress_default(overlay: &mut Value) {
+    let Some(map) = overlay.as_object_mut() else {
+        return;
+    };
+    if map.contains_key(SAVED_CONFIG_KEY)
+        && !map.contains_key(CONFIG_VERSION_KEY)
+        && map.get("progress_updates") == Some(&Value::Bool(true))
+    {
+        map.shift_remove("progress_updates");
+    }
 }
 
 /// Rejects an `extra_headers` that is not an object of strings. Serde would too, but its

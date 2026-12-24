@@ -1,4 +1,4 @@
-//! Phase 7: compaction, against the mock Responses server.
+//! Phase 7: compaction and progress reminders, against the mock Responses server.
 
 #[path = "support/mock_server.rs"]
 mod mock_server;
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use barehand::agent::{Agent, HeadlessOutcome};
+use barehand::agent::{Agent, HeadlessOutcome, MessageQueue};
 use barehand::config::{Config, PricingRate, PromptOverride, ProviderKind, SessionStatus};
 use barehand::events::AgentEvent;
 use barehand::extensions::compaction::CompactionOutcome;
@@ -1056,4 +1056,167 @@ async fn a_short_session_has_nothing_to_compact() {
         CompactionOutcome::NothingToCompact
     );
     assert_eq!(env.server.request_count(), 1);
+}
+
+const REMINDER: &str = "you have not written anything to the user for a while";
+
+/// A tool call, along with `text` if that is not empty. There is no such tool, which takes no time
+/// and has the same result in every run.
+fn step(call_id: usize, text: &str) -> Reply {
+    let call = json!({"type": "function_call", "status": "completed",
+                      "call_id": format!("c{call_id}"), "name": "nothing", "arguments": "{}"});
+    let message = json!({"type": "message", "role": "assistant", "status": "completed",
+                         "content": [{"type": "output_text", "text": text}]});
+    completed(match text {
+        "" => json!([call]),
+        _ => json!([message, call]),
+    })
+}
+
+/// `count` replies with only a tool call, then the answer.
+fn silent_steps(count: usize) -> Vec<Reply> {
+    let steps = (0..count).map(|n| step(n, ""));
+    steps.chain([say("all done")]).collect()
+}
+
+impl Env {
+    fn cfg_with_reminders(&self, on: bool) -> Config {
+        let mut cfg = self.cfg(None);
+        cfg.compaction.enabled = false;
+        cfg.progress_updates = on;
+        cfg
+    }
+
+    /// The requests that end with a reminder. Checks that no other request has a new one, and that
+    /// each one starts with the bytes of the input before it.
+    fn reminded(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut before = String::from("[]");
+        for n in 0..self.server.request_count() {
+            let input = self.input(n);
+            assert!(input.starts_with(before.strip_suffix(']').unwrap()), "{n}");
+            let items = self.server.requests()[n].json()["input"].clone();
+            let last = items.as_array().unwrap().last().unwrap();
+            if last["role"] == "user" && last.to_string().contains(REMINDER) {
+                found.push(n);
+            }
+            assert_eq!(input.matches(REMINDER).count(), found.len(), "{n}");
+            before = input;
+        }
+        found
+    }
+}
+
+/// Runs 21 silent steps and returns the input of the sixth request, without the reminder and what
+/// differs between two runs: the paths and the times.
+async fn sixth_input_of_a_silent_run(on: bool) -> Vec<Value> {
+    let env = Env::new(silent_steps(21)).await;
+    let (out, agent) = run(&env, env.cfg_with_reminders(on)).await;
+    assert_eq!(out.status, SessionStatus::Done);
+    assert_eq!(out.summary, "all done");
+    // Reminders make no requests of their own.
+    assert_eq!(env.server.request_count(), 22);
+    assert_eq!(agent.meta().model_calls, 22);
+    assert_eq!(agent.meta().turn, 22);
+    let expected: &[usize] = if on { &[5, 10, 15] } else { &[] };
+    assert_eq!(env.reminded(), expected);
+    assert_eq!(disk_items(&transcript(&agent)), agent.items());
+    assert!(!agent.meta().transcript_edit_pending);
+
+    let request = env.server.requests()[5].json();
+    let mut input = request["input"].as_array().unwrap().clone();
+    if on {
+        input.pop();
+    }
+    input.retain(|item| {
+        let text = item.to_string();
+        !text.contains("<environment>") && !text.contains("[harness] turn ")
+    });
+    input
+}
+
+#[tokio::test]
+async fn a_silent_model_is_reminded_three_times_at_most() {
+    let (with, without) = tokio::join!(
+        sixth_input_of_a_silent_run(true),
+        sixth_input_of_a_silent_run(false)
+    );
+    // The reminder is all that is added.
+    assert_eq!(with.len(), 10);
+    assert_eq!(with, without);
+}
+
+#[tokio::test]
+async fn text_from_the_model_puts_a_reminder_off() {
+    // The fourth reply has text, a later one only white space.
+    let mut replies: Vec<Reply> = (0..10)
+        .map(|n| match n {
+            3 => step(n, "still looking"),
+            6 => step(n, " \n"),
+            _ => step(n, ""),
+        })
+        .collect();
+    replies.push(say("all done"));
+    let env = Env::new(replies).await;
+    let (out, _) = run(&env, env.cfg_with_reminders(true)).await;
+    assert_eq!(out.summary, "all done");
+    assert_eq!(env.reminded(), [9]);
+}
+
+#[tokio::test]
+async fn each_message_of_the_user_starts_the_silence_anew() {
+    for on in [true, false] {
+        let mut replies = silent_steps(4);
+        replies.extend((10..16).map(|n| step(n, "")));
+        replies.push(say("done again"));
+        let env = Env::new(replies).await;
+        let mut agent = env.agent(env.cfg_with_reminders(on));
+        for text in ["first", "second"] {
+            agent.submit_user_message(text).unwrap();
+            let outcome = agent.run_turn(true).await.unwrap();
+            assert_eq!(outcome.status, SessionStatus::Replied);
+        }
+        assert_eq!(env.server.request_count(), 12);
+        let expected: &[usize] = if on { &[10] } else { &[] };
+        assert_eq!(env.reminded(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_reminder_comes_after_a_message_that_the_user_sent_meanwhile() {
+    let env = Env::new(silent_steps(6)).await;
+    let queue: Arc<Mutex<Option<MessageQueue>>> = Arc::default();
+    let queued = queue.clone();
+    let cfg = env.cfg_with_reminders(true);
+    let mut agent = Agent::create(env.root.path().join("sessions"), cfg)
+        .barehand_home(env.root.path().join("home"))
+        .task("do the task")
+        .on_event(move |event| {
+            if let AgentEvent::ToolCall { turn: 5, .. } = event {
+                queued.lock().unwrap().as_ref().unwrap().push("look here");
+            }
+        })
+        .build()
+        .unwrap();
+    *queue.lock().unwrap() = Some(agent.message_queue());
+    agent.run_headless().await.unwrap();
+    assert_eq!(env.reminded(), [5]);
+    let request = env.server.requests()[5].json();
+    let [.., message, _] = &request["input"].as_array().unwrap()[..] else {
+        panic!("{request}");
+    };
+    assert!(message.to_string().contains("look here"), "{message}");
+}
+
+#[tokio::test]
+async fn a_request_that_is_sent_again_has_the_same_reminder() {
+    let mut replies = silent_steps(6);
+    replies.insert(5, completed(json!([])));
+    let env = Env::new(replies).await;
+    let (out, agent) = run(&env, env.cfg_with_reminders(true)).await;
+    assert_eq!(out.summary, "all done");
+    assert_eq!(env.server.request_count(), 8);
+    assert_eq!(env.input(5), env.input(6));
+    let saved = flat(&disk_items(&transcript(&agent)));
+    assert_eq!(saved.matches(REMINDER).count(), 1);
 }

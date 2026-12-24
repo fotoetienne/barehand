@@ -444,16 +444,13 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
 
 /// A warning for each setting in `cfg` that is accepted but has no effect in this version. Names
 /// the keys only: the values can hold credentials.
-fn unsupported_warnings(cfg: &Config, progress_updates_set: bool) -> Vec<String> {
-    let settings = [
-        (
-            // Without tools the servers would not be used anyway.
-            !cfg.mcp_servers.is_empty() && !cfg.no_tools,
-            "MCP servers",
-            "mcp_servers",
-        ),
-        (progress_updates_set, "progress updates", "progress_updates"),
-    ];
+fn unsupported_warnings(cfg: &Config) -> Vec<String> {
+    let settings = [(
+        // Without tools the servers would not be used anyway.
+        !cfg.mcp_servers.is_empty() && !cfg.no_tools,
+        "MCP servers",
+        "mcp_servers",
+    )];
     settings
         .into_iter()
         .filter(|(is_set, ..)| *is_set)
@@ -673,7 +670,7 @@ fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Co
     }
     let mut cfg = loaded.config;
     apply_overrides(&mut cfg, cli)?;
-    for w in unsupported_warnings(&cfg, loaded.progress_updates_set) {
+    for w in unsupported_warnings(&cfg) {
         say(&format!("warning: {w}"));
     }
     Ok(cfg)
@@ -1199,7 +1196,7 @@ fn run_interactive(cli: Cli) -> i32 {
             apply_overrides(&mut cfg, &flags)?;
             if !looking {
                 let mut warned = unsupported_warned.borrow_mut();
-                for w in unsupported_warnings(&cfg, loaded.progress_updates_set) {
+                for w in unsupported_warnings(&cfg) {
                     if !warned.contains(&w) {
                         warn(&w);
                         warned.push(w);

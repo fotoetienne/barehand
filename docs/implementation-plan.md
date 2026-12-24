@@ -513,10 +513,10 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 ### Phase 7: Optional extensions (post-v1)
 
-Implement behind modular structs so core headless runs stay untouched. Until they exist, `progress_updates` and `mcp_servers` only give a warning (`unsupported_warnings` in `src/main.rs`): the change that adds one of these features removes its warning, and the MCP client also puts the `<mcp_servers>` section back into the first message.
+Implement behind modular structs so core headless runs stay untouched. Until the MCP client exists, `mcp_servers` only gives a warning (`unsupported_warnings` in `src/main.rs`): the change that adds the client removes the warning and puts the `<mcp_servers>` section back into the first message.
 
 1. **Compaction (done):** `src/extensions/compaction.rs`: Opt-in rolling summarization (`enabled: false` default) with tool-pair-safe boundary splitting, isolated no-tool summary call, concurrent-edit SHA guard, archive to `log/outputs/compaction-*.json`, and size-reduction check. The behavior is in [design-spec.md](design-spec.md#9-optional-extensions-outside-the-core-loop).
-2. `src/extensions/progress.rs`: Opt-in silence-budget reminders (5 tool-only turns or 60s, max 3 per user turn) riding existing requests.
+2. **Progress reminders (done):** `src/extensions/progress.rs`: Opt-in silence-budget reminders (5 tool-only turns or 60s, max 3 per user turn) riding existing requests.
 3. `src/extensions/snapshots.rs`: Private shared git store per `workdir` borrowing project objects via `objects/info/alternates`, excluding `.gitignore`, >1 MB files, and cache dirs, running pre-turn checkpoints asynchronously behind `tools_gate`.
 4. `src/extensions/mcp.rs`: `barehand mcp tools|call` over stdio (with optional 0600 Unix-socket idle daemon) and streamable HTTP, `${VAR}` expansion, and `^[a-z0-9]{1,10}$` MIME extension sanitization.
 5. OAuth and Google Cloud ADC auth (with 401 token refresh and official-host guard) plus optional WebSocket mid-turn steering inside `src/providers/responses.rs` via `tokio-tungstenite` with automatic HTTPS SSE fallback.

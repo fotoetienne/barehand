@@ -38,6 +38,7 @@ use crate::events::{
     UsageTotals, summarize_output,
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
+use crate::extensions::progress::{REMINDER, Silence};
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
@@ -2230,6 +2231,7 @@ impl Agent {
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
+        let mut silence = Silence::new(Instant::now());
         self.session.meta.status = SessionStatus::Running;
         self.session.meta.finish_summary = None;
         let meta_path = self.session.meta_path();
@@ -2248,6 +2250,11 @@ impl Agent {
             self.sync_transcript("before the call")?;
             self.flush_notes();
             let lost = self.drain_queue();
+            // Last, so that it ends the request.
+            if self.wants_reminders() && silence.take_reminder(Instant::now()) {
+                let item = self.harness_message(REMINDER);
+                self.push_item(item);
+            }
             let saved = self.repair_and_save();
             // After the save, which would overwrite an edit that an event handler makes.
             self.report_lost_images(lost);
@@ -2428,6 +2435,7 @@ impl Agent {
                     text: reply_text.clone(),
                 });
             }
+            silence.after_reply(&reply_text, Instant::now());
             self.store.items.extend(new_items.iter().cloned());
             if resp.status == ResponseStatus::Incomplete {
                 let details = resp
