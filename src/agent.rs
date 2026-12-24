@@ -1439,13 +1439,13 @@ impl Agent {
     }
 
     /// Moves queued messages into the transcript and saves it, without calling the model. For
-    /// a turn that stopped before it reached them: the next turn answers them. What an earlier save
-    /// failed to save is saved, too, also if no message is queued.
+    /// a turn that stopped before it reached them: the next turn answers them. What could not be
+    /// saved before is saved, too, also if no message is queued.
     ///
-    /// After an error they are kept in memory only, and calling this again tries again. That
+    /// After an error all this is kept in memory only, and calling this again tries again. That
     /// includes a `transcript.json` with an unusable edit, which is never overwritten.
     pub fn save_queued_messages(&mut self) -> Result<(), AgentError> {
-        if self.queued.is_empty() && !self.unsaved_messages && !self.save_failed() {
+        if self.queued.is_empty() && !self.unsaved_messages && !self.has_unsaved_history() {
             return Ok(());
         }
         self.start()?;
@@ -1463,10 +1463,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Whether the files lack something of the history because a save failed, and it can be tried
-    /// again: not over an edit that cannot be read.
-    fn save_failed(&mut self) -> bool {
-        self.started && !self.store.is_saved(&self.session.meta) && !self.holding_unreadable_edit()
+    /// Whether the files lack something of the history, because a save failed or because
+    /// `transcript.json` holds an edit that cannot be read.
+    fn has_unsaved_history(&self) -> bool {
+        self.started && !self.store.is_saved(&self.session.meta)
     }
 
     /// Replaces the cancelled token so the next turn can run after an interrupt. Interactive
@@ -1578,17 +1578,19 @@ impl Agent {
     /// Adds `unsaved`, which this process could not save, to the history that another one saved
     /// meanwhile. That one began with `saved`, and may have added some of it: a batch it found in
     /// `inflight.json`, with results of its own, or what a rollback took from `last_good`. This is
-    /// left out.
+    /// left out. A call is the same one if its id and its command are: some servers use an id again
+    /// in each reply. Its results go with it.
     fn keep_unsaved(&mut self, saved: &[Value], unsaved: Vec<Value>) {
         if unsaved.is_empty() {
             return;
         }
-        // An equal item in `saved` is another one: a repeated message, or the call of a server that
-        // uses its ids again.
+        // An equal item in `saved` is another one: a repeated message, or a call with an id that was
+        // used again.
         let mut old: BTreeMap<String, usize> = BTreeMap::new();
         for item in saved {
             *old.entry(item.to_string()).or_default() += 1;
         }
+        let mut calls = HashSet::new();
         let mut ids = HashSet::new();
         let mut added: BTreeMap<String, usize> = BTreeMap::new();
         for item in &self.store.items {
@@ -1596,16 +1598,31 @@ impl Agent {
             match old.get_mut(&text) {
                 Some(n) if *n > 0 => *n -= 1,
                 _ => {
-                    ids.extend(ids_of(item));
+                    calls.extend(calls_of(item));
+                    ids.extend(result_ids(item));
+                    ids.extend(item["id"].as_str());
                     *added.entry(text).or_default() += 1;
                 }
             }
         }
+        // The ids of the unsaved calls so far, and whether the last call with each was kept.
+        let mut kept_calls: BTreeMap<String, bool> = BTreeMap::new();
         let mut kept = unsaved;
         kept.retain(|item| {
-            let own = ids_of(item);
-            if !own.is_empty() {
-                return !own.iter().any(|id| ids.contains(id));
+            let own_calls = calls_of(item);
+            if !own_calls.is_empty() {
+                let keep = !own_calls.iter().any(|call| calls.contains(call));
+                kept_calls.extend(own_calls.iter().map(|(id, _)| (id.to_string(), keep)));
+                return keep;
+            }
+            let results = result_ids(item);
+            if !results.is_empty() {
+                // A result whose call was saved is needed unless the other process closed that call.
+                let keep = |id: &&str| kept_calls.get(*id).copied().unwrap_or(!ids.contains(id));
+                return results.iter().all(keep);
+            }
+            if let Some(id) = item["id"].as_str() {
+                return !ids.contains(id);
             }
             match added.get_mut(&item.to_string()) {
                 Some(n) if *n > 0 => {
@@ -4133,15 +4150,6 @@ fn command_of(arguments: &str) -> Option<String> {
         .get("command")?
         .as_str()
         .map(str::to_string)
-}
-
-/// The ids in `item`: its own, and those of the calls that it holds or has results of.
-fn ids_of(item: &Value) -> Vec<&str> {
-    let calls = calls_of(item).into_iter().map(|(id, _)| id);
-    calls
-        .chain(result_ids(item))
-        .chain(item["id"].as_str())
-        .collect()
 }
 
 /// The tool calls one transcript item holds, as `(call id, "bash: <command>")` for the
@@ -7530,6 +7538,113 @@ mod tests {
         saved_by_another_process(&agent, &turn);
         assert!(agent.sync_with_disk().unwrap());
         assert_eq!(agent.items(), [turn, unsaved.to_vec()].concat());
+    }
+
+    /// So does one that the other process has used in its own turn, for something else.
+    #[tokio::test]
+    async fn an_unsaved_call_with_the_id_of_one_of_another_process_is_kept() {
+        type Call = fn(&str, &str) -> [Value; 2];
+        let responses: Call = |command, output| {
+            let arguments = json!({"command": command}).to_string();
+            [
+                json!({"type": "function_call", "call_id": "call_0", "name": "bash",
+                    "arguments": arguments}),
+                json!({"type": "function_call_output", "call_id": "call_0", "output": output}),
+            ]
+        };
+        let chat: Call = |command, output| {
+            let arguments = json!({"command": command}).to_string();
+            let call = json!({"id": "call_0", "type": "function",
+                "function": {"name": "bash", "arguments": arguments}});
+            [
+                json!({"role": "assistant", "tool_calls": [call]}),
+                json!({"role": "tool", "tool_call_id": "call_0", "content": output}),
+            ]
+        };
+        let anthropic: Call = |command, output| {
+            let call = json!({"type": "tool_use", "id": "call_0", "name": "bash",
+                "input": {"command": command}});
+            let result = json!({"type": "tool_result", "tool_use_id": "call_0", "content": output});
+            [
+                json!({"role": "assistant", "content": [call]}),
+                json!({"role": "user", "content": [result]}),
+            ]
+        };
+        let session = session_with_two_turns();
+        for call in [responses, chat, anthropic] {
+            let mut agent = reopen(&session);
+            let unsaved = call("cat a", "text");
+            for item in unsaved.clone() {
+                agent.push_item(item);
+            }
+            with_writes(|_| Write::Fails, || _ = agent.commit(true).unwrap_err());
+
+            let mut turn = items_of(&std::fs::read(&agent.store.path).unwrap());
+            turn.extend(call("ls", "a b"));
+            saved_by_another_process(&agent, &turn);
+            assert!(agent.sync_with_disk().unwrap());
+            assert_eq!(agent.items(), [turn, unsaved.to_vec()].concat());
+        }
+    }
+
+    /// The call was saved, but not its result, so the other process has added one of its own.
+    #[tokio::test]
+    async fn a_call_that_another_process_has_closed_gets_no_second_result() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let output =
+            |text: &str| json!({"type": "function_call_output", "call_id": "c1", "output": text});
+        agent.push_item(
+            json!({"type": "function_call", "call_id": "c1", "name": "bash",
+            "arguments": "{\"command\":\"ls\"}"}),
+        );
+        agent.commit(false).unwrap();
+        agent.push_item(output("a b"));
+        with_writes(|_| Write::Fails, || _ = agent.commit(true).unwrap_err());
+
+        let mut turn = items_of(&std::fs::read(&agent.store.path).unwrap());
+        turn.push(output("interrupted"));
+        saved_by_another_process(&agent, &turn);
+        assert!(agent.sync_with_disk().unwrap());
+        assert_eq!(agent.items(), turn);
+    }
+
+    /// A save failed, and then the file was broken. Nothing is queued.
+    #[tokio::test]
+    async fn unsaved_messages_behind_an_unreadable_edit_are_reported_every_time() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let good = std::fs::read(&agent.store.path).unwrap();
+        agent.push_item(message("say this once"));
+        let history = agent.items().to_vec();
+        with_writes(
+            |_| Write::Fails,
+            || {
+                let error = agent.commit(false).unwrap_err();
+                agent.note_failure(&error);
+            },
+        );
+        std::fs::write(&agent.store.path, "{broken").unwrap();
+        for _ in 0..2 {
+            let error = agent.save_queued_messages().unwrap_err();
+            assert_eq!(error.to_string(), UNREADABLE_EDIT);
+            assert_eq!(std::fs::read(&agent.store.path).unwrap(), b"{broken");
+        }
+        std::fs::write(&agent.store.path, good).unwrap();
+        agent.save_queued_messages().unwrap();
+        let saved = std::fs::read(&agent.store.path).unwrap();
+        assert_eq!(items_of(&saved), history);
+    }
+
+    /// With nothing to save, such an edit is no failure.
+    #[tokio::test]
+    async fn an_unreadable_edit_alone_does_not_make_leaving_fail() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        std::fs::write(&agent.store.path, "{broken").unwrap();
+        agent.sync_transcript("between turns").unwrap();
+        assert!(agent.holding_unreadable_edit());
+        agent.save_queued_messages().unwrap();
     }
 
     /// Otherwise the next look would take the turn for an edit.

@@ -171,8 +171,8 @@ impl End {
         }
     }
 
-    /// With the status the session was saved with. Queued messages that cannot be saved, though
-    /// they were accepted, make it a failure.
+    /// With the status the session was saved with. Messages that cannot be saved make it a failure:
+    /// queued ones, though they were accepted, or those of a turn that could not be saved.
     fn saved(client: &Client, mut agent: Box<Agent>, exit_code: i32) -> Self {
         if let Err(e) = agent.save_queued_messages() {
             return Self::failed(client, Some(agent), unsaved(&e));
@@ -520,8 +520,9 @@ async fn run_turns(agent: &mut Agent, signals: &mut Signals, client: &mut Client
             return Next::Exit(sig);
         }
         if !client.gone {
-            // Not answered here, but the next turn sees them. If this fails they stay in memory,
-            // and it is tried again at the end.
+            // Queued messages are not answered here, but the next turn sees them. If this fails,
+            // they stay in memory, as do those of a turn that could not be saved, and it is tried
+            // again at the end.
             if let Err(e) = agent.save_queued_messages() {
                 client.out.write(&AgentEvent::Error {
                     turn: agent.meta().turn,

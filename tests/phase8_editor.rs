@@ -2296,27 +2296,39 @@ async fn a_message_right_before_ctrl_c_is_not_answered_and_one_right_after_is() 
 /// Messages that cannot be saved after a turn are saved when that works again.
 #[tokio::test(flavor = "multi_thread")]
 async fn unsaved_messages_are_saved_before_the_session_is_left() {
-    for repaired in [true, false] {
+    // Without a queued message, those of the turn are unsaved.
+    for (queued, repaired) in [(true, true), (true, false), (false, true), (false, false)] {
         let env = Env::new(vec![sleep_call()], json!({})).await;
         let term = env.spawn();
         term.prompt(1).await;
         term.keys("run\r");
         term.turn_prompt_after("$ sleep 60").await;
-        term.keys("queued one\r");
-        term.shows("1 queued").await;
+        if queued {
+            term.keys("queued one\r");
+            term.shows("1 queued").await;
+        }
         let path = session_dir(&env).join("transcript.json");
         let good = std::fs::read(&path).unwrap();
         std::fs::write(&path, "{oops").unwrap();
         term.keys(CTRL_C);
-        term.shows("messages could not be saved").await;
+        if queued {
+            term.shows("messages could not be saved").await;
+        }
         term.prompt(2).await;
         if repaired {
             std::fs::write(&path, good).unwrap();
         }
         term.keys("/exit\r");
         assert_eq!(env.finish(&term).await, i32::from(!repaired));
+        let reported = term.output().contains("messages could not be saved");
+        assert_eq!(reported, queued || !repaired);
         let saved = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(saved.contains("queued one"), repaired, "{saved}");
+        assert_eq!(saved.contains("queued one"), queued && repaired, "{saved}");
+        assert_eq!(
+            saved.contains("interrupted by the user"),
+            repaired,
+            "{saved}"
+        );
     }
 }
 

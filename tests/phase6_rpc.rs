@@ -1016,13 +1016,16 @@ async fn a_turn_that_hits_its_limit_keeps_the_queued_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_behind_an_unreadable_edit_are_reported_and_kept() {
-    for repaired in [true, false] {
+    // Without a queued message, those of the turn are unsaved.
+    for (queued, repaired) in [(true, true), (true, false), (false, true), (false, false)] {
         let env = Env::new(vec![call(WAIT_FOR_GO)]).await;
         let mut p = env.ready(&[]).await;
         p.submit("first");
         env.bash_started().await;
-        p.ask("q", json!({"type": "submit", "text": "was waiting"}))
-            .await;
+        if queued {
+            p.ask("q", json!({"type": "submit", "text": "was waiting"}))
+                .await;
+        }
         let path = env.session().join("transcript.json");
         let good = std::fs::read(&path).unwrap();
         std::fs::write(&path, "{broken").unwrap();
@@ -1037,7 +1040,8 @@ async fn messages_behind_an_unreadable_edit_are_reported_and_kept() {
         let end = p.ended(if repaired { 0 } else { 1 }).await;
         assert_eq!(end["status"], if repaired { "idle" } else { "error" });
         let left = transcript(&env.session());
-        assert_eq!(left.contains("was waiting"), repaired);
+        assert_eq!(left.contains("was waiting"), queued && repaired);
+        assert_eq!(left.contains("interrupted by the user"), repaired);
         assert_eq!(left == "{broken", !repaired, "the edit is not overwritten");
     }
 }
