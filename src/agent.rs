@@ -6715,6 +6715,32 @@ mod tests {
         }
     }
 
+    /// A turn that cannot save its message ends with an error, and saves the history once more.
+    #[tokio::test]
+    async fn a_message_whose_save_failed_is_there_once() {
+        let session = session_with_two_turns();
+        for renamed in [false, true] {
+            // Write 0 is `meta.json`, 1 `transcript.json`, and 2 `meta.json` again.
+            for fail_at in [1, 2] {
+                let case = format!("failed write {fail_at} (renamed: {renamed})");
+                let mut agent = reopen(&session);
+                agent.queue_user_message("say this once");
+                arm_switch(fail_at, renamed, usize::MAX);
+                let error = agent.run_turn(false).await.unwrap_err().to_string();
+                failpoint::disarm();
+                assert!(error.contains("failpoint"), "{case}: {error}");
+
+                let text = json!(agent.items()).to_string();
+                assert_eq!(text.matches("say this once").count(), 1, "{case}: {text}");
+                let saved = std::fs::read(&agent.store.path).unwrap();
+                assert_eq!(items_of(&saved), agent.items(), "{case}");
+                assert_eq!(agent.meta().transcript_edits, 0, "{case}");
+                assert!(!agent.meta().transcript_edit_pending, "{case}");
+                assert!(agent.notes.is_empty(), "{case}: {:?}", agent.notes);
+            }
+        }
+    }
+
     /// The agent leaves an unusable file alone. If it changes again before a save, that is kept.
     #[tokio::test]
     async fn only_a_change_of_an_unusable_file_is_kept_by_a_save() {

@@ -773,8 +773,8 @@ fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
 /// Items that no accepted request included are not in `last_good`, so the rollback of a
 /// later edit restores them from the tail. They are saved without a pending edit (a message
 /// whose request failed), or written by an acceptance that failed before `last_good`: right
-/// after `transcript.json` without an edit pending, or after it and the clean `meta.json`
-/// with one, once the save has moved the saved boundary past them.
+/// after `transcript.json`, or after it and the clean `meta.json` with an edit pending. The
+/// saved boundary is past them then.
 #[test]
 fn items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit() {
     for (pending, fail_at) in [
@@ -797,12 +797,10 @@ fn items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit() 
             env.accept().unwrap_err();
             env.store.clear_crash_hook();
             assert_eq!(env.last_good(), accepted, "{case}");
-            // The failed save wrote `transcript.json`. The `Transcript` checkpoint fires
-            // before the saved boundary moves, the clean `meta.json` one after it.
+            // The failed save wrote `transcript.json`, so they count as saved.
             let disk = read_items(&env.dir().join("transcript.json"));
             assert_eq!(disk.last(), Some(&user("PRECIOUS")), "{case}");
-            let moved = env.store.saved_len == env.store.items.len();
-            assert_eq!(moved, point == CrashPoint::Meta, "{case}");
+            assert_eq!(env.store.saved_len, env.store.items.len(), "{case}");
             env.commit(false).unwrap();
         } else {
             env.commit(false).unwrap();

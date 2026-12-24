@@ -89,13 +89,23 @@ pub(crate) fn write_bytes_atomic_if(
     bytes: &[u8],
     replace: impl FnOnce() -> Result<bool, SessionError>,
 ) -> Result<bool, SessionError> {
+    let replaced = replace_file_if(target, bytes, replace)?;
+    if replaced {
+        sync_replaced(target)?;
+    }
+    Ok(replaced)
+}
+
+/// The part of [`write_bytes_atomic_if`] up to the rename, for a caller that has to know whether
+/// that took place when the rest fails. [`sync_replaced`] is the rest.
+pub(crate) fn replace_file_if(
+    target: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce() -> Result<bool, SessionError>,
+) -> Result<bool, SessionError> {
     #[cfg(test)]
     failpoint::before_write()?;
-    // A bare relative target has an empty parent, which is the current directory.
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = parent_dir(target);
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
@@ -108,12 +118,27 @@ pub(crate) fn write_bytes_atomic_if(
         return Ok(false);
     }
     tmp.persist(target).map_err(|e| e.error)?;
-    // Make the rename itself durable; directories cannot be opened for sync on Windows.
+    Ok(true)
+}
+
+/// Makes the rename of [`replace_file_if`] durable. Not on Windows, where directories cannot be
+/// opened for sync.
+pub(crate) fn sync_replaced(target: &Path) -> Result<(), SessionError> {
     #[cfg(all(unix, not(test)))]
-    std::fs::File::open(parent)?.sync_all()?;
+    std::fs::File::open(parent_dir(target))?.sync_all()?;
     #[cfg(test)]
     failpoint::after_write()?;
-    Ok(true)
+    let _ = target;
+    Ok(())
+}
+
+/// The directory of `target`. A bare relative one has an empty parent, which is the current
+/// directory.
+fn parent_dir(target: &Path) -> &Path {
+    match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
 }
 
 /// Makes the renames and removals in `dir` durable. Unit tests count it as a write that can
