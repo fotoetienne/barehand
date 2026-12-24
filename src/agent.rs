@@ -5667,6 +5667,11 @@ mod tests {
                 }
                 started.unwrap_err();
                 agent.start().unwrap();
+                // What the first attempt wrote is not an edit.
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                if !edited {
+                    assert_eq!(agent.meta().cache_anchors, [1, 3], "{case}");
+                }
                 assert_a_rollback_keeps_c1_once(&mut agent, &case);
             }
         }
@@ -5679,6 +5684,73 @@ mod tests {
         agent.started = false;
         agent.start().unwrap();
         assert_a_rollback_keeps_c1_once(&mut agent, "inflight.json not removed");
+    }
+
+    /// What the first attempt found is reported once, by the attempt whose recovery is saved.
+    #[tokio::test]
+    async fn a_start_repeated_after_a_failed_write_reports_once_what_it_found() {
+        let accepted = session_with_an_interrupted_call();
+        // Here the last save has a message that is not in `last_good`.
+        let mut unaccepted = session_with_two_turns();
+        let mut agent = reopen(&unaccepted);
+        agent.push_item(agent.harness_message("not accepted yet"));
+        agent.commit(false).unwrap();
+        drop(agent);
+        write_c1_inflight(&unaccepted.dir);
+        unaccepted.save();
+
+        let unusable = "transcript.json was unusable; the last accepted transcript was restored";
+        let adopted = "an edit of transcript.json was adopted";
+        for (session, name) in [(&accepted, "accepted"), (&unaccepted, "unaccepted")] {
+            for (expected, renamed) in [
+                (None, false),
+                (None, true),
+                (Some(unusable), false),
+                (Some(unusable), true),
+                (Some(adopted), false),
+                (Some(adopted), true),
+            ] {
+                for fail_at in 0.. {
+                    let case = format!(
+                        "{name}, {expected:?}, failed write {fail_at} (renamed: {renamed})"
+                    );
+                    session.restore();
+                    let mut agent = session.open(false, None).unwrap();
+                    if expected == Some(unusable) {
+                        std::fs::write(&agent.store.path, "{broken").unwrap();
+                    } else if expected == Some(adopted) {
+                        append_to_file(&agent, "edited before the restart");
+                    }
+                    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let sink = reports.clone();
+                    agent.events = Some(Arc::new(move |event| {
+                        if let AgentEvent::Recovery {
+                            action: "resume",
+                            message,
+                            ..
+                        } = event
+                        {
+                            sink.lock().unwrap().push(message);
+                        }
+                    }));
+                    arm_switch(fail_at, renamed, usize::MAX);
+                    let started = agent.start();
+                    let writes = failpoint::disarm();
+                    if writes > fail_at {
+                        started.unwrap_err();
+                        agent.start().unwrap();
+                    }
+                    let reports = reports.lock().unwrap();
+                    assert_eq!(*reports, expected.as_slice(), "{case}");
+                    let pending = agent.meta().transcript_edit_pending;
+                    assert_eq!(pending, expected == Some(adopted), "{case}");
+                    if writes <= fail_at {
+                        assert!(fail_at >= 3, "{case}");
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -6712,6 +6784,44 @@ mod tests {
             assert!(unreported_edits(&state).unwrap().is_empty());
             agent.commit(false).unwrap();
             assert_eq!(messages.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// After an error, the agent loads `transcript.json` if that was edited, and saves again.
+    #[tokio::test]
+    async fn a_message_whose_save_failed_is_there_once() {
+        let session = session_with_two_turns();
+        // Write 0 is `transcript.json`, and 1 `meta.json`.
+        for (fail_at, renamed) in [(0, false), (0, true), (1, false), (1, true)] {
+            for edited in [false, true] {
+                let case = format!("failed write {fail_at} (renamed: {renamed}), edited: {edited}");
+                let mut agent = reopen(&session);
+                let message = agent.harness_message("say this once");
+                agent.push_item(message.clone());
+                let mut expected = agent.items().to_vec();
+                arm_switch(fail_at, renamed, usize::MAX);
+                let error = agent.commit(false).unwrap_err();
+                failpoint::disarm();
+                let replaced = (fail_at, renamed) != (0, false);
+                let saved = items_of(&std::fs::read(&agent.store.path).unwrap());
+                assert_eq!(saved.contains(&message), replaced, "{case}");
+                if edited {
+                    append_to_file(&agent, "edited");
+                    expected = items_of(&std::fs::read(&agent.store.path).unwrap());
+                    if !replaced {
+                        expected.push(message);
+                    }
+                }
+
+                agent.note_failure(&error);
+                assert_eq!(agent.items(), expected, "{case}");
+                let saved = std::fs::read(&agent.store.path).unwrap();
+                assert_eq!(items_of(&saved), expected, "{case}");
+                let edits = usize::from(edited);
+                assert_eq!(agent.meta().transcript_edits as usize, edits, "{case}");
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                assert_eq!(agent.notes.len(), edits, "{case}: {:?}", agent.notes);
+            }
         }
     }
 

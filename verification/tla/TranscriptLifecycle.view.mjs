@@ -29,6 +29,10 @@ export const group = (v) => {
     case "aside_blank":
     case "aside_tr":
     case "aside_meta":
+    case "save_failed":
+    case "again_tr":
+    case "again_meta":
+    case "again_clear":
       return "Saving";
     case "ready_api":
       return "Pending";
@@ -74,6 +78,15 @@ export const state = (v) => {
     case "aside_tr":
     case "aside_meta":
       return "Stale edit set aside, history being written back";
+    case "save_failed":
+      if (v.late) return "Save failed (transcript.json edited)";
+      return sameTranscript(v.d_tr, v.mem_tr)
+        ? "Save failed (history on disk)"
+        : "Save failed (history not on disk)";
+    case "again_tr":
+    case "again_meta":
+    case "again_clear":
+      return "Saving again after a failed save";
     case "ready_api":
       return v.d_meta_tried_s1
         ? "Stage 1 rolled back (tail kept)"
@@ -158,6 +171,18 @@ export const step = (action, from, to) => {
       return "write the history back to transcript.json";
     case "AsideWriteMeta":
       return "write meta.json for the restored history";
+    case "SaveFails":
+      return sameTranscript(to.d_tr, to.mem_tr)
+        ? "the save fails after it replaced transcript.json"
+        : "the save fails before it replaces transcript.json";
+    case "EditAfterFailedSave":
+      return "transcript.json is edited after the failed save";
+    case "LoadAfterFailedSave":
+      return from.late ? "load the edit" : "find no edit, and save again";
+    case "AgainWriteTranscript":
+      return "write transcript.json again";
+    case "AgainWriteMeta":
+      return "write meta.json for the history";
     case "CorruptTranscriptBeforeCrash":
       return "transcript corrupted on disk";
     case "CrashMidTurn":

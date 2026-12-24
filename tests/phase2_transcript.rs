@@ -743,6 +743,36 @@ fn acceptance_retry_after_its_own_rename_is_not_an_edit() {
     assert_eq!(env.store.items, [sent, vec![assistant("reply")]].concat());
 }
 
+/// While the request ran, another program saved exactly the history that was sent. The hash this
+/// store knows is still the one of its own last save.
+#[test]
+fn an_acceptance_does_not_take_an_equal_file_of_another_writer_for_an_edit() {
+    for pending in [false, true] {
+        let mut env = Env::standard();
+        if pending {
+            env.external_write(&[user("a"), user("edited")]);
+            adopted(env.load("between turns"));
+            env.commit(false).unwrap();
+        }
+        env.store.items.push(assistant("call"));
+        env.store.items.push(user("result"));
+        let sent = env.store.items.clone();
+        let raw = TranscriptStore::serialize_items(&sent).unwrap();
+        fs::write(&env.store.path, &raw).unwrap();
+        assert_ne!(env.store.transcript_sha, sha256_hex(&raw));
+
+        env.accept().unwrap();
+        assert_eq!(env.last_good(), sent, "pending={pending}");
+        assert_eq!(env.store.saved_len, sent.len(), "pending={pending}");
+        assert!(env.tail().is_empty(), "pending={pending}");
+        assert_eq!(env.disk_meta().transcript_sha, sha256_hex(&raw));
+        env.store.items.push(assistant("reply"));
+        assert_eq!(env.load("mid-turn"), EditOutcome::Unchanged);
+        assert_eq!(env.store.items, [sent, vec![assistant("reply")]].concat());
+        assert!(!env.meta.transcript_edit_pending, "pending={pending}");
+    }
+}
+
 #[test]
 fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
     for pending in [false, true] {
@@ -773,8 +803,8 @@ fn an_acceptance_that_fails_after_last_good_leaves_nothing_to_restore_twice() {
 /// Items that no accepted request included are not in `last_good`, so the rollback of a
 /// later edit restores them from the tail. They are saved without a pending edit (a message
 /// whose request failed), or written by an acceptance that failed before `last_good`: right
-/// after `transcript.json` without an edit pending, or after it and the clean `meta.json`
-/// with one, once the save has moved the saved boundary past them.
+/// after `transcript.json`, or after it and the clean `meta.json` with an edit pending. The
+/// saved boundary is past them then.
 #[test]
 fn items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit() {
     for (pending, fail_at) in [
@@ -797,12 +827,10 @@ fn items_saved_since_the_last_acceptance_survive_the_rollback_of_a_later_edit() 
             env.accept().unwrap_err();
             env.store.clear_crash_hook();
             assert_eq!(env.last_good(), accepted, "{case}");
-            // The failed save wrote `transcript.json`. The `Transcript` checkpoint fires
-            // before the saved boundary moves, the clean `meta.json` one after it.
+            // The failed save wrote `transcript.json`, so they count as saved.
             let disk = read_items(&env.dir().join("transcript.json"));
             assert_eq!(disk.last(), Some(&user("PRECIOUS")), "{case}");
-            let moved = env.store.saved_len == env.store.items.len();
-            assert_eq!(moved, point == CrashPoint::Meta, "{case}");
+            assert_eq!(env.store.saved_len, env.store.items.len(), "{case}");
             env.commit(false).unwrap();
         } else {
             env.commit(false).unwrap();
