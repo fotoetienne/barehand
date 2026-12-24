@@ -149,7 +149,8 @@ pub enum EditOutcome {
 /// and `meta.transcript_edit_pending` says whether an edit is still unaccepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartRecovery {
-    /// `transcript.json` matches `meta.transcript_sha`, so `meta.json` is kept as it was.
+    /// `transcript.json` matches `meta.transcript_sha`, or this store wrote it itself before an
+    /// earlier start failed, so `meta.json` is kept as it was.
     Consistent,
     /// `transcript.json` differs from `meta.transcript_sha` but equals `last_good`: a save
     /// or Stage 2 finished writing it. The session is clean.
@@ -236,6 +237,9 @@ pub struct TranscriptStore {
     /// loaded. Not always `transcript_sha`, which stays as it was when an edit is copied or set
     /// aside.
     on_disk: Vec<String>,
+    /// The branch of a recovery that could not be saved, with the hash of the transcript it was
+    /// to save. The caller only got the error, so the next attempt has to report that branch.
+    unreported_recovery: Option<(String, StartRecovery)>,
     crash_hook: Mutex<Option<CrashHook>>,
 }
 
@@ -260,6 +264,7 @@ impl TranscriptStore {
             baseline_tokens: None,
             unfinished_switch: None,
             on_disk: Vec::new(),
+            unreported_recovery: None,
             crash_hook: Mutex::new(None),
         }
     }
@@ -1298,7 +1303,7 @@ impl TranscriptStore {
     ///   switch: restore `last_good`, clean. In the last case the file is saved first, as
     ///   `.state/stale_edit.<hash>.json`.
     /// - `transcript.json` matches `meta.transcript_sha`: keep `meta.json`. Also if this store
-    ///   wrote the file in an earlier recovery that then failed, unless an edit is pending.
+    ///   wrote the file itself, before an earlier start failed.
     /// - otherwise, if it equals `last_good`: clean, with cache anchors cleared.
     /// - otherwise it is an unaccepted edit: pending, with the first `prev_cache_anchors`
     ///   kept, all anchors pruned, and `rollback_tried_with_tail` cleared.
@@ -1308,6 +1313,10 @@ impl TranscriptStore {
     /// unless `last_good` already holds the batch with its results). It is left in
     /// place for the caller's next [`Self::commit`] to remove, once that commit has saved the
     /// caller's note about those calls. `last_good` is never written here.
+    ///
+    /// If the result cannot be saved, the next attempt of this store returns the branch that this
+    /// one took, provided that `transcript.json` holds what this one was to save. Pass the same
+    /// `meta` then.
     ///
     /// The tail starts empty, except when this store recovers again after a failed save and
     /// `transcript.json` holds exactly its items: what it added before is then already in the
@@ -1372,8 +1381,7 @@ impl TranscriptStore {
                 // Saves hash the canonical serialization, so a whitespace-only reformat of a
                 // saved file still matches.
                 let canon = sha256_hex(&Self::serialize_items(&live)?);
-                // What an earlier recovery of this store wrote before it failed.
-                let own = sha == self.transcript_sha && !meta.transcript_edit_pending;
+                let own = sha == self.transcript_sha;
                 let described = sha == meta.transcript_sha || canon == meta.transcript_sha;
                 let branch = if own || described {
                     StartRecovery::Consistent
@@ -1407,7 +1415,11 @@ impl TranscriptStore {
                     });
                     StartRecovery::PendingEdit
                 };
-                (branch, live)
+                let unreported = match &self.unreported_recovery {
+                    Some((saved, earlier)) if *saved == sha => Some(*earlier),
+                    _ => None,
+                };
+                (unreported.unwrap_or(branch), live)
             }
         };
         if live != self.items || last_good.as_ref() == Some(&live) {
@@ -1426,7 +1438,12 @@ impl TranscriptStore {
             .flatten();
         // `inflight.json` stays until the caller's next commit, which carries the note about
         // the interrupted calls, so a second crash before that note is saved reports them again.
-        self.save_files(false, meta, meta_path)?;
+        if let Err(e) = self.save_files(false, meta, meta_path) {
+            let saved = sha256_hex(&Self::serialize_items(&self.items)?);
+            self.unreported_recovery = Some((saved, branch));
+            return Err(e);
+        }
+        self.unreported_recovery = None;
         Ok(Recovered {
             branch,
             interrupted,

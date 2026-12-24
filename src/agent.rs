@@ -5686,6 +5686,73 @@ mod tests {
         assert_a_rollback_keeps_c1_once(&mut agent, "inflight.json not removed");
     }
 
+    /// What the first attempt found is reported once, by the attempt whose recovery is saved.
+    #[tokio::test]
+    async fn a_start_repeated_after_a_failed_write_reports_once_what_it_found() {
+        let accepted = session_with_an_interrupted_call();
+        // Here the last save has a message that is not in `last_good`.
+        let mut unaccepted = session_with_two_turns();
+        let mut agent = reopen(&unaccepted);
+        agent.push_item(agent.harness_message("not accepted yet"));
+        agent.commit(false).unwrap();
+        drop(agent);
+        write_c1_inflight(&unaccepted.dir);
+        unaccepted.save();
+
+        let unusable = "transcript.json was unusable; the last accepted transcript was restored";
+        let adopted = "an edit of transcript.json was adopted";
+        for (session, name) in [(&accepted, "accepted"), (&unaccepted, "unaccepted")] {
+            for (expected, renamed) in [
+                (None, false),
+                (None, true),
+                (Some(unusable), false),
+                (Some(unusable), true),
+                (Some(adopted), false),
+                (Some(adopted), true),
+            ] {
+                for fail_at in 0.. {
+                    let case = format!(
+                        "{name}, {expected:?}, failed write {fail_at} (renamed: {renamed})"
+                    );
+                    session.restore();
+                    let mut agent = session.open(false, None).unwrap();
+                    if expected == Some(unusable) {
+                        std::fs::write(&agent.store.path, "{broken").unwrap();
+                    } else if expected == Some(adopted) {
+                        append_to_file(&agent, "edited before the restart");
+                    }
+                    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let sink = reports.clone();
+                    agent.events = Some(Arc::new(move |event| {
+                        if let AgentEvent::Recovery {
+                            action: "resume",
+                            message,
+                            ..
+                        } = event
+                        {
+                            sink.lock().unwrap().push(message);
+                        }
+                    }));
+                    arm_switch(fail_at, renamed, usize::MAX);
+                    let started = agent.start();
+                    let writes = failpoint::disarm();
+                    if writes > fail_at {
+                        started.unwrap_err();
+                        agent.start().unwrap();
+                    }
+                    let reports = reports.lock().unwrap();
+                    assert_eq!(*reports, expected.as_slice(), "{case}");
+                    let pending = agent.meta().transcript_edit_pending;
+                    assert_eq!(pending, expected == Some(adopted), "{case}");
+                    if writes <= fail_at {
+                        assert!(fail_at >= 3, "{case}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_acceptance_that_fails_at_any_write_never_restores_the_recovered_call_twice() {
         let session = session_with_an_interrupted_call();
