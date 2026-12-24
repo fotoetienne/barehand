@@ -19,12 +19,10 @@ use crate::session::{Session, SessionError, SessionLock, utc_timestamp, write_js
 
 /// The notes of `/undo` after the last reply: the model of a fresh session does not know of them.
 fn last_undo_notes(items: &[Value]) -> Vec<&str> {
-    let after_reply = items
-        .iter()
-        .rev()
-        .take_while(|item| item["role"] != "assistant");
+    // Calls of the Responses API and their outputs have no role. What a command did after a note
+    // may make it wrong.
+    let after_reply = items.iter().rev().take_while(|item| item["role"] == "user");
     let mut notes: Vec<&str> = after_reply
-        .filter(|item| item["role"] == "user")
         .flat_map(texts)
         .filter(|text| text.starts_with(UNDO_MARKER))
         .collect();

@@ -93,7 +93,7 @@ const EVERYTHING: &str = "./";
 impl Snapshot {
     /// Whether `path` could have been there although the tree does not have it.
     fn leaves_out(&self, path: &str) -> bool {
-        self.large.contains_key(path) || self.skips(path)
+        !self.absent.contains(path) && (self.large.contains_key(path) || self.skips(path))
     }
 
     fn skips(&self, path: &str) -> bool {
@@ -145,7 +145,9 @@ enum After {
     Files(Snapshot),
 }
 
-/// What `/undo` can take back: a turn, or an earlier `/undo --force`.
+/// What `/undo` can take back: a turn, or an earlier `/undo --force`. A plain `/undo` has one too,
+/// which counts as undone from the start: it keeps what that has replaced, so that nothing `/undo`
+/// does is final.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Step {
     /// The name of its file. Steps are in the order of their ids, which start with the time.
@@ -163,11 +165,8 @@ struct Step {
     after: After,
     /// It was taken back, or there was nothing to take back.
     undone: bool,
-    /// The step that this one, a `/undo --force`, has taken back.
+    /// The step that this one, a `/undo`, has taken back.
     undid: Option<String>,
-    /// The trees with the files that `/undo` was about to change when it took this one back, so
-    /// that nothing it does is final.
-    replaced: Vec<String>,
 }
 
 impl Step {
@@ -575,7 +574,6 @@ impl Store {
             after: After::Same,
             undone: false,
             undid: None,
-            replaced: Vec::new(),
         };
         self.save(&step)?;
         Ok((step, lock))
@@ -596,10 +594,13 @@ impl Store {
     /// Returns whether any step is left. The index for `root` stays.
     async fn clean(&self, root: Option<&Path>) -> bool {
         let ids = self.step_ids();
+        let steps = self.steps();
+        let turns = steps.iter().rev().filter(|step| step.undid.is_none());
+        let first = turns.take(MAX_STEPS).last().map(|step| &step.id);
         let oldest = now_ms().saturating_sub(MAX_AGE.as_millis() as u64);
-        let too_many = ids.len().saturating_sub(MAX_STEPS);
-        let too_old = ids.partition_point(|id| id_ms(id).is_none_or(|started| started < oldest));
-        let over = &ids[..too_many.max(too_old)];
+        let is_over =
+            |id: &String| Some(id) < first || id_ms(id).is_none_or(|started| started < oldest);
+        let over = &ids[..ids.partition_point(is_over)];
         for id in over {
             let _ = std::fs::remove_file(self.step_path(id));
         }
@@ -634,7 +635,6 @@ impl Store {
             if let After::Files(after) = &step.after {
                 prune.arg(&after.tree);
             }
-            prune.args(&step.replaced);
         }
         let _ = limited(CLEAN_LIMIT, output(prune, Vec::new())).await;
         true
@@ -1152,7 +1152,8 @@ pub enum UndoOutcome {
     /// The turn has changed no file that a snapshot has, or they are as before already. The next
     /// `/undo` is about the turn before it.
     NothingToUndo(NotCovered),
-    /// These files would be restored, but they have changed since the turn ended.
+    /// Files that would be restored have changed since the turn ended, or something else is in
+    /// their place.
     Changed(Changed),
     /// This is why.
     Unavailable(String),
@@ -1161,9 +1162,12 @@ pub enum UndoOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changed {
+    /// None if something else is in the way: see `kept`.
     pub files: Vec<String>,
-    /// Those of them that `force` leaves as they are too, and why.
+    /// Files that would be restored, but `force` leaves them as they are, and why.
     pub kept: Vec<(String, String)>,
+    /// Whether `force` would restore any file.
+    pub force_helps: bool,
     /// There is no snapshot from the end of the turn, so all of them could have.
     pub end_unknown: bool,
     /// If this was about to take back an undo with `force`: the command that brings back what
@@ -1328,8 +1332,12 @@ impl Changed {
             }
             (None, false) => "these files have changed since the turn ended",
         };
-        let files = indented(self.files.iter().map(|path| shown(path)));
-        let mut text = format!("nothing was undone: {why}:{files}\n");
+        let mut text = if self.files.is_empty() {
+            "nothing was undone, because something else is in the place of a file\n".to_string()
+        } else {
+            let files = indented(self.files.iter().map(|path| shown(path)));
+            format!("nothing was undone: {why}:{files}\n")
+        };
         if let Some(command) = &self.saved_by_force {
             text += &format!(
                 "to write what /undo --force saved to a folder: {command}\n/undo --force goes one \
@@ -1337,15 +1345,14 @@ impl Changed {
             );
             return text;
         }
-        if self.kept.len() < self.files.len() {
-            text += "/undo --force restores them anyway, and saves them as they are now first";
-        }
+        text += match (self.force_helps, self.kept.is_empty()) {
+            (_, true) => "/undo --force restores them anyway, and saves them as they are now first",
+            (true, false) => {
+                "/undo --force saves the files as they are now, and restores all but these:"
+            }
+            (false, false) => "/undo --force does not restore these either:",
+        };
         if !self.kept.is_empty() {
-            text += if self.kept.len() < self.files.len() {
-                ". But not these:"
-            } else {
-                "/undo --force does not restore them either:"
-            };
             text += &with_reasons(&self.kept);
         }
         text
@@ -1387,6 +1394,10 @@ impl Undone {
         if !self.failed.is_empty() {
             text += "\nnot restored:";
             text += &with_reasons(&self.failed);
+            if self.forced {
+                text += "\nto restore these too, run /undo, move away what is there, and run /undo \
+                         --force again";
+            }
         }
         text += "\n";
         if self.forced {
@@ -1394,7 +1405,8 @@ impl Undone {
                      and /undo --force goes one more turn back";
         } else {
             text += &format!(
-                "what this replaced is saved. To write it to a folder: {}",
+                "what this replaced is saved for up to {} days. To write it to a folder: {}",
+                MAX_AGE.as_secs() / 86_400,
                 self.get_back
             );
         }
@@ -1485,8 +1497,7 @@ struct Restore {
 type Files = Vec<(String, Option<Blob>)>;
 
 /// `/undo --force` promises that nothing is lost.
-const NOT_SAVED: &str = "it is over 1 MB or cannot be read, so it cannot be saved first. Move it \
-                         away to restore it";
+const NOT_SAVED: &str = "it is over 1 MB or cannot be read, so it cannot be saved first";
 
 /// For [`Store::undo`].
 struct Request {
@@ -1549,8 +1560,17 @@ impl Store {
         };
         // Also if git ignores them by now, so that they can be compared and saved.
         let include = by_turn.iter().flat_map(|diff| diff.keys().cloned());
-        let now = repo.take(&Take::now(include.collect())).await?;
-        let to_now = repo.diff(&step.before.tree, &now.tree).await?;
+        let mut now = repo.take(&Take::now(include.collect())).await?;
+        let mut to_now = repo.diff(&step.before.tree, &now.tree).await?;
+        if by_turn.is_none() {
+            // It is not known what the turn changed, but these are gone, or are ignored by now.
+            let gone = to_now.iter().filter(|(_, (_, new))| new.is_none());
+            let gone: BTreeSet<String> = gone.map(|(path, _)| path.clone()).collect();
+            if !gone.is_empty() {
+                now = repo.take(&Take::now(gone)).await?;
+                to_now = repo.diff(&step.before.tree, &now.tree).await?;
+            }
+        }
 
         let mut files = Files::new();
         let mut changed = BTreeSet::new();
@@ -1579,6 +1599,11 @@ impl Store {
             }
             files.push((path, old));
         }
+        if self.ignore_case
+            && let Some(diff) = &by_turn
+        {
+            restore_other_case(&mut files, diff);
+        }
         let left_out = step.before.clone();
         let workdir = self.workdir.clone();
         let (files, in_the_way, mut gone) = on_thread(move || {
@@ -1593,12 +1618,12 @@ impl Store {
             .iter()
             .map(|path| (path.clone(), NOT_SAVED.to_string()))
             .collect();
-        changed.extend(in_the_way.keys().cloned());
+        let is_free = in_the_way.is_empty();
         kept.extend(in_the_way);
-        if !changed.is_empty() && !request.force {
-            kept.retain(|path, _| changed.contains(path));
+        if !(changed.is_empty() && is_free || request.force) {
             return Ok(Plan::over(UndoOutcome::Changed(Changed {
                 files: changed.into_iter().collect(),
+                force_helps: kept.len() < files.len(),
                 kept: kept.into_iter().collect(),
                 end_unknown: after.is_none(),
                 saved_by_force: step
@@ -1658,25 +1683,17 @@ impl Store {
 
     async fn restore(&self, restore: Restore, request: Request) -> Result<UndoOutcome, Failure> {
         let mut step = restore.step;
-        let saved = restore.now.tree.clone();
-        let mut forced = None;
-        if request.force {
-            let saved = Step {
-                id: self.new_id(),
-                calls: request.calls,
-                calls_end: Some(request.calls),
-                before: restore.now,
-                after: After::Unknown,
-                undid: Some(step.id.clone()),
-                replaced: Vec::new(),
-                ..step.clone()
-            };
-            self.save(&saved)?;
-            forced = Some(saved);
-        } else {
-            step.replaced.push(saved.clone());
-            self.save(&step)?;
-        }
+        let mut saved = Step {
+            id: self.new_id(),
+            calls: request.calls,
+            calls_end: Some(request.calls),
+            before: restore.now,
+            after: After::Unknown,
+            undone: !request.force,
+            undid: Some(step.id.clone()),
+            ..step.clone()
+        };
+        self.save(&saved)?;
         let root = step.root.clone();
         let repo = self.repo(&root);
         let cat = repo.command(&["cat-file", "--batch"]);
@@ -1685,15 +1702,16 @@ impl Store {
         let (files, mut failed) = on_thread(move || restore_files(&workdir, cat, files)).await?;
         failed.extend(restore.kept);
         // What follows is for the next `/undo`. If it fails, that asks for `--force`, or finds that
-        // there is nothing left to restore.
-        if failed.is_empty() {
+        // there is nothing left to restore. After an error, a plain one tries again. One with
+        // `--force` goes on, or it would come back to a file that it keeps for ever.
+        if failed.is_empty() || request.force {
             let _ = self.set_undone(&mut step);
         }
-        if let Some(saved) = &mut forced
+        if request.force
             && let Ok(after) = limited(BEFORE_LIMIT, repo.take(&Take::now(touched))).await
         {
             saved.after = After::Files(after);
-            let _ = self.save(saved);
+            let _ = self.save(&saved);
         }
         Ok(UndoOutcome::Undone(Undone {
             files,
@@ -1701,13 +1719,28 @@ impl Store {
             not_covered: restore.not_covered,
             age_s: step.age().as_secs(),
             turns_before: restore.turns_before,
-            forced: forced.is_some(),
+            forced: request.force,
             took_back: step.undid.is_some(),
-            get_back: self.get_back(&saved),
+            get_back: self.get_back(&saved.before.tree),
             not_saved: restore.not_saved,
             note_error: None,
         }))
     }
+}
+
+/// For a folder where the case of names does not count. If the turn has only changed the case of a
+/// name, the file is there under both. Then the old one looks as if nothing had happened to it, but
+/// goes with the new one.
+fn restore_other_case(files: &mut Files, by_turn: &Diff) {
+    let removed = files.iter().filter(|(_, blob)| blob.is_none());
+    let removed: BTreeSet<String> = removed.map(|(path, _)| path.to_lowercase()).collect();
+    let known: BTreeSet<String> = files.iter().map(|(path, _)| path.clone()).collect();
+    for (path, (old, _)) in by_turn {
+        if old.is_some() && !known.contains(path) && removed.contains(&path.to_lowercase()) {
+            files.push((path.clone(), old.clone()));
+        }
+    }
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
 }
 
 /// What makes it impossible to put one of `files` back without losing something else, by path.
@@ -2291,7 +2324,6 @@ mod tests {
             after: After::Unknown,
             undone,
             undid: None,
-            replaced: Vec::new(),
         }
     }
 
