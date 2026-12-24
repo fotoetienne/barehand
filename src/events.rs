@@ -35,6 +35,9 @@ pub(crate) const COMPACTION_FAILED: &str = "compact_failed";
 /// Like [`UNDO_SWITCH`], for an edit in the format of the provider used before a switch.
 pub(crate) const STALE_EDIT: &str = "stale_edit";
 
+/// Like [`UNDO_SWITCH`], for an edit that was found right before a save replaced it.
+pub(crate) const REPLACED_EDIT: &str = "replaced_edit";
+
 /// Token and cost counters accumulated over the whole session, earlier runs included.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageTotals {
@@ -386,8 +389,8 @@ fn warn(message: &str) {
     let _ = write_warning(message);
 }
 
-/// Prints the report of an edit that was set aside because of a provider switch, and ignores
-/// every other event. For [`crate::agent::AgentBuilder::print_edits_set_aside`].
+/// Prints the report of an edit of `transcript.json` that was set aside, and ignores every other
+/// event. For [`crate::agent::AgentBuilder::print_edits_set_aside`].
 pub(crate) struct SetAsidePrinter<W> {
     write: W,
     failed: AtomicBool,
@@ -412,7 +415,7 @@ impl<W: Fn(&str) -> std::io::Result<()>> SetAsidePrinter<W> {
 
     pub(crate) fn event(&self, event: &AgentEvent) {
         if let AgentEvent::Recovery {
-            action: UNDO_SWITCH | STALE_EDIT,
+            action: UNDO_SWITCH | STALE_EDIT | REPLACED_EDIT,
             message,
             ..
         } = event
@@ -646,9 +649,11 @@ mod tests {
             action,
             message: action.to_string(),
         };
-        printer.event(&recovery(UNDO_SWITCH));
-        printer.event(&recovery("resume"));
-        assert_eq!(*printed.lock().unwrap(), [UNDO_SWITCH]);
+        for action in [UNDO_SWITCH, "resume", STALE_EDIT, REPLACED_EDIT] {
+            printer.event(&recovery(action));
+        }
+        let expected = [UNDO_SWITCH, STALE_EDIT, REPLACED_EDIT];
+        assert_eq!(*printed.lock().unwrap(), expected);
         assert!(printer.delivered());
         broken.store(true, Ordering::SeqCst);
         printer.event(&recovery("resume"));

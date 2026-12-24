@@ -144,6 +144,10 @@ export const step = (action, from, to) => {
       return from.mem_pt.length > 0
         ? "user edits after recovery (recovered calls kept in the tail)"
         : "user edits between turns";
+    case "LateEdit":
+      return "transcript.json is edited just before a save replaces it";
+    case "CopyLateEdit":
+      return "copy the edit the save is about to replace";
     case "StaleEdit":
       return "transcript.json is replaced by one in the old provider's format";
     case "SaveStaleCopy":

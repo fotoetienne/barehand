@@ -34,8 +34,8 @@ use crate::config::{
     rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{
-    AgentEvent, IMAGE_NOT_STORED, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH, UsageTotals,
-    summarize_output,
+    AgentEvent, IMAGE_NOT_STORED, REPLACED_EDIT, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH,
+    UsageTotals, summarize_output,
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
 use crate::headers::custom_headers;
@@ -295,8 +295,7 @@ type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
 
-/// Says where the edits went that were set aside because of a provider switch, except those in
-/// `told`.
+/// Says where the edits of `transcript.json` went that were set aside, except those in `told`.
 /// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
 fn report_edits(
     state: &Path,
@@ -321,6 +320,11 @@ fn report_edits(
                 STALE_EDIT,
                 "transcript.json was saved in the format of another provider than the session \
                  was switched to, so its own history was put back; that edit was saved as",
+            ),
+            EditKind::Replaced => (
+                REPLACED_EDIT,
+                "transcript.json was edited just before the session saved its history there, which \
+                 may have replaced that edit; a copy of the edit was saved as",
             ),
         };
         events(AgentEvent::Recovery {
@@ -452,9 +456,9 @@ impl AgentBuilder {
     /// usage, errors, and recoveries. `SessionStart` and `SessionEnd` are left to the
     /// caller, which also knows about failures outside the agent.
     ///
-    /// Without a listener, an edit of `transcript.json` that was set aside when a provider switch
-    /// was undone goes unreported until a later process opens the session with one. A caller that
-    /// wants no other event can use [`Self::print_edits_set_aside`].
+    /// Without a listener, an edit of `transcript.json` that was set aside goes unreported
+    /// until a later process opens the session with one. A caller that wants no other event can use
+    /// [`Self::print_edits_set_aside`].
     pub fn on_event(mut self, f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
         self.events = Some(Arc::new(f));
         self
@@ -470,9 +474,9 @@ impl AgentBuilder {
         self
     }
 
-    /// Prints a warning on stderr when an edit of `transcript.json` was set aside because a
-    /// provider switch was undone, and no other event. If it cannot be printed, the next process
-    /// reports the edit again. Replaces [`Self::on_event`] and [`Self::confirm_events`].
+    /// Prints a warning on stderr when an edit of `transcript.json` was set aside, and no other
+    /// event. If it cannot be printed, the next process reports the edit again. Replaces
+    /// [`Self::on_event`] and [`Self::confirm_events`].
     pub fn print_edits_set_aside(self) -> Self {
         let printer = Arc::new(SetAsidePrinter::stderr());
         let events = printer.clone();
@@ -3450,8 +3454,12 @@ impl Agent {
         // Acceptance rewrites `transcript.json` and `last_good`; an unreadable edit
         // must not be replaced by that.
         if !self.holding_unreadable_edit() {
-            self.store
-                .confirm_accepted(&mut self.session.meta, &meta_path)?;
+            let accepted = self
+                .store
+                .confirm_accepted(&mut self.session.meta, &meta_path);
+            // Also if it failed: that can be after an edit was replaced.
+            self.report_edits_set_aside();
+            accepted?;
             self.stripped_images = false;
             self.stripped_reasoning = false;
         }
@@ -3543,9 +3551,10 @@ impl Agent {
             self.store.persist_meta(&self.session.meta, &meta_path)?;
             return Ok(());
         }
-        self.store
-            .commit(good, &mut self.session.meta, &meta_path)?;
-        Ok(())
+        let saved = self.store.commit(good, &mut self.session.meta, &meta_path);
+        // Also if it failed: that can be after an edit was replaced.
+        self.report_edits_set_aside();
+        Ok(saved?)
     }
 
     /// Appends `item`, also to the pending tail while an edit is pending. Without one, the
@@ -3609,8 +3618,7 @@ impl Agent {
         error.to_string()
     }
 
-    /// Says where the edits went that were set aside because of a provider switch, if anyone
-    /// listens.
+    /// Says where the edits of `transcript.json` went that were set aside, if anyone listens.
     /// Otherwise that is left to a later process. So is a list that cannot be read: a report
     /// must not stop the caller from handling what it loaded.
     ///
@@ -6573,6 +6581,159 @@ mod tests {
         let reports = reports.lock().unwrap();
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].contains("switch_edit."), "{reports:?}");
+    }
+
+    /// The file changes after the last look, and again while the first edit is copied.
+    #[tokio::test]
+    async fn an_edit_right_before_a_save_is_kept_and_reported() {
+        for (accept, edit_pending) in [(false, false), (false, true), (true, false), (true, true)] {
+            let session = session_with_two_turns();
+            let state = session.dir.join(".state");
+            let mut agent = reopen(&session);
+            let path = agent.store.path.clone();
+            if edit_pending {
+                let mut items = agent.items().to_vec();
+                items.remove(0);
+                std::fs::write(&path, TranscriptStore::serialize_items(&items).unwrap()).unwrap();
+                assert!(agent.sync_transcript("between turns").unwrap());
+                agent.commit(false).unwrap();
+            }
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            agent.events = Some(Arc::new(move |e| sink.lock().unwrap().push(e)));
+            assert!(!agent.sync_transcript("between turns").unwrap());
+            agent.push_item(agent.harness_message("later"));
+            let history = agent.items().to_vec();
+
+            // The first write that finds an edit is that of `transcript.json`, and the next two
+            // are the list and the copy.
+            let first = if edit_pending && !accept { 1 } else { 0 };
+            let (mut writes, target) = (0, path.clone());
+            failpoint::watch(Some(Box::new(move || {
+                if writes == first {
+                    std::fs::write(&target, "{\"items\": [], \"n\": 1}").unwrap();
+                } else if writes == first + 2 {
+                    std::fs::write(&target, "{broken").unwrap();
+                }
+                writes += 1;
+            })));
+            let sent = history.len();
+            let saved = match accept {
+                true => agent.confirm_accepted(sent),
+                false => agent.commit(false),
+            };
+            failpoint::watch(None);
+            saved.unwrap();
+
+            assert_eq!(items_of(&std::fs::read(&path).unwrap()), history);
+            assert_eq!(agent.items(), history);
+            assert_eq!(
+                agent.session.meta.transcript_edit_pending,
+                edit_pending && !accept
+            );
+            let mut messages: Vec<String> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::Recovery {
+                        action: REPLACED_EDIT,
+                        message,
+                        ..
+                    } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect();
+            messages.sort();
+            let mut expected: Vec<_> = ["{\"items\": [], \"n\": 1}", "{broken"]
+                .into_iter()
+                .map(|edit| {
+                    let sha = sha256_hex(edit.as_bytes());
+                    let copy = state.join(format!("replaced_edit.{}.json", &sha[..12]));
+                    assert_eq!(std::fs::read_to_string(&copy).unwrap(), edit);
+                    copy.display().to_string()
+                })
+                .collect();
+            expected.sort();
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            for (message, copy) in messages.iter().zip(&expected) {
+                assert!(message.ends_with(copy), "{message}");
+            }
+            assert!(unreported_edits(&state).unwrap().is_empty());
+            // It is not adopted later either.
+            assert!(!agent.sync_transcript("between turns").unwrap());
+        }
+    }
+
+    /// `transcript.json` is replaced, but the next write fails, so the caller gets an error.
+    #[tokio::test]
+    async fn a_replaced_edit_is_reported_when_the_save_fails_afterwards() {
+        for accept in [false, true] {
+            let session = session_with_two_turns();
+            let state = session.dir.join(".state");
+            let mut agent = reopen(&session);
+            let path = agent.store.path.clone();
+            let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = messages.clone();
+            agent.events = Some(Arc::new(move |event| {
+                if let AgentEvent::Recovery {
+                    action: REPLACED_EDIT,
+                    message,
+                    ..
+                } = event
+                {
+                    sink.lock().unwrap().push(message);
+                }
+            }));
+            // Acceptance leaves an edit alone that is there when it begins.
+            let (target, mut first) = (path.clone(), true);
+            failpoint::watch(Some(Box::new(move || {
+                if std::mem::take(&mut first) {
+                    std::fs::write(&target, "{late").unwrap();
+                }
+            })));
+            // Writes: an attempt, the list, the copy, `transcript.json`, and then `last_good` or
+            // `meta.json`.
+            failpoint::arm(Some(4), usize::MAX);
+            let sent = agent.items().len();
+            let saved = match accept {
+                true => agent.confirm_accepted(sent),
+                false => agent.commit(false),
+            };
+            failpoint::disarm();
+            failpoint::watch(None);
+            saved.unwrap_err();
+            assert_eq!(items_of(&std::fs::read(&path).unwrap()), agent.items());
+            {
+                let messages = messages.lock().unwrap();
+                assert_eq!(messages.len(), 1, "{messages:?}");
+                assert!(messages[0].contains("may have replaced"), "{messages:?}");
+            }
+            assert!(unreported_edits(&state).unwrap().is_empty());
+            agent.commit(false).unwrap();
+            assert_eq!(messages.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// The agent leaves an unusable file alone. If it changes again before a save, that is kept.
+    #[tokio::test]
+    async fn only_a_change_of_an_unusable_file_is_kept_by_a_save() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let path = agent.store.path.clone();
+        std::fs::write(&path, "{broken").unwrap();
+        agent.sync_transcript("between turns").unwrap();
+        agent.commit(false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        let state = session.dir.join(".state");
+        assert!(unreported_edits(&state).unwrap().is_empty());
+
+        std::fs::write(&path, "{half repaired").unwrap();
+        agent.commit(false).unwrap();
+        assert_eq!(items_of(&std::fs::read(&path).unwrap()), agent.items());
+        let copies = unreported_edits(&state).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), b"{half repaired");
     }
 
     #[tokio::test]

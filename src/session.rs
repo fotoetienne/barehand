@@ -761,8 +761,8 @@ pub(crate) struct ParentSnapshot {
     pub(crate) prompt: Option<Vec<u8>>,
     pub(crate) transcript: Option<Vec<u8>>,
     pub(crate) last_good: Option<Vec<u8>>,
-    /// Edits of `transcript.json` that were replaced because of a provider switch and that nobody
-    /// was told about: those the parent saved, and one that is still in its file.
+    /// Edits of `transcript.json` that were set aside and that nobody was told about: those the
+    /// parent saved, and one that an unfinished provider switch left in its file.
     pub(crate) edits_set_aside: Vec<(EditKind, Vec<u8>)>,
 }
 
