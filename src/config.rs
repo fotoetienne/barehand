@@ -93,10 +93,16 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "presets",
 ];
 
-/// A key that barehand writes to the `config.json` of every session it creates, and that hardly
-/// anyone sets by hand. It tells such a file, which has the defaults in it, from one that the user
-/// wrote for a container.
-const SAVED_CONFIG_KEY: &str = "cache_stride";
+/// Some of the keys that every version of barehand writes to the `config.json` of each session it
+/// creates. Hardly anyone sets all of them by hand, so they tell such a file, which has the
+/// defaults in it, from one that the user wrote for a container.
+const SAVED_CONFIG_KEYS: &[&str] = &[
+    "cache_stride",
+    "keep_reasoning_items",
+    "status_line",
+    "stream_idle_timeout_ms",
+    "tool_output_max_chars",
+];
 
 /// In the `config.json` of a session: which defaults barehand saved there. Without it, an
 /// interactive session has `progress_updates: true`, whether or not the user set that. From
@@ -1123,6 +1129,7 @@ impl Config {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();
                 }
+                drop_old_progress_default(&mut overlay);
                 base.apply_json_overlay(overlay)?
             }
             None => base,
@@ -1281,9 +1288,8 @@ impl Config {
         Ok(value)
     }
 
-    fn apply_json_overlay(&self, mut overlay: Value) -> Result<Self, ConfigError> {
+    fn apply_json_overlay(&self, overlay: Value) -> Result<Self, ConfigError> {
         let mut base = serde_json::to_value(self)?;
-        drop_old_progress_default(&mut overlay);
         check_header_types(&overlay)?;
         if overlay.get("presets").is_some_and(|p| !p.is_object()) {
             return Err(ConfigError::Validation(
@@ -1625,14 +1631,14 @@ pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
     stripped
 }
 
-/// Removes the `progress_updates: true` that an earlier version saved as the default of interactive
-/// sessions, so that the next lower layer decides. A file that the user wrote for a container keeps
-/// it, see [`SAVED_CONFIG_KEY`].
+/// Removes the `progress_updates: true` that an earlier version saved in a session's file as the
+/// default of interactive sessions, so that the user-level file decides. A file that the user wrote
+/// for a container keeps it, see [`SAVED_CONFIG_KEYS`].
 fn drop_old_progress_default(overlay: &mut Value) {
     let Some(map) = overlay.as_object_mut() else {
         return;
     };
-    if map.contains_key(SAVED_CONFIG_KEY)
+    if SAVED_CONFIG_KEYS.iter().all(|key| map.contains_key(*key))
         && !map.contains_key(CONFIG_VERSION_KEY)
         && map.get("progress_updates") == Some(&Value::Bool(true))
     {

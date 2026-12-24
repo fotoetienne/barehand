@@ -1163,11 +1163,12 @@ async fn text_from_the_model_puts_a_reminder_off() {
     assert_eq!(env.reminded(), [9]);
 }
 
+/// The first message uses up its reminders, and the second one gets its own.
 #[tokio::test]
-async fn each_message_of_the_user_starts_the_silence_anew() {
-    for on in [true, false] {
-        let mut replies = silent_steps(4);
-        replies.extend((10..16).map(|n| step(n, "")));
+async fn each_message_of_the_user_has_three_reminders() {
+    let run = async |on: bool| {
+        let mut replies = silent_steps(16);
+        replies.extend((20..26).map(|n| step(n, "")));
         replies.push(say("done again"));
         let env = Env::new(replies).await;
         let mut agent = env.agent(env.cfg_with_reminders(on));
@@ -1176,9 +1177,94 @@ async fn each_message_of_the_user_starts_the_silence_anew() {
             let outcome = agent.run_turn(true).await.unwrap();
             assert_eq!(outcome.status, SessionStatus::Replied);
         }
-        assert_eq!(env.server.request_count(), 12);
-        let expected: &[usize] = if on { &[10] } else { &[] };
-        assert_eq!(env.reminded(), expected);
+        assert_eq!(env.server.request_count(), 24);
+        env.reminded()
+    };
+    let (with, without) = tokio::join!(run(true), run(false));
+    assert_eq!(with, [5, 10, 15, 22]);
+    assert!(without.is_empty());
+}
+
+#[tokio::test]
+async fn a_reminder_ends_an_anthropic_and_a_chat_request() {
+    let anthropic = |n: usize| {
+        let (content, stop) = match n {
+            0..5 => (
+                json!({"type": "tool_use", "id": format!("toolu_{n}"), "name": "nothing",
+                       "input": {}}),
+                "tool_use",
+            ),
+            _ => (json!({"type": "text", "text": "all done"}), "end_turn"),
+        };
+        Reply::json(&json!({
+            "id": "msg", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
+            "content": [content], "stop_reason": stop,
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }))
+    };
+    let chat = |n: usize| {
+        let (message, finish) = match n {
+            0..5 => (
+                json!({"role": "assistant", "content": null, "tool_calls": [
+                    {"id": format!("c{n}"), "type": "function",
+                     "function": {"name": "nothing", "arguments": "{}"}}]}),
+                "tool_calls",
+            ),
+            _ => (json!({"role": "assistant", "content": "all done"}), "stop"),
+        };
+        Reply::json(&json!({
+            "model": "gpt-5.4",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }))
+    };
+    for (provider, replies) in [
+        (
+            ProviderKind::Anthropic,
+            (0..6).map(anthropic).collect::<Vec<_>>(),
+        ),
+        (ProviderKind::OpenaiChat, (0..6).map(chat).collect()),
+    ] {
+        let env = Env::new(replies).await;
+        let mut cfg = env.cfg_with_reminders(true);
+        if provider == ProviderKind::Anthropic {
+            cfg.api_base = Some(env.server.root());
+        }
+        cfg.provider = provider;
+        cfg.stream = false;
+        let (out, _) = run(&env, cfg).await;
+        assert_eq!(out.summary, "all done", "{provider:?}");
+        assert_eq!(env.server.request_count(), 6);
+        // The cache breakpoints move on with each request.
+        let messages = |n: usize| {
+            let mut body = env.server.requests()[n].json();
+            remove_key(&mut body, "cache_control");
+            body["messages"].as_array().unwrap().clone()
+        };
+        let (before, last) = (messages(4), messages(5));
+        assert_eq!(last[..before.len()], before, "{provider:?}");
+        assert!(!flat(&before).contains(REMINDER), "{provider:?}");
+        let end = last.last().unwrap();
+        assert_eq!(end["role"], "user", "{provider:?}");
+        let text = match &end["content"] {
+            Value::Array(parts) => parts.last().unwrap()["text"].clone(),
+            text => text.clone(),
+        };
+        assert!(
+            text.as_str().unwrap().contains(REMINDER),
+            "{provider:?}: {end}"
+        );
+    }
+}
+
+fn remove_key(value: &mut Value, key: &str) {
+    match value {
+        Value::Object(map) => {
+            map.remove(key);
+            map.values_mut().for_each(|v| remove_key(v, key));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| remove_key(v, key)),
+        _ => {}
     }
 }
 

@@ -1539,6 +1539,7 @@ fn progress_updates_are_on_only_if_the_user_set_them() {
         Some(r#"{"progress_updates": true}"#),
         Some(r#"{"progress_updates": false}"#),
     );
+    let with_stride = Some(r#"{"cache_stride": 10, "progress_updates": true}"#);
     for (user, session, expected) in [
         (None, None, false),
         (on, None, true),
@@ -1551,10 +1552,13 @@ fn progress_updates_are_on_only_if_the_user_set_them() {
         (None, old, false),
         (off, old, false),
         (on, old, true),
-        (old, None, false),
         (on, old_headless, false),
+        // In the user-level file it is one, also if that is a copy of a session's.
+        (old, None, true),
+        (with_stride, None, true),
         // Written by hand, for a container.
         (None, on, true),
+        (None, with_stride, true),
         (on, off, false),
     ] {
         for mode in [true, false] {
