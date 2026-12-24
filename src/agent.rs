@@ -13,6 +13,7 @@
 //! `TranscriptLifecycle.tla`: `start` (`StartResume`) and the inflight write in step 9
 //! (`WriteInflightAndStartBash`).
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1558,7 +1559,7 @@ impl Agent {
         self.report_edits_set_aside();
         let store = &self.store;
         let ours = self.session.meta.clone();
-        let synced = (self.session).sync_unless(&self._lock, |sha| store.is_own_save(sha));
+        let synced = (self.session).sync_unless(&self._lock, |save| store.is_own_save(save));
         // It undoes a switch that another process left behind.
         self.report_edits_set_aside();
         if !synced? {
@@ -1576,63 +1577,72 @@ impl Agent {
     }
 
     /// Adds `unsaved`, which this process could not save, to the history that another one saved
-    /// meanwhile. That one began with `saved`, and may have added some of it: a batch it found in
-    /// `inflight.json`, with results of its own, or what a rollback took from `last_good`. This is
-    /// left out. A call is the same one if its id and its command are: some servers use an id again
-    /// in each reply. Its results go with it.
+    /// meanwhile. That one began with `saved`, and may have added a batch that it found in
+    /// `inflight.json`, with results of its own. This is left out. Nothing else is, even if the
+    /// other process has an equal item: it can have been said twice.
+    ///
+    /// A call is the same one if it has the same id, name, and arguments: some servers use an id
+    /// again in each reply. Its results go with it, and so do the text and the reasoning of the
+    /// reply if the other process has them. A message with several calls keeps only the others:
+    /// its text is taken to be where the known one is.
     fn keep_unsaved(&mut self, saved: &[Value], unsaved: Vec<Value>) {
         if unsaved.is_empty() {
             return;
         }
-        // An equal item in `saved` is another one: a repeated message, or a call with an id that was
-        // used again.
-        let mut old: BTreeMap<String, usize> = BTreeMap::new();
+        // An equal item in `saved` is another one, for example a call with an id that was used
+        // again.
+        let mut old = BTreeMap::new();
         for item in saved {
             *old.entry(item.to_string()).or_default() += 1;
         }
-        let mut calls = HashSet::new();
-        let mut ids = HashSet::new();
-        let mut added: BTreeMap<String, usize> = BTreeMap::new();
+        let mut calls = BTreeMap::new();
+        let mut closed = HashSet::new();
+        let mut added = BTreeMap::new();
         for item in &self.store.items {
             let text = item.to_string();
-            match old.get_mut(&text) {
-                Some(n) if *n > 0 => *n -= 1,
-                _ => {
-                    calls.extend(calls_of(item));
-                    ids.extend(result_ids(item));
-                    ids.extend(item["id"].as_str());
-                    *added.entry(text).or_default() += 1;
-                }
+            if take_one(&mut old, &text) {
+                continue;
             }
+            for call in call_keys(item) {
+                *calls.entry(call).or_default() += 1;
+            }
+            closed.extend(result_ids(item).into_iter().map(str::to_string));
+            *added.entry(text).or_default() += 1;
         }
         // The ids of the unsaved calls so far, and whether the last call with each was kept.
         let mut kept_calls: BTreeMap<String, bool> = BTreeMap::new();
-        let mut kept = unsaved;
-        kept.retain(|item| {
-            let own_calls = calls_of(item);
-            if !own_calls.is_empty() {
-                let keep = !own_calls.iter().any(|call| calls.contains(call));
-                kept_calls.extend(own_calls.iter().map(|(id, _)| (id.to_string(), keep)));
-                return keep;
+        for reply in unsaved.chunk_by(|a, b| is_output(a) && is_output(b)) {
+            let known: Vec<HashSet<String>> = reply
+                .iter()
+                .map(|item| {
+                    let mut own_calls = call_keys(item);
+                    own_calls.retain(|call| take_one(&mut calls, call));
+                    own_calls.into_iter().map(|(id, _)| id).collect()
+                })
+                .collect();
+            let recovered = known.iter().any(|ids| !ids.is_empty());
+            for (item, known) in reply.iter().zip(&known) {
+                let own_calls = calls_of(item);
+                let kept = if !own_calls.is_empty() {
+                    let ids = own_calls.iter().map(|(id, _)| *id);
+                    kept_calls.extend(ids.map(|id| (id.to_string(), !known.contains(id))));
+                    if own_calls.iter().all(|(id, _)| known.contains(*id)) {
+                        None
+                    } else {
+                        strip_known_tool_uses(item, &own_calls, known)
+                    }
+                } else if is_output(item) {
+                    let known = recovered && take_one(&mut added, &item.to_string());
+                    (!known).then(|| item.clone())
+                } else {
+                    // A result whose call was saved is needed unless the other process closed that
+                    // call.
+                    let keep = |id: &str| *kept_calls.get(id).unwrap_or(&!closed.contains(id));
+                    without_results(item, keep)
+                };
+                self.store.items.extend(kept);
             }
-            let results = result_ids(item);
-            if !results.is_empty() {
-                // A result whose call was saved is needed unless the other process closed that call.
-                let keep = |id: &&str| kept_calls.get(*id).copied().unwrap_or(!ids.contains(id));
-                return results.iter().all(keep);
-            }
-            if let Some(id) = item["id"].as_str() {
-                return !ids.contains(id);
-            }
-            match added.get_mut(&item.to_string()) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    false
-                }
-                _ => true,
-            }
-        });
-        self.store.items.extend(kept);
+        }
     }
 
     /// Records `outcome` as the final state (`meta.json`, journal, `log/result.md`).
@@ -4226,6 +4236,57 @@ fn raw_calls_of(item: &Value) -> Vec<&Value> {
         .flatten()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
         .collect()
+}
+
+/// What makes the tool calls of `item` the same as others: the id of each, and its name and
+/// arguments as they were sent.
+fn call_keys(item: &Value) -> Vec<(String, String)> {
+    raw_calls_of(item)
+        .into_iter()
+        .filter_map(|call| {
+            let id = call.get("call_id").or(call.get("id"))?.as_str()?;
+            let call = call.get("function").unwrap_or(call);
+            let arguments = call.get("arguments").or(call.get("input"));
+            Some((
+                id.to_string(),
+                json!([call.get("name"), arguments]).to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Whether the model has sent `item`: neither the user nor a tool did.
+fn is_output(item: &Value) -> bool {
+    item["role"] != "user" && result_ids(item).is_empty()
+}
+
+/// Takes one `key` out of `counts`. Returns whether there was one.
+fn take_one<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(counts: &mut BTreeMap<K, usize>, key: &Q) -> bool {
+    match counts.get_mut(key) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `item` with only the results of the calls for whose ids `keep` is true. `None` if nothing is
+/// left.
+fn without_results(item: &Value, keep: impl Fn(&str) -> bool) -> Option<Value> {
+    let ids = result_ids(item);
+    if ids.iter().all(|id| keep(id)) {
+        return Some(item.clone());
+    }
+    if item["role"] != "user" {
+        return None;
+    }
+    let mut item = item.clone();
+    let blocks = item["content"].as_array_mut()?;
+    blocks.retain(|block| {
+        block["type"] != "tool_result" || block["tool_use_id"].as_str().is_none_or(&keep)
+    });
+    (!blocks.is_empty()).then_some(item)
 }
 
 /// For an interrupted `assistant` message that holds multiple calls (Anthropic `tool_use`
@@ -7511,6 +7572,38 @@ mod tests {
         }
     }
 
+    /// Neither the turn nor the compaction after it could be saved. The file has no summary, and the
+    /// other process has recovered the call, which the compacted history has as well.
+    #[tokio::test]
+    async fn a_recovered_batch_is_not_added_again_after_a_compaction_that_could_not_be_saved() {
+        let session = session_with_two_turns();
+        for (format, turn) in turn_formats() {
+            // The summary replaces an earlier call, which may have been the same.
+            for earlier in ["pwd", "ls"] {
+                let case = format!("{format}, {earlier}");
+                let earlier = turn(&[("call_0", json!({"command": earlier}), "a")]);
+                let call = |output| turn(&[("call_0", json!({"command": "ls"}), output)]);
+                let mut agent = reopen(&session);
+                agent.store.items.extend(earlier.clone());
+                agent.commit(true).unwrap();
+                let m = message("again");
+                let unsaved = [vec![m.clone()], call("a b")].concat();
+                agent.store.items.extend(unsaved.clone());
+                with_writes(|_| Write::Fails, || _ = agent.commit(true).unwrap_err());
+                let short = [vec![message("a summary")], unsaved].concat();
+                let end = |n| if n == 1 { Write::Fails } else { Write::Works };
+                with_writes(end, || _ = agent.replace_history(short, 1_000).unwrap_err());
+
+                let mut turn = items_of(&std::fs::read(&agent.store.path).unwrap());
+                assert!(turn.ends_with(&earlier), "{case}");
+                turn.extend(call("lost"));
+                saved_by_another_process(&agent, &turn);
+                assert!(agent.sync_with_disk().unwrap());
+                assert_eq!(agent.items(), [turn, vec![m]].concat(), "{case}");
+            }
+        }
+    }
+
     /// Some servers count the calls of each reply from the start.
     #[tokio::test]
     async fn an_unsaved_call_with_the_id_of_an_earlier_one_follows_a_turn_of_another_process() {
@@ -7540,51 +7633,200 @@ mod tests {
         assert_eq!(agent.items(), [turn, unsaved.to_vec()].concat());
     }
 
+    /// A reply with the calls `(id, arguments, output)`, and their results, in the format of each
+    /// provider.
+    type Turn = fn(&[(&str, Value, &str)]) -> Vec<Value>;
+
+    fn turn_formats() -> [(&'static str, Turn); 3] {
+        let responses: Turn = |calls| {
+            let call = |(id, arguments, _): &(&str, Value, &str)| {
+                json!({"type": "function_call", "call_id": id, "name": "bash",
+                    "arguments": arguments.to_string()})
+            };
+            let result = |(id, _, output): &(&str, Value, &str)| json!({"type": "function_call_output", "call_id": id, "output": output});
+            let results = calls.iter().map(result);
+            calls.iter().map(call).chain(results).collect()
+        };
+        let chat: Turn = |calls| {
+            let call = |(id, arguments, _): &(&str, Value, &str)| {
+                json!({"id": id, "type": "function",
+                    "function": {"name": "bash", "arguments": arguments.to_string()}})
+            };
+            let all: Vec<Value> = calls.iter().map(call).collect();
+            let result = |(id, _, output): &(&str, Value, &str)| json!({"role": "tool", "tool_call_id": id, "content": output});
+            let reply = json!({"role": "assistant", "content": null, "tool_calls": all});
+            let results = calls.iter().map(result);
+            std::iter::once(reply).chain(results).collect()
+        };
+        let anthropic: Turn = |calls| {
+            let call = |(id, input, _): &(&str, Value, &str)| json!({"type": "tool_use", "id": id, "name": "bash", "input": input});
+            let result = |(id, _, output): &(&str, Value, &str)| json!({"type": "tool_result", "tool_use_id": id, "content": output});
+            let results: Vec<Value> = calls.iter().map(result).collect();
+            let calls: Vec<Value> = calls.iter().map(call).collect();
+            vec![
+                json!({"role": "assistant", "content": calls}),
+                json!({"role": "user", "content": results}),
+            ]
+        };
+        [
+            ("Responses", responses),
+            ("Chat", chat),
+            ("Anthropic", anthropic),
+        ]
+    }
+
+    /// `unsaved` could not be saved. Then another process has a turn that adds `theirs` to the file.
+    /// Returns what this process has after that turn.
+    fn after_a_turn_of_another_process(
+        session: &Crashable,
+        unsaved: &[Value],
+        theirs: &[Value],
+    ) -> Vec<Value> {
+        let mut agent = reopen(session);
+        for item in unsaved {
+            agent.push_item(item.clone());
+        }
+        with_writes(|_| Write::Fails, || _ = agent.commit(true).unwrap_err());
+        let mut turn = items_of(&std::fs::read(&agent.store.path).unwrap());
+        turn.extend(theirs.iter().cloned());
+        saved_by_another_process(&agent, &turn);
+        assert!(agent.sync_with_disk().unwrap());
+        assert!(!agent.sync_transcript("between turns").unwrap());
+        assert!(agent.items().starts_with(&turn));
+        agent.items()[turn.len()..].to_vec()
+    }
+
     /// So does one that the other process has used in its own turn, for something else.
     #[tokio::test]
     async fn an_unsaved_call_with_the_id_of_one_of_another_process_is_kept() {
-        type Call = fn(&str, &str) -> [Value; 2];
-        let responses: Call = |command, output| {
-            let arguments = json!({"command": command}).to_string();
-            [
-                json!({"type": "function_call", "call_id": "call_0", "name": "bash",
-                    "arguments": arguments}),
-                json!({"type": "function_call_output", "call_id": "call_0", "output": output}),
-            ]
-        };
-        let chat: Call = |command, output| {
-            let arguments = json!({"command": command}).to_string();
-            let call = json!({"id": "call_0", "type": "function",
-                "function": {"name": "bash", "arguments": arguments}});
-            [
-                json!({"role": "assistant", "tool_calls": [call]}),
-                json!({"role": "tool", "tool_call_id": "call_0", "content": output}),
-            ]
-        };
-        let anthropic: Call = |command, output| {
-            let call = json!({"type": "tool_use", "id": "call_0", "name": "bash",
-                "input": {"command": command}});
-            let result = json!({"type": "tool_result", "tool_use_id": "call_0", "content": output});
-            [
-                json!({"role": "assistant", "content": [call]}),
-                json!({"role": "user", "content": [result]}),
-            ]
-        };
         let session = session_with_two_turns();
-        for call in [responses, chat, anthropic] {
-            let mut agent = reopen(&session);
-            let unsaved = call("cat a", "text");
-            for item in unsaved.clone() {
-                agent.push_item(item);
+        for (format, turn) in turn_formats() {
+            for theirs in [
+                json!({"command": "ls"}),
+                json!({"command": "cat a", "timeout": 5}),
+            ] {
+                let theirs = turn(&[("call_0", theirs, "a b")]);
+                let unsaved = turn(&[("call_0", json!({"command": "cat a"}), "text")]);
+                let kept = after_a_turn_of_another_process(&session, &unsaved, &theirs);
+                assert_eq!(kept, unsaved, "{format}");
             }
-            with_writes(|_| Write::Fails, || _ = agent.commit(true).unwrap_err());
+        }
+    }
 
-            let mut turn = items_of(&std::fs::read(&agent.store.path).unwrap());
-            turn.extend(call("ls", "a b"));
+    /// The model has made the same call twice, and the server gave both the same id. The other
+    /// process has recovered one.
+    #[tokio::test]
+    async fn a_repeated_call_is_left_out_only_as_often_as_another_process_has_it() {
+        let session = session_with_two_turns();
+        for (format, turn) in turn_formats() {
+            let call = |output| turn(&[("call_0", json!({"command": "ls"}), output)]);
+            let unsaved = [call("a"), call("a b")].concat();
+            let kept = after_a_turn_of_another_process(&session, &unsaved, &call("lost"));
+            assert_eq!(kept, call("a b"), "{format}");
+        }
+    }
+
+    /// The other process has only one of two calls that were made in the same reply.
+    #[tokio::test]
+    async fn the_calls_of_a_reply_that_another_process_lacks_are_kept_with_their_results() {
+        let session = session_with_two_turns();
+        for (format, turn) in turn_formats() {
+            let c1 = |output| ("c1", json!({"command": "make"}), output);
+            let c2 = ("c2", json!({"command": "make test"}), "passed");
+            let c3 = ("c3", json!({"command": "ls"}), "a b");
+            let theirs = turn(&[c1("lost")]);
+            for others in [vec![c2.clone()], vec![c2.clone(), c3]] {
+                for first in [true, false] {
+                    let mut calls = others.clone();
+                    calls.insert(if first { 0 } else { 1 }, c1("built"));
+                    let kept = after_a_turn_of_another_process(&session, &turn(&calls), &theirs);
+                    assert_eq!(kept, turn(&others), "{format}");
+                }
+            }
+        }
+    }
+
+    /// Two people, or one in two windows, can say the same, and so can two replies.
+    #[tokio::test]
+    async fn an_unsaved_message_follows_an_equal_one_of_another_process() {
+        let session = session_with_two_turns();
+        let (asked, done) = (
+            message("yes"),
+            json!({"role": "assistant", "content": "Done."}),
+        );
+        let same = [asked, done];
+        let kept = after_a_turn_of_another_process(&session, &same, &same);
+        assert_eq!(kept, same);
+    }
+
+    /// `m` was accepted while someone edited the file, so it is only in `last_good`. Then no save
+    /// works, and another process has a turn. If that rolls the edit back, `m` is there again.
+    #[tokio::test]
+    async fn only_a_rollback_of_another_process_adds_an_accepted_message() {
+        let session = session_with_two_turns();
+        let m = message("yes");
+        for rolled_back in [false, true] {
+            let mut agent = reopen(&session);
+            agent.push_item(m.clone());
+            append_to_file(&agent, "an edit");
+            agent.confirm_accepted(agent.items().len()).unwrap();
+            let edited = items_of(&std::fs::read(&agent.store.path).unwrap());
+            assert!(agent.sync_transcript("between turns").unwrap());
+            let n = message("later");
+            agent.push_item(n.clone());
+            with_writes(|_| Write::Fails, || _ = agent.commit(false).unwrap_err());
+
+            let mut turn = if rolled_back {
+                agent.store.read_last_good().unwrap().unwrap()
+            } else {
+                edited
+            };
+            // The user says the same there.
+            turn.push(m.clone());
             saved_by_another_process(&agent, &turn);
             assert!(agent.sync_with_disk().unwrap());
-            assert_eq!(agent.items(), [turn, unsaved.to_vec()].concat());
+            let kept = if rolled_back {
+                vec![n]
+            } else {
+                vec![m.clone(), n]
+            };
+            assert_eq!(agent.items(), [turn, kept].concat(), "{rolled_back}");
         }
+    }
+
+    /// No save of an adopted edit works. The other process has it rejected, so it saves the history
+    /// from before the edit again, with the hash that `meta.json` had all the time.
+    #[tokio::test]
+    async fn a_rollback_of_another_process_to_a_known_history_is_no_edit() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let before = agent.items().to_vec();
+        append_to_file(&agent, "a rejected edit");
+        assert!(agent.sync_transcript("between turns").unwrap());
+        let m = message("say this once");
+        agent.push_item(m.clone());
+        with_writes(
+            |_| Write::Fails,
+            || {
+                let error = agent.commit(false).unwrap_err();
+                agent.note_failure(&error);
+            },
+        );
+        assert!(!agent.sync_with_disk().unwrap());
+        assert_eq!(
+            saved_meta(&session.dir).transcript_sha,
+            sha256_hex(&TranscriptStore::serialize_items(&before).unwrap())
+        );
+
+        saved_by_another_process(&agent, &before);
+        let edits = saved_meta(&session.dir).transcript_edits;
+        assert!(agent.sync_with_disk().unwrap());
+        assert!(!agent.sync_transcript("between turns").unwrap());
+        assert_eq!(agent.items(), [before, vec![m]].concat());
+        assert_eq!(agent.meta().transcript_edits, edits);
+        assert!(!agent.meta().transcript_edit_pending);
+        // It is a turn of another process only once.
+        assert!(!agent.sync_with_disk().unwrap());
     }
 
     /// The call was saved, but not its result, so the other process has added one of its own.
