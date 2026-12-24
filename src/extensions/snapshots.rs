@@ -1588,7 +1588,7 @@ impl Store {
         .await?;
         gone.extend(step.before.not_utf8.difference(&now.not_utf8).cloned());
 
-        // Not known until the turn is over, whatever else is in the way.
+        // What `/undo --force` leaves as it is.
         let mut kept: BTreeMap<String, String> = not_saved
             .iter()
             .map(|path| (path.clone(), NOT_SAVED.to_string()))
