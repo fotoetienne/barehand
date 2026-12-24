@@ -7,8 +7,8 @@
  * itself (any number of times),
  * edits left in the format of the provider used before a switch, which are set aside,
  * edits made between the last look at transcript.json and the save that replaces it,
- * a turn's save whose write of transcript.json fails, before or after the rename, in a process
- * that lives on and saves again,
+ * a turn's save of which any write fails, before or after its rename, in a process that lives on,
+ * saves its status in meta.json, and saves again, or ends,
  * two-stage rollback with an in-memory tail, cache anchor snapshotting/pruning,
  * and lock-guarded cross-process sync.
  *
@@ -63,9 +63,17 @@ VARIABLES
     aside_next,              \* Where process A goes on once a stale edit is set aside ("none": no such edit)
     late,                    \* transcript.json holds an edit that the process has not loaded (BOOL)
     late_copy,               \* On-disk .state/replaced_edit.<hash>.json: the edit this save copied last, or BlankSha
-    saved_result,            \* Ghost: the transcript with the call's result that a set-aside saved mid-turn
+    saved_result,            \* Ghost: the transcript with the call's result that a set-aside saved mid-turn, or
+                             \* that a failed save left with a meta.json that describes it
     known,                   \* After a failed save: what process A takes transcript.json for (transcript_sha)
-    unsaved                  \* After a failed save: process A counts the call as not in the file yet (saved_len) (BOOL)
+    unsaved,                 \* After a failed save: process A counts the call as not in the file yet (saved_len) (BOOL)
+    mem_pending,             \* After a failed save: an edit is pending in process A's memory (BOOL)
+    facts,                   \* What process A would save in meta.json about transcript.json while its memory is
+                             \* ahead of that file (saved_facts), or NoFacts
+    own_meta,                \* Process A knows that it may have left meta.json with the transcript_sha that is
+                             \* there now (is_own_save) (BOOL)
+    status_saved,                \* Ghost: after a failed save, the last write of meta.json was that of `finish` (BOOL)
+    foreign                  \* Ghost: transcript.json holds an edit that no save has replaced yet (BOOL)
 
 vars == <<
     lock_holder, phase, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
@@ -75,7 +83,7 @@ vars == <<
     call_started, call_in_doubt,
     side_effects_live, s1_restored_side_fx,
     procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, late, late_copy, saved_result,
-    known, unsaved
+    known, unsaved, mem_pending, facts, own_meta, status_saved, foreign
 >>
 
 metaVars   == <<d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
@@ -83,8 +91,8 @@ metaVars   == <<d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
 memVars    == <<mem_tr, mem_grew, mem_prev_anchor>>
 sideFxVars == <<side_effects_live, s1_restored_side_fx>>
 procBVars  == <<procB_sha, procB_false_edit>>
-failVars   == <<known, unsaved>>
-asideVars  == <<d_aside, aside_next, late, late_copy, saved_result, known, unsaved>>
+failVars   == <<known, unsaved, mem_pending, facts, own_meta, status_saved>>
+asideVars  == <<d_aside, aside_next, late, late_copy, saved_result, foreign, failVars>>
 
 \* A transcript: where its history comes from, how many copies of the started bash call
 \* it holds (2 means more than one), and which harness note about that call it ends with
@@ -100,6 +108,12 @@ Corrupt == T("corrupt", 0, 0)
 Stale == T("stale", 0, 0)
 \* meta.json's transcript_sha while a pending save is in progress: matches no transcript.
 BlankSha == T("blank", 0, 0)
+
+\* The part of meta.json that is about one version of transcript.json.
+Facts(sha, pending, grew, tried, anchor, prev) ==
+    [sha |-> sha, pending |-> pending, grew |-> grew, tried |-> tried, anchor |-> anchor, prev |-> prev]
+NoFacts   == Facts(BlankSha, FALSE, FALSE, FALSE, 0, 0)
+DiskFacts == Facts(d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor)
 
 \* What a save may find instead of what the process last read or wrote. Two, so that a second
 \* edit differs from one that was copied before.
@@ -160,6 +174,11 @@ Init ==
     /\ saved_result = BlankSha
     /\ known = BlankSha
     /\ unsaved = FALSE
+    /\ mem_pending = FALSE
+    /\ facts = NoFacts
+    /\ own_meta = TRUE
+    /\ status_saved = FALSE
+    /\ foreign = FALSE
 
 \* ---------------------------------------------------------------------------
 \* SessionLock acquisition / release (explicit mutual exclusion)
@@ -231,6 +250,7 @@ LateEdit ==
           /\ d_tr.base # version
           /\ d_tr' = EditTo(d_tr, version)
     /\ late' = TRUE
+    /\ foreign' = TRUE
     /\ UNCHANGED <<lock_holder, phase, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
                    call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
                    accepted, d_aside, aside_next, late_copy, saved_result, failVars>>
@@ -243,7 +263,7 @@ CopyLateEdit ==
     /\ late_copy' = d_tr
     /\ UNCHANGED <<lock_holder, phase, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
                    memVars, call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
-                   accepted, d_aside, aside_next, late, saved_result, failVars>>
+                   accepted, d_aside, aside_next, late, saved_result, foreign, failVars>>
 
 ReplaceTranscript ==
     \* The comparison finds what the process last read or wrote, or the very edit it copied.
@@ -251,6 +271,7 @@ ReplaceTranscript ==
     /\ d_tr' = mem_tr
     /\ late' = FALSE
     /\ late_copy' = BlankSha
+    /\ foreign' = FALSE
 
 \* ---------------------------------------------------------------------------
 \* Step 9: Checkpoint .state/inflight.json atomically BEFORE spawning bash
@@ -347,12 +368,13 @@ BashFinishWithEditShrink ==
     /\ mem_prev_anchor' = d_meta_anchor
     /\ side_effects_live' = TRUE
     /\ mem_pt' = {"call"}
+    /\ foreign' = TRUE
     /\ phase' = "saving_pend_meta"
     /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    call_started, call_in_doubt,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, asideVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, late, late_copy, saved_result, failVars>>
 
 BashFinishWithEditGrow ==
     /\ lock_holder = "procA"
@@ -363,12 +385,16 @@ BashFinishWithEditGrow ==
     /\ mem_prev_anchor' = d_meta_anchor
     /\ side_effects_live' = TRUE
     /\ mem_pt' = {"call"}
+    /\ foreign' = TRUE
     /\ phase' = "saving_pend_meta"
     /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    call_started, call_in_doubt,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, asideVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, late, late_copy, saved_result, failVars>>
+
+\* leave_file: before the memory gets ahead of the file. After a failed save, it may be already.
+FactsOfFile == IF facts = NoFacts THEN DiskFacts ELSE facts
 
 WritePendingMetaFirst ==
     /\ lock_holder = "procA"
@@ -379,23 +405,29 @@ WritePendingMetaFirst ==
     /\ d_meta_anchor' = 0
     /\ d_meta_prev_anchor' = mem_prev_anchor
     /\ d_meta_sha' = BlankSha
+    /\ facts' = FactsOfFile
+    /\ own_meta' = TRUE
     /\ phase' = "saving_pend_tr"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, asideVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted,
+                   d_aside, aside_next, late, late_copy, saved_result, foreign,
+                   known, unsaved, mem_pending, status_saved>>
 
 WritePendingTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "saving_pend_tr"
     /\ ReplaceTranscript
+    /\ facts' = NoFacts
     /\ phase' = "saving_pend_sha"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew, d_meta_tried_s1,
                    d_meta_anchor, d_meta_prev_anchor,
                    mem_tr, mem_grew, mem_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, saved_result, failVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, saved_result,
+                   known, unsaved, mem_pending, own_meta, status_saved>>
 
 WritePendingMetaSha ==
     /\ lock_holder = "procA"
@@ -416,9 +448,11 @@ ClearInflight ==
     /\ d_inflight' = FALSE
     \* Only a finished save settles the call, so removing the file too early would show.
     /\ call_started' = (call_started /\ ~(d_tr.calls > 0 /\ d_meta_sha = d_tr))
+    /\ saved_result' = IF call_started' THEN saved_result ELSE BlankSha
     /\ phase' = IF phase = "saving_pend_clear" THEN "ready_api" ELSE "committed"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_report_all, metaVars, memVars,
-                   call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted, asideVars>>
+                   call_in_doubt, sideFxVars, procBVars, anchors_dropped, accepted, d_aside, aside_next,
+                   late, late_copy, foreign, failVars>>
 
 \* ---------------------------------------------------------------------------
 \* Branch C: Between-turn edit (initial, after a finished turn or a clean recovery, or
@@ -438,12 +472,13 @@ BetweenTurnEdit ==
     \* The edit adds nothing to the tail and keeps what is there: that of an earlier pending
     \* edit, or what a clean recovery added.
     /\ mem_pt' = mem_pt
+    /\ foreign' = TRUE
     /\ phase' = "saving_pend_meta"
     /\ UNCHANGED <<lock_holder, d_lg, d_inflight, d_report_all,
                    d_meta_sha, d_meta_pending, d_meta_grew,
                    d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor,
                    call_started, call_in_doubt, side_effects_live,
-                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, asideVars>>
+                   s1_restored_side_fx, procB_sha, procB_false_edit, anchors_dropped, accepted, d_aside, aside_next, late, late_copy, saved_result, failVars>>
 
 \* ---------------------------------------------------------------------------
 \* Branch C2: After a provider switch, load_if_edited finds transcript.json in the old
@@ -467,7 +502,7 @@ StaleEdit ==
     /\ phase' = "aside_copy"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, mem_grew,
                    mem_prev_anchor, call_started, call_in_doubt, sideFxVars, procBVars,
-                   anchors_dropped, accepted, late, late_copy, saved_result, failVars>>
+                   anchors_dropped, accepted, late, late_copy, saved_result, foreign, failVars>>
 
 \* record_tail, with which save_files starts: only after the copy, before the first write.
 TailWithUnsaved == IF aside_next = "saving_good_tr" THEN mem_pt \cup {"call"} ELSE mem_pt
@@ -480,7 +515,7 @@ SaveStaleCopy ==
     /\ phase' = IF d_meta_pending THEN "aside_blank" ELSE "aside_tr"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
                    memVars, call_started, call_in_doubt, sideFxVars, procBVars,
-                   anchors_dropped, accepted, aside_next, late, late_copy, saved_result, failVars>>
+                   anchors_dropped, accepted, aside_next, late, late_copy, saved_result, foreign, failVars>>
 
 AsideBlankMeta ==
     \* Only while an edit is pending. That edit stays pending, as it was.
@@ -514,16 +549,29 @@ AsideWriteMeta ==
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor,
                    d_meta_prev_anchor, memVars, call_started, call_in_doubt, sideFxVars,
-                   procBVars, anchors_dropped, accepted, d_aside, late, late_copy, failVars>>
+                   procBVars, anchors_dropped, accepted, d_aside, late, late_copy, foreign, failVars>>
 
 \* ---------------------------------------------------------------------------
-\* Branch C3: The write of transcript.json in a turn's save fails, and the process lives on
-\* (TranscriptStore::replace_transcript). The rename may have taken place: then only making it
-\* durable failed. The error path of the agent (Agent::note_failure) loads the file if that was
-\* edited, and saves again with commit(false), which may fail, too.
+\* Branch C3: A write of a turn's save fails, and the process lives on. The rename may have taken
+\* place: then only making it durable failed. The error path of the agent (Agent::note_failure)
+\* loads transcript.json if that was edited, saves again with commit(false), which may fail, too,
+\* and saves the status in meta.json (Agent::finish, TranscriptStore::persist_meta).
 \* ---------------------------------------------------------------------------
 
 AgainPhases == {"save_failed", "again_tr", "again_meta", "again_clear"}
+
+\* The transcript_sha that process A may have left in meta.json (meta_shas), as far as it is there,
+\* once it has tried to write `shas`. Until such a write works, the one from before counts as well.
+OwnShas(shas) == shas \cup (IF own_meta THEN {d_meta_sha} ELSE {})
+
+\* What the memory of process A says from a failed save on. `replaced`: transcript.json holds its
+\* history, so what the process says about that is about the file (describe_file). An edit that is
+\* pending in memory but not on disk has not got as far as that.
+FailWith(replaced) ==
+    /\ mem_pending' = (phase \in {"saving_pend_meta", "saving_pend_tr", "saving_pend_sha"})
+    /\ facts' = IF replaced THEN [DiskFacts EXCEPT !.sha = mem_tr] ELSE FactsOfFile
+    /\ status_saved' = FALSE
+    /\ phase' = "save_failed"
 
 SaveFails ==
     /\ lock_holder = "procA"
@@ -531,15 +579,83 @@ SaveFails ==
     /\ \/ \* Before the rename. A late edit is not what the process takes the file for.
           /\ known' = IF late THEN BlankSha ELSE d_tr
           /\ unsaved' = (mem_tr.calls > d_tr.calls)
-          /\ UNCHANGED <<d_tr, late, late_copy>>
+          /\ FailWith(FALSE)
+          /\ UNCHANGED <<d_tr, late, late_copy, foreign>>
        \/ \* After the rename: the file is the process's own.
           /\ ReplaceTranscript
           /\ known' = mem_tr
           /\ unsaved' = FALSE
-    /\ phase' = "save_failed"
+          /\ FailWith(TRUE)
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
                    call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
-                   accepted, d_aside, aside_next, saved_result>>
+                   accepted, d_aside, aside_next, saved_result, own_meta>>
+
+FirstMetaFails ==
+    \* The blank meta.json of a pending save, before transcript.json is touched.
+    /\ lock_holder = "procA"
+    /\ phase = "saving_pend_meta"
+    /\ \/ UNCHANGED metaVars
+       \/ /\ d_meta_sha' = BlankSha
+          /\ d_meta_pending' = TRUE
+          /\ d_meta_grew' = mem_grew
+          /\ d_meta_tried_s1' = FALSE
+          /\ d_meta_anchor' = 0
+          /\ d_meta_prev_anchor' = mem_prev_anchor
+    /\ known' = IF late THEN BlankSha ELSE d_tr
+    /\ unsaved' = (mem_tr.calls > d_tr.calls)
+    /\ own_meta' = (d_meta_sha' \in OwnShas({BlankSha}))
+    /\ FailWith(FALSE)
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, memVars,
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
+                   accepted, d_aside, aside_next, late, late_copy, saved_result, foreign>>
+
+LastMetaFails ==
+    \* After transcript.json was replaced, and last_good.
+    /\ lock_holder = "procA"
+    /\ phase \in {"saving_good_meta", "saving_pend_sha", "again_meta"}
+    /\ d_meta_sha' \in {d_meta_sha, mem_tr}
+    /\ saved_result' = IF call_started /\ d_meta_sha' = mem_tr /\ mem_tr.calls > 0 THEN mem_tr ELSE saved_result
+    /\ known' = mem_tr
+    /\ unsaved' = FALSE
+    /\ own_meta' = (d_meta_sha' \in OwnShas({mem_tr}))
+    /\ FailWith(TRUE)
+    /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, d_meta_pending,
+                   d_meta_grew, d_meta_tried_s1, d_meta_anchor, d_meta_prev_anchor, memVars,
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
+                   accepted, d_aside, aside_next, late, late_copy, foreign>>
+
+PromotionFails ==
+    \* The write of last_good. If it took place, last_good holds what the tail had.
+    /\ lock_holder = "procA"
+    /\ phase = "saving_good_lg"
+    /\ \/ UNCHANGED <<d_lg, mem_pt>>
+       \/ d_lg' = d_tr /\ mem_pt' = {}
+    /\ known' = mem_tr
+    /\ unsaved' = FALSE
+    /\ FailWith(TRUE)
+    /\ UNCHANGED <<lock_holder, d_tr, d_inflight, d_report_all, metaVars, memVars,
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
+                   accepted, d_aside, aside_next, late, late_copy, saved_result, foreign, own_meta>>
+
+FinishAfterFailedSave ==
+    \* persist_meta: the status, with what fits transcript.json as this process left it. A crash
+    \* may follow at once (CrashMidTurn), or the process goes on.
+    /\ lock_holder = "procA"
+    /\ phase = "save_failed"
+    /\ ~status_saved
+    /\ d_meta_sha' = facts.sha
+    /\ d_meta_pending' = facts.pending
+    /\ d_meta_grew' = facts.grew
+    /\ d_meta_tried_s1' = facts.tried
+    /\ d_meta_anchor' = facts.anchor
+    /\ d_meta_prev_anchor' = facts.prev
+    /\ saved_result' = IF call_started /\ facts.sha.calls > 0 THEN facts.sha ELSE saved_result
+    /\ own_meta' = TRUE
+    /\ status_saved' = TRUE
+    /\ UNCHANGED <<lock_holder, phase, d_tr, d_lg, mem_pt, d_inflight, d_report_all, memVars,
+                   call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
+                   accepted, d_aside, aside_next, late, late_copy, foreign,
+                   known, unsaved, mem_pending, facts>>
 
 EditAfterFailedSave ==
     \* Any program. It keeps or drops the call, or puts back the history from before the call
@@ -551,6 +667,7 @@ EditAfterFailedSave ==
                    \cup ({[mem_tr EXCEPT !.calls = 0]} \ {d_lg})
     /\ d_tr' # d_tr
     /\ late' = TRUE
+    /\ foreign' = TRUE
     \* Whoever removes the call from a file that has it edits ordinary history, as in
     \* EditAfterCrash.
     /\ call_started' = (call_started /\ ~(d_tr.calls > 0 /\ d_tr'.calls = 0))
@@ -563,11 +680,11 @@ LoadAfterFailedSave ==
     /\ lock_holder = "procA"
     /\ phase = "save_failed"
     /\ IF d_tr = known
-       THEN /\ phase' = IF d_meta_pending THEN "saving_pend_meta" ELSE "again_tr"
+       THEN /\ phase' = IF mem_pending THEN "saving_pend_meta" ELSE "again_tr"
             /\ UNCHANGED memVars
        ELSE /\ mem_tr' = IF unsaved THEN AddCall(d_tr) ELSE d_tr
             /\ mem_grew' \in GrewContext(mem_tr')
-            /\ mem_prev_anchor' = IF d_meta_pending THEN d_meta_prev_anchor ELSE d_meta_anchor
+            /\ mem_prev_anchor' = IF mem_pending THEN mem_prev_anchor ELSE d_meta_anchor
             /\ phase' = "saving_pend_meta"
     \* No request with the call was accepted, so a rollback has to keep it.
     /\ side_effects_live' = (side_effects_live \/ "call" \in mem_pt)
@@ -575,9 +692,12 @@ LoadAfterFailedSave ==
     /\ late_copy' = BlankSha
     /\ known' = BlankSha
     /\ unsaved' = FALSE
+    /\ mem_pending' = FALSE
+    /\ status_saved' = FALSE
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
                    call_started, call_in_doubt, s1_restored_side_fx, procBVars,
-                   anchors_dropped, accepted, d_aside, aside_next, saved_result>>
+                   anchors_dropped, accepted, d_aside, aside_next, saved_result, foreign,
+                   facts, own_meta>>
 
 \* commit(false) without a pending edit: transcript.json and meta.json, but not last_good. With
 \* one, it is the pending save of Branch B.
@@ -586,20 +706,24 @@ AgainWriteTranscript ==
     /\ lock_holder = "procA"
     /\ phase = "again_tr"
     /\ ReplaceTranscript
+    /\ facts' = NoFacts
     /\ phase' = "again_meta"
     /\ UNCHANGED <<lock_holder, d_lg, mem_pt, d_inflight, d_report_all, metaVars, memVars,
                    call_started, call_in_doubt, sideFxVars, procBVars, anchors_dropped,
-                   accepted, d_aside, aside_next, saved_result, failVars>>
+                   accepted, d_aside, aside_next, saved_result,
+                   known, unsaved, mem_pending, own_meta, status_saved>>
 
 AgainWriteMeta ==
     /\ lock_holder = "procA"
     /\ phase = "again_meta"
     /\ d_meta_sha' = d_tr
+    /\ own_meta' = TRUE
     /\ phase' = "again_clear"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all,
                    d_meta_pending, d_meta_grew, d_meta_tried_s1, d_meta_anchor,
                    d_meta_prev_anchor, memVars, call_started, call_in_doubt, sideFxVars,
-                   procBVars, anchors_dropped, accepted, asideVars>>
+                   procBVars, anchors_dropped, accepted, d_aside, aside_next, late, late_copy,
+                   saved_result, foreign, known, unsaved, mem_pending, facts, status_saved>>
 
 ResumePhases ==
     {"resume_classify", "resume_restore", "resume_fallback_meta", "resume_sha", "resume_merge",
@@ -620,6 +744,11 @@ LoseProcess(file) ==
     /\ late_copy' = BlankSha
     /\ known' = BlankSha
     /\ unsaved' = FALSE
+    /\ mem_pending' = FALSE
+    /\ facts' = NoFacts
+    /\ own_meta' = TRUE
+    /\ status_saved' = FALSE
+    /\ foreign' = FALSE
     \* Decided by the crash that ends the turn. It stays until a recovery finishes: a crash
     \* during recovery says nothing new about whether the call ran.
     /\ call_in_doubt' = IF phase \in ResumePhases THEN call_in_doubt
@@ -662,13 +791,13 @@ EditAfterCrash ==
                    \cup {d_lg, Corrupt, Stale} \cup ({d_meta_sha} \ {BlankSha})
     /\ mem_tr' = d_tr'
     /\ d_aside' = (d_aside /\ d_tr' # Stale)  \* a new stale edit has no copy yet
-    \* Recovery removes inflight.json only once its save is finished, with the call and the
+    \* Recovery removes inflight.json only once its save is status_saved, with the call and the
     \* note. What an edit does to them afterwards is an edit of ordinary history.
     /\ LET settled == ~d_inflight /\ d_tr.calls > 0
        IN /\ call_started' = (call_started /\ ~settled)
           /\ call_in_doubt' = (call_in_doubt /\ ~settled)
     /\ UNCHANGED <<lock_holder, phase, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
-                   mem_grew, mem_prev_anchor, sideFxVars, procBVars, anchors_dropped, accepted, aside_next, late, late_copy, saved_result, failVars>>
+                   mem_grew, mem_prev_anchor, sideFxVars, procBVars, anchors_dropped, accepted, aside_next, late, late_copy, saved_result, foreign, failVars>>
 
 \* ---------------------------------------------------------------------------
 \* Agent::start: recovery, one action per file write. CrashMidTurn can fire between
@@ -690,8 +819,8 @@ StartResume ==
     /\ lock_holder' = "procA"
     /\ d_report_all' = (d_report_all \/ (d_inflight /\ d_tr # d_meta_sha))
     /\ phase' = "resume_classify"
-    \* A late edit made the call doubtful, but the file is again what the set-aside saved, with
-    \* the real result.
+    \* A late edit made the call doubtful, but the file is again what the set-aside or the failed
+    \* save left, with the real result.
     /\ call_in_doubt' = (call_in_doubt /\ ~(d_tr = saved_result /\ d_tr.calls > 0))
     /\ UNCHANGED <<d_tr, d_lg, mem_pt, d_inflight, metaVars, memVars, call_started,
                    sideFxVars, procBVars, anchors_dropped, accepted, asideVars>>
@@ -706,7 +835,7 @@ ResumeSaveStaleCopy ==
     /\ phase' = "resume_restore"
     /\ UNCHANGED <<lock_holder, d_tr, d_lg, mem_pt, d_inflight, d_report_all, metaVars,
                    memVars, call_started, call_in_doubt, sideFxVars, procBVars,
-                   anchors_dropped, accepted, aside_next, late, late_copy, saved_result, failVars>>
+                   anchors_dropped, accepted, aside_next, late, late_copy, saved_result, foreign, failVars>>
 
 ResumeClassify ==
     \* recover_on_start: pick the branch and make its first write (its second for a stale file).
@@ -964,6 +1093,10 @@ Next ==
     \/ AsideWriteTranscript
     \/ AsideWriteMeta
     \/ SaveFails
+    \/ FirstMetaFails
+    \/ LastMetaFails
+    \/ PromotionFails
+    \/ FinishAfterFailedSave
     \/ EditAfterFailedSave
     \/ LoadAfterFailedSave
     \/ AgainWriteTranscript
@@ -1015,6 +1148,11 @@ TypeOK ==
     /\ saved_result \in Transcripts \cup {BlankSha}
     /\ known \in Transcripts \cup {BlankSha}
     /\ unsaved \in BOOLEAN
+    /\ mem_pending \in BOOLEAN
+    /\ facts.sha \in Transcripts \cup {BlankSha}
+    /\ own_meta \in BOOLEAN
+    /\ status_saved \in BOOLEAN
+    /\ foreign \in BOOLEAN
     /\ aside_next \in {"none", "saving_good_tr", "idle", "committed", "ready_api"}
     /\ call_started \in BOOLEAN
     /\ call_in_doubt \in BOOLEAN
@@ -1081,13 +1219,13 @@ AnchorSnapshotKept ==
       ]_vars
 
 \* 9. A started call never loses its last record on disk: until its turn or its recovery
-\*    is finished, it is in inflight.json, in transcript.json or, with its result, in
+\*    is status_saved, it is in inflight.json, in transcript.json or, with its result, in
 \*    last_good. In particular, a crash at any point of recovery leaves the next recovery
 \*    something to restore it from.
 StartedCallsStayOnDisk ==
     call_started => (d_inflight \/ d_tr.calls > 0 \/ d_lg.calls > 0)
 
-\* 10. Once recovery is finished, however many crashes it took, the recovered transcript,
+\* 10. Once recovery is status_saved, however many crashes it took, the recovered transcript,
 \*     on disk and in memory, holds every started call, except one that last_good holds with
 \*     its result: an edit may remove that, as any finished call. For a later rollback, see
 \*     SideEffectsSurviveStage1, RecoveryTailHoldsMerge and EditKeepsTail.
@@ -1155,6 +1293,23 @@ FailedSaveIsNoEdit ==
           THEN /\ mem_tr' = IF call_started /\ d_tr.calls = 0 THEN AddCall(d_tr) ELSE d_tr
                /\ phase' = "saving_pend_meta"
           ELSE /\ UNCHANGED memVars
-               /\ phase' = IF d_meta_pending THEN "saving_pend_meta" ELSE "again_tr"]_vars
+               /\ phase' = IF mem_pending THEN "saving_pend_meta" ELSE "again_tr"]_vars
+
+\* 19. Once the process has saved its status after a failed save, the next start finds what
+\*     transcript.json holds described in meta.json, unless someone else changed the file. So it
+\*     does not take a file of the process for an edit.
+StatusFitsFile ==
+    (phase = "save_failed" /\ status_saved /\ ~foreign) => (d_meta_sha = d_tr)
+
+\* 20. Whatever fails, meta.json never describes an edit that no request was accepted with as
+\*     anything but pending: a rejection could not be rolled back.
+UnacceptedEditStaysPending ==
+    (d_meta_sha = d_tr /\ d_tr.base \in Edits \cup LateVersions /\ d_tr # d_lg) => d_meta_pending
+
+\* 21. Session::sync takes the files for a turn of another process if they fit together and this
+\*     process did not leave meta.json like that. Nobody else can save one while it holds the
+\*     lock, and loading the files then loses what it could not save.
+OwnSaveIsNoTurn ==
+    ~(phase = "save_failed" /\ d_meta_sha = d_tr /\ ~own_meta)
 
 =============================================================================

@@ -175,6 +175,14 @@ export const step = (action, from, to) => {
       return sameTranscript(to.d_tr, to.mem_tr)
         ? "the save fails after it replaced transcript.json"
         : "the save fails before it replaces transcript.json";
+    case "FirstMetaFails":
+      return "the save fails at its first meta.json";
+    case "LastMetaFails":
+      return "the save fails at its last meta.json";
+    case "PromotionFails":
+      return "the save fails at last_good";
+    case "FinishAfterFailedSave":
+      return "save the status, with what fits transcript.json";
     case "EditAfterFailedSave":
       return "transcript.json is edited after the failed save";
     case "LoadAfterFailedSave":
