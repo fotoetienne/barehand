@@ -1365,6 +1365,44 @@ async fn compact_replaces_the_older_part_of_the_conversation() {
     assert!(!last.contains("another long prompt"), "{last}");
 }
 
+/// git reads the default file only if nothing else is set, and so do the snapshots.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_uses_the_excludes_file_that_git_uses() {
+    for (is_set, covered, left_out) in [(true, "a.default", "a.set"), (false, "a.set", "a.default")]
+    {
+        let command = "echo 2 > a.default; echo 2 > a.set";
+        let env = Env::new(vec![call("c1", command), say("answer")]).await;
+        env.write_home_config(true);
+        let work = env.work();
+        let user = env.home().with_file_name("user");
+        let config = user.join("config");
+        std::fs::create_dir_all(config.join("git")).unwrap();
+        std::fs::write(config.join("git/ignore"), "*.default\n").unwrap();
+        std::fs::write(user.join("set"), "*.set\n").unwrap();
+        let settings = if is_set {
+            "[core]\nexcludesFile = ~/set\n"
+        } else {
+            ""
+        };
+        std::fs::write(user.join(".gitconfig"), settings).unwrap();
+        for name in [covered, left_out] {
+            std::fs::write(work.join(name), "1\n").unwrap();
+        }
+        let mut cmd = env.command(&work, &env.home(), &[]);
+        cmd.env("XDG_CONFIG_HOME", &config);
+        let mut p = Interactive::start(cmd);
+        p.read_stdout();
+        p.send("go on");
+        p.wait_for("> ", 2).await;
+        p.send("/undo");
+        p.wait_for("1 file is as before it", 1).await;
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+        let read = |name: &str| std::fs::read_to_string(work.join(name)).unwrap();
+        assert_eq!([read(covered), read(left_out)], ["1\n", "2\n"]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn undo_restores_the_files_and_tells_the_model() {
     let env = Env::new(vec![

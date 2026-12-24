@@ -21,13 +21,11 @@ use crate::session::{Session, SessionError, SessionLock, utc_timestamp, write_js
 fn last_undo_notes(items: &[Value]) -> Vec<&str> {
     // Calls of the Responses API and their outputs have no role. What a command did after a note
     // may make it wrong.
-    let after_reply = items.iter().rev().take_while(|item| item["role"] == "user");
-    let mut notes: Vec<&str> = after_reply
-        .flat_map(texts)
-        .filter(|text| text.starts_with(UNDO_MARKER))
-        .collect();
-    notes.reverse();
-    notes
+    let last = items.iter().rposition(|item| item["role"] != "user");
+    let after_reply = &items[last.map_or(0, |last| last + 1)..];
+    // An item can have several.
+    let texts = after_reply.iter().flat_map(texts);
+    texts.filter(|text| text.starts_with(UNDO_MARKER)).collect()
 }
 
 /// The first line of a reply that is a savepoint.
@@ -534,6 +532,24 @@ pub(crate) fn dir_name(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_notes_stay_in_their_order() {
+        let note = |n: u32| format!("{UNDO_MARKER} {n}");
+        let text = |text: String| json!({"type": "text", "text": text});
+        let items = [
+            json!({"role": "user", "content": note(0)}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": note(1)}),
+            // A switch to another provider joins messages.
+            json!({"role": "user", "content": [
+                text(note(2)), text("hi".to_string()), text(note(3))]}),
+            json!({"role": "user", "content": note(4)}),
+        ];
+        assert_eq!(last_undo_notes(&items), [1, 2, 3, 4].map(note));
+        assert_eq!(last_undo_notes(&items[..1]), [note(0)]);
+        assert!(last_undo_notes(&items[..2]).is_empty());
+    }
 
     #[test]
     fn finds_the_latest_savepoint_in_every_format() {

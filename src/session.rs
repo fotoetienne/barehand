@@ -357,6 +357,12 @@ impl Drop for LockedFile {
     }
 }
 
+/// Whether `dir` is the directory of a session, also of one that another process just creates.
+pub(crate) fn is_session_dir(dir: &Path) -> bool {
+    let state = dir.join(".state");
+    state.join("session.lock").is_file() || state.join("meta.json").is_file()
+}
+
 /// Non-blocking exclusive advisory file lock on `.state/session.lock` backed by
 /// `std::fs::File::try_lock()` (stable in Rust 1.89).
 ///

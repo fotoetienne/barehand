@@ -70,6 +70,7 @@ const MAX_EMPTY_REPLIES: u32 = 3;
 /// The 5th consecutive cutoff without a tool call stops the loop.
 const MAX_INCOMPLETE_CONTINUATIONS: u32 = 5;
 const EMPTY_RETRY_DELAY: Duration = Duration::from_millis(200);
+const UNREADABLE_EDIT: &str = "transcript.json was edited and cannot be read; repair it first";
 const INTERRUPTED_OUTPUT: &str = "[interrupted by the user before this finished]";
 
 #[derive(Debug, Error)]
@@ -1193,6 +1194,11 @@ impl Agent {
         self.journal.emit(self.session.meta.turn, kind, fields);
     }
 
+    /// Where the journal is, if anything is written to it.
+    pub(crate) fn journal_path(&self) -> Option<&Path> {
+        self.journal.is_on().then(|| self.journal.path())
+    }
+
     /// Takes over what a chain has cost from `last`, the end of the chain this session is part
     /// of, and saves that. `last` already counts this session, whose own cost did not change
     /// since it was continued, so doing it twice changes nothing.
@@ -1445,9 +1451,7 @@ impl Agent {
         self.sync_transcript("between turns")?;
         // `commit` would save only `meta.json` and report success.
         if self.holding_unreadable_edit() {
-            return Err(AgentError::Other(
-                "transcript.json was edited and cannot be read; repair it first".to_string(),
-            ));
+            return Err(AgentError::Other(UNREADABLE_EDIT.to_string()));
         }
         self.unsaved_messages = true;
         let lost = self.drain_queue();
@@ -2244,6 +2248,8 @@ impl Agent {
         self.start()?;
         // Also for a run without a new message, which spends too.
         self.leave_chain()?;
+        // One whose caller did not wait for it.
+        self.finish_undo().await;
         self.interactive = interactive;
         let start_turn = self.session.meta.turn;
         let mut incomplete_continuations = 0u32;
@@ -2512,6 +2518,10 @@ impl Agent {
                                 self.event(failed(INTERRUPTED_OUTPUT));
                                 return self.interrupted();
                             }
+                            if let Err(e) = self.note_uncovered(start_turn) {
+                                self.event(failed(&e.to_string()));
+                                return Err(e);
+                            }
                             if !inflight_written {
                                 if let Err(e) = self.store.write_inflight(&new_items) {
                                     self.event(failed(&e.to_string()));
@@ -2599,6 +2609,10 @@ impl Agent {
                     } else {
                         SessionStatus::Done
                     };
+                    // A hook can change files too.
+                    if !self.cfg.hooks.post_turn.is_empty() && !self.pass_tools_gate().await {
+                        return self.interrupted();
+                    }
                     self.run_post_turn(status, &reply_text).await;
                     // Deliberate: a signal that lands while the hook runs ends the run as
                     // `interrupted` (130/143), even though the reply was complete.
@@ -3621,7 +3635,11 @@ impl Agent {
         self.flush_notes();
         self.unsaved_messages = true;
         self.commit(false)?;
-        self.unsaved_messages = self.holding_unreadable_edit();
+        // Then `commit` has saved only `meta.json`.
+        if self.holding_unreadable_edit() {
+            return Err(AgentError::Other(UNREADABLE_EDIT.to_string()));
+        }
+        self.unsaved_messages = false;
         Ok(())
     }
 
@@ -3995,6 +4013,18 @@ impl Agent {
                 "actual_cached_tokens": usage.cached_tokens,
             }),
         );
+    }
+
+    /// Before a command starts in a run that began at `start_turn`: notes in `meta.json` if there is
+    /// no snapshot from before it. Not later, because the process can be killed while it runs, and
+    /// then nothing else shows that `/undo` must not go back past it.
+    fn note_uncovered(&mut self, start_turn: u64) -> Result<(), AgentError> {
+        if self.session.meta.uncovered_turn > start_turn || self.is_covered() {
+            return Ok(());
+        }
+        self.session.meta.uncovered_turn = self.session.meta.turn;
+        let meta_path = self.session.meta_path();
+        Ok(self.store.persist_meta(&self.session.meta, &meta_path)?)
     }
 
     /// Step 11's observational `post_turn` hook: its failure never fails the turn.

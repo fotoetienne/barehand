@@ -416,6 +416,10 @@ pub struct Meta {
     pub throttle_wait_s: f64,
     pub tool_calls: u64,
     pub bash_calls: u64,
+    /// `turn` when a run last started a command without a snapshot from before it, or 0. `/undo`
+    /// does not go back past that.
+    #[serde(default)]
+    pub uncovered_turn: u64,
     pub transcript_edits: u64,
     pub crashes: u64,
     pub transcript_sha: String,
@@ -520,6 +524,7 @@ impl Meta {
             throttle_wait_s: 0.0,
             tool_calls: 0,
             bash_calls: 0,
+            uncovered_turn: 0,
             transcript_edits: 0,
             crashes: 0,
             transcript_sha: String::new(),

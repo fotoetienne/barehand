@@ -63,6 +63,11 @@ impl Journal {
         &self.path
     }
 
+    /// Whether [`Self::emit`] writes anything.
+    pub fn is_on(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Writes `{"ts", "turn", "kind", ...fields}`. `fields` must be a JSON object.
     pub fn emit(&mut self, turn: u64, kind: &str, fields: Value) {
         let mut obj = Map::new();

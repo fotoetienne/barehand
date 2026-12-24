@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barehand::agent::{Agent, AgentBuilder, AgentError, TurnOutcome};
-use barehand::config::{Config, SessionStatus};
+use barehand::config::{Config, HookSpec, SessionStatus};
 use barehand::events::AgentEvent;
 use barehand::extensions::snapshots::{Restored, UndoOutcome, Undone};
 use barehand::resume::ColdPolicy;
@@ -364,6 +364,27 @@ async fn undo_works_in_a_folder_of_a_repository() {
 }
 
 #[tokio::test]
+async fn a_relative_excludes_file_belongs_to_the_top_of_the_project() {
+    let command = "for f in a.rel a.not; do echo 2 > $f; done";
+    let env = Env::new(turns(&[command])).await;
+    let work = env.work();
+    write(&work, "rules", "*.rel\n");
+    write(&work, "sub/rules", "*.not\n");
+    for name in ["sub/a.rel", "sub/a.not"] {
+        write(&work, name, "1\n");
+    }
+    git(&work, &["init", "--quiet"]);
+    git(&work, &["config", "core.excludesFile", "rules"]);
+    let mut cfg = env.cfg();
+    cfg.workdir = work.join("sub");
+    let mut agent = env.agent_with(cfg);
+    turn(&mut agent).await;
+    let done = undone(undo(&mut agent).await);
+    assert_eq!(restored(&done), [("a.not", Restored::Reset)]);
+    assert_eq!(read(&work, "sub/a.rel"), "2\n");
+}
+
+#[tokio::test]
 async fn undo_works_in_a_folder_that_its_project_ignores() {
     let env = Env::new(turns(&["echo 2 > f.txt"])).await;
     let top = env.work();
@@ -431,6 +452,31 @@ async fn undo_restores_links_and_the_executable_bit() {
     assert_ne!(mode(&work, "script") & 0o100, 0);
     assert_eq!(read(&work, "private"), "private");
     assert_eq!(mode(&work, "private"), 0o600);
+}
+
+#[tokio::test]
+async fn a_restored_file_is_as_private_as_before_the_turn() {
+    let command = "rm gone; rm -r secret; rm made_new; echo 2 > made_new; chmod 666 made_new; \
+                   rm plain; chmod 700 fixed; rm -r fixed";
+    let env = Env::new(turns(&[command])).await;
+    let work = env.work();
+    for path in ["gone", "secret/deep/f", "made_new", "plain", "fixed/f"] {
+        write(&work, path, "1\n");
+    }
+    let set_mode = |path: &str, mode| {
+        std::fs::set_permissions(work.join(path), PermissionsExt::from_mode(mode)).unwrap();
+    };
+    let plain = mode(&work, "plain");
+    set_mode("gone", 0o600);
+    set_mode("made_new", 0o600);
+    set_mode("secret", 0o700);
+    set_mode("fixed", 0o500);
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    let done = undone(undo(&mut agent).await);
+    assert_eq!(done.files.len(), 5, "{done:?}");
+    let modes = ["gone", "made_new", "secret", "fixed", "plain"].map(|path| mode(&work, path));
+    assert_eq!(modes, [0o600, 0o600, 0o700, 0o700, plain]);
 }
 
 #[tokio::test]
@@ -572,6 +618,78 @@ async fn the_files_of_barehand_itself_are_never_in_a_snapshot() {
     let UndoOutcome::Unavailable(_) = undo(&mut agent).await else {
         panic!("there is no other turn");
     };
+}
+
+#[tokio::test]
+async fn the_files_of_other_sessions_are_never_in_a_snapshot() {
+    let env = Env::new(turns(&["echo 2 > f", "echo 2 > g"])).await;
+    let work = env.work();
+    write(&work, "f", "1\n");
+    let in_work = |dir: &str| {
+        let builder = Agent::create(work.join(dir), env.cfg());
+        env.customize(builder).build().unwrap()
+    };
+    let mut first = in_work("sessions");
+    let old = in_work("a/b");
+    // Starts while the turn of the first one runs, and is still open.
+    let second = async {
+        after_request(&env, 1).await;
+        in_work("sessions")
+    };
+    let held = env.hold_store();
+    let turns = async {
+        let ((), second) = tokio::join!(turn(&mut first), async {
+            let second = second.await;
+            drop(held);
+            second
+        });
+        second
+    };
+    let mut second = turns.await;
+    let before = [tree(&second.session().dir), tree(&old.session().dir)];
+    assert_eq!(
+        restored(&undone(undo(&mut first).await)),
+        [("f", Restored::Reset)]
+    );
+    assert_eq!(
+        [tree(&second.session().dir), tree(&old.session().dir)],
+        before
+    );
+    assert!(Agent::open(&second.session().dir).build().is_err());
+
+    // Neither does another folder with such names count as one.
+    write(&work, "x/transcript.json", "1\n");
+    write(&work, "x/.state/y", "1\n");
+    turn(&mut second).await;
+    let index = ["ls-files", "--cached"];
+    let store = env.store().join("git");
+    let index = {
+        let name = names(&store).into_iter().find(|n| n.starts_with("index."));
+        let mut git = Command::new("git");
+        git.args(index)
+            .env("GIT_DIR", &store)
+            .env("GIT_INDEX_FILE", store.join(name.unwrap()));
+        String::from_utf8(git.output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(index, "f\ng\nx/.state/y\nx/transcript.json\n");
+}
+
+#[tokio::test]
+async fn there_are_no_snapshots_of_the_folder_of_a_session() {
+    let env = Env::new(turns(&["true"; 2])).await;
+    let dir = env.agent().session().dir.clone();
+    for workdir in [dir.clone(), dir.join("log")] {
+        let mut cfg = env.cfg();
+        cfg.workdir = workdir;
+        let mut agent = env
+            .customize(Agent::open(&dir).config(cfg))
+            .build()
+            .unwrap();
+        turn(&mut agent).await;
+        let said = unavailable(undo(&mut agent).await);
+        assert!(said.contains("the folder of a session"), "{said}");
+    }
+    assert!(!env.home().join("snapshots").exists());
 }
 
 #[tokio::test]
@@ -852,6 +970,88 @@ async fn a_file_that_changed_after_the_turn_stops_undo_before_it_changes_anythin
     assert_eq!(tree(&work), now);
     // And the turn undone again.
     assert_eq!(changed(undo(&mut agent).await).0, ["b", "c"]);
+}
+
+#[tokio::test]
+async fn a_large_file_that_was_replaced_is_not_taken_for_the_one_of_the_turn() {
+    let command = "head -c 1100000 /dev/zero > f; echo 2 > g";
+    let env = Env::new(turns(&[command])).await;
+    let work = env.work();
+    write(&work, "f", "1\n");
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    // As `cp -p` does it: with the same size and time.
+    let time = std::fs::metadata(work.join("f")).unwrap().modified();
+    write(&work, "f", vec![b'x'; 1_100_000]);
+    let file = File::options().write(true).open(work.join("f")).unwrap();
+    file.set_modified(time.unwrap()).unwrap();
+    assert_eq!(
+        changed(undo(&mut agent).await),
+        (vec!["f".to_string()], false)
+    );
+    assert_eq!(read(&work, "f").len(), 1_100_000);
+    assert_eq!(read(&work, "g"), "2\n");
+}
+
+#[tokio::test]
+async fn a_new_file_that_no_snapshot_can_have_any_more_stops_undo() {
+    let env = Env::new(turns(&[
+        "echo 2 > big; echo 2 > dir; echo 2 > gone; echo 2 > f",
+    ]))
+    .await;
+    let work = env.work();
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    write(&work, "big", vec![b'x'; 1_100_000]);
+    for path in ["dir", "gone"] {
+        std::fs::remove_file(work.join(path)).unwrap();
+    }
+    write(&work, "dir/mine", "mine\n");
+    let files = vec!["big".to_string(), "dir".into()];
+    assert_eq!(changed(undo(&mut agent).await), (files, false));
+    assert!(work.join("f").exists());
+
+    let done = undone(agent.undo(true).await.unwrap());
+    assert_eq!(restored(&done), [("f", Restored::Removed)]);
+    let failed: Vec<&str> = done.failed.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(failed, ["big", "dir"]);
+    assert_eq!(read(&work, "big").len(), 1_100_000);
+    assert_eq!(read(&work, "dir/mine"), "mine\n");
+}
+
+#[tokio::test]
+async fn an_undo_that_nobody_waits_for_is_finished() {
+    let command = "for i in $(seq 100 599); do echo 2 > f$i; done";
+    let env = Env::new([turns(&[command, command]), vec![say("ok"); 2]].concat()).await;
+    let work = env.work();
+    let mut agent = env.agent();
+    for next_is_undo in [true, false] {
+        turn(&mut agent).await;
+        assert_eq!(names(&work).len(), 500);
+        let started = async {
+            while names(&work).len() == 500 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let is_over = tokio::select! {
+            biased;
+            _ = agent.undo(false) => true,
+            () = started => false,
+        };
+        if is_over {
+            continue;
+        }
+        if next_is_undo {
+            // Not about an earlier turn.
+            assert_eq!(undone(undo(&mut agent).await).files.len(), 500);
+        } else {
+            turn(&mut agent).await;
+        }
+        assert_eq!(names(&work), [""; 0]);
+    }
+    turn(&mut agent).await;
+    let last = env.server.requests().last().unwrap().json()["input"].to_string();
+    assert_eq!(last.matches(NOTE).count(), 2);
 }
 
 #[tokio::test]
@@ -1380,6 +1580,56 @@ async fn each_undo_goes_one_turn_further_back() {
     assert!(unavailable(undo(&mut agent).await).contains("no earlier turn"));
 }
 
+/// Runs a turn until `file` is there, and then ends it as if its process had been killed.
+async fn die_in_turn(agent: &mut Agent, file: &Path) {
+    let died = async {
+        while !file.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = prompt(agent, "go on") => panic!("the command sleeps"),
+        () = died => {}
+    }
+}
+
+#[tokio::test]
+async fn undo_does_not_go_back_past_a_killed_run_without_snapshots() {
+    let commands = ["echo 2 > f; sleep 60", "echo 3 > f; echo > g; sleep 60"];
+    let env = Env::new(turns(&commands).into_iter().step_by(2).collect()).await;
+    let work = env.work();
+    let mut agent = env.agent();
+    let dir = agent.session().dir.clone();
+    die_in_turn(&mut agent, &work.join("f")).await;
+    drop(agent);
+    // The run before it has not saved how many commands it had run, and neither has this one.
+    let mut headless = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    die_in_turn(&mut headless, &work.join("g")).await;
+    assert_eq!(headless.meta().bash_calls, 1);
+    drop(headless);
+    let mut agent = env.customize(Agent::open(&dir)).build().unwrap();
+    for force in [false, true] {
+        let said = unavailable(agent.undo(force).await.unwrap());
+        assert!(said.contains("no snapshot from before the last commands"));
+    }
+    assert_eq!(read(&work, "f"), "3\n");
+}
+
+#[tokio::test]
+async fn a_run_without_snapshots_that_only_talks_does_not_stop_undo() {
+    let env = Env::new([turns(&["echo 2 > f"]), vec![say("hi")]].concat()).await;
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    let dir = agent.session().dir.clone();
+    drop(agent);
+    let mut headless = Agent::open(&dir).barehand_home(env.home()).build().unwrap();
+    turn(&mut headless).await;
+    drop(headless);
+    let mut agent = env.customize(Agent::open(&dir)).build().unwrap();
+    undone(undo(&mut agent).await);
+    assert!(!env.work().join("f").exists());
+}
+
 #[tokio::test]
 async fn undo_does_not_skip_the_commands_of_a_run_without_snapshots() {
     let env = Env::new(turns(&["echo 2 > f", "echo 3 > f"])).await;
@@ -1414,7 +1664,7 @@ async fn undo_is_about_the_turns_of_its_own_session() {
 
 #[tokio::test]
 async fn a_fresh_session_says_where_the_earlier_turns_can_be_undone() {
-    let replies = [turns(&["echo 2 > f"]), vec![say("hi")]].concat();
+    let replies = [turns(&["echo 2 > f", "true"]), vec![say("hi")]].concat();
     let env = Env::new(replies).await;
     write(&env.work(), "f", "1\n");
     let mut agent = env.agent();
@@ -1425,18 +1675,19 @@ async fn a_fresh_session_says_where_the_earlier_turns_can_be_undone() {
     };
     let mut second = fresh(&mut agent);
     turn(&mut second).await;
+    turn(&mut second).await;
     let mut third = fresh(&mut second);
     let id = agent.session().dir.file_name().unwrap().to_str().unwrap();
-    // The one in between has only talked.
+    // The one in between has changed nothing: one command did not, and then it only talked.
     let outcome = undo(&mut third).await;
     let said = outcome.report();
     assert_eq!(outcome, UndoOutcome::InEarlierSession(id.to_string()));
     assert!(said.contains("no earlier turn in this session"), "{said}");
     assert!(said.contains(&format!("--resume {id} --full")), "{said}");
-    assert!(matches!(
-        undo(&mut second).await,
-        UndoOutcome::NothingToUndo(_)
-    ));
+    for _ in 0..2 {
+        let outcome = undo(&mut second).await;
+        assert!(matches!(outcome, UndoOutcome::NothingToUndo(_)));
+    }
     let outcome = undo(&mut second).await;
     assert_eq!(outcome, UndoOutcome::InEarlierSession(id.to_string()));
     assert_eq!(read(&env.work(), "f"), "2\n");
@@ -1473,6 +1724,53 @@ async fn the_next_request_ends_with_a_note_and_is_otherwise_the_same() {
     assert!(new[3].to_string().contains("what now?"));
     let input = Value::from(later).to_string();
     assert_eq!(input.matches(NOTE).count(), 1);
+}
+
+#[tokio::test]
+async fn the_note_says_where_a_long_list_is() {
+    let command = "for i in $(seq 100 159); do echo 2 > f$i; done";
+    let env = Env::new([turns(&[command]), vec![say("ok")]].concat()).await;
+    let mut agent = env.agent();
+    turn(&mut agent).await;
+    undone(undo(&mut agent).await);
+    prompt(&mut agent, "what now?").await.unwrap();
+    let input = env.input(2);
+    let texts = input.iter().map(|item| item["content"][0]["text"].as_str());
+    let note = texts.flatten().find(|text| text.starts_with(NOTE)).unwrap();
+    assert!(note.contains("f149 ") && !note.contains("f150 "), "{note}");
+    let (_, place) = note.split_once("in the line with \"").unwrap();
+    let (id, journal) = place.split_once("\" of ").unwrap();
+    let journal = std::fs::read_to_string(journal).unwrap();
+    let mut lines = journal.lines().filter(|line| line.contains(id));
+    let line: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert!(lines.next().is_none());
+    let files: Vec<String> = (100..160).map(|i| format!("f{i}")).collect();
+    assert_eq!(line["files"], json!(files));
+}
+
+#[tokio::test]
+async fn what_a_hook_changes_after_a_reply_without_commands_can_be_undone() {
+    let env = Env::new(vec![say("hi"), say("hi")]).await;
+    let work = env.work();
+    write(&work, "f", "1\n");
+    let mut cfg = env.cfg();
+    cfg.hooks.post_turn = vec![HookSpec {
+        command: "echo 2 > f".into(),
+        timeout_s: None,
+    }];
+    let mut agent = env.agent_with(cfg);
+    // The hook waits for the snapshot too.
+    let held = env.hold_store();
+    let watch = async {
+        after_request(&env, 1).await;
+        assert_eq!(read(&work, "f"), "1\n");
+        drop(held);
+    };
+    tokio::join!(turn(&mut agent), watch);
+    assert_eq!(read(&work, "f"), "2\n");
+    let done = undone(undo(&mut agent).await);
+    assert_eq!(restored(&done), [("f", Restored::Reset)]);
+    assert_eq!(read(&work, "f"), "1\n");
 }
 
 #[tokio::test]
@@ -1539,8 +1837,12 @@ async fn the_note_does_not_replace_an_edit_of_the_transcript() {
     std::fs::write(&path, "{broken").unwrap();
     let last = undo(&mut agent).await;
     assert!(matches!(last, UndoOutcome::NothingToUndo(_)));
-    undone(undo(&mut agent).await);
+    let done = undone(undo(&mut agent).await);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+    // It is only in memory until then.
+    let why = done.note_error.as_deref().unwrap();
+    assert!(why.contains("cannot be read; repair it first"), "{why}");
+    assert!(done.files.len() == 1 && done.failed.is_empty());
     prompt(&mut agent, "and now?").await.unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
     let input = Value::from(env.input(5)).to_string();
