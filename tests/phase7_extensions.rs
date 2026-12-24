@@ -4,7 +4,7 @@
 mod mock_server;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use barehand::agent::{Agent, HeadlessOutcome, MessageQueue};
@@ -1292,6 +1292,45 @@ async fn a_reminder_comes_after_a_message_that_the_user_sent_meanwhile() {
         panic!("{request}");
     };
     assert!(message.to_string().contains("look here"), "{message}");
+}
+
+#[tokio::test]
+async fn a_reminder_outlives_the_rollback_of_an_edit() {
+    let error = r#"{"error":{"message":"input[0] is invalid","type":"invalid_request_error"}}"#;
+    let mut replies = silent_steps(5);
+    replies.insert(5, Reply::status(400, error));
+    let env = Env::new(replies).await;
+    let path: Arc<OnceLock<PathBuf>> = Arc::default();
+    let edited = path.clone();
+    let mut agent = Agent::create(
+        env.root.path().join("sessions"),
+        env.cfg_with_reminders(true),
+    )
+    .barehand_home(env.root.path().join("home"))
+    .task("do the task")
+    .on_event(move |event| {
+        // The edit is adopted after this call, right before the reminder.
+        if let AgentEvent::ToolCall { turn: 5, .. } = event {
+            let path = edited.get().unwrap();
+            let old = std::fs::read_to_string(path).unwrap();
+            assert_eq!(old.matches("do the task").count(), 1);
+            std::fs::write(path, old.replace("do the task", "do the EDITED task")).unwrap();
+        }
+    })
+    .build()
+    .unwrap();
+    path.set(transcript(&agent)).unwrap();
+    assert_eq!(agent.run_headless().await.unwrap().summary, "all done");
+    assert_eq!(env.server.request_count(), 7);
+
+    let (rejected, retried) = (env.input(5), env.input(6));
+    assert!(rejected.contains("do the EDITED task"), "{rejected}");
+    assert!(retried.contains("do the task"), "{retried}");
+    assert!(retried.contains("The edit was reverted"), "{retried}");
+    let saved = flat(&disk_items(&transcript(&agent)));
+    for text in [rejected, retried, saved] {
+        assert_eq!(text.matches(REMINDER).count(), 1, "{text}");
+    }
 }
 
 #[tokio::test]

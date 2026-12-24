@@ -1268,11 +1268,14 @@ impl Config {
         Ok(value)
     }
 
-    /// The configuration for display by another program: [`Self::to_session_json`] plus the
-    /// names of `extra_headers`, with every value that may be a credential replaced by
+    /// The configuration for display by another program: the settings of [`Self::to_session_json`]
+    /// plus the names of `extra_headers`, with every value that may be a credential replaced by
     /// `<redacted>`.
     pub fn to_redacted_json(&self) -> Result<Value, ConfigError> {
         let mut value = self.to_session_json()?;
+        if let Some(map) = value.as_object_mut() {
+            map.shift_remove(CONFIG_VERSION_KEY);
+        }
         let headers = self.extra_headers.keys();
         value["extra_headers"] = headers
             .map(|name| (name.clone(), Value::from(REDACTED)))
@@ -2587,6 +2590,9 @@ mod tests {
         assert_eq!(v["request_extra"]["max_tokens"], 5);
         assert_eq!(v["request_extra"]["prompt_cache_key"], "k");
         assert_eq!(v["shell_environment_policy"]["inherit"], "core");
+        // Only for a session's file.
+        assert!(v.get("config_version").is_none(), "{v}");
+        assert_eq!(cfg.to_session_json().unwrap()["config_version"], 1);
 
         // An ordinary URL is shown as it was written.
         cfg.api_base = Some("http://127.0.0.1:1".into());

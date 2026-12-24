@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::agent::Agent;
 
-/// Replies without text, and time without text, after which the model is reminded.
+/// Replies without text, and time without text, after which the model is reminded. The time only
+/// counts if there was such a reply: while a command runs, the model cannot write.
 const MAX_SILENT_REPLIES: u32 = 5;
 const MAX_SILENCE: Duration = Duration::from_secs(60);
 /// In one user turn, however often the model writes text.
@@ -51,7 +52,7 @@ impl Silence {
     /// long again before the next.
     pub(crate) fn take_reminder(&mut self, now: Instant) -> bool {
         let too_long = self.replies >= MAX_SILENT_REPLIES
-            || now.saturating_duration_since(self.since) >= MAX_SILENCE;
+            || self.replies > 0 && now.saturating_duration_since(self.since) >= MAX_SILENCE;
         if !too_long || self.reminders >= MAX_REMINDERS {
             return false;
         }
@@ -107,8 +108,24 @@ mod tests {
         assert!(!silence.take_reminder(start + 59 * SECOND));
         assert!(silence.take_reminder(start + 60 * SECOND));
         // The clock starts again.
+        silence.after_reply("", start + 61 * SECOND);
         assert!(!silence.take_reminder(start + 119 * SECOND));
         assert!(silence.take_reminder(start + 120 * SECOND));
+    }
+
+    #[test]
+    fn a_slow_command_after_text_is_no_silence() {
+        let start = Instant::now();
+        let mut silence = Silence::new(start);
+        for n in 0..10 {
+            let now = start + n * 90 * SECOND;
+            silence.after_reply("running the tests", now);
+            assert!(!silence.take_reminder(now + 89 * SECOND));
+        }
+        // The reply after that has none, and the user has waited since the last text.
+        let now = start + 900 * SECOND;
+        silence.after_reply("", now);
+        assert!(silence.take_reminder(now));
     }
 
     #[test]
@@ -134,6 +151,7 @@ mod tests {
         let mut reminders = 0;
         for _ in 0..10 {
             now += 60 * SECOND;
+            silence.after_reply("", now);
             reminders += u32::from(silence.take_reminder(now));
             // Text does not bring more of them.
             silence.after_reply("still at it", now);
