@@ -37,7 +37,7 @@ use crate::events::{
     AgentEvent, IMAGE_NOT_STORED, REPLACED_EDIT, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH,
     UsageTotals, summarize_output,
 };
-use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
+use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary, result_ids};
 use crate::extensions::progress::{REMINDER, Silence};
 use crate::extensions::snapshots::Snapshots;
 use crate::headers::custom_headers;
@@ -1543,19 +1543,44 @@ impl Agent {
     /// Adopts a turn another process committed to this session directory. Holds
     /// `SessionLock` (this agent owns it) while `Session::sync` reads `meta.json` and
     /// `transcript.json`, then reloads the transcript, so the other process's turn is
-    /// never logged as a manual edit. Returns whether anything was reloaded.
+    /// never logged as a manual edit. What this agent could not save follows it. Returns whether
+    /// anything was reloaded.
     pub fn sync_with_disk(&mut self) -> Result<bool, AgentError> {
         self.start()?;
         self.store.undo_unfinished_switch()?;
         self.report_edits_set_aside();
-        let synced = self.session.sync(&self._lock);
+        let store = &self.store;
+        let synced = (self.session).sync_unless(&self._lock, |sha| store.is_own_save(sha));
         // It undoes a switch that another process left behind.
         self.report_edits_set_aside();
         if !synced? {
             return Ok(false);
         }
-        self.store.adopt_disk_transcript()?;
+        let unsaved = self.store.adopt_disk_transcript()?;
+        self.keep_unsaved(unsaved);
         Ok(true)
+    }
+
+    /// Adds `items`, which this process could not save, to the history that another one saved
+    /// meanwhile. That one has recovered a batch it found in `inflight.json`, so such calls, their
+    /// results and their reasoning are left out.
+    fn keep_unsaved(&mut self, items: Vec<Value>) {
+        let id_of = |item: &Value| item["id"].as_str().map(str::to_string);
+        let saved = &self.store.items;
+        let mut known: HashSet<String> = saved.iter().filter_map(id_of).collect();
+        known.extend(
+            saved
+                .iter()
+                .flat_map(calls_of)
+                .map(|(id, _)| id.to_string()),
+        );
+        let is_known = |item: &Value| {
+            let calls = calls_of(item);
+            let ids = calls.iter().map(|(id, _)| *id).chain(result_ids(item));
+            ids.chain(item["id"].as_str()).any(|id| known.contains(id))
+        };
+        let kept = items.into_iter().filter(|item| !is_known(item));
+        self.store.items.extend(kept);
     }
 
     /// Records `outcome` as the final state (`meta.json`, journal, `log/result.md`).
@@ -6900,6 +6925,482 @@ mod tests {
                 assert_eq!(agent.notes.len(), edits, "{case}: {:?}", agent.notes);
             }
         }
+    }
+
+    /// How a write ends.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Write {
+        Works,
+        /// Before its rename, for example because the disk is full.
+        Fails,
+        /// After its rename, for example because the directory cannot be synced.
+        FailsLate,
+    }
+
+    /// Runs `op`, whose write `n` ends as `end(n)` says. Returns how many writes there were.
+    fn with_writes(end: impl Fn(usize) -> Write + 'static, op: impl FnOnce()) -> usize {
+        let writes = Arc::new(AtomicI32::new(0));
+        let seen = writes.clone();
+        failpoint::watch(Some(Box::new(move || {
+            match end(seen.fetch_add(1, Ordering::SeqCst) as usize) {
+                Write::Works => _ = failpoint::disarm(),
+                Write::Fails => failpoint::arm(None, 0),
+                Write::FailsLate => failpoint::arm_after_rename(0, usize::MAX),
+            }
+        })));
+        op();
+        failpoint::watch(None);
+        failpoint::disarm();
+        writes.load(Ordering::SeqCst) as usize
+    }
+
+    /// Replaces the first message of `agent` with another one, as a user would, and saves that.
+    fn save_an_edit(agent: &mut Agent) {
+        let mut items = agent.items().to_vec();
+        items[0] = agent.provider.user_message(&["edited by the user"]);
+        std::fs::write(&agent.store.path, json!({"items": items}).to_string()).unwrap();
+        assert!(agent.sync_transcript("between turns").unwrap());
+        agent.commit(false).unwrap();
+    }
+
+    /// The saves that [`failed_saves`] lets fail. All but the last two save the message `m` for the
+    /// first time.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Save {
+        Message,
+        Turn,
+        Accepted,
+        /// Stage 1 of the rollback, which keeps the message.
+        Rollback,
+        /// Stage 2, which drops it. It was saved before.
+        FullRollback,
+        Compaction,
+    }
+
+    impl Save {
+        fn prepare(self, agent: &mut Agent, m: &Value) {
+            agent.push_item(m.clone());
+            match self {
+                Self::Message | Self::Turn | Self::Accepted => {}
+                Self::Compaction => agent.commit(false).unwrap(),
+                Self::Rollback => assert!(self.roll_back(agent)),
+                Self::FullRollback => {
+                    agent.commit(false).unwrap();
+                    assert!(self.roll_back(agent));
+                    agent.commit(false).unwrap();
+                    assert!(!self.roll_back(agent));
+                }
+            }
+        }
+
+        fn roll_back(self, agent: &mut Agent) -> bool {
+            let meta = &mut agent.session.meta;
+            agent.store.rollback_pending(meta).unwrap()
+        }
+
+        fn run(self, agent: &mut Agent) -> Result<(), AgentError> {
+            match self {
+                Self::Message | Self::Rollback | Self::FullRollback => agent.commit(false),
+                Self::Turn => agent.commit(true),
+                Self::Accepted => agent.confirm_accepted(agent.items().len()),
+                Self::Compaction => {
+                    let mut items = agent.items().to_vec();
+                    items.splice(1..3, [agent.harness_message("a summary")]);
+                    let path = agent.session.meta_path();
+                    let meta = &mut agent.session.meta;
+                    let compacted = agent.store.compact(meta, &path, items, 1_000, 0)?;
+                    assert!(compacted.is_some());
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// A session after a save that failed, and with it the error path of the agent, or not.
+    struct FailedSave<'a> {
+        case: String,
+        session: &'a Crashable,
+        agent: Agent,
+        save: Save,
+        /// What `transcript.json` held before the save, and what it holds now.
+        before: Vec<Value>,
+        file: Vec<Value>,
+        /// Whether the last write of `meta.json` worked.
+        finished: bool,
+    }
+
+    /// Calls `check` for each way in which the writes of `save`, and then those of
+    /// `note_failure`, can fail. All that is written later works.
+    fn failed_saves(save: Save, edited: bool, m: &Value, check: impl Fn(FailedSave)) {
+        let session = session_with_two_turns();
+        let ways = |n: usize| [(n, Write::Fails), (n, Write::FailsLate)];
+        let one = |at: Option<(usize, Write)>| {
+            move |n| at.filter(|(k, _)| *k == n).map_or(Write::Works, |(_, w)| w)
+        };
+        for first in (0..).flat_map(ways) {
+            let mut writes = usize::MAX;
+            // `None`: the second save works.
+            for second in [None].into_iter().chain((1..).flat_map(ways).map(Some)) {
+                let mut done = false;
+                for last in [Write::Works, Write::Fails] {
+                    let mut agent = reopen(&session);
+                    if edited {
+                        save_an_edit(&mut agent);
+                    }
+                    save.prepare(&mut agent, m);
+                    let read = |agent: &Agent| items_of(&std::fs::read(&agent.store.path).unwrap());
+                    let before = read(&agent);
+                    let mut result = Ok(());
+                    writes = with_writes(one(Some(first)), || result = save.run(&mut agent));
+                    let Err(error) = result else { break };
+                    // After `last_error.txt` and the writes of the save, `finish` saves `meta.json`.
+                    let meta_at = match second {
+                        Some((n, _)) => n + 1,
+                        None if agent.meta().transcript_edit_pending => 4,
+                        None => 3,
+                    };
+                    let end = move |n: usize| match second {
+                        Some((k, way)) if k == n => way,
+                        _ if n == meta_at => last,
+                        _ => Write::Works,
+                    };
+                    let seen = with_writes(end, || _ = agent.note_failure(&error));
+                    // There was no such write to fail, so another case has this one.
+                    if second.is_some_and(|(n, _)| n > 3) || seen <= meta_at {
+                        done = true;
+                        break;
+                    }
+                    check(FailedSave {
+                        case: format!(
+                            "{save:?}, edited: {edited}, failed writes: {first:?}, {second:?}, {last:?}"
+                        ),
+                        session: &session,
+                        file: read(&agent),
+                        agent,
+                        save,
+                        before,
+                        finished: last == Write::Works,
+                    });
+                }
+                if done || writes <= first.0 {
+                    break;
+                }
+            }
+            if writes <= first.0 {
+                assert!(first.0 >= 2, "{save:?}");
+                return;
+            }
+        }
+    }
+
+    /// [`failed_saves`] of all kinds, each in a thread of its own.
+    fn all_failed_saves(m: &Value, check: impl Fn(FailedSave) + Sync) {
+        use Save::*;
+        let kinds = [
+            (Message, false),
+            (Message, true),
+            (Turn, false),
+            (Accepted, false),
+            (Accepted, true),
+            (Rollback, true),
+            (FullRollback, true),
+            (Compaction, false),
+            (Compaction, true),
+        ];
+        std::thread::scope(|scope| {
+            for (save, edited) in kinds {
+                let check = &check;
+                scope.spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let _entered = runtime.enter();
+                    failed_saves(save, edited, m, check);
+                });
+            }
+        });
+    }
+
+    fn count(items: &[Value], item: &Value) -> usize {
+        items.iter().filter(|i| *i == item).count()
+    }
+
+    fn message(text: &str) -> Value {
+        json!({"type": "message", "role": "user",
+               "content": [{"type": "input_text", "text": text}]})
+    }
+
+    #[test]
+    fn after_a_failed_save_the_process_goes_on_without_loss() {
+        let m = message("say this once");
+        all_failed_saves(&m, |mut t: FailedSave| {
+            let case = &t.case;
+            let history = t.agent.items().to_vec();
+            let pending = t.agent.meta().transcript_edit_pending;
+            assert!(!t.agent.sync_with_disk().unwrap(), "{case}");
+            assert!(!t.agent.sync_transcript("between turns").unwrap(), "{case}");
+            assert_eq!(t.agent.items(), history, "{case}");
+            assert_eq!(
+                count(&history, &m),
+                usize::from(t.save != Save::FullRollback),
+                "{case}"
+            );
+            t.agent.commit(false).unwrap();
+            let file = items_of(&std::fs::read(&t.agent.store.path).unwrap());
+            assert_eq!(file, history, "{case}");
+            let meta = saved_meta(&t.session.dir);
+            assert_eq!(meta.transcript_edit_pending, pending, "{case}");
+        });
+    }
+
+    #[test]
+    fn after_a_failed_save_the_next_start_finds_no_edit() {
+        let m = message("say this once");
+        all_failed_saves(&m, |t: FailedSave| {
+            let FailedSave {
+                case,
+                session,
+                agent,
+                ..
+            } = t;
+            drop(agent);
+            let mut agent = session.open(false, None).unwrap();
+            let found = findings(&mut agent);
+            agent.start().unwrap();
+            assert_eq!(agent.items(), t.file, "{case}");
+            if !t.finished {
+                // As after a crash.
+                return;
+            }
+            assert_eq!(*found.lock().unwrap(), [""; 0], "{case}");
+            let good = agent.store.read_last_good().unwrap().unwrap();
+            let is_edit = json!(t.file).to_string().contains("edited by the user")
+                || t.save == Save::FullRollback
+                || t.file != t.before && matches!(t.save, Save::Rollback | Save::Compaction);
+            let pending = is_edit && t.file != good;
+            assert_eq!(agent.meta().transcript_edit_pending, pending, "{case}");
+        });
+    }
+
+    #[test]
+    fn after_a_failed_save_an_edit_is_adopted_without_loss() {
+        let m = message("say this once");
+        all_failed_saves(&m, |mut t: FailedSave| {
+            let case = &t.case;
+            let had_m = count(t.agent.items(), &m) + count(&t.file, &m) > 0;
+            let edits = t.agent.meta().transcript_edits;
+            append_to_file(&t.agent, "a real edit");
+            assert!(!t.agent.sync_with_disk().unwrap(), "{case}");
+            assert!(t.agent.sync_transcript("between turns").unwrap(), "{case}");
+            assert_eq!(t.agent.meta().transcript_edits, edits + 1, "{case}");
+            assert!(t.agent.meta().transcript_edit_pending, "{case}");
+            let mut expected = t.file.clone();
+            expected.push(message("a real edit"));
+            assert!(t.agent.items().starts_with(&expected), "{case}");
+            assert_eq!(count(t.agent.items(), &m), usize::from(had_m), "{case}");
+            t.agent.commit(false).unwrap();
+            // A rejection of the edit does not lose it, either.
+            let good = t.agent.store.read_last_good().unwrap().unwrap();
+            let in_tail = count(t.agent.store.pending_tail(), &m) + count(&good, &m);
+            let kept = usize::from(t.save != Save::FullRollback);
+            assert_eq!(in_tail, kept, "{case}");
+        });
+    }
+
+    #[test]
+    fn after_a_failed_save_a_turn_of_another_process_is_loaded_without_loss() {
+        let m = message("say this once");
+        all_failed_saves(&m, |mut t: FailedSave| {
+            let case = &t.case;
+            let had_m = count(t.agent.items(), &m) + count(&t.file, &m) > 0;
+            let edits = t.agent.meta().transcript_edits;
+            let mut turn = t.file.clone();
+            turn.push(message("typed in another process"));
+            let bytes = TranscriptStore::serialize_items(&turn).unwrap();
+            std::fs::write(&t.agent.store.path, &bytes).unwrap();
+            std::fs::write(&t.agent.store.last_good_path, &bytes).unwrap();
+            let mut meta = saved_meta(&t.session.dir);
+            meta.set_edit_state(barehand_core::types::EditState::Clean);
+            meta.transcript_sha = sha256_hex(&bytes);
+            write_meta(&t.agent.session.meta_path(), &meta).unwrap();
+
+            assert!(t.agent.sync_with_disk().unwrap(), "{case}");
+            assert!(!t.agent.sync_transcript("between turns").unwrap(), "{case}");
+            assert_eq!(t.agent.meta().transcript_edits.max(edits), edits, "{case}");
+            assert!(!t.agent.meta().transcript_edit_pending, "{case}");
+            assert!(t.agent.items().starts_with(&turn), "{case}");
+            assert_eq!(count(t.agent.items(), &m), usize::from(had_m), "{case}");
+            t.agent.commit(false).unwrap();
+            assert!(!t.agent.sync_with_disk().unwrap(), "{case}");
+            let file = items_of(&std::fs::read(&t.agent.store.path).unwrap());
+            assert_eq!(file, t.agent.items(), "{case}");
+        });
+    }
+
+    /// The disk is full for a while, so `transcript.json` and `meta.json` stay as they are.
+    #[tokio::test]
+    async fn a_message_typed_while_the_disk_was_full_is_not_lost() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        save_an_edit(&mut agent);
+        let m = message("say this once");
+        agent.push_item(m.clone());
+        let history = agent.items().to_vec();
+        with_writes(
+            |_| Write::Fails,
+            || {
+                let error = agent.commit(false).unwrap_err();
+                agent.note_failure(&error);
+            },
+        );
+        // They fit together, but nobody else has saved them.
+        assert!(!agent.sync_with_disk().unwrap());
+        assert_eq!(agent.items(), history);
+        agent.commit(false).unwrap();
+        let file = items_of(&std::fs::read(&agent.store.path).unwrap());
+        assert_eq!(file, history);
+    }
+
+    /// `transcript.json` is replaced, then writing fails until `finish` saves the status.
+    #[tokio::test]
+    async fn a_start_takes_no_file_of_a_failed_save_for_an_edit() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        agent.push_item(message("say this once"));
+        let history = agent.items().to_vec();
+        with_writes(
+            // `last_error.txt` comes between the two saves.
+            |n| match n {
+                0 => Write::FailsLate,
+                1 | 2 => Write::Fails,
+                _ => Write::Works,
+            },
+            || {
+                let error = agent.commit(false).unwrap_err();
+                agent.note_failure(&error);
+            },
+        );
+        drop(agent);
+        let mut agent = session.open(false, None).unwrap();
+        agent.start().unwrap();
+        assert_eq!(agent.items(), history);
+        assert_eq!(agent.meta().status, SessionStatus::Error);
+        assert!(!agent.meta().transcript_edit_pending);
+    }
+
+    /// `meta.json` could not be saved after `transcript.json`. Then someone puts the old file back,
+    /// which that `meta.json` describes.
+    #[tokio::test]
+    async fn the_file_from_before_a_failed_save_is_an_edit_and_no_turn_of_another_process() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let before = std::fs::read(&agent.store.path).unwrap();
+        let m = message("say this once");
+        agent.push_item(m.clone());
+        with_writes(
+            |n| if n == 0 { Write::Works } else { Write::Fails },
+            || _ = agent.commit(false).unwrap_err(),
+        );
+        std::fs::write(&agent.store.path, &before).unwrap();
+        assert!(!agent.sync_with_disk().unwrap());
+        assert!(agent.sync_transcript("between turns").unwrap());
+        assert_eq!(agent.items(), items_of(&before));
+        assert_eq!(agent.store.pending_tail(), [m]);
+    }
+
+    /// What `start` says it found in the files.
+    fn findings(agent: &mut Agent) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let found = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = found.clone();
+        agent.events = Some(Arc::new(move |event| {
+            if let AgentEvent::Recovery {
+                action: "resume",
+                message,
+                ..
+            } = event
+            {
+                sink.lock().unwrap().push(message);
+            }
+        }));
+        found
+    }
+
+    /// The recovery of a start replaces `transcript.json` as well: it adds a snapshot of an image.
+    /// The process ends without another attempt, so the next one has to report a real edit.
+    #[tokio::test]
+    async fn after_a_failed_start_the_next_process_reports_only_a_real_edit() {
+        let mut session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        let image = session.root.path().join("image.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        agent.push_item(json!({"type": "message", "role": "user",
+            "content": [{"type": "image", "path": image}]}));
+        agent.commit(false).unwrap();
+        drop(agent);
+        session.save();
+        for (edited, late) in [(false, false), (false, true), (true, false), (true, true)] {
+            // The first one is the snapshot, without which a start goes on.
+            for fail_at in 1.. {
+                let case = format!("edited {edited}, failed write {fail_at} (late: {late})");
+                session.restore();
+                let mut agent = session.open(false, None).unwrap();
+                let _ = std::fs::remove_dir_all(&agent.store.images_dir);
+                if edited {
+                    append_to_file(&agent, "a real edit");
+                }
+                let mut started = Ok(());
+                let way = if late { Write::FailsLate } else { Write::Fails };
+                let end = move |n| if n == fail_at { way } else { Write::Works };
+                let writes = with_writes(end, || started = agent.start());
+                let Err(error) = started else {
+                    assert!(writes <= fail_at && fail_at >= 3, "{case}");
+                    break;
+                };
+                agent.note_failure(&error);
+                drop(agent);
+
+                let mut agent = session.open(false, None).unwrap();
+                let found = findings(&mut agent);
+                agent.start().unwrap();
+                let expected = edited.then_some("an edit of transcript.json was adopted");
+                assert_eq!(*found.lock().unwrap(), expected.as_slice(), "{case}");
+                assert_eq!(agent.meta().transcript_edit_pending, edited, "{case}");
+                assert!(
+                    json!(agent.items()).to_string().contains("\"snapshot\""),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The save of a turn failed, so its calls are still in `inflight.json`, where another process
+    /// finds them. It keeps them, with a note. The rest was only in the memory of this one.
+    #[tokio::test]
+    async fn a_batch_that_another_process_recovered_is_not_added_again() {
+        let session = session_with_two_turns();
+        let mut agent = reopen(&session);
+        write_c1_inflight(&session.dir);
+        let call = agent.store.read_inflight().unwrap().unwrap().remove(0);
+        let output =
+            |text: &str| json!({"type": "function_call_output", "call_id": "c1", "output": text});
+        let m = message("say this once");
+        for item in [call.clone(), output("deployed"), m.clone()] {
+            agent.push_item(item);
+        }
+        with_writes(|_| Write::Fails, || _ = agent.commit(true).unwrap_err());
+
+        let mut turn = items_of(&std::fs::read(&agent.store.path).unwrap());
+        turn.extend([call, output("lost"), message("c1 may have run")]);
+        let bytes = TranscriptStore::serialize_items(&turn).unwrap();
+        std::fs::write(&agent.store.path, &bytes).unwrap();
+        let mut meta = saved_meta(&session.dir);
+        meta.transcript_sha = sha256_hex(&bytes);
+        write_meta(&agent.session.meta_path(), &meta).unwrap();
+
+        assert!(agent.sync_with_disk().unwrap());
+        assert_eq!(agent.items(), [turn, vec![m]].concat());
+        assert!(!agent.sync_transcript("between turns").unwrap());
     }
 
     /// The agent leaves an unusable file alone. If it changes again before a save, that is kept.

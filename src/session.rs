@@ -828,7 +828,18 @@ impl Session {
     ///
     /// Returns `Ok(true)` if another process committed a newer turn and `self.meta`
     /// was reloaded cleanly without counting as a manual edit.
-    pub fn sync(&mut self, _lock: &SessionLock) -> Result<bool, SessionError> {
+    pub fn sync(&mut self, lock: &SessionLock) -> Result<bool, SessionError> {
+        self.sync_unless(lock, |_| false)
+    }
+
+    /// [`Self::sync`] for a process that has saved the session itself. After a save that failed,
+    /// `self.meta` need not have the `transcript_sha` that `meta.json` has, so `is_own` says whether
+    /// this process saved that one.
+    pub(crate) fn sync_unless(
+        &mut self,
+        _lock: &SessionLock,
+        is_own: impl Fn(&str) -> bool,
+    ) -> Result<bool, SessionError> {
         crate::switch_undo::recover(&self.dir)?;
         let meta_path = self.meta_path();
         let transcript_path = self.transcript_path();
@@ -841,6 +852,7 @@ impl Session {
 
         if disk_meta.transcript_sha != self.meta.transcript_sha
             && disk_meta.transcript_sha == disk_sha
+            && !is_own(&disk_sha)
         {
             self.meta = disk_meta;
             return Ok(true);

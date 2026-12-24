@@ -24,7 +24,7 @@ update:
 
 # Tests that repeat a scenario for every write that can fail. They are the slowest ones by far on
 # macOS, where file operations can be slow.
-crash_tests := 'test(/^agent::tests::(a_crash_at_any_write_|a_failed_api_switch_keeps_|a_failed_write_never_leaves_|a_fork_during_|a_fork_while_a_failed_api_switch_|an_agent_works_on_after_a_failed_api_switch)/)'
+crash_tests := 'test(/^agent::tests::(a_crash_at_any_write_|after_a_failed_save_|a_failed_api_switch_keeps_|a_failed_write_never_leaves_|a_fork_during_|a_fork_while_a_failed_api_switch_|an_agent_works_on_after_a_failed_api_switch)/)'
 
 # Run all tests but the slowest crash tests (requires cargo-nextest: cargo install cargo-nextest)
 test:
