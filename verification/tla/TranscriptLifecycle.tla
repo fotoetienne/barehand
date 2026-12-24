@@ -72,7 +72,7 @@ VARIABLES
                              \* ahead of that file (saved_facts), or NoFacts
     own_meta,                \* Process A knows that it may have left meta.json with the transcript_sha that is
                              \* there now (is_own_save) (BOOL)
-    status_saved,                \* Ghost: after a failed save, the last write of meta.json was that of `finish` (BOOL)
+    status_saved,            \* Ghost: after a failed save, the last write of meta.json was that of `finish` (BOOL)
     foreign                  \* Ghost: transcript.json holds an edit that no save has replaced yet (BOOL)
 
 vars == <<
@@ -791,7 +791,7 @@ EditAfterCrash ==
                    \cup {d_lg, Corrupt, Stale} \cup ({d_meta_sha} \ {BlankSha})
     /\ mem_tr' = d_tr'
     /\ d_aside' = (d_aside /\ d_tr' # Stale)  \* a new stale edit has no copy yet
-    \* Recovery removes inflight.json only once its save is status_saved, with the call and the
+    \* Recovery removes inflight.json only once its save is finished, with the call and the
     \* note. What an edit does to them afterwards is an edit of ordinary history.
     /\ LET settled == ~d_inflight /\ d_tr.calls > 0
        IN /\ call_started' = (call_started /\ ~settled)
@@ -1219,13 +1219,13 @@ AnchorSnapshotKept ==
       ]_vars
 
 \* 9. A started call never loses its last record on disk: until its turn or its recovery
-\*    is status_saved, it is in inflight.json, in transcript.json or, with its result, in
+\*    is finished, it is in inflight.json, in transcript.json or, with its result, in
 \*    last_good. In particular, a crash at any point of recovery leaves the next recovery
 \*    something to restore it from.
 StartedCallsStayOnDisk ==
     call_started => (d_inflight \/ d_tr.calls > 0 \/ d_lg.calls > 0)
 
-\* 10. Once recovery is status_saved, however many crashes it took, the recovered transcript,
+\* 10. Once recovery is finished, however many crashes it took, the recovered transcript,
 \*     on disk and in memory, holds every started call, except one that last_good holds with
 \*     its result: an edit may remove that, as any finished call. For a later rollback, see
 \*     SideEffectsSurviveStage1, RecoveryTailHoldsMerge and EditKeepsTail.
