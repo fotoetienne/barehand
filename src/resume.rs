@@ -11,9 +11,22 @@ use serde_json::{Map, Value, json};
 use crate::agent::{Agent, AgentBuilder, AgentError};
 use crate::calltrace::default_trace_dir;
 use crate::config::{Meta, read_optional_file};
+use crate::digest::texts;
+use crate::extensions::snapshots::UNDO_MARKER;
 use crate::journal::now_ts;
 use crate::meter;
 use crate::session::{Session, SessionError, SessionLock, utc_timestamp, write_json_atomic};
+
+/// The notes of `/undo` after the last reply: the model of a fresh session does not know of them.
+fn last_undo_notes(items: &[Value]) -> Vec<&str> {
+    let undo_note = |item| match texts(item)[..] {
+        [text] if item["role"] == "user" && text.starts_with(UNDO_MARKER) => Some(text),
+        _ => None,
+    };
+    let mut notes: Vec<&str> = items.iter().rev().map_while(undo_note).collect();
+    notes.reverse();
+    notes
+}
 
 /// The first line of a reply that is a savepoint.
 pub const SAVEPOINT_MARKER: &str = "<!-- savepoint -->";
@@ -416,7 +429,10 @@ impl Agent {
             .user_home(self.user_home().map(Path::to_path_buf))
             .interactive(self.is_interactive())
             .continues(self.as_prior_session()?);
-        let fresh = customize(builder).build()?;
+        let mut fresh = customize(builder).build()?;
+        for note in last_undo_notes(self.items()) {
+            fresh.queue_note(note.to_string());
+        }
         let fresh_dir = fresh.session().dir.clone();
         if let Err(e) = update_session_json(&dir, |map| {
             map.insert(CONTINUED_IN.into(), dir_name(&fresh_dir).into());

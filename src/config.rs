@@ -90,6 +90,7 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "auto_title",
     "notify",
     "notify_min_s",
+    "undo_snapshots",
     "presets",
 ];
 
@@ -966,6 +967,10 @@ pub struct Config {
     /// How many seconds a turn has to take for that.
     #[serde(default = "default_notify_min")]
     pub notify_min_s: u64,
+    /// In interactive mode, take snapshots of the working directory, so that `/undo` can restore
+    /// it. They are kept in `$BAREHAND_HOME/snapshots`.
+    #[serde(default = "default_true")]
+    pub undo_snapshots: bool,
     /// Presets by name, as written: one is only checked when it is used, so that a broken one
     /// does not get in the way of other sessions. See [`Config::preset`].
     #[serde(default)]
@@ -1037,6 +1042,7 @@ impl Config {
             auto_title: false,
             notify: Notify::Off,
             notify_min_s: default_notify_min(),
+            undo_snapshots: true,
             presets: BTreeMap::new(),
         }
     }

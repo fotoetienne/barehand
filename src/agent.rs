@@ -39,6 +39,7 @@ use crate::events::{
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary};
 use crate::extensions::progress::{REMINDER, Silence};
+use crate::extensions::snapshots::Snapshots;
 use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
@@ -380,6 +381,7 @@ pub struct AgentBuilder {
     context_skipped: Option<ContextSkipped>,
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
+    undo_snapshots: bool,
 }
 
 impl AgentBuilder {
@@ -398,6 +400,7 @@ impl AgentBuilder {
             context_skipped: None,
             provider: None,
             prior: None,
+            undo_snapshots: false,
         }
     }
 
@@ -499,6 +502,13 @@ impl AgentBuilder {
     /// Use this provider instead of building one from the configuration.
     pub fn provider(mut self, provider: AnyProvider) -> Self {
         self.provider = Some(provider);
+        self
+    }
+
+    /// Takes a snapshot of the working directory before and after each turn, which
+    /// [`Agent::undo`] needs. Not if `undo_snapshots` is off in the configuration.
+    pub fn undo_snapshots(mut self) -> Self {
+        self.undo_snapshots = true;
         self
     }
 
@@ -645,6 +655,10 @@ impl AgentBuilder {
         let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
         let journal = Journal::open(&session.dir);
         let store = TranscriptStore::new(&session.dir);
+        let snapshots = match self.undo_snapshots {
+            true => Some(Snapshots::new(&home)?),
+            false => None,
+        };
         // The agent reports them from here on.
         if let Some(report) = &mut on_failure {
             report.events = None;
@@ -683,6 +697,7 @@ impl AgentBuilder {
             compact_above: 0,
             stripped_images: false,
             stripped_reasoning: false,
+            snapshots,
             signal: Arc::new(AtomicI32::new(0)),
             signal_task: std::sync::Mutex::new(None),
             _lock: lock,
@@ -1053,6 +1068,8 @@ pub struct Agent {
     /// `last_good`, which still has it, so it is stripped again.
     stripped_images: bool,
     stripped_reasoning: bool,
+    /// See [`AgentBuilder::undo_snapshots`].
+    pub(crate) snapshots: Option<Snapshots>,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
@@ -2215,13 +2232,12 @@ impl Agent {
     /// `run_turn` without resetting the failure flag, so `run_headless` does not record a
     /// failure twice.
     async fn run_turn_recording(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
-        match self.run_turn_inner(interactive).await {
-            Ok(outcome) => Ok(outcome),
-            Err(err) => {
-                self.note_failure(&err);
-                Err(err)
-            }
+        let result = self.run_turn_inner(interactive).await;
+        if let Err(err) = &result {
+            self.note_failure(err);
         }
+        self.finish_snapshot().await;
+        result
     }
 
     async fn run_turn_inner(&mut self, interactive: bool) -> Result<TurnOutcome, AgentError> {
@@ -2236,6 +2252,7 @@ impl Agent {
         self.session.meta.finish_summary = None;
         let meta_path = self.session.meta_path();
         self.store.persist_meta(&self.session.meta, &meta_path)?;
+        self.start_snapshot();
 
         loop {
             // Step 1: budget and cancellation.
@@ -2491,6 +2508,10 @@ impl Agent {
                             self.tool_error(turn, &tc.name, &error)
                         }
                         Ok(args) => {
+                            if !self.pass_tools_gate().await {
+                                self.event(failed(INTERRUPTED_OUTPUT));
+                                return self.interrupted();
+                            }
                             if !inflight_written {
                                 if let Err(e) = self.store.write_inflight(&new_items) {
                                     self.event(failed(&e.to_string()));
@@ -3585,6 +3606,23 @@ impl Agent {
             let item = self.provider.user_message(&[&note]);
             self.push_item(item);
         }
+    }
+
+    /// Queues a note for the model, like those of the loop.
+    pub(crate) fn queue_note(&mut self, note: String) {
+        self.notes.push(note);
+    }
+
+    /// Adds a note for the model to the end of the history and saves it, so that it also lasts if
+    /// no message follows. After an error, the next request has it nevertheless.
+    pub(crate) fn add_note(&mut self, note: String) -> Result<(), AgentError> {
+        self.queue_note(note);
+        self.sync_transcript("between turns")?;
+        self.flush_notes();
+        self.unsaved_messages = true;
+        self.commit(false)?;
+        self.unsaved_messages = self.holding_unreadable_edit();
+        Ok(())
     }
 
     fn report_lost_images(&self, messages: Vec<String>) {
