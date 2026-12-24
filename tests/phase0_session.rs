@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use barehand::agent::Agent;
 use barehand::auth::{auth_file_path, resolve_api_key, save_api_key};
 use barehand::config::{
     BASE_PROMPT_TEMPLATE, CacheTtl, Config, ConfigError, HookSpec, HooksConfig, InterruptSignal,
@@ -1518,28 +1519,17 @@ fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
 
 #[test]
 fn progress_updates_are_on_only_if_the_user_set_them() {
-    for interactive in [true, false] {
-        assert!(!Config::defaults(interactive).progress_updates);
-    }
     let saved = |on| {
         let mut cfg = Config::defaults(true);
         cfg.progress_updates = on;
-        cfg.to_session_json().expect("session json")
+        cfg.to_session_json().expect("session json").to_string()
     };
-    // What versions before `config_version` saved in every interactive session.
-    let mut old = saved(true);
-    old.as_object_mut().unwrap().remove("config_version");
-    let mut old_headless = old.clone();
-    old_headless["progress_updates"] = json!(false);
-    let [set, unset, old, old_headless] =
-        [saved(true), saved(false), old, old_headless].map(|v| v.to_string());
+    let (set, unset) = (saved(true), saved(false));
     let (set, unset) = (Some(set.as_str()), Some(unset.as_str()));
-    let (old, old_headless) = (Some(old.as_str()), Some(old_headless.as_str()));
     let (on, off) = (
         Some(r#"{"progress_updates": true}"#),
         Some(r#"{"progress_updates": false}"#),
     );
-    let with_stride = Some(r#"{"cache_stride": 10, "progress_updates": true}"#);
     for (user, session, expected) in [
         (None, None, false),
         (on, None, true),
@@ -1548,17 +1538,8 @@ fn progress_updates_are_on_only_if_the_user_set_them() {
         (None, set, true),
         (off, set, true),
         (on, unset, false),
-        // The old default was nobody's choice.
-        (None, old, false),
-        (off, old, false),
-        (on, old, true),
-        (on, old_headless, false),
-        // In the user-level file it is one, also if that is a copy of a session's.
-        (old, None, true),
-        (with_stride, None, true),
         // Written by hand, for a container.
         (None, on, true),
-        (None, with_stride, true),
         (on, off, false),
     ] {
         for mode in [true, false] {
@@ -1570,4 +1551,55 @@ fn progress_updates_are_on_only_if_the_user_set_them() {
             assert!(loaded.warnings.is_empty());
         }
     }
+}
+
+#[test]
+fn the_old_default_of_progress_updates_does_not_count() {
+    let tmp = TempDir::new().unwrap();
+    let (home, sessions) = (tmp.path().join("home"), tmp.path().join("sessions"));
+    std::fs::create_dir_all(&home).unwrap();
+    let progress = |dir: &Path| {
+        let loaded = Config::load(&home, Some(dir), true).expect("load");
+        loaded.config.progress_updates
+    };
+    let write = |dir: &Path, config: &serde_json::Value| {
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    };
+
+    // What versions before `config_version` saved in every interactive session.
+    let mut cfg = Config::defaults(true);
+    cfg.auth = "none".into();
+    let mut old = cfg.to_session_json().expect("session json");
+    old["progress_updates"] = json!(true);
+    old.as_object_mut().unwrap().remove("config_version");
+
+    let session = Session::create(&sessions, &cfg, true).unwrap();
+    write(&session.dir, &old);
+    assert!(!progress(&session.dir));
+    let fork = Session::fork(&session.dir, &sessions).unwrap();
+    assert!(!progress(&fork.dir));
+    // Whatever else the user changed in it.
+    let mut shorter = old.clone();
+    shorter.as_object_mut().unwrap().remove("status_line");
+    for config in [shorter, json!({"progress_updates": true})] {
+        write(&session.dir, &config);
+        assert!(!progress(&session.dir), "{config}");
+    }
+    // The user-level file decides then.
+    write(&home, &json!({"progress_updates": true}));
+    assert!(progress(&session.dir));
+    write(&home, &json!({}));
+
+    // In a directory for a container run, the user wrote the same file. It counts before and
+    // after the first run, and in a fork.
+    let dir = tmp.path().join("container");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, &old);
+    assert!(progress(&dir));
+    let agent = Agent::open(&dir).barehand_home(&home).build().unwrap();
+    drop(agent);
+    assert!(dir.join(".state/meta.json").exists());
+    assert!(progress(&dir));
+    let fork = Session::fork(&dir, &sessions).unwrap();
+    assert!(progress(&fork.dir));
 }

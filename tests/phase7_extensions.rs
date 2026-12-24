@@ -1294,6 +1294,45 @@ async fn a_reminder_comes_after_a_message_that_the_user_sent_meanwhile() {
     assert!(message.to_string().contains("look here"), "{message}");
 }
 
+/// The reminder is due in the same turn as a compaction.
+#[tokio::test]
+async fn a_reminder_is_added_after_a_compaction() {
+    // Over the limit of 1,500 tokens.
+    let long = json!({"type": "function_call", "status": "completed", "call_id": "c4",
+                      "name": "nothing", "arguments": json!({"x": "0".repeat(8_000)}).to_string()});
+    let mut replies: Vec<Reply> = (0..4).map(|n| step(n, "")).collect();
+    replies.extend([completed(json!([long])), say(SUMMARY), say("all done")]);
+
+    let env = Env::new(replies.clone()).await;
+    let mut cfg = env.cfg(Some(1_500));
+    cfg.progress_updates = true;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.summary, "all done");
+    assert_eq!(compactions(&agent), [pair("threshold", "compacted")]);
+    assert_eq!(env.server.request_count(), 7);
+    assert!(!env.input(5).contains(REMINDER));
+    let input = env.server.requests()[6].json()["input"].clone();
+    let last = input.as_array().unwrap().last().unwrap();
+    assert!(last.to_string().contains(REMINDER), "{last}");
+    assert_eq!(input.to_string().matches(REMINDER).count(), 1);
+    let saved = flat(&disk_items(&transcript(&agent)));
+    assert_eq!(saved.matches(REMINDER).count(), 1);
+
+    // A call costs $110, so the summary reaches the limit. No request follows, so there is
+    // nothing to remind the model with.
+    let env = Env::new(replies).await;
+    let mut cfg = priced(env.cfg(Some(1_500)), 660.0);
+    cfg.progress_updates = true;
+    let (out, agent) = run(&env, cfg).await;
+    assert_eq!(out.status, SessionStatus::StoppedMaxCost);
+    assert_eq!(env.server.request_count(), 6);
+    let saved = flat(&disk_items(&transcript(&agent)));
+    assert!(
+        saved.contains(SUMMARY) && !saved.contains(REMINDER),
+        "{saved}"
+    );
+}
+
 #[tokio::test]
 async fn a_reminder_outlives_the_rollback_of_an_edit() {
     let error = r#"{"error":{"message":"input[0] is invalid","type":"invalid_request_error"}}"#;

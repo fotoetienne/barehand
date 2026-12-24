@@ -2250,11 +2250,6 @@ impl Agent {
             self.sync_transcript("before the call")?;
             self.flush_notes();
             let lost = self.drain_queue();
-            // Last, so that it ends the request.
-            if self.wants_reminders() && silence.take_reminder(Instant::now()) {
-                let item = self.harness_message(REMINDER);
-                self.push_item(item);
-            }
             let saved = self.repair_and_save();
             // After the save, which would overwrite an edit that an event handler makes.
             self.report_lost_images(lost);
@@ -2281,6 +2276,12 @@ impl Agent {
                     self.commit(false)?;
                     return self.stop_reporting(status, text);
                 }
+            }
+            // Last, so that it ends the request and does not count toward the compaction limit. Like
+            // a queued message, it is saved with the reply.
+            if self.wants_reminders() && silence.take_reminder(Instant::now()) {
+                let item = self.harness_message(REMINDER);
+                self.push_item(item);
             }
 
             // Steps 4 to 8: the bounded inner loop around the model call.

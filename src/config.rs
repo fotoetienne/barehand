@@ -93,22 +93,11 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "presets",
 ];
 
-/// Some of the keys that every version of barehand writes to the `config.json` of each session it
-/// creates. Hardly anyone sets all of them by hand, so they tell such a file, which has the
-/// defaults in it, from one that the user wrote for a container.
-const SAVED_CONFIG_KEYS: &[&str] = &[
-    "cache_stride",
-    "keep_reasoning_items",
-    "status_line",
-    "stream_idle_timeout_ms",
-    "tool_output_max_chars",
-];
-
-/// In the `config.json` of a session: which defaults barehand saved there. Without it, an
-/// interactive session has `progress_updates: true`, whether or not the user set that. From
+/// In the `config.json` of a session that barehand created: which defaults it saved there. Without
+/// it, an interactive session has `progress_updates: true`, whether or not the user set that. From
 /// [`CONFIG_VERSION`] 1 on, only the user turns it on.
-const CONFIG_VERSION_KEY: &str = "config_version";
-const CONFIG_VERSION: u64 = 1;
+pub(crate) const CONFIG_VERSION_KEY: &str = "config_version";
+pub(crate) const CONFIG_VERSION: u64 = 1;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -483,6 +472,14 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// Whether barehand created the directory of the session, which it names after the session. One
+    /// that the user made for a container run has a name of its own.
+    pub(crate) fn created_by_barehand(&self) -> bool {
+        let transcript = self.prompt_transcript_path.as_ref().map(Path::new);
+        let dir = transcript.and_then(Path::parent).and_then(Path::file_name);
+        dir.is_some_and(|name| name == self.session_id.as_str())
+    }
+
     pub fn new(session_id: String, cache_key: String, now_ts: f64, auth: Option<String>) -> Self {
         Self {
             turn: 0,
@@ -1129,7 +1126,6 @@ impl Config {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();
                 }
-                drop_old_progress_default(&mut overlay);
                 base.apply_json_overlay(overlay)?
             }
             None => base,
@@ -1160,10 +1156,12 @@ impl Config {
         interactive: bool,
     ) -> Result<LoadedConfig, ConfigError> {
         let user_raw = read_optional_file(&barehand_home.join("config.json"))?;
-        let session_raw = match session_dir {
-            Some(dir) => read_optional_file(&dir.join("config.json"))?,
-            None => None,
-        };
+        let mut session_raw = None;
+        if let Some(dir) = session_dir
+            && let Some(raw) = read_optional_file(&dir.join("config.json"))?
+        {
+            session_raw = Some(without_old_progress_default(raw, dir)?);
+        }
         let mut loaded =
             Self::load_from_json(user_raw.as_deref(), session_raw.as_deref(), interactive)?;
         if let Some(dir) = session_dir
@@ -1634,19 +1632,26 @@ pub(crate) fn strip_user_level_keys(value: &mut Value) -> Vec<&'static str> {
     stripped
 }
 
-/// Removes the `progress_updates: true` that an earlier version saved in a session's file as the
-/// default of interactive sessions, so that the user-level file decides. A file that the user wrote
-/// for a container keeps it, see [`SAVED_CONFIG_KEYS`].
-fn drop_old_progress_default(overlay: &mut Value) {
-    let Some(map) = overlay.as_object_mut() else {
-        return;
+/// `raw`, the `config.json` of the session in `dir`, without the `progress_updates: true` that an
+/// earlier version saved there as the default of interactive sessions. The user-level file then
+/// decides. In a directory that barehand did not create, the user wrote the file, so it stays.
+fn without_old_progress_default(raw: String, dir: &Path) -> Result<String, ConfigError> {
+    // An invalid file is reported when it is loaded.
+    let Ok(Value::Object(mut map)) = parse_config_object(&raw) else {
+        return Ok(raw);
     };
-    if SAVED_CONFIG_KEYS.iter().all(|key| map.contains_key(*key))
-        && !map.contains_key(CONFIG_VERSION_KEY)
-        && map.get("progress_updates") == Some(&Value::Bool(true))
+    if map.contains_key(CONFIG_VERSION_KEY)
+        || map.get("progress_updates") != Some(&Value::Bool(true))
     {
-        map.shift_remove("progress_updates");
+        return Ok(raw);
     }
+    let meta = read_optional_file(&dir.join(".state").join("meta.json"))?;
+    let meta = meta.and_then(|meta| serde_json::from_str::<Meta>(&meta).ok());
+    if !meta.is_some_and(|meta| meta.created_by_barehand()) {
+        return Ok(raw);
+    }
+    map.shift_remove("progress_updates");
+    Ok(Value::Object(map).to_string())
 }
 
 /// Rejects an `extra_headers` that is not an object of strings. Serde would too, but its
