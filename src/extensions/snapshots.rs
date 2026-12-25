@@ -342,7 +342,7 @@ fn git_in(cwd: &Path) -> std::process::Command {
         .stderr(Stdio::piped());
     // Out of reach of `Ctrl-C`, which stops the turn, but not the snapshot after it.
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    crate::bash::own_group(&mut cmd);
     cmd
 }
 

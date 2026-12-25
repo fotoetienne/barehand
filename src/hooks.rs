@@ -11,6 +11,8 @@ use tempfile::tempfile;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use crate::bash::own_group;
 use crate::bash::{ProcessGroupGuard, detect_shell_resolved};
 use crate::config::HookSpec;
 
@@ -108,7 +110,7 @@ impl HookRunner {
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
         #[cfg(unix)]
-        cmd.process_group(0);
+        own_group(cmd.as_std_mut());
 
         let mut child = cmd.spawn().map_err(io_blocked)?;
         let mut pg_guard = ProcessGroupGuard::new(child.id());
