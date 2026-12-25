@@ -1589,18 +1589,35 @@ fn suspend(stopping: impl Fn() -> bool, meanwhile: impl Fn()) {
 
 /// Stops the process group, and returns once this process was continued. Returns at once if
 /// `SIGTSTP` does not stop it: when it is ignored or blocked, or no shell could continue the group.
+#[cfg(target_os = "linux")]
 fn stop_group() {
-    // Another thread may take a signal for the whole process, which then stops at any time after
-    // `kill` has returned. Only one that a thread sends to itself stops it before the call returns.
-    // The process ignores the one for the group, or it could be stopped twice. (A command that is
-    // started in just that moment ignores it too, but it is about to leave the group anyway.)
-    // SAFETY: signals the caller's own process group, and puts back the action from before.
+    // Another thread can take a signal for the whole process, which then stops at any time after
+    // `kill` has returned. Only a signal for this thread stops the process before the thread goes on.
+    // That one waits, blocked, while the group gets its own, so that a `SIGCONT` for the group also
+    // cancels it. This process ignores the one for the group, or it could stop twice. (A command that
+    // another thread starts in just that moment goes on ignoring it. That does little harm, because
+    // `Ctrl-Z` is not for commands: they leave the group.)
+    // SAFETY: the calls get valid sets, and signal only this thread and its own process group. The
+    // mask and the action are put back.
     unsafe {
-        let before = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
-        libc::kill(0, libc::SIGTSTP);
-        libc::signal(libc::SIGTSTP, before);
+        let (mut stop, mut mask): (libc::sigset_t, libc::sigset_t) = std::mem::zeroed();
+        libc::sigemptyset(&mut stop);
+        libc::sigaddset(&mut stop, libc::SIGTSTP);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &stop, &mut mask);
+        let action = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
         libc::raise(libc::SIGTSTP);
+        libc::kill(0, libc::SIGTSTP);
+        libc::signal(libc::SIGTSTP, action);
+        // Stops here.
+        libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
     }
+}
+
+/// As on Linux. Here, `kill` itself stops the process, whichever thread the signal is for.
+#[cfg(not(target_os = "linux"))]
+fn stop_group() {
+    // SAFETY: signals the caller's own process group.
+    unsafe { libc::kill(0, libc::SIGTSTP) };
 }
 
 /// Replaces control characters, so that pasted ones do not reach the terminal while editing. The

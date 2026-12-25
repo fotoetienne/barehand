@@ -877,56 +877,38 @@ async fn a_suspended_draft_can_be_continued() {
     assert_eq!(env.finish(&term).await, 0);
 }
 
-/// Keeps the main thread of a process from running for most of the time, until this is dropped.
+/// Has the next `SIGTSTP` for a process stop it only after `delay`. Linux gives such a signal to the
+/// main thread, which is held back here. The other threads go on meanwhile, as on a busy machine where
+/// the main thread has to wait for a CPU. (macOS stops the process in the call that sends the signal.)
 #[cfg(target_os = "linux")]
-struct Starved(Arc<AtomicBool>);
-
-#[cfg(target_os = "linux")]
-impl Starved {
-    fn main_thread_of(pid: i32) -> Self {
-        /// Has a thread run only on `cpu`. 0 is the calling one.
-        fn pin(thread: i32, cpu: usize) {
-            // SAFETY: a zeroed set is empty, and the call gets a valid one.
-            unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_SET(cpu, &mut set);
-                assert_eq!(libc::sched_setaffinity(thread, size_of_val(&set), &set), 0);
+fn delay_stop(pid: i32, delay: Duration) {
+    let (attached, result) = std::sync::mpsc::channel();
+    // Only the thread that attached can make the other calls.
+    std::thread::spawn(move || {
+        // SAFETY: none of the requests used here takes a pointer. The pid is also the id of the main
+        // thread.
+        let ptrace =
+            |request, sig: i32| unsafe { libc::ptrace(request, pid, 0_usize, sig as usize) };
+        attached.send(ptrace(libc::PTRACE_SEIZE, 0)).unwrap();
+        loop {
+            let mut status = 0;
+            // SAFETY: a valid status.
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::__WALL) };
+            if waited != pid || !libc::WIFSTOPPED(status) {
+                return;
             }
+            let sig = libc::WSTOPSIG(status);
+            if sig == libc::SIGTSTP {
+                std::thread::sleep(delay);
+                ptrace(libc::PTRACE_DETACH, sig);
+                return;
+            }
+            ptrace(libc::PTRACE_CONT, sig);
         }
-        // SAFETY: no preconditions.
-        let cpu = unsafe { libc::sched_getcpu() } as usize;
-        let starved = Self(Arc::new(AtomicBool::new(false)));
-        for _ in 0..2 {
-            let done = starved.0.clone();
-            std::thread::spawn(move || {
-                pin(0, cpu);
-                while !done.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
-                }
-            });
-        }
-        // The pid is also the id of the main thread, and the other threads keep their settings.
-        pin(pid, cpu);
-        // SAFETY: a zeroed `sched_param` is valid. The function of musl only fails.
-        let set = unsafe {
-            let param: libc::sched_param = std::mem::zeroed();
-            libc::syscall(libc::SYS_sched_setscheduler, pid, libc::SCHED_IDLE, &param)
-        };
-        assert_eq!(set, 0);
-        starved
-    }
+    });
+    assert_eq!(result.recv().unwrap(), 0, "cannot trace the process");
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for Starved {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Linux has the main thread take a signal for the process, and the other threads go on until it
-/// does. On a busy machine that can take a while. (macOS stops the process in the call that sends
-/// the signal.)
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_prompt_is_not_drawn_before_a_late_stop() {
@@ -935,29 +917,41 @@ async fn the_prompt_is_not_drawn_before_a_late_stop() {
     term.prompt(1).await;
     term.keys("draft");
     term.shows("draft").await;
-    let starved = Starved::main_thread_of(env.read("pid").trim().parse().unwrap());
+    let pid = env.read("pid").trim().parse().unwrap();
+    delay_stop(pid, Duration::from_millis(500));
     term.keys("\x1a");
     term.shows("STOPPED").await;
-    drop(starved);
     term.keyboard_off_at("STOPPED");
     let out = term.output();
     let before = &out[..out.find("STOPPED").unwrap()];
     assert_eq!(before.matches(PASTE_ON).count(), 1, "{before:?}");
     term.prompt(2).await;
+    term.shows_prompt(&["> draft"]).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
 }
 
+/// Without job control, nothing stops it either: see
+/// [`a_terminal_that_is_not_the_controlling_one_works`].
 #[tokio::test(flavor = "multi_thread")]
-async fn the_prompt_is_back_when_the_stop_is_ignored() {
-    let env = Env::with_keyboard(vec![], json!({})).await;
-    // The shell has job control, so it would notice a stop, and `code` would tell.
-    let term = env.spawn_as(
-        r#"run sh -c 'trap "" TSTP; exec "$@"' sh "$@"; code=$?; [ $code = 0 ] || kill -KILL %1"#,
-    );
-    term.prompt(1).await;
-    term.keys("/ex\x1a");
-    term.prompt(2).await;
-    term.keys("it\r");
-    assert_eq!(env.finish(&term).await, 0);
+async fn the_prompt_is_back_when_the_stop_is_ignored_or_blocked() {
+    for start in [
+        r#"$SIG{TSTP} = "IGNORE""#,
+        "sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGTSTP))",
+    ] {
+        let env = Env::with_keyboard(vec![], json!({})).await;
+        // The shell has job control, so it would notice a stop, and `code` would tell.
+        let term = env.spawn_as(&format!(
+            r#"run perl -e 'use POSIX; {start}; exec @ARGV' "$@"; code=$?; [ $code = 0 ] || kill -KILL %1"#
+        ));
+        term.prompt(1).await;
+        term.keys("/ex\x1a");
+        term.prompt(2).await;
+        term.keys("it\r");
+        assert_eq!(env.finish(&term).await, 0, "{start}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
