@@ -1,5 +1,6 @@
 //! Session configuration, model pricing, cache thresholds, and prompt rendering.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::images::default_max_bytes;
+use crate::providers::vertex;
 use crate::session::sha256_hex;
 
 use crate::headers::{ExtraHeaders, to_header_map};
@@ -93,6 +95,10 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "undo_snapshots",
     "presets",
 ];
+
+/// The value of [`Config::auth`] for Claude on Google Cloud (Vertex AI), with Google's Application
+/// Default Credentials.
+pub const GOOGLE_ADC: &str = "google_adc";
 
 /// In the `config.json` of a session that barehand created: which defaults it saved there. Without
 /// it, an interactive session has `progress_updates: true`, whether or not the user set that. From
@@ -841,6 +847,37 @@ impl CompactionConfig {
     }
 }
 
+/// Where Claude runs on Google Cloud (Vertex AI), for `auth` [`GOOGLE_ADC`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VertexConfig {
+    /// The ID of the Google Cloud project. There is no default.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// `global`, a multi-region (`us`, `eu`), or a region such as `us-east5`.
+    #[serde(default = "default_vertex_location")]
+    pub location: String,
+}
+
+fn default_vertex_location() -> String {
+    vertex::GLOBAL.to_string()
+}
+
+impl Default for VertexConfig {
+    fn default() -> Self {
+        Self {
+            project: None,
+            location: default_vertex_location(),
+        }
+    }
+}
+
+impl VertexConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ShellEnvironmentPolicy {
     #[serde(default)]
@@ -899,7 +936,10 @@ pub struct Config {
     pub default_models: BTreeMap<ProviderKind, String>,
     pub api_base: Option<String>,
     pub api_key_env: Option<String>,
+    /// `api_key`, `none`, or [`GOOGLE_ADC`].
     pub auth: String,
+    #[serde(default, skip_serializing_if = "VertexConfig::is_default")]
+    pub vertex: VertexConfig,
     pub stream: bool,
     pub prompt_cache_key: bool,
     #[serde(with = "cache_ttl_serde")]
@@ -997,6 +1037,7 @@ impl Config {
             api_base: None,
             api_key_env: None,
             auth: "api_key".to_string(),
+            vertex: VertexConfig::default(),
             stream: true,
             prompt_cache_key: true,
             // A user often takes longer than 5 minutes to answer.
@@ -1355,7 +1396,13 @@ impl Config {
             validate_pricing_rate(model_key, rate)?;
         }
         to_header_map(&self.extra_headers)?;
+        vertex::check_names(&self.vertex)?;
         Ok(())
+    }
+
+    /// Whether requests go to Claude on Google Cloud (Vertex AI).
+    pub fn uses_vertex(&self) -> bool {
+        self.provider == ProviderKind::Anthropic && self.auth == GOOGLE_ADC
     }
 
     /// The `request_extra` keys that define or select tools and that `no_tools` keeps out of
@@ -1523,24 +1570,40 @@ impl Config {
         }
     }
 
-    pub fn effective_api_base(&self) -> &str {
-        self.api_base
-            .as_deref()
-            .unwrap_or_else(|| self.provider.default_api_base())
+    /// The configured address, else the usual one of the provider. On Vertex AI that is the host
+    /// of the location, without the path of a request.
+    pub fn effective_api_base(&self) -> Cow<'_, str> {
+        match &self.api_base {
+            Some(base) => Cow::Borrowed(base),
+            // Empty for an invalid location, for which nothing is ever sent.
+            None if self.uses_vertex() => {
+                Cow::Owned(vertex::api_base(&self.vertex).unwrap_or_default())
+            }
+            None => Cow::Borrowed(self.provider.default_api_base()),
+        }
     }
 
     /// The size limit of the file of a `path` image: `image_max_bytes`, or the default of the
     /// provider and endpoint.
     pub(crate) fn max_image_bytes(&self) -> usize {
         self.image_max_bytes
-            .unwrap_or_else(|| default_max_bytes(self.provider, self.effective_api_base()))
+            .unwrap_or_else(|| default_max_bytes(self.provider, &self.effective_api_base()))
     }
 
     /// Identifies the provider and endpoint, whose prompt cache no other one shares. A hash,
     /// because a URL can hold a password.
     pub(crate) fn cache_backend(&self) -> String {
-        let base = self.effective_api_base().trim_end_matches('/');
-        sha256_hex(format!("{:?} {base}", self.provider).as_bytes())
+        let base = self.effective_api_base();
+        let base = base.trim_end_matches('/');
+        let mut backend = format!("{:?} {base}", self.provider);
+        if self.uses_vertex() {
+            // Each project has a cache of its own. The model is in the URL and not in the body,
+            // where a change of it would be found.
+            let VertexConfig { project, location } = &self.vertex;
+            let model = self.request_model();
+            backend.push_str(&format!(" {project:?} {location} {model}"));
+        }
+        sha256_hex(backend.as_bytes())
     }
 
     pub fn effective_api_key_env(&self) -> &str {
@@ -2003,7 +2066,7 @@ fn is_version_tag(s: &str) -> bool {
 /// `-latest`, and Vertex `@default`/`@latest`, without falling back across distinct
 /// minor versions or unknown variant suffixes (for example, `claude-opus-5-7` or
 /// `claude-opus-5-20260101-fast` will not match `claude-opus-5`).
-fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
+pub(crate) fn matches_anthropic_prefix(model: &str, prefix: &str) -> bool {
     let Some(rest) = model.strip_prefix(prefix) else {
         return false;
     };
@@ -2261,16 +2324,18 @@ fn lookup_pricing_override<'a>(
 /// Computes unrounded USD cost for one call, consulting `cfg.pricing_per_token` in
 /// precedence order (exact trimmed model, case-insensitive trimmed model, exact
 /// `base_model`, case-insensitive `base_model`, wildcard `"*"`) before falling back
-/// to the built-in pricing table.
+/// to the built-in pricing table. That one has Anthropic's prices, so on Vertex AI it only counts
+/// where Google's are known to be the same.
 pub fn estimate_call_cost(cfg: &Config, model: &str, usage: &UsageTokens) -> Option<f64> {
     let owned;
     let rate = match lookup_pricing_override(&cfg.pricing_per_token, model) {
         Some(rate) => rate,
         None => {
-            owned = builtin_pricing_with(
-                model,
-                PricingModifiers::from_request_extra(&cfg.request_extra),
-            )?;
+            let modifiers = PricingModifiers::from_request_extra(&cfg.request_extra);
+            if cfg.uses_vertex() && !vertex::has_anthropic_prices(cfg, model, modifiers) {
+                return None;
+            }
+            owned = builtin_pricing_with(model, modifiers)?;
             &owned
         }
     };

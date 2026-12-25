@@ -388,6 +388,41 @@ fn rejected_requests_make_and_refresh_no_entries() {
     assert_eq!(summary(&live), [(Some(0), 100, 80.0, true)]);
 }
 
+/// The body of a request to Vertex AI does not say which model it is for.
+#[test]
+fn another_model_does_not_read_the_entries_of_a_model() {
+    let all = texts(0..4);
+    let mut bodies = [
+        request(&all[..1], &[], Some(FIVE_MIN)),
+        request(&all[..2], &[], Some(FIVE_MIN)),
+        request(&all[..3], &[], Some(FIVE_MIN)),
+    ];
+    for body in &mut bodies {
+        body.as_object_mut().unwrap().shift_remove("model");
+    }
+    let (_dir, trace) = record(&bodies);
+    let journal: String = ["a", "b", "a"]
+        .iter()
+        .enumerate()
+        .map(|(n, model)| {
+            let tokens = 100 * (n + 1);
+            let event = json!({
+                "ts": 1000.0, "kind": "model_call", "request": n, "request_model": model,
+                "input_tokens": tokens, "cache_write_tokens": tokens,
+            });
+            format!("{event}\n")
+        })
+        .collect();
+    let messages = |journal: &str| {
+        let calls = accepted_calls(journal.as_bytes(), |_| 0);
+        let live = live_entries(&trace, &calls, 1010.0).unwrap();
+        live.iter().map(|e| e.message).collect::<Vec<_>>()
+    };
+    assert_eq!(messages(&journal), [Some(0), Some(2)]);
+    let first_two = journal.lines().take(2).collect::<Vec<_>>().join("\n");
+    assert_eq!(messages(&first_two), [Some(1)]);
+}
+
 #[test]
 fn a_new_trace_replaces_the_calls_of_a_lost_one() {
     let line = |request: usize, ts: f64| {

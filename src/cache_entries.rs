@@ -73,8 +73,12 @@ pub struct LiveEntry {
 /// The accepted requests that `journal` (the bytes of `log/journal.jsonl`) lists. `min_tokens`
 /// gives the smallest prefix a model caches. Lines that cannot be read are skipped, such as one
 /// that is being written.
+///
+/// Only those for the same model as the last one: no other model reads its entries. The trace
+/// does not always say which model a request was for, since Vertex AI has it in the URL.
 pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<AcceptedCall> {
     let mut calls: Vec<AcceptedCall> = Vec::new();
+    let mut models: Vec<String> = Vec::new();
     for line in journal.split(|&b| b == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -91,7 +95,9 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
         // one, which was rejected.
         if calls.last().is_some_and(|last| last.request >= request) {
             calls.clear();
+            models.clear();
         }
+        let model = event["request_model"].as_str().unwrap_or_default();
         let tokens = |key: &str| event[key].as_u64().unwrap_or(0);
         calls.push(AcceptedCall {
             request,
@@ -99,9 +105,12 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
             input_tokens: tokens("input_tokens"),
             cached_tokens: tokens("cached_tokens") + tokens("cache_write_tokens"),
             read_tokens: tokens("cached_tokens"),
-            min_cache_tokens: min_tokens(event["request_model"].as_str().unwrap_or_default()),
+            min_cache_tokens: min_tokens(model),
         });
+        models.push(model.to_string());
     }
+    let mut same = models.iter().map(|model| Some(model) == models.last());
+    calls.retain(|_| same.next().unwrap_or_default());
     calls
 }
 

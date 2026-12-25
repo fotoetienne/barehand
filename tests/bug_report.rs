@@ -452,3 +452,45 @@ fn a_line_break_in_a_value_cannot_end_the_block() {
     assert!(text.contains(&format!("\nsession_{escaped}\n")), "{text}");
     assert!(text.contains(r"TERM=x\n```\ny "), "{text}");
 }
+
+#[test]
+fn google_credentials_are_found_but_not_printed() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    write(
+        &home.path().join("config.json"),
+        r#"{"provider": "anthropic", "auth": "google_adc",
+            "vertex": {"project": "secret-project", "location": "eu"}}"#,
+    );
+    let key = home.path().join("AUTHFILESECRET.json");
+    let report = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_barehand"))
+            .arg("bug-report")
+            .current_dir(work.path())
+            .env("BAREHAND_HOME", home.path())
+            .env("GOOGLE_APPLICATION_CREDENTIALS", &key)
+            .output()
+            .unwrap();
+        let all = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8(all).unwrap();
+        assert_clean(&text);
+        assert!(!text.contains("secret-project"), "{text}");
+        text
+    };
+    let text = report();
+    assert!(
+        text.contains("api_base: https://aiplatform.eu.rep.googleapis.com\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("google_credentials: missing or not usable"),
+        "{text}"
+    );
+    write(
+        &key,
+        r#"{"type": "authorized_user", "client_id": "ENVKEYSECRET", "client_secret": "ENVKEYSECRET",
+            "refresh_token": "ENVKEYSECRET"}"#,
+    );
+    let text = report();
+    assert!(text.contains("google_credentials: found\n"), "{text}");
+}

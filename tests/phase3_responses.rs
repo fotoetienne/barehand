@@ -945,7 +945,7 @@ mod responses {
             trace: Option<&mut CallTrace>,
         ) -> Retried<NormalizedResponse> {
             let provider = AnyProvider::Responses(ResponsesProvider::new(
-                build_client(cfg.effective_api_base()).unwrap(),
+                build_client(&cfg.effective_api_base()).unwrap(),
                 Some("sk-test".into()),
             ));
             let events = self.events.clone();

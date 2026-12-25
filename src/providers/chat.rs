@@ -555,7 +555,7 @@ enum Host {
 
 impl Host {
     fn of(cfg: &Config) -> Self {
-        let host = Url::parse(cfg.effective_api_base())
+        let host = Url::parse(&cfg.effective_api_base())
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_default();

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::Config;
+use crate::config::{Config, GOOGLE_ADC};
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -18,6 +18,10 @@ pub enum AuthError {
     Json(#[from] serde_json::Error),
     #[error("missing API key (set {env_var} or run `barehand login {service}`)")]
     MissingKey { env_var: String, service: String },
+    /// The Google credentials for `auth` [`GOOGLE_ADC`] are missing, or they cannot
+    /// be used. Has nothing from them.
+    #[error("{0}")]
+    Google(String),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,13 +108,18 @@ fn update(barehand_home: &Path, change: impl FnOnce(&mut AuthFile)) -> Result<Pa
     Ok(target)
 }
 
-/// Resolves the active API key for `cfg`: returns `Ok(None)` when `cfg.auth == "none"`,
-/// checks `cfg.effective_api_key_env()` first, then `$BAREHAND_HOME/auth.json`.
+/// Checks that there are Google credentials that `auth` [`GOOGLE_ADC`] can use. Sends nothing.
+pub fn check_google_credentials() -> Result<(), AuthError> {
+    crate::google_auth::check().map_err(AuthError::Google)
+}
+
+/// Resolves the active API key for `cfg`: returns `Ok(None)` when `cfg.auth` is `none` or
+/// [`GOOGLE_ADC`], checks `cfg.effective_api_key_env()` first, then `$BAREHAND_HOME/auth.json`.
 ///
 /// The key stored for the provider's own service stands in for a missing one, except when
 /// `api_key_env` names another key and `api_base` another host: that host must not get it.
 pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<String>, AuthError> {
-    if cfg.auth == "none" {
+    if cfg.auth == "none" || cfg.auth == GOOGLE_ADC {
         return Ok(None);
     }
     let env_var = cfg.effective_api_key_env();

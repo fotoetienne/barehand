@@ -1,0 +1,721 @@
+//! Tests of requests to Claude on Vertex AI against a mock server. They are not in `tests/`,
+//! because a release build has no way to send a Google access token to another server.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Response, Uri};
+use base64::Engine as _;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+use super::client::build_client;
+use super::retry::Retried;
+use super::{AnthropicProvider, AnyProvider, ModelErrorKind, NormalizedResponse, SendContext};
+use crate::config::{Config, GOOGLE_ADC, Meta, ProviderKind};
+use crate::{Agent, ModelSwitch};
+
+const SSE: &str = include_str!("../../tests/fixtures/anthropic_text.sse");
+const RSA_KEY: &str = include_str!("../../tests/fixtures/throwaway_rsa_key.pem");
+const PATH: &str = "/v1/projects/my-project/locations/global/publishers/anthropic/models/\
+                    claude-sonnet-5-6";
+
+#[derive(Clone)]
+struct Request {
+    path: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(|v| v.to_str().unwrap())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+
+    /// The fields of a form.
+    fn form(&self) -> Vec<(String, String)> {
+        let query = std::str::from_utf8(&self.body).unwrap();
+        let url = reqwest::Url::parse(&format!("http://form/?{query}")).unwrap();
+        url.query_pairs().into_owned().collect()
+    }
+}
+
+struct Reply(u16, &'static str, String);
+
+impl Reply {
+    fn json(status: u16, body: &Value) -> Self {
+        Self(status, "application/json", body.to_string())
+    }
+
+    fn text() -> Self {
+        Self(200, "text/event-stream", SSE.to_string())
+    }
+
+    fn redirect(to: &str) -> Self {
+        Self(307, "location", to.to_string())
+    }
+
+    fn unauthorized() -> Self {
+        let message = "Request had invalid authentication credentials.";
+        Self::json(401, &json!({"error": {"code": 401, "message": message}}))
+    }
+
+    /// Token number `n`, valid for `expires_in` seconds.
+    fn token(n: usize, expires_in: u64) -> Self {
+        let token = format!("ACCESS-{n}");
+        Self::json(
+            200,
+            &json!({"access_token": token, "expires_in": expires_in, "token_type": "Bearer"}),
+        )
+    }
+}
+
+/// A server that records its requests. Ends with the runtime of the test.
+struct Server {
+    base: String,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Server {
+    /// `reply` gets each request and how many there were of the same path before it.
+    async fn start(reply: impl Fn(&Request, usize) -> Reply + Send + Sync + 'static) -> Self {
+        let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let (seen, reply) = (requests.clone(), Arc::new(reply));
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let request = Request {
+                path: uri.to_string(),
+                headers,
+                body: body.to_vec(),
+            };
+            let mut seen = seen.lock().unwrap();
+            let before = seen.iter().filter(|r| r.path == request.path).count();
+            let Reply(status, kind, text) = reply(&request, before);
+            seen.push(request);
+            let response = Response::builder().status(status);
+            let response = match kind {
+                "location" => response.header("location", text).body(Body::empty()),
+                kind => response.header("content-type", kind).body(text.into()),
+            };
+            std::future::ready(response.unwrap())
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self { base, requests }
+    }
+
+    /// Google, with tokens that are valid for an hour, and `reply` for the requests to Vertex AI.
+    async fn google(reply: impl Fn(&Request, usize) -> Reply + Send + Sync + 'static) -> Self {
+        Self::start(move |request, before| match request.path.as_str() {
+            "/token" => Reply::token(before + 1, 3599),
+            _ => reply(request, before),
+        })
+        .await
+    }
+
+    fn requests(&self, token: bool) -> Vec<Request> {
+        let requests = self.requests.lock().unwrap();
+        let of_kind = requests.iter().filter(|r| (r.path == "/token") == token);
+        of_kind.cloned().collect()
+    }
+
+    /// Those for an access token.
+    fn token_requests(&self) -> Vec<Request> {
+        self.requests(true)
+    }
+
+    fn model_requests(&self) -> Vec<Request> {
+        self.requests(false)
+    }
+
+    /// The `Authorization` header of each request to Vertex AI.
+    fn bearers(&self) -> Vec<String> {
+        let requests = self.model_requests();
+        let bearers = requests.iter().map(|r| r.header("authorization").unwrap());
+        bearers.map(str::to_string).collect()
+    }
+}
+
+fn user_credentials() -> Value {
+    json!({
+        "type": "authorized_user",
+        "client_id": "CLIENT-ID",
+        "client_secret": "CLIENT-SECRET",
+        "refresh_token": "REFRESH/TOKEN+1",
+        "universe_domain": "googleapis.com",
+    })
+}
+
+fn service_account() -> Value {
+    json!({
+        "type": "service_account",
+        "client_email": "robot@my-project.iam.gserviceaccount.com",
+        "private_key_id": "KEY-ID",
+        "private_key": RSA_KEY,
+        "token_uri": "https://oauth2.googleapis.com/token",
+    })
+}
+
+struct Setup {
+    dir: TempDir,
+    credentials: PathBuf,
+    provider: AnthropicProvider,
+    cfg: Config,
+}
+
+fn vertex_config() -> Config {
+    let mut cfg = Config::defaults(false);
+    cfg.provider = ProviderKind::Anthropic;
+    cfg.auth = GOOGLE_ADC.into();
+    cfg.model = Some("claude-sonnet-5-6".into());
+    cfg.vertex.project = Some("my-project".into());
+    // Fails instead of waiting.
+    cfg.unbounded_connection_retries = false;
+    cfg
+}
+
+fn setup(credentials: &Value, server: &Server) -> Setup {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("credentials.json");
+    std::fs::write(&path, credentials.to_string()).unwrap();
+    Setup {
+        provider: AnthropicProvider::vertex_for_test(path.clone(), &server.base),
+        dir,
+        credentials: path,
+        cfg: vertex_config(),
+    }
+}
+
+impl Setup {
+    async fn send(&self) -> Retried<NormalizedResponse> {
+        send(&self.provider, &self.cfg, false).await
+    }
+
+    async fn error(&self) -> ModelErrorKind {
+        self.send().await.result.unwrap_err().kind
+    }
+}
+
+async fn send(
+    provider: &AnthropicProvider,
+    cfg: &Config,
+    single: bool,
+) -> Retried<NormalizedResponse> {
+    let meta = Meta::new(String::new(), String::new(), 0.0, None);
+    let mut ctx = SendContext {
+        cfg,
+        meta: &meta,
+        system_prompt: "Be brief.",
+        tools: &[],
+        items: &[json!({"role": "user", "content": "hi"})],
+        workdir: Path::new(""),
+        images_dir: Path::new(""),
+        trace: None,
+        observer: None,
+        on_abandoned: None,
+        cancel: CancellationToken::new(),
+    };
+    provider.send_with(&mut ctx, single).await
+}
+
+fn auth_message(kind: ModelErrorKind) -> String {
+    match kind {
+        ModelErrorKind::AuthMissing { message } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn config_message(kind: ModelErrorKind) -> String {
+    match kind {
+        ModelErrorKind::InvalidConfig { message } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_request_has_the_model_in_the_url_and_the_version_in_the_body() {
+    let server = Server::google(|request, _| {
+        if request.path.ends_with(":streamRawPredict") {
+            return Reply::text();
+        }
+        Reply::json(
+            200,
+            &json!({
+                "id": "msg_vrtx_1", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-5-6", "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 1},
+            }),
+        )
+    })
+    .await;
+    let mut credentials = user_credentials();
+    credentials["quota_project_id"] = json!("billed-project");
+    let mut setup = setup(&credentials, &server);
+    // A name for the API that is not a field of the body on Vertex AI.
+    let extra = [
+        ("model", json!("claude-sonnet-5-6")),
+        ("top_k", json!(5)),
+        ("cache_control", json!({"type": "ephemeral", "ttl": "1h"})),
+    ];
+    setup.cfg.model = Some("claude-opus-5-6".into());
+    for (name, value) in extra {
+        setup.cfg.request_extra.insert(name.into(), value);
+    }
+    for stream in [true, false] {
+        setup.cfg.stream = stream;
+        let reply = setup.send().await.result.unwrap();
+        assert!(reply.output.to_string().contains("Hello"));
+    }
+
+    let sent = server.model_requests();
+    let paths: Vec<&str> = sent.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            format!("{PATH}:streamRawPredict"),
+            format!("{PATH}:rawPredict")
+        ]
+    );
+    for (request, stream) in sent.iter().zip([true, false]) {
+        assert_eq!(request.header("authorization"), Some("Bearer ACCESS-1"));
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        let project = request.header("x-goog-user-project");
+        assert_eq!(project, Some("billed-project"));
+        for absent in ["anthropic-version", "x-api-key"] {
+            assert_eq!(request.header(absent), None, "{absent}");
+        }
+        let body = request.json();
+        assert_eq!(body["anthropic_version"], "vertex-2023-10-16");
+        assert_eq!(body.get("model"), None);
+        assert_eq!(body["stream"], stream);
+        assert_eq!(body["top_k"], 5);
+        assert_eq!(body["cache_control"]["ttl"], "1h");
+        assert_eq!(body["system"], "Be brief.");
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+    }
+
+    // One token for both, with exactly what Google documents for a refresh token.
+    let [token] = &server.token_requests()[..] else {
+        panic!("not one request for a token");
+    };
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", "CLIENT-ID"),
+        ("client_secret", "CLIENT-SECRET"),
+        ("refresh_token", "REFRESH/TOKEN+1"),
+    ];
+    assert_eq!(token.form(), form.map(|(k, v)| (k.into(), v.into())));
+    assert_eq!(token.header("authorization"), None);
+}
+
+/// The rest of the body is that of the Anthropic API, and a request there is as it was.
+#[tokio::test]
+async fn only_the_model_and_the_version_differ_from_the_anthropic_api() {
+    let server = Server::google(|_, _| Reply::text()).await;
+    let vertex = setup(&user_credentials(), &server);
+    vertex.send().await.result.unwrap();
+
+    let mut cfg = vertex.cfg.clone();
+    cfg.auth = "api_key".into();
+    cfg.api_base = Some(server.base.clone());
+    let api = AnthropicProvider::new(build_client(&server.base).unwrap(), Some("KEY".into()));
+    send(&api, &cfg, false).await.result.unwrap();
+
+    let [on_vertex, on_api] = &server.model_requests()[..] else {
+        panic!("not two requests");
+    };
+    assert_eq!(on_api.path, "/v1/messages");
+    assert_eq!(on_api.header("x-api-key"), Some("KEY"));
+    assert_eq!(on_api.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(on_api.header("authorization"), None);
+    let (mut on_vertex, mut on_api) = (on_vertex.json(), on_api.json());
+    let model = on_api.as_object_mut().unwrap().shift_remove("model");
+    assert_eq!(model, Some(json!("claude-sonnet-5-6")));
+    on_vertex
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("anthropic_version");
+    assert_eq!(on_vertex, on_api);
+}
+
+#[tokio::test]
+#[allow(deprecated)] // the ring provider, as in `client.rs`
+async fn a_service_account_signs_its_request_for_a_token() {
+    use rustls::pki_types::{PrivateKeyDer, pem::PemObject as _};
+    let server = Server::google(|_, _| Reply::text()).await;
+    let setup = setup(&service_account(), &server);
+    setup.send().await.result.unwrap();
+    assert_eq!(server.bearers(), ["Bearer ACCESS-1"]);
+    let form = server.token_requests()[0].form();
+    let [(grant_type, jwt_bearer), (assertion, jwt)] = &form[..] else {
+        panic!("{form:?}");
+    };
+    assert_eq!(grant_type, "grant_type");
+    assert_eq!(jwt_bearer, "urn:ietf:params:oauth:grant-type:jwt-bearer");
+    assert_eq!(assertion, "assertion");
+    let (signed, signature) = jwt.rsplit_once('.').unwrap();
+    let (header, claims) = signed.split_once('.').unwrap();
+    let decode = |part: &str| BASE64_URL_SAFE_NO_PAD.decode(part).unwrap();
+    let parse = |part: &str| serde_json::from_slice::<Value>(&decode(part)).unwrap();
+    assert_eq!(
+        parse(header),
+        json!({"alg": "RS256", "typ": "JWT", "kid": "KEY-ID"})
+    );
+    let claims = parse(claims);
+    assert_eq!(claims["iss"], "robot@my-project.iam.gserviceaccount.com");
+    // Google's, although the request went to the mock server.
+    assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
+    assert_eq!(
+        claims["scope"],
+        "https://www.googleapis.com/auth/cloud-platform"
+    );
+    let time = |name: &str| claims[name].as_u64().unwrap();
+    assert_eq!(time("exp") - time("iat"), 3600);
+    let now = crate::journal::now_ts() as u64;
+    assert!(now.abs_diff(time("iat")) < 60);
+
+    let key = PrivateKeyDer::from_pem_slice(RSA_KEY.as_bytes()).unwrap();
+    let key = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+    // The public key itself, without the algorithm in front of it: the last field.
+    let info = key.public_key().unwrap();
+    let start = info.windows(4).position(|w| w == [0x30, 0x82, 0x01, 0x0a]);
+    let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    let valid = algorithms.all.iter().any(|algorithm| {
+        algorithm.signature_alg_id() == rustls::pki_types::alg_id::RSA_PKCS1_SHA256
+            && algorithm
+                .verify_signature(
+                    &info[start.unwrap()..],
+                    signed.as_bytes(),
+                    &decode(signature),
+                )
+                .is_ok()
+    });
+    assert!(valid, "the signature is wrong");
+}
+
+#[tokio::test]
+async fn a_token_that_expired_is_renewed_before_the_next_request() {
+    let server = Server::start(|request, before| match request.path.as_str() {
+        // The first one is over at once.
+        "/token" => Reply::token(before + 1, if before == 0 { 0 } else { 3599 }),
+        _ => Reply::text(),
+    })
+    .await;
+    let setup = setup(&user_credentials(), &server);
+    for _ in 0..3 {
+        setup.send().await.result.unwrap();
+    }
+    assert_eq!(
+        server.bearers(),
+        ["Bearer ACCESS-1", "Bearer ACCESS-2", "Bearer ACCESS-2"]
+    );
+    assert_eq!(server.token_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_token_is_replaced_once_and_the_request_repeated() {
+    let server = Server::google(|request, _| match request.header("authorization") {
+        Some("Bearer ACCESS-1") => Reply::unauthorized(),
+        _ => Reply::text(),
+    })
+    .await;
+    let setup = setup(&user_credentials(), &server);
+    setup.send().await.result.unwrap();
+    assert_eq!(server.bearers(), ["Bearer ACCESS-1", "Bearer ACCESS-2"]);
+    let sent = server.model_requests();
+    assert_eq!(sent[0].body, sent[1].body);
+    // The new one is kept.
+    setup.send().await.result.unwrap();
+    assert_eq!(server.bearers().len(), 3);
+    assert_eq!(server.token_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_401_ends_with_a_clear_error() {
+    let server = Server::google(|_, _| Reply::unauthorized()).await;
+    let setup = setup(&user_credentials(), &server);
+    let message = auth_message(setup.error().await);
+    assert_eq!(
+        message,
+        "Vertex AI refused a new access token for the Google credentials (HTTP 401): Request had \
+         invalid authentication credentials."
+    );
+    assert_eq!(server.bearers(), ["Bearer ACCESS-1", "Bearer ACCESS-2"]);
+    // A later request does not try the refused one again.
+    auth_message(setup.error().await);
+    assert_eq!(
+        server.bearers()[2..],
+        ["Bearer ACCESS-3", "Bearer ACCESS-4"]
+    );
+}
+
+#[tokio::test]
+async fn a_single_request_is_not_repeated() {
+    let server = Server::google(|_, _| Reply::unauthorized()).await;
+    let setup = setup(&user_credentials(), &server);
+    for n in 1..3 {
+        let result = send(&setup.provider, &setup.cfg, true).await.result;
+        let message = auth_message(result.unwrap_err().kind);
+        assert!(message.contains("refused the access token"), "{message}");
+        // But the refused token is dropped.
+        assert_eq!(
+            server.bearers().last().unwrap(),
+            &format!("Bearer ACCESS-{n}")
+        );
+        assert_eq!(server.bearers().len(), n);
+    }
+}
+
+#[tokio::test]
+async fn a_token_does_not_follow_a_redirect() {
+    let other = Server::google(|_, _| Reply::text()).await;
+    let to = other.base.clone();
+    let server = Server::google(move |_, _| Reply::redirect(&format!("{to}/v1"))).await;
+    let error = setup(&user_credentials(), &server).error().await;
+    assert!(
+        matches!(error, ModelErrorKind::HttpStatus { status: 307, .. }),
+        "{error:?}"
+    );
+    assert_eq!(server.model_requests().len(), 1);
+
+    // Nor do the credentials.
+    let to = other.base.clone();
+    let server = Server::start(move |_, _| Reply::redirect(&format!("{to}/token"))).await;
+    let message = auth_message(setup(&user_credentials(), &server).error().await);
+    assert!(message.contains("HTTP 307"), "{message}");
+    assert_eq!(server.token_requests().len(), 1);
+    assert!(other.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_does_not_go_to_a_custom_api_base() {
+    let server = Server::google(|_, _| Reply::text()).await;
+    let mut setup = setup(&user_credentials(), &server);
+    setup.cfg.api_base = Some(server.base.clone());
+    let message = config_message(setup.error().await);
+    assert!(message.contains("remove api_base"), "{message}");
+    // Nor with a configuration for the Anthropic API.
+    setup.cfg.auth = "none".into();
+    config_message(setup.error().await);
+    setup.cfg.api_base = None;
+    config_message(setup.error().await);
+    // Nor to another header, or to a place that a name in the configuration leads to.
+    setup.cfg = vertex_config();
+    let headers = &mut setup.cfg.extra_headers;
+    headers.insert("Authorization".into(), "Bearer OTHER".into());
+    config_message(setup.error().await);
+    setup.cfg = vertex_config();
+    setup.cfg.vertex.location = "evil.example/".into();
+    config_message(setup.error().await);
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    // A provider without Google credentials sends nothing to Vertex AI.
+    let api = AnthropicProvider::new(build_client("").unwrap(), Some("KEY".into()));
+    let result = send(&api, &vertex_config(), false).await.result;
+    config_message(result.unwrap_err().kind);
+}
+
+#[tokio::test]
+async fn the_token_endpoint_in_the_file_is_not_used() {
+    let other = Server::google(|_, _| Reply::text()).await;
+    let server = Server::google(|_, _| Reply::text()).await;
+    for mut credentials in [user_credentials(), service_account()] {
+        for name in ["token_uri", "token_url", "auth_uri", "universe_domain_url"] {
+            credentials[name] = json!(format!("{}/token", other.base));
+        }
+        setup(&credentials, &server).send().await.result.unwrap();
+    }
+    assert_eq!(server.token_requests().len(), 2);
+    assert!(other.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn refused_credentials_are_an_error_without_anything_secret() {
+    let server = Server::start(|request, _| {
+        // Whatever it was asked with.
+        let form = request.form();
+        let secrets: Vec<&str> = form.iter().map(|(_, value)| value.as_str()).collect();
+        let description = format!("Token\n has been revoked: {}", secrets.join(" "));
+        let error = json!({"error": "invalid_grant", "error_description": description});
+        Reply::json(400, &error)
+    })
+    .await;
+    for (credentials, advice) in [
+        (
+            user_credentials(),
+            "Run `gcloud auth application-default login`",
+        ),
+        (service_account(), "Check that the key still exists"),
+    ] {
+        let message = auth_message(setup(&credentials, &server).error().await);
+        assert!(message.contains("invalid_grant"), "{message}");
+        assert!(message.contains("has been revoked"), "{message}");
+        assert!(message.contains(advice), "{message}");
+        assert!(!message.contains('\n'), "{message}");
+        for secret in ["CLIENT-SECRET", "REFRESH", "eyJ"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+    assert!(server.model_requests().is_empty());
+    assert_eq!(server.token_requests().len(), 2, "it is not asked again");
+}
+
+#[tokio::test]
+async fn an_answer_without_a_token_is_not_quoted() {
+    let server = Server::start(|_, _| Reply::json(200, &json!({"id_token": "ID-TOKEN"}))).await;
+    let mut setup = setup(&user_credentials(), &server);
+    setup.cfg.retry_budget_s = Some(0.0);
+    let error = setup.send().await.result.unwrap_err().to_string();
+    assert!(error.contains("sent no access token"), "{error}");
+    assert!(!error.contains("ID-TOKEN"), "{error}");
+}
+
+#[tokio::test]
+async fn a_busy_token_endpoint_is_asked_again() {
+    let server = Server::start(|request, before| match request.path.as_str() {
+        "/token" if before == 0 => Reply::json(503, &json!({"error": "unavailable"})),
+        "/token" => Reply::token(before + 1, 3599),
+        _ => Reply::text(),
+    })
+    .await;
+    let setup = setup(&user_credentials(), &server);
+    setup.send().await.result.unwrap();
+    assert_eq!(server.token_requests().len(), 2);
+    assert_eq!(server.bearers(), ["Bearer ACCESS-2"]);
+}
+
+/// So a new login works in a session that is open.
+#[tokio::test]
+async fn the_file_is_read_again_for_a_new_token() {
+    let server = Server::start(|request, before| match request.path.as_str() {
+        "/token" => Reply::token(before + 1, 0),
+        _ => Reply::text(),
+    })
+    .await;
+    let setup = setup(&user_credentials(), &server);
+    setup.send().await.result.unwrap();
+    let mut new = user_credentials();
+    new["refresh_token"] = json!("NEW-LOGIN");
+    std::fs::write(&setup.credentials, new.to_string()).unwrap();
+    setup.send().await.result.unwrap();
+    let form = server.token_requests()[1].form();
+    assert!(form.contains(&("refresh_token".into(), "NEW-LOGIN".into())));
+    std::fs::remove_file(&setup.credentials).unwrap();
+    let message = auth_message(setup.error().await);
+    assert!(message.contains("cannot read"), "{message}");
+}
+
+/// Every file below `dir` with its content.
+fn files(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let content = std::fs::read(&path).unwrap();
+            found.push((path, String::from_utf8_lossy(&content).into_owned()));
+        }
+    }
+    found
+}
+
+/// Runs a whole session, with errors that quote the token.
+#[tokio::test]
+async fn credentials_are_in_no_file_of_a_session() {
+    let server = Server::google(|request, before| match before {
+        0 => Reply::unauthorized(),
+        1 => {
+            let quoted = format!("overloaded: {:?}", request.header("authorization"));
+            Reply::json(529, &json!({"error": {"message": quoted}}))
+        }
+        2 => Reply::text(),
+        _ => {
+            let quoted = format!("not allowed: {:?}", request.header("authorization"));
+            Reply::json(403, &json!({"error": {"message": quoted}}))
+        }
+    })
+    .await;
+    for credentials in [user_credentials(), service_account()] {
+        server.requests.lock().unwrap().clear();
+        let setup = setup(&credentials, &server);
+        let root = TempDir::new().unwrap();
+        let mut cfg = setup.cfg.clone();
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .provider(AnyProvider::Anthropic(setup.provider))
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        agent.submit_user_message("hi").unwrap();
+        agent.run_turn(false).await.unwrap();
+        // The cost is known: the global endpoint has Anthropic's prices.
+        assert!(agent.meta().cost_known && agent.meta().cost_usd > 0.0);
+        agent.submit_user_message("again").unwrap();
+        let _ = agent.run_turn(false).await;
+        drop(agent);
+        assert!(server.bearers().len() >= 4);
+
+        let files = files(root.path());
+        let has = |name: &str, text: &str| {
+            let mut named = files.iter().filter(|(path, _)| path.ends_with(name));
+            named.any(|(_, content)| content.contains(text))
+        };
+        // They are the files to look at, and the errors are in them.
+        assert!(has("config.json", GOOGLE_ADC));
+        assert!(has("transcript.json", "Hello"));
+        assert!(has("journal.jsonl", "not allowed"));
+        assert!(has("requests.jsonl", ""));
+        assert!(has("blobs.jsonl", "vertex-2023-10-16"));
+        let key_line = RSA_KEY.lines().nth(5).unwrap();
+        for (path, content) in &files {
+            for secret in ["ACCESS-", "CLIENT-SECRET", "REFRESH", "eyJ", key_line] {
+                assert!(
+                    !content.contains(secret),
+                    "{secret} is in {}",
+                    path.display()
+                );
+            }
+        }
+        drop(setup.dir);
+    }
+}
+
+#[tokio::test]
+async fn another_address_does_not_get_the_google_sign_in() {
+    let server = Server::google(|_, _| Reply::text()).await;
+    let setup = setup(&user_credentials(), &server);
+    let root = TempDir::new().unwrap();
+    crate::auth::save_api_key(root.path(), "anthropic", "KEY").unwrap();
+    let mut agent = Agent::create(root.path().join("sessions"), setup.cfg)
+        .barehand_home(root.path())
+        .provider(AnyProvider::Anthropic(setup.provider))
+        .build()
+        .unwrap();
+    let local = ModelSwitch {
+        provider: Some(ProviderKind::OpenaiChat),
+        api_base: Some("http://localhost:1/v1".into()),
+        no_key: true,
+        ..ModelSwitch::default()
+    };
+    agent.switch(local).unwrap();
+    assert_eq!(agent.config().auth, "none");
+    let recorded = &agent.meta().provider_settings[&ProviderKind::Anthropic];
+    assert_eq!(recorded.auth, GOOGLE_ADC);
+    let api = ModelSwitch {
+        provider: Some(ProviderKind::Anthropic),
+        api_base: Some("https://api.anthropic.com".into()),
+        ..ModelSwitch::default()
+    };
+    agent.switch(api).unwrap();
+    assert_eq!(agent.config().auth, "api_key");
+    assert!(!agent.config().uses_vertex());
+}

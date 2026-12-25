@@ -437,7 +437,7 @@ mod anthropic {
             trace: Option<&mut CallTrace>,
         ) -> Retried<NormalizedResponse> {
             let provider = AnyProvider::Anthropic(AnthropicProvider::new(
-                build_client(cfg.effective_api_base()).unwrap(),
+                build_client(&cfg.effective_api_base()).unwrap(),
                 Some("sk-ant-test".into()),
             ));
             let events = self.events.clone();

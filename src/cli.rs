@@ -29,7 +29,7 @@ use crate::cache_entries::{accepted_calls, live_entries};
 use crate::calltrace::{CallTraceError, TraceReader, default_trace_dir};
 use crate::complete::Completion;
 use crate::config::{
-    CacheState, Config, Meta, Notify, PromptOverride, ProviderKind, SessionStatus,
+    CacheState, Config, GOOGLE_ADC, Meta, Notify, PromptOverride, ProviderKind, SessionStatus,
     min_cache_tokens, redact_url,
 };
 use crate::digest::{digest, read_first_prompt};
@@ -3266,13 +3266,15 @@ fn switched_report(
     }
     let key = if new.auth == "none" {
         "without a key".to_string()
+    } else if new.auth == GOOGLE_ADC {
+        "with the Google credentials".to_string()
     } else {
         format!("with the key {}", new.effective_api_key_env())
     };
     let mut report = format!(
         "model is now {model} ({}){with_effort}; requests go to {} {key}",
         new.provider.name(),
-        redact_url(new.effective_api_base()),
+        redact_url(&new.effective_api_base()),
     );
     // Those the new provider has too, from the time the session last used it, are kept.
     let mut unused = Vec::new();
@@ -3368,6 +3370,12 @@ mod tests {
             report.contains("service_tier, max_output_tokens"),
             "{report}"
         );
+
+        new.auth = GOOGLE_ADC.into();
+        new.vertex.project = Some("my-project".into());
+        let report = switched_report(&old, &new, &[], None, None);
+        let to = "requests go to https://aiplatform.googleapis.com with the Google credentials";
+        assert!(report.contains(to), "{report}");
     }
     use super::*;
 

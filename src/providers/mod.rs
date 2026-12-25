@@ -19,6 +19,9 @@ pub mod convert;
 pub mod responses;
 pub mod retry;
 pub mod sse;
+pub(crate) mod vertex;
+#[cfg(test)]
+mod vertex_tests;
 
 pub use anthropic::AnthropicProvider;
 pub use chat::ChatProvider;

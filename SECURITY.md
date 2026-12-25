@@ -28,7 +28,7 @@ Before you report a problem in an older build, check whether it still occurs on 
 
 Examples of problems to report privately:
 
-- API keys from `auth.json` or the environment, or configured header values, written where `barehand` should not put them, such as terminal output or RPC state
+- API keys from `auth.json` or the environment, Google credentials or access tokens, or configured header values, written where `barehand` should not put them, such as terminal output or RPC state
 - `AGENTS.md`, `CLAUDE.md`, or project skills loaded from a folder that you have not trusted
 - opening an untrusted folder runs code from it before the model runs any command
 - files that hold keys or prompts created with permissions that let other users read them

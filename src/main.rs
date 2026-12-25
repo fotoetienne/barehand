@@ -13,7 +13,9 @@ use barehand::agent::{default_home as barehand_home, default_user_home};
 use barehand::cli::{
     LateSignals, Start, Target, TrustChange, change_trust, exit_on_signals, resolve_start,
 };
-use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
+use barehand::config::{
+    Config, ConfirmedHeaders, GOOGLE_ADC, InterruptSignal, LoadedConfig, ProviderKind,
+};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::extensions::mcp;
 use barehand::headers::{parse_header, set_header};
@@ -398,7 +400,7 @@ fn warn(message: &str) {
 
 /// The host of the API base URL, without the rest, which may hold credentials.
 fn api_host(cfg: &Config) -> String {
-    reqwest::Url::parse(cfg.effective_api_base())
+    reqwest::Url::parse(&cfg.effective_api_base())
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .unwrap_or_default()
@@ -427,6 +429,10 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         let provider = parse_enum("provider", p)?;
         if cli.preset.is_some() {
             cfg.use_provider(provider);
+        }
+        if provider != ProviderKind::Anthropic && cfg.auth == GOOGLE_ADC {
+            // Only for Claude on Vertex AI.
+            cfg.auth = "api_key".to_string();
         }
         cfg.provider = provider;
     }
@@ -516,7 +522,7 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     if cli
         .api_base
         .as_ref()
-        .is_some_and(|base| base != cfg.effective_api_base())
+        .is_some_and(|base| *base != cfg.effective_api_base())
     {
         flags.push("--api-base".into());
     }
@@ -1350,6 +1356,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_provider_does_not_get_the_google_sign_in() {
+        let auth_with = |args: &[&str]| {
+            let mut cfg = Config::defaults(true);
+            cfg.provider = ProviderKind::Anthropic;
+            cfg.auth = GOOGLE_ADC.into();
+            let cli = Cli::try_parse_from([&["barehand"], args].concat()).unwrap();
+            apply_overrides(&mut cfg, &cli).unwrap();
+            cfg.auth
+        };
+        assert_eq!(auth_with(&["--provider", "openai-chat"]), "api_key");
+        assert_eq!(auth_with(&["--provider", "anthropic"]), GOOGLE_ADC);
+        assert_eq!(auth_with(&["--model", "claude-opus-5-6"]), GOOGLE_ADC);
+    }
 
     #[test]
     fn a_prompt_may_start_with_a_hyphen_unless_it_is_a_flag() {
