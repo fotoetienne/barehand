@@ -879,7 +879,8 @@ async fn a_suspended_draft_can_be_continued() {
 
 /// Has the next `SIGTSTP` for a process stop it only after `delay`. Linux gives such a signal to the
 /// main thread, which is held back here. The other threads go on meanwhile, as on a busy machine where
-/// the main thread has to wait for a CPU. (macOS stops the process in the call that sends the signal.)
+/// the main thread has to wait for a CPU. If one of them stops the process first, the shell learns of
+/// that at once. (macOS stops the process in the call that sends the signal.)
 #[cfg(target_os = "linux")]
 fn delay_stop(pid: i32, delay: Duration) {
     let (attached, result) = std::sync::mpsc::channel();

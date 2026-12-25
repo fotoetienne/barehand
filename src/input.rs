@@ -1596,7 +1596,7 @@ fn stop_group() {
     // That one waits, blocked, while the group gets its own, so that a `SIGCONT` for the group also
     // cancels it. This process ignores the one for the group, or it could stop twice. (A command that
     // another thread starts in just that moment goes on ignoring it. That does little harm, because
-    // `Ctrl-Z` is not for commands: they leave the group.)
+    // nearly all of them leave the group, so `Ctrl-Z` is not for them.)
     // SAFETY: the calls get valid sets, and signal only this thread and its own process group. The
     // mask and the action are put back.
     unsafe {
