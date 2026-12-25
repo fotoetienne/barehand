@@ -32,6 +32,15 @@ fn say_anthropic(text: &str) -> Reply {
     }))
 }
 
+fn say_chat(text: &str) -> Reply {
+    Reply::json(&json!({
+        "id": "c", "model": "gpt",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+    }))
+}
+
 struct Env {
     root: TempDir,
     server: MockServer,
@@ -92,6 +101,16 @@ impl Env {
 
     /// Runs barehand with `stdin` as its input and returns the exit code, stdout, and stderr.
     async fn run(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        self.run_with(&[], args, stdin).await
+    }
+
+    /// [`Self::run`] with the environment variables `vars`.
+    async fn run_with(
+        &self,
+        vars: &[(&str, &str)],
+        args: &[&str],
+        stdin: &str,
+    ) -> (i32, String, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_barehand"))
             .args(args)
             .current_dir(self.work())
@@ -101,6 +120,7 @@ impl Env {
             .env_remove("BAREHAND_SESSION")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_CUSTOM_HEADERS")
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -596,6 +616,55 @@ fn presets_come_only_from_the_users_config() {
 
     let err = Config::from_json_overlay(r#"{"presets": ["a"]}"#, false).unwrap_err();
     assert!(err.to_string().contains("presets must be an object"));
+}
+
+// ----- the key with `--provider` -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_flag_does_not_send_the_configured_key_to_another_provider() {
+    let env = Env::new((0..5).map(|_| say_chat("ok")).collect()).await;
+    env.configure("provider", "anthropic".into());
+    env.configure("api_key_env", "ANTHROPIC_API_KEY".into());
+    env.configure("api_base", Value::Null);
+    let vars = [
+        ("ANTHROPIC_API_KEY", "sk-ANTHROPIC"),
+        ("OPENAI_API_KEY", "sk-OPENAI"),
+    ];
+    let base = env.server.api_base();
+    let flags = ["--provider", "openai-chat", "--api-base", &base];
+    let warning = "--provider openai-chat uses OPENAI_API_KEY instead";
+    for (args, input, warnings) in [
+        (&[&["-p", "x"], &flags[..]].concat()[..], "", 1),
+        // The session has the right key, with or without the flags.
+        (&["-c", "-p", "y"], "", 0),
+        (&[&["-c"], &flags[..]].concat(), "z\n", 0),
+        // Once, although the second session loads the configuration again.
+        (&flags, "one\n/new\ntwo\n", 1),
+    ] {
+        let (code, out, err) = env.run_with(&vars, args, input).await;
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert_eq!(err.matches(warning).count(), warnings, "{args:?}: {err}");
+        assert!(!format!("{out}{err}").contains("sk-"), "{out}{err}");
+    }
+    let requests = env.server.requests();
+    assert_eq!(requests.len(), 5);
+    for request in requests {
+        assert_eq!(request.header("authorization"), Some("Bearer sk-OPENAI"));
+        let mut values = request.headers.values();
+        assert!(!values.any(|v| v.as_bytes().ends_with(b"sk-ANTHROPIC")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_gateway_gets_its_key_for_every_provider() {
+    let env = Env::new(vec![say_chat("ok")]).await;
+    env.configure("provider", "anthropic".into());
+    let args = ["-p", "x", "--provider", "openai-chat"];
+    let (code, _, err) = env.run(&args, "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("api_key_env"), "{err}");
+    let requests = env.server.requests();
+    assert_eq!(requests[0].header("authorization"), Some("Bearer sk-test"));
 }
 
 // ----- the default model of a session -----
