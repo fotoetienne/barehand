@@ -1589,32 +1589,29 @@ fn suspend(stopping: impl Fn() -> bool, meanwhile: impl Fn()) {
 
 /// Stops the process group, and returns once this process was continued. Returns at once if
 /// `SIGTSTP` does not stop it: when it is ignored or blocked, or no shell could continue the group.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn stop_group() {
     // Another thread can take a signal for the whole process, which then stops at any time after
     // `kill` has returned. Only a signal for this thread stops the process before the thread goes on.
-    // That one waits, blocked, while the group gets its own, so that a `SIGCONT` for the group also
-    // cancels it. This process ignores the one for the group, or it could stop twice. (A command that
-    // another thread starts in just that moment goes on ignoring it. That does little harm, because
-    // nearly all of them leave the group, so `Ctrl-Z` is not for them.)
+    // That one waits, blocked, until the group has got its own. The process cannot stop without this
+    // thread, so both are there by then, and the `SIGCONT` that ends the stop removes whichever is
+    // left: the process does not stop twice.
     // SAFETY: the calls get valid sets, and signal only this thread and its own process group. The
-    // mask and the action are put back.
+    // mask is put back.
     unsafe {
         let (mut stop, mut mask): (libc::sigset_t, libc::sigset_t) = std::mem::zeroed();
         libc::sigemptyset(&mut stop);
         libc::sigaddset(&mut stop, libc::SIGTSTP);
         libc::pthread_sigmask(libc::SIG_BLOCK, &stop, &mut mask);
-        let action = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
         libc::raise(libc::SIGTSTP);
         libc::kill(0, libc::SIGTSTP);
-        libc::signal(libc::SIGTSTP, action);
-        // Stops here.
+        // Stops here at the latest.
         libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
     }
 }
 
 /// As on Linux. Here, `kill` itself stops the process, whichever thread the signal is for.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn stop_group() {
     // SAFETY: signals the caller's own process group.
     unsafe { libc::kill(0, libc::SIGTSTP) };
