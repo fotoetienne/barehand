@@ -119,6 +119,7 @@ impl Env {
             .env("BH_TEST_API_KEY", "sk-test")
             .env_remove("BAREHAND_SESSION")
             .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_CUSTOM_HEADERS")
             .envs(vars.iter().copied())
             .stdin(Stdio::piped())
@@ -472,6 +473,57 @@ fn a_session_for_another_provider_does_not_get_the_users_request_extra() {
     }
 }
 
+#[test]
+fn a_session_for_another_provider_does_not_get_the_users_key() {
+    let gateway = "https://gateway.example.com";
+    let anthropic = json!({"provider": "anthropic", "api_key_env": "MY_KEY"});
+    let openai = json!({"api_key_env": "MY_KEY"});
+    let at_gateway = json!({"provider": "anthropic", "api_key_env": "MY_KEY", "api_base": gateway});
+    let chat = |key: &str, value: Value| json!({"provider": "openai-chat", key: value});
+    for (user, session, expected) in [
+        (&anthropic, json!({"provider": "openai-chat"}), None),
+        (&anthropic, json!({"provider": "openai-responses"}), None),
+        (&openai, json!({"provider": "anthropic"}), None),
+        // Its own address does not make it the user's.
+        (&anthropic, chat("api_base", gateway.into()), None),
+        // The same provider, named or not.
+        (&anthropic, json!({"provider": "anthropic"}), Some("MY_KEY")),
+        (&anthropic, json!({"api_base": gateway}), Some("MY_KEY")),
+        // Both providers have the same usual variable.
+        (&openai, json!({"provider": "openai-chat"}), Some("MY_KEY")),
+        // The key goes to the same address as before, unless the session has another one.
+        (
+            &at_gateway,
+            json!({"provider": "openai-chat"}),
+            Some("MY_KEY"),
+        ),
+        (
+            &at_gateway,
+            chat("api_base", format!("{gateway}/").into()),
+            Some("MY_KEY"),
+        ),
+        (
+            &at_gateway,
+            chat("api_base", "https://other.example.com".into()),
+            None,
+        ),
+        (&at_gateway, chat("api_base", Value::Null), None),
+        // Its own stays, also if that is the usual one.
+        (
+            &anthropic,
+            chat("api_key_env", "BOX_KEY".into()),
+            Some("BOX_KEY"),
+        ),
+        (&at_gateway, chat("api_key_env", Value::Null), None),
+    ] {
+        let (user, session) = (user.to_string(), session.to_string());
+        let loaded = Config::load_from_json(Some(&user), Some(&session), false).unwrap();
+        let key = loaded.config.api_key_env.as_deref();
+        assert_eq!(key, expected, "{user} {session}");
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_container_can_run_again_with_its_preset() {
     let env = Env::new(vec![say_anthropic("one"), say_anthropic("two")]).await;
@@ -705,6 +757,67 @@ async fn the_provider_flag_drops_the_key_configured_in_an_existing_session() {
     assert_eq!(env.sessions().len(), 2, "{err}");
     assert_eq!(env.server.request_count(), 5);
     assert_only_the_openai_key(&env);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_for_another_provider_does_not_send_the_users_key() {
+    let env = Env::new(vec![
+        say_chat("ok"),
+        say_chat("ok"),
+        say_anthropic("ok"),
+        say_chat("ok"),
+    ])
+    .await;
+    env.configure("provider", "anthropic".into());
+    env.configure("api_key_env", "MY_ANTHROPIC".into());
+    env.configure("api_base", Value::Null);
+    let dir = env.root.path().join("box");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("task.md"), "the task").unwrap();
+    let config = dir.join("config.json");
+    let base = env.server.api_base();
+    let mut chat = json!({"provider": "openai-chat", "api_base": base});
+    std::fs::write(&config, chat.to_string()).unwrap();
+    let vars = [
+        ("MY_ANTHROPIC", "sk-ANTHROPIC"),
+        ("OPENAI_API_KEY", "sk-OPENAI"),
+        ("BOX_KEY", "sk-BOX"),
+    ];
+    let container = ["--session", dir.to_str().unwrap()];
+    let with = |provider| [&container[..], &["--provider", provider]].concat();
+
+    // Without a key for its provider, the error names the right variable.
+    let (code, _, err) = env.run_with(&vars[..1], &container, "").await;
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("missing API key (set OPENAI_API_KEY or"),
+        "{err}"
+    );
+    assert_eq!(env.server.request_count(), 0);
+
+    for args in [&container[..], &with("openai-chat")] {
+        let (code, _, err) = env.run_with(&vars, args, "").await;
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(!err.contains("api_key_env"), "{args:?}: {err}");
+    }
+    assert_eq!(env.server.request_count(), 2);
+    assert_only_the_openai_key(&env);
+
+    // The flag names the provider that the user's key is for.
+    let root = env.server.root();
+    let to_claude = [&with("anthropic")[..], &["--api-base", &root]].concat();
+    let (code, _, err) = env.run_with(&vars, &to_claude, "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("api_key_env"), "{err}");
+    let request = &env.server.requests()[2];
+    assert_eq!(request.header("x-api-key"), Some("sk-ANTHROPIC"));
+
+    chat["api_key_env"] = "BOX_KEY".into();
+    std::fs::write(&config, chat.to_string()).unwrap();
+    let (code, _, err) = env.run_with(&vars, &container, "").await;
+    assert_eq!(code, 0, "{err}");
+    let request = &env.server.requests()[3];
+    assert_eq!(request.header("authorization"), Some("Bearer sk-BOX"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

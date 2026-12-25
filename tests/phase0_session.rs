@@ -1458,6 +1458,27 @@ fn created_sessions_never_store_extra_headers() {
 }
 
 #[test]
+fn a_switched_session_gets_the_users_key_if_it_is_for_the_recorded_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, dir) = (root.path().join("home"), root.path().join("session"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(dir.join(".state")).unwrap();
+    let user = r#"{"provider": "anthropic", "api_key_env": "MY_ANTHROPIC"}"#;
+    std::fs::write(home.join("config.json"), user).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"provider": "openai-chat"}"#).unwrap();
+    for (recorded, expected) in [
+        ("anthropic", Some("MY_ANTHROPIC")),
+        ("openai-responses", None),
+    ] {
+        let meta = serde_json::json!({"transcript_format": recorded}).to_string();
+        std::fs::write(dir.join(".state/meta.json"), meta).unwrap();
+        let loaded = Config::load(&home, Some(&dir), false).unwrap();
+        assert_eq!(loaded.config.provider.name(), recorded);
+        assert_eq!(loaded.config.api_key_env.as_deref(), expected);
+    }
+}
+
+#[test]
 fn loading_a_switched_session_warns_about_settings_for_the_old_provider() {
     let root = tempfile::tempdir().unwrap();
     let (home, dir) = (root.path().join("home"), root.path().join("session"));
