@@ -92,6 +92,9 @@ pub(crate) fn own_session(cmd: &mut std::process::Command) {
 /// So these signals do nothing in the child until it is `cmd`, and not only until it has left:
 /// macOS signals the processes of a group one after the other, so one can arrive a bit later. Only
 /// `SIGSTOP`, which `kill` can send, still stops the child.
+///
+/// With `pre_exec`, the standard library starts `cmd` with `fork` and `exec` instead of the faster
+/// `posix_spawn`, which cannot install a handler in the child.
 #[cfg(unix)]
 fn leave_group(
     cmd: &mut std::process::Command,
