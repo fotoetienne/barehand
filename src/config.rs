@@ -137,8 +137,8 @@ pub struct LoadedConfig {
     pub configured_key: Option<ConfiguredKey>,
 }
 
-/// An `api_key_env`, with the settings that say whom its key is for. They are those of the file it
-/// comes from, which need not be the ones in use.
+/// An `api_key_env`, with the settings that say whom its key is for. `provider` and `auth` are
+/// those that go with the file it comes from, which need not be the ones in use.
 #[derive(Debug, Clone)]
 pub struct ConfiguredKey {
     /// The value of `api_key_env`. It may be a key, pasted by mistake, so do not show it.
@@ -1231,16 +1231,15 @@ impl Config {
                 // `null` counts: it asks for the default variable.
                 let own_key = overlay.get("api_key_env").is_some();
                 let mut config = base.apply_json_overlay(overlay)?;
-                if own_key {
-                    configured_key = ConfiguredKey::of(&config);
-                } else if let Some(key) = &mut configured_key {
-                    if config.provider == key.provider
-                        || key.is_for(config.provider, config.api_base.as_deref())
-                    {
-                        key.api_base.clone_from(&config.api_base);
-                    } else {
-                        config.api_key_env = None;
+                match &mut configured_key {
+                    Some(key) if !own_key && config.provider != key.provider => {
+                        if key.is_for(config.provider, config.api_base.as_deref()) {
+                            key.api_base.clone_from(&config.api_base);
+                        } else {
+                            config.api_key_env = None;
+                        }
                     }
+                    key => *key = ConfiguredKey::of(&config),
                 }
                 config
             }
@@ -1299,13 +1298,14 @@ impl Config {
                     let warning = config.unconfirmed_headers(old, &loaded.confirmed_headers);
                     loaded.warnings.extend(warning);
                 } else {
+                    loaded.warnings.extend(config.leftover_warning(old));
                     // The user's key may be for this provider, though not for the session file's.
+                    // Then it fits, so the warning does not name it.
                     if let Some(key) = &loaded.configured_key
                         && key.is_for(format, config.api_base.as_deref())
                     {
                         config.api_key_env = Some(key.env.clone());
                     }
-                    loaded.warnings.extend(config.leftover_warning(old));
                 }
             }
         }

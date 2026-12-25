@@ -821,6 +821,31 @@ async fn a_container_for_another_provider_does_not_send_the_users_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_flags_keep_the_key_recorded_for_the_provider_of_a_switched_session() {
+    let env = Env::new((0..3).map(|_| say_anthropic("ok")).collect()).await;
+    let vars = [("RECORDED_KEY", "sk-RECORDED")];
+    let root = env.server.root();
+    let input = format!(
+        "/model anthropic claude-opus-4-6 --api-base {root} --api-key-env RECORDED_KEY\nx\n"
+    );
+    let (code, _, err) = env.run_with(&vars, &[], &input).await;
+    assert_eq!(code, 0, "{err}");
+    // The session's `config.json` still has the key variable of the provider before.
+    let slash = format!("{root}/");
+    for flags in [["--provider", "anthropic"], ["--api-base", &slash]] {
+        let args = [&["-c", "-p", "y"], &flags[..]].concat();
+        let (code, _, err) = env.run_with(&vars, &args, "").await;
+        assert_eq!(code, 0, "{flags:?}: {err}");
+        assert!(!err.contains("api_key_env"), "{flags:?}: {err}");
+    }
+    let requests = env.server.requests();
+    assert_eq!(requests.len(), 3);
+    for request in requests {
+        assert_eq!(request.header("x-api-key"), Some("sk-RECORDED"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_configured_gateway_gets_its_key_for_every_provider() {
     let env = Env::new(vec![say_chat("ok")]).await;
     env.configure("provider", "anthropic".into());

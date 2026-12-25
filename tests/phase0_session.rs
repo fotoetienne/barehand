@@ -1475,6 +1475,7 @@ fn a_switched_session_gets_the_users_key_if_it_is_for_the_recorded_provider() {
         let loaded = Config::load(&home, Some(&dir), false).unwrap();
         assert_eq!(loaded.config.provider.name(), recorded);
         assert_eq!(loaded.config.api_key_env.as_deref(), expected);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     }
 }
 

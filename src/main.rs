@@ -1569,6 +1569,13 @@ mod tests {
                 &[],
                 "OPENAI_API_KEY",
             ),
+            // But the container uses it, at an address that stays.
+            (
+                &google,
+                &json!({"auth": "api_key", "api_base": GATEWAY}),
+                &CHAT,
+                "MY_KEY",
+            ),
             // The address decides.
             (&gateway, &chat, &CHAT, "MY_KEY"),
             (&gateway, &elsewhere, &CHAT, "OPENAI_API_KEY"),
