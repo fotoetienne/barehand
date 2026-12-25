@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempPath;
 
 use crate::agent::Agent;
-use crate::bash::{ProcessGroupGuard, read_and_truncate_output, shell_command, with_trailer};
+use crate::bash::{
+    ProcessGroupGuard, own_session, read_and_truncate_output, shell_command, with_trailer,
+};
 use crate::cli::{Sig, Signals};
 use crate::output::{Parts, Printed, Printer};
 
@@ -94,15 +96,9 @@ pub(crate) async fn run(
     command
         .stdout(Stdio::from(out.try_clone()?))
         .stderr(Stdio::from(out));
-    // SAFETY: `setsid` is async-signal-safe.
-    unsafe {
-        // Also a process group of its own. Without the terminal, a program that asks for a
-        // password there fails; it would be stopped, and wait forever, in the background.
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
+    // Without the terminal, a program that asks for a password there fails; it would be stopped,
+    // and wait forever, in the background.
+    own_session(command.as_std_mut());
     let start = Instant::now();
     let mut child = command.spawn()?;
     drop(command);
