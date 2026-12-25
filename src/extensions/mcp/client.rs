@@ -4,6 +4,7 @@
 //! Servers for earlier versions need `initialize` first. A server that answers `server/discover` is
 //! a new one, as the specification recommends to find out.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -20,7 +21,8 @@ use crate::session::{collapse_newlines, cut};
 pub(super) const MODERN: &str = "2026-07-28";
 
 /// The versions with one. The first is asked for, and not the later 2025-11-25: with that, a
-/// server may close the stream of a request it has not answered, to have the client ask again.
+/// server may close the stream of a request it has not answered, to have the client resume it,
+/// which takes longer.
 const LEGACY: [&str; 4] = ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"];
 
 // Errors that only a server without a handshake sends.
@@ -89,11 +91,8 @@ pub(super) enum Incoming {
 impl Incoming {
     /// Reads one message, or the list of them that one version of the protocol allowed.
     pub(super) fn parse(raw: &[u8]) -> Result<Vec<Self>, Failure> {
-        let invalid = || {
-            // Enough for the quote, also without the credentials.
-            let start = &raw[..raw.len().min(64 * 1024)];
-            Failure::Invalid(String::from_utf8_lossy(start).into_owned())
-        };
+        // All of it: a part could end within a credential.
+        let invalid = || Failure::Invalid(String::from_utf8_lossy(raw).into_owned());
         let messages = match serde_json::from_slice(raw) {
             Ok(Value::Array(messages)) => messages,
             Ok(message) => vec![message],
@@ -402,6 +401,7 @@ impl<'a> Client<'a> {
     async fn tools(&mut self) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
         let mut cursor = None;
+        let mut seen = BTreeSet::new();
         loop {
             let params = match &cursor {
                 Some(cursor) => json!({"cursor": cursor}),
@@ -412,16 +412,15 @@ impl<'a> Client<'a> {
                 return Err(Failure::Unusable("sent an invalid list of tools".into()));
             };
             tools.extend(found);
-            let next = page["nextCursor"].as_str().map(str::to_string);
-            if next.is_none() {
+            let Some(next) = page["nextCursor"].as_str() else {
                 return Ok(tools);
-            }
-            if next == cursor {
+            };
+            if !seen.insert(next.to_string()) {
                 return Err(Failure::Unusable(
-                    "sends the same page of its tools again and again".into(),
+                    "sends the same pages of its tools again and again".into(),
                 ));
             }
-            cursor = next;
+            cursor = Some(next.to_string());
         }
     }
 
@@ -535,12 +534,12 @@ fn client_info() -> Value {
 /// Whether the answer to `server/discover` is one of a server without a handshake.
 fn is_modern(found: Result<Value, Failure>) -> Result<bool, Failure> {
     let versions = match found {
-        Ok(mut result) => result["supportedVersions"].take(),
+        Ok(result) => result.get("supportedVersions").cloned(),
         Err(Failure::Rpc {
             code: UNSUPPORTED_VERSION,
-            mut data,
+            data,
             ..
-        }) => data["supported"].take(),
+        }) => data.get("supported").cloned(),
         Err(Failure::Rpc { code, .. }) if code != HEADER_MISMATCH && code != MISSING_CAPABILITY => {
             return Ok(false);
         }
@@ -556,7 +555,7 @@ fn is_modern(found: Result<Value, Failure>) -> Result<bool, Failure> {
         Err(Failure::Lost(_) | Failure::Invalid(_) | Failure::Unusable(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
-    let Value::Array(versions) = versions else {
+    let Some(Value::Array(versions)) = versions else {
         return Ok(false);
     };
     let versions: Vec<&str> = versions.iter().filter_map(Value::as_str).collect();
@@ -598,6 +597,12 @@ mod tests {
             (Ok(json!({"supportedVersions": [MODERN]})), true),
             (Ok(json!({"supportedVersions": ["2025-11-25"]})), false),
             (Ok(json!({})), false),
+            (Ok(json!([1])), false),
+            (Ok(json!("x")), false),
+            (Ok(Value::Null), false),
+            (rpc(-32022, json!([1])), false),
+            (rpc(-32022, json!("x")), false),
+            (rpc(-32022, Value::Null), false),
             (rpc(-32601, Value::Null), false),
             (rpc(-32602, Value::Null), false),
             (rpc(-32000, Value::Null), false),

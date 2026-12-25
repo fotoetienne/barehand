@@ -1123,7 +1123,7 @@ fn read_secret_line() -> std::io::Result<String> {
 fn login(service: &str) -> i32 {
     eprintln!("API key for {service}:");
     store_secret("key", read_secret_line(), |home, key| {
-        barehand::auth::save_api_key(home, service, key)
+        barehand::auth::save_api_key(home, service, key.trim())
     })
 }
 
@@ -1141,6 +1141,9 @@ fn set_secret(name: &str) -> i32 {
         false => std::io::read_to_string(std::io::stdin()),
     };
     store_secret("value", value, |home, value| {
+        // The end of the line is not a part of it, but a space can be.
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        let value = value.strip_suffix('\r').unwrap_or(value);
         barehand::auth::save_mcp_secret(home, name, value)
     })
 }
@@ -1162,7 +1165,7 @@ fn store_secret(
             return 1;
         }
     };
-    match save(&barehand_home(), secret.trim()) {
+    match save(&barehand_home(), &secret) {
         Ok(path) => {
             eprintln!("barehand: saved to {}", path.display());
             0

@@ -194,7 +194,7 @@ barehand mcp call files list_directory '{"path": "/srv/docs"}'
 barehand mcp call files write_file - < arguments.json
 ```
 
-- `${VAR}` in `headers` and `env`, but not in `url`, `command`, or `args`, stands for a variable of the environment. If the shell of the model does not have it, for example because of `shell_environment_policy`, store the value with `barehand mcp set-secret VAR`, which asks for it without showing it. One with several lines can be piped in.
+- `${VAR}` in `headers` and `env`, but not in `url`, `command`, or `args`, stands for a variable of the environment. If the shell of the model does not have it, for example because of `shell_environment_policy`, store the value with `barehand mcp set-secret VAR`, which asks for it without showing it. One with several lines can be piped in. Spaces are kept.
 - `barehand mcp` prints `${VAR}` in place of such a value, wherever the server sends it. That keeps it out of the transcript, but is not a security boundary: the model runs commands as you, so it can read `config.json`, `$BAREHAND_HOME/auth.json`, and, unless you set `shell_environment_policy`, the whole environment.
 - A server that is a program is started for each call and ended after it, so it keeps nothing from one call to the next. It gets basic variables such as `PATH` and `HOME`, and otherwise only what is in its `env`.
 - It is started in the current directory, and some programs run code that they find there: `npx` prefers a package in the project's `node_modules` to the one it would download. That code gets the `env` of the server. If you work in projects that you do not trust, install the server and use its absolute path as `command`.

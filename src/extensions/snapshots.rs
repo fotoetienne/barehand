@@ -29,6 +29,7 @@ mod restore;
 use restore::{Job, Seen};
 
 use crate::agent::{Agent, AgentError};
+use crate::bash::shell_word;
 use crate::events::{AgentEvent, SNAPSHOT_FAILED};
 use crate::resume::{earlier_sessions, format_age};
 use crate::session::{
@@ -1527,15 +1528,6 @@ fn indented(names: impl ExactSizeIterator<Item = String>) -> String {
 fn with_reasons(files: &[(String, String)]) -> String {
     let line = |(path, why): &(String, String)| format!("{}: {why}", shown(path));
     indented(files.iter().map(line))
-}
-
-/// `text` as one word for a shell.
-fn shell_word(text: &str) -> String {
-    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
-    if text.chars().all(is_plain) {
-        return text.to_string();
-    }
-    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 impl Changed {

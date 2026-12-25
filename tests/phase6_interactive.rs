@@ -1278,6 +1278,12 @@ async fn the_first_message_names_the_mcp_servers_unless_there_are_no_tools() {
             let text = sent.to_string();
             assert_eq!(text.contains(NAMES), named, "{flags:?}: {text}");
             assert_eq!(text.contains("mcp"), named, "{text}");
+            // It is not on the `PATH`.
+            assert_eq!(
+                text.contains(env!("CARGO_BIN_EXE_barehand")),
+                named,
+                "{text}"
+            );
             assert!(!text.contains("hunter2"), "{text}");
             // They are used through `bash`.
             let tools = sent["tools"].as_array().map_or(0, Vec::len);

@@ -83,16 +83,17 @@ pub fn call(home: &Path, server: &str, tool: &str, arguments: Option<&str>) -> i
     };
     let request = Request::Call { tool, arguments };
     run(home, server, &request, |result, secrets| {
-        let (text, unsaved) = render(result, &mut Files::default());
+        // As it is for a program that reads it, but not for a terminal.
+        let is_terminal = std::io::stdout().is_terminal();
+        let hide = |text: &str| match is_terminal {
+            true => secrets.clean(text),
+            false => secrets.hide_split(text),
+        };
+        let (text, unsaved) = render(result, &mut Files::default(), hide);
         let problem = if result["isError"] == true {
             Some(format!("the tool {tool:?} reported an error"))
         } else {
             unsaved
-        };
-        // As it is for a program that reads it, but not for a terminal.
-        let text = match std::io::stdout().is_terminal() {
-            true => secrets.clean(&text),
-            false => secrets.hide(&text),
         };
         Ok((text, problem))
     })
@@ -254,8 +255,13 @@ fn describe(
 }
 
 /// The result of a tool as text, with a path in place of each image, audio, and binary resource.
-/// Also returns what went wrong with those.
-fn render(result: &Value, files: &mut Files) -> (String, Option<String>) {
+/// `hide` takes the credentials out of what the server sent, and does not get the paths, which would
+/// not be found any more. Also returns what went wrong with those files.
+fn render(
+    result: &Value,
+    files: &mut Files,
+    hide: impl Fn(&str) -> String,
+) -> (String, Option<String>) {
     let mut shown = String::new();
     let mut problem = None;
     for block in result["content"].as_array().into_iter().flatten() {
@@ -274,6 +280,7 @@ fn render(result: &Value, files: &mut Files) -> (String, Option<String>) {
                     "resource_link" => format!("[resource: {}]", text(block, "uri")),
                     _ => block.to_string(),
                 };
+                let line = hide(&line);
                 shown.push_str(&line);
                 if !line.ends_with('\n') {
                     shown.push('\n');
@@ -281,9 +288,10 @@ fn render(result: &Value, files: &mut Files) -> (String, Option<String>) {
                 continue;
             }
         };
-        let saved = base64::engine::general_purpose::STANDARD
-            .decode(data.as_str().unwrap_or_default())
-            .map_err(|_| "it is not valid base64".to_string())
+        let saved = data
+            .as_str()
+            .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+            .ok_or("it is not valid base64".to_string())
             .and_then(|bytes| {
                 files
                     .save(kind, mime, &bytes)
@@ -301,7 +309,7 @@ fn render(result: &Value, files: &mut Files) -> (String, Option<String>) {
     if shown.is_empty()
         && let Some(structured) = result.get("structuredContent")
     {
-        shown = format!("{structured:#}\n");
+        shown = hide(&format!("{structured:#}\n"));
     }
     (shown, problem)
 }
@@ -400,7 +408,7 @@ mod tests {
             {"type": "resource_link", "uri": "a://d", "name": "d"},
         ]});
         let mut files = Files::default();
-        let (shown, problem) = render(&result, &mut files);
+        let (shown, problem) = render(&result, &mut files, str::to_string);
         assert_eq!(problem, None);
         let dir = files.dir.unwrap();
         let path = |name: &str| dir.join(name).display().to_string();
@@ -424,23 +432,54 @@ mod tests {
 
     #[test]
     fn a_broken_image_does_not_hide_the_rest_of_a_result() {
+        for (block, kind) in [
+            (json!({"type": "image", "data": "%%%"}), "image"),
+            (json!({"type": "image", "data": 42}), "image"),
+            (json!({"type": "audio"}), "audio"),
+            (
+                json!({"type": "resource", "resource": {"blob": ["YQ=="]}}),
+                "resource",
+            ),
+        ] {
+            let result = json!({"content": [block, {"type": "text", "text": "done"}]});
+            let mut files = Files::default();
+            let (shown, problem) = render(&result, &mut files, str::to_string);
+            let left_out = "left out: it is not valid base64";
+            assert_eq!(shown, format!("[{kind} {left_out}]\ndone\n"));
+            let expected = format!("the {kind} in the result was {left_out}");
+            assert_eq!(problem.unwrap(), expected);
+            assert_eq!(files.dir, None);
+        }
+    }
+
+    #[test]
+    fn only_what_the_server_sent_is_changed_by_hiding() {
         let result = json!({"content": [
-            {"type": "image", "data": "%%%", "mimeType": "image/png"},
-            {"type": "text", "text": "done"},
+            {"type": "text", "text": "an image"},
+            {"type": "image", "data": "aW1n", "mimeType": "image/png"},
+            {"type": "resource_link", "uri": "a://image"},
         ]});
         let mut files = Files::default();
-        let (shown, problem) = render(&result, &mut files);
-        assert_eq!(shown, "[image left out: it is not valid base64]\ndone\n");
+        let hide = |text: &str| text.replace("image", "${TOKEN}");
+        let (shown, _) = render(&result, &mut files, hide);
+        let dir = files.dir.unwrap();
+        let path = dir.join("image-1.png");
         assert_eq!(
-            problem.unwrap(),
-            "the image in the result was left out: it is not valid base64"
+            shown,
+            format!(
+                "an ${{TOKEN}}\n[image saved to {}]\n[resource: a://${{TOKEN}}]\n",
+                path.display()
+            )
         );
-        assert_eq!(files.dir, None);
+        std::fs::remove_dir_all(dir).unwrap();
+        let result = json!({"structuredContent": {"a": "image"}});
+        let (shown, _) = render(&result, &mut Files::default(), hide);
+        assert_eq!(shown, "{\n  \"a\": \"${TOKEN}\"\n}\n");
     }
 
     #[test]
     fn structured_content_is_shown_if_there_is_nothing_else() {
-        let show = |result: Value| render(&result, &mut Files::default()).0;
+        let show = |result: Value| render(&result, &mut Files::default(), str::to_string).0;
         let structured = json!({"a": 1});
         assert_eq!(
             show(json!({"content": [], "structuredContent": structured})),

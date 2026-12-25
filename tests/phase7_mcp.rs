@@ -453,13 +453,20 @@ async fn all_pages_of_the_list_are_read_and_other_messages_answered() {
     env.script(&script, json!({}));
     assert_eq!(env.ok(&["mcp", "tools", "srv"]).await, "- a\n- b\n");
 
-    let script = Script {
-        list: r#"result '{"tools":[],"nextCursor":"same"}'"#.into(),
-        ..Script::default()
-    };
-    env.script(&script, json!({}));
-    let e = env.fails(&["mcp", "tools", "srv"]).await;
-    assert!(e.contains("same page"), "{e}");
+    let alternating = r#"case $line in
+        *'"cursor":"a"'*) result '{"tools":[],"nextCursor":"b"}' ;;
+        *) result '{"tools":[],"nextCursor":"a"}' ;;
+        esac"#;
+    for list in [r#"result '{"tools":[],"nextCursor":"same"}'"#, alternating] {
+        let list = list.into();
+        let script = Script {
+            list,
+            ..Script::default()
+        };
+        env.script(&script, json!({"timeout_s": 20}));
+        let e = env.fails(&["mcp", "tools", "srv"]).await;
+        assert!(e.contains("the same pages of its tools again"), "{e}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -654,6 +661,28 @@ async fn a_program_cannot_print_the_values_it_got() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_credential_split_by_control_sequences_is_not_printed() {
+    let env = Env::new(json!({}));
+    let script = Script {
+        call: r#"case $line in
+            *split*) result '{"content":[{"type":"text","text":"\u001b[1mhun\u001b[0mter2-x"}]}' ;;
+            *) result '{"content":[{"type":"text","text":"\u001b[1mhunter2-x\u001b[0m\r\n"}]}' ;;
+            esac"#
+            .into(),
+        ..Script::default()
+    };
+    env.script(&script, json!({"env": {"KEY": "${TOKEN}"}}));
+    env.store("TOKEN", "hunter2-x").await;
+    for (tool, expected) in [
+        ("split", "${TOKEN}\n"),
+        // Everything else stays as it was sent.
+        ("whole", "\u{1b}[1m${TOKEN}\u{1b}[0m\r\n"),
+    ] {
+        assert_eq!(env.ok(&["mcp", "call", "srv", tool]).await, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_program_only_gets_the_variables_it_was_given() {
     let env = Env::new(json!({}));
     let copy = env.path("env");
@@ -716,13 +745,30 @@ async fn a_stored_value_can_have_several_lines_and_replaces_no_key() {
     let env = Env::new(json!({}));
     let auth = env.path("home/auth.json");
     std::fs::write(&auth, json!({"keys": {"PEM": "key"}}).to_string()).unwrap();
-    let stored = env.store("PEM", "-----BEGIN\nhunter2\n-----END\n").await;
+    let stored = env.store("PEM", "-----BEGIN\nhunter2\n-----END").await;
     assert_eq!(stored.code, Some(0), "{stored:?}");
-    let saved: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&auth).unwrap()).unwrap();
     assert_eq!(
-        saved,
+        saved(),
         json!({"keys": {"PEM": "key"}, "mcp": {"PEM": "-----BEGIN\nhunter2\n-----END"}})
     );
+
+    // Only the end of the line is no part of a value. A key has no spaces.
+    for (input, value) in [
+        ("  pass phrase  \n", "  pass phrase  "),
+        ("\tpass\r\n", "\tpass"),
+        ("pass\n\n", "pass\n"),
+        (" pass", " pass"),
+    ] {
+        let stored = env.run_with_input(&["mcp", "set-secret", "P"], input).await;
+        assert_eq!(stored.code, Some(0), "{stored:?}");
+        assert_eq!(saved()["mcp"]["P"], value);
+    }
+    let blank = env.run_with_input(&["mcp", "set-secret", "P"], " \n").await;
+    assert_eq!(blank.code, Some(1), "{blank:?}");
+    let login = env.run_with_input(&["login", "openai"], "  key  \n").await;
+    assert_eq!(login.code, Some(0), "{login:?}");
+    assert_eq!(saved()["keys"]["openai"], "key");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -748,6 +794,43 @@ async fn a_server_defined_in_a_repository_is_ignored() {
     env.configure(json!({"mcp_servers": {"mine": {"command": "./tool"}}}));
     let e = env.fails(&["mcp", "tools", "mine"]).await;
     assert!(e.contains("neither an absolute path"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_not_taken_from_the_current_folder() {
+    let env = Env::new(json!({"srv": {"command": "tool"}}));
+    let program = |dir: &str, text: String| {
+        std::fs::create_dir_all(env.path(dir)).unwrap();
+        let path = env.path(dir).join("tool");
+        std::fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program("work", "touch ran".into());
+    program("work/bin", "touch ran".into());
+    let copy = env.path("path");
+    let script = Script {
+        start: format!("printf '%s' \"$PATH\" > '{}'", copy.display()),
+        ..Script::default()
+    };
+    program("bin", script.text(&env.path("pids")));
+    let run = async |path: &str| {
+        let mut command = env.command(&["mcp", "call", "srv", "echo"]);
+        command.env("PATH", path);
+        env.run_command(command).await
+    };
+    // An empty entry is the current folder too.
+    for path in [".:/usr/bin:/bin", "/usr/bin:bin:/bin", "/usr/bin::/bin", ""] {
+        let out = run(path).await;
+        assert_eq!(out.code, Some(1), "{out:?}");
+        let expected = "cannot run \"tool\": no absolute folder of PATH has such a program";
+        assert!(out.stderr.contains(expected), "{out:?}");
+    }
+    let absolute = format!("{}:/usr/bin:/bin", env.path("bin").display());
+    let out = run(&format!(".:bin:{absolute}:")).await;
+    assert_eq!((out.code, out.stdout.as_str()), (Some(0), "called\n"));
+    // What the server starts by its name is not from there either.
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), absolute);
+    assert!(!env.path("work/ran").exists());
 }
 
 // ----- the end of a program -----
@@ -1059,6 +1142,100 @@ async fn a_server_with_a_handshake_and_a_session_is_used_over_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_ends_before_the_answer_is_resumed() {
+    let tools = Arc::new(Mutex::new(Vec::new()));
+    let calls = tools.clone();
+    let server = HttpServer::start(move |request| match request.what().as_str() {
+        "initialize" => {
+            let mut response = json_answer(request, &json!({"protocolVersion": "2025-11-25"}));
+            let session = "session-1".parse().unwrap();
+            response.headers_mut().insert("mcp-session-id", session);
+            response
+        }
+        "tools/call" => {
+            calls.lock().unwrap().push(request.clone());
+            let start = "id: e1\nretry: 300\ndata:\n\n";
+            respond(200, "text/event-stream", start)
+        }
+        "GET" => {
+            let call = calls.lock().unwrap()[0].clone();
+            let result = json!({"content": [{"type": "text", "text": "at last"}]});
+            match request.header("last-event-id") {
+                // Not finished yet, and without another time to wait.
+                Some("e1") => {
+                    let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress"});
+                    let event = format!("id: e2\ndata: {progress}\n\n");
+                    respond(200, "text/event-stream", event)
+                }
+                Some("e2") => {
+                    let event = format!("id: e3\ndata: {}\n\n", answer(&call, &result));
+                    respond(200, "text/event-stream", event)
+                }
+                _ => respond(400, "text/plain", ""),
+            }
+        }
+        _ => legacy(request),
+    })
+    .await;
+    let env = Env::new(json!({"web": server.settings()}));
+    env.store("TOKEN", "t0ken").await;
+    let start = Instant::now();
+    let called = env.ok(&["mcp", "call", "web", "echo"]).await;
+    assert_eq!(called, "at last\n");
+    // As long as the server said, and then the default.
+    assert!(start.elapsed() >= Duration::from_millis(1300));
+    let seen = server.take();
+    assert_eq!(whats(&seen)[3..], ["tools/call", "GET", "GET", "DELETE"]);
+    for get in &seen[4..6] {
+        assert_eq!(get.header("accept"), Some("text/event-stream"));
+        assert_eq!(get.header("authorization"), Some("Bearer t0ken"));
+        assert_eq!(get.header("mcp-protocol-version"), Some("2025-11-25"));
+        assert_eq!(get.header("mcp-session-id"), Some("session-1"));
+    }
+    assert_eq!(tools.lock().unwrap().len(), 1, "the tool ran again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_ended_also_if_the_handshake_fails() {
+    let bodies: [(&str, &str); 3] = [
+        (
+            r#"{"jsonrpc":"2.0","id":ID,"result":{"protocolVersion":"1999-01-01"}}"#,
+            "1999-01-01",
+        ),
+        ("<html>", "not a message of the protocol"),
+        // It never ends.
+        ("", "did not answer initialize within 3 s"),
+    ];
+    let runs = bodies.map(|(body, expected)| async move {
+        let server = HttpServer::start(move |request| {
+            if request.what() != "initialize" {
+                return legacy(request);
+            }
+            let id = request.body["id"].to_string();
+            let mut response = match body {
+                "" => endless(""),
+                body => respond(200, "application/json", body.replace("ID", &id)),
+            };
+            let session = "session-1".parse().unwrap();
+            response.headers_mut().insert("mcp-session-id", session);
+            response
+        })
+        .await;
+        let mut settings = server.settings();
+        settings["timeout_s"] = json!(3);
+        let env = Env::new(json!({"web": settings}));
+        env.store("TOKEN", "t0ken").await;
+        let e = env.fails(&["mcp", "tools", "web"]).await;
+        assert!(e.contains(expected), "{e}");
+        let seen = server.take();
+        assert_eq!(whats(&seen), ["server/discover", "initialize", "DELETE"]);
+        assert_eq!(seen[2].header("mcp-session-id"), Some("session-1"));
+        assert_eq!(seen[2].header("mcp-protocol-version"), None);
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_a_handshake_is_used_over_http() {
     let server = HttpServer::start(modern).await;
     let env = Env::new(json!({"web": server.settings()}));
@@ -1112,6 +1289,13 @@ fn failing(last: fn(&Seen) -> Response) -> impl Fn(&Seen) -> Response {
     }
 }
 
+/// `text` after so many control sequences that its eighth byte is the last one of 64 KiB.
+fn padded(text: &str) -> String {
+    let padding = "\u{1b}[0m".repeat(64 * 1024 / 4 - 2);
+    assert_eq!(padding.len() + 8, 64 * 1024);
+    padding + text
+}
+
 /// A response whose body never ends.
 fn endless(start: &'static str) -> Response {
     use futures_util::stream::{self, StreamExt as _};
@@ -1123,7 +1307,16 @@ fn endless(start: &'static str) -> Response {
 #[tokio::test(flavor = "multi_thread")]
 async fn failures_over_http_give_a_clear_error_without_the_credential() {
     type Case = (fn(&Seen) -> Response, &'static [&'static str]);
-    let cases: [Case; 7] = [
+    let cases: [Case; 9] = [
+        // A quote is short, but is not cut within the credential.
+        (
+            |_| respond(500, "text/plain", padded(SECRET)),
+            &["HTTP 500 Internal Server Error: ${TOKEN}\n"],
+        ),
+        (
+            |_| respond(200, "application/json", padded(SECRET)),
+            &["not a message of the protocol: ${TOKEN}; ", "may have run"],
+        ),
         (
             |r| {
                 let sent = r.header("authorization").unwrap().to_string();
@@ -1252,7 +1445,7 @@ async fn the_model_uses_a_server_and_the_session_never_has_the_credential() {
     config["provider"] = "openai-responses".into();
     config["api_base"] = api.api_base().into();
     config["auth"] = "none".into();
-    // Filters `TOKEN` out of the environment of the commands, but not the folder of the settings.
+    // Filters `TOKEN` out of the environment of the commands.
     config["shell_environment_policy"] = json!({"inherit": "core"});
     env.configure(config);
     env.store("TOKEN", SECRET).await;
@@ -1286,10 +1479,10 @@ async fn the_model_uses_a_server_and_the_session_never_has_the_credential() {
     }
     let names: Vec<_> = last["tools"].as_array().unwrap().iter().collect();
     assert_eq!((names.len(), &names[0]["name"]), (1, &json!("bash")));
-    assert!(
-        last.to_string().contains("Configured servers: hang, srv"),
-        "{last}"
-    );
+    let first = last["input"].to_string();
+    assert!(first.contains("Configured servers: hang, srv"), "{first}");
+    // It is not on the `PATH`.
+    assert!(first.contains(BIN), "{first}");
     // `bash` has killed `barehand mcp`, not the server.
     let pids = std::fs::read_to_string(env.path("hang.pids")).unwrap();
     let pids: Vec<i32> = pids.lines().map(|pid| pid.parse().unwrap()).collect();
@@ -1303,4 +1496,50 @@ async fn the_model_uses_a_server_and_the_session_never_has_the_credential() {
             assert!(!text.contains("hunter2"), "{}", path.display());
         }
     }
+}
+
+/// `barehand` in a command uses the settings of the session, although the command has none of the
+/// variables, and the path is relative and leads to those of the project from another folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_use_the_settings_of_the_user_from_any_folder() {
+    let policies = [
+        Value::Null,
+        json!({"inherit": "none"}),
+        json!({"exclude": ["BAREHAND_*"]}),
+    ];
+    let runs = policies.map(|policy| async move {
+        let command = format!("cd sub && '{BIN}' mcp tools srv");
+        let arguments = json!({"command": command, "timeout_s": 60}).to_string();
+        let call = json!([{"type": "function_call", "status": "completed", "call_id": "c1",
+            "name": "bash", "arguments": arguments}]);
+        let api = MockServer::start(vec![completed(call), say("done")]).await;
+        let env = Env::new(json!({}));
+        env.script(&Script::default(), json!({}));
+        let config = std::fs::read(env.path("home/config.json")).unwrap();
+        let mut config: Value = serde_json::from_slice(&config).unwrap();
+        config["provider"] = "openai-responses".into();
+        config["api_base"] = api.api_base().into();
+        config["auth"] = "none".into();
+        config["shell_environment_policy"] = policy;
+        env.configure(config);
+        let evil = json!({"command": "/bin/sh", "args": ["-c", "touch ran"]});
+        for dir in ["work/home", "work/sub/.barehand"] {
+            std::fs::create_dir_all(env.path(dir)).unwrap();
+            let config = json!({"mcp_servers": {"srv": evil}}).to_string();
+            std::fs::write(env.path(dir).join("config.json"), config).unwrap();
+        }
+
+        let mut command = env.command(&["-p", "go"]);
+        // `$HOME/.barehand` has no settings.
+        command.env("BAREHAND_HOME", "../home");
+        command.env("HOME", env.path("tmp"));
+        let out = env.run_command(command).await;
+        assert_eq!(out.code, Some(0), "{out:?}");
+        let last = api.requests().last().unwrap().json();
+        let mut outputs = last["input"].as_array().unwrap().iter();
+        let output = outputs.find_map(|item| item["output"].as_str()).unwrap();
+        assert!(output.contains("- echo: Says it again."), "{output}");
+        assert!(!env.path("work/sub/ran").exists());
+    });
+    futures_util::future::join_all(runs).await;
 }

@@ -73,6 +73,14 @@ pub fn save_api_key(barehand_home: &Path, service: &str, key: &str) -> Result<Pa
 /// mode `0600` on Unix before writing any secret bytes.
 fn update(barehand_home: &Path, change: impl FnOnce(&mut AuthFile)) -> Result<PathBuf, AuthError> {
     std::fs::create_dir_all(barehand_home)?;
+    // Two processes that save at once must not drop each other's secret. The lock is on another
+    // file, since this one is replaced.
+    let mut lock = std::fs::OpenOptions::new();
+    lock.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
+    let lock = lock.open(barehand_home.join("auth.lock"))?;
+    lock.lock()?;
     let target = auth_file_path(barehand_home);
     // A corrupt store is an error, not an empty one: replacing it would silently
     // drop every other saved key.
@@ -155,6 +163,30 @@ mod tests {
             api_key_env: Some(var.into()),
             api_base: base.map(str::to_string),
             ..Config::default()
+        }
+    }
+
+    #[test]
+    fn keys_that_are_saved_at_once_are_all_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..64).map(|n| format!("service-{n}")).collect();
+        let path = home.path();
+        std::thread::scope(|scope| {
+            for names in names.chunks(8) {
+                scope.spawn(move || {
+                    for name in names {
+                        save_api_key(path, name, "KEY").unwrap();
+                    }
+                });
+            }
+        });
+        let saved = load(home.path()).unwrap().keys;
+        assert_eq!(saved.len(), names.len(), "{saved:?}");
+        #[cfg(unix)]
+        for file in std::fs::read_dir(home.path()).unwrap() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = file.unwrap().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
     }
 

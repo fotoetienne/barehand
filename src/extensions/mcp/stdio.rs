@@ -7,6 +7,8 @@
 //! this process can end it.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::process::Stdio as Io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,7 +21,7 @@ use tokio::time::{sleep, timeout};
 
 use super::MAX_MESSAGE_BYTES;
 use super::client::{Failure, Incoming, reply};
-use crate::bash::ProcessGroupGuard;
+use crate::bash::{ProcessGroupGuard, find_in_path_with_cwd, join_group, own_group};
 use crate::shellenv::CORE_ENV_KEYS;
 
 /// Hidden (not in `--help`): the binary runs [`watch`] when this is its first argument.
@@ -70,14 +72,20 @@ impl Stdio {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
+        let path = std::env::var_os("PATH").map(|path| absolute_only(&path));
+        let program = find_program(command, env.get("PATH").map(OsStr::new).or(path.as_deref()))
+            .ok_or(format!(
+                "cannot run {command:?}: no absolute folder of PATH has such a program"
+            ))?;
         let watcher = std::env::current_exe().and_then(|barehand| {
-            Command::new(barehand)
+            let mut watcher = Command::new(barehand);
+            watcher
                 .arg(WATCH_ARG)
                 .stdin(Io::piped())
                 .stdout(Io::null())
-                .stderr(Io::null())
-                .process_group(0)
-                .spawn()
+                .stderr(Io::null());
+            own_group(watcher.as_std_mut());
+            watcher.spawn()
         });
         let watcher = watcher.map_err(|e| format!("cannot run barehand to watch it: {e}"))?;
         let group = ProcessGroupGuard::new(watcher.id());
@@ -88,15 +96,18 @@ impl Stdio {
         let inherited = CORE_ENV_KEYS
             .iter()
             .filter_map(|key| Some((key, std::env::var_os(key)?)));
-        let mut server = Command::new(command)
+        let mut server = Command::new(program);
+        server
             .args(args)
             .env_clear()
             .envs(inherited)
+            .envs(path.map(|path| ("PATH", path)))
             .envs(env)
             .stdin(Io::piped())
             .stdout(Io::piped())
-            .stderr(Io::piped())
-            .process_group(leader)
+            .stderr(Io::piped());
+        join_group(server.as_std_mut(), leader);
+        let mut server = server
             .spawn()
             .map_err(|e| format!("cannot run {command:?}: {e}"))?;
         let (Some(mut stdin), Some(stdout), Some(stderr)) = (
@@ -245,6 +256,20 @@ impl Stdio {
         let _ = self.watcher.wait().await;
         self.group.disarm();
     }
+}
+
+/// The entries of `path` that do not depend on the current directory, which can be a project.
+fn absolute_only(path: &OsStr) -> OsString {
+    let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+    std::env::join_paths(dirs).expect("they were joined before")
+}
+
+/// The file of the program `command`. A name is only looked up in the absolute entries of `path`.
+fn find_program(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    if command.contains('/') {
+        return Some(command.into());
+    }
+    find_in_path_with_cwd(command, path.unwrap_or(OsStr::new("/usr/bin:/bin")), None)
 }
 
 async fn read_log(mut stderr: ChildStderr, log: Arc<Mutex<Log>>) {

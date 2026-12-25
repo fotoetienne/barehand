@@ -20,8 +20,13 @@ const SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const METHOD: HeaderName = HeaderName::from_static("mcp-method");
 const NAME: HeaderName = HeaderName::from_static("mcp-name");
 
-/// How much of an error that is not one of the protocol is read.
-const MAX_ERROR_BYTES: usize = 64 * 1024;
+const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
+
+/// How long to wait before a stream is resumed, if the server does not say.
+const RESUME_AFTER: Duration = Duration::from_secs(1);
+
+/// The shortest such time, whatever the server says.
+const MIN_RESUME_AFTER: Duration = Duration::from_millis(100);
 
 /// How long the server may take to hear that the session is over.
 const END_LIMIT: Duration = Duration::from_secs(2);
@@ -106,23 +111,16 @@ impl Http {
             session.set_sensitive(true);
             self.session = Some(session);
         }
-        let kind = response.headers().get(CONTENT_TYPE);
-        let kind = kind.and_then(|v| v.to_str().ok()).unwrap_or_default();
-        let kind = kind.split(';').next().unwrap_or_default().trim();
-        match kind.to_ascii_lowercase().as_str() {
+        match content_type(&response).as_str() {
             "application/json" => {
-                let (body, whole) = read(response, MAX_MESSAGE_BYTES).await?;
-                if !whole {
-                    return Err(too_long());
-                }
-                let mut messages = Incoming::parse(&body)?;
+                let mut messages = Incoming::parse(&read(response).await?)?;
                 messages.retain(|message| answers(message, id));
                 match messages.pop() {
                     Some(Incoming::Answer { outcome, .. }) => outcome,
                     _ => Err(no_answer()),
                 }
             }
-            "text/event-stream" => self.follow(version, id, response).await,
+            EVENTS => self.follow(version, id, response).await,
             "" => Err(no_answer()),
             other => Err(Failure::Unusable(format!(
                 "answered with {other:?} instead of JSON"
@@ -130,42 +128,69 @@ impl Http {
         }
     }
 
-    /// Reads the stream of events in `response` up to the answer to the request `id`.
+    /// Reads the stream of events in `response` up to the answer to the request `id`. If the stream
+    /// ends before that, goes on with the rest of it in a new one, if the server can do that.
     async fn follow(
         &self,
         version: Option<&'static str>,
         id: u64,
-        response: Response,
+        mut response: Response,
     ) -> Result<Value, Failure> {
+        let mut last_event = None;
         // The caller has a limit for all of it.
-        let stream = response.bytes_stream();
-        let mut events = SseReader::new(stream, self.timeout, CancellationToken::new())
-            .max_line(MAX_MESSAGE_BYTES);
         loop {
-            let event = events.next_frame().await.map_err(|e| match e {
-                SseError::LineTooLong(_) => too_long(),
-                SseError::Stream(e) => lost(e),
-                SseError::IdleTimeout(_) | SseError::Cancelled => Failure::Timeout,
-            })?;
-            let Some(event) = event else {
-                return Err(no_answer());
+            let stream = response.bytes_stream();
+            let mut events = SseReader::new(stream, self.timeout, CancellationToken::new())
+                .max_line(MAX_MESSAGE_BYTES);
+            let end = loop {
+                let event = match events.next_frame().await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break no_answer(),
+                    Err(SseError::Stream(e)) => break lost(e),
+                    Err(SseError::LineTooLong(_)) => return Err(too_long()),
+                    Err(SseError::IdleTimeout(_) | SseError::Cancelled) => {
+                        return Err(Failure::Timeout);
+                    }
+                };
+                // Without data it only gives the event an id.
+                if event.data.trim().is_empty() || event.event.is_some_and(|e| e != "message") {
+                    continue;
+                }
+                for message in Incoming::parse(event.data.as_bytes())? {
+                    if answers(&message, id)
+                        && let Incoming::Answer { outcome, .. } = message
+                    {
+                        return outcome;
+                    }
+                    if let Incoming::Request { id, method } = message {
+                        // If this fails, the server does not get on with the request either.
+                        let _ = self.post(self.headers(version), &reply(&id, &method)).await;
+                    }
+                }
             };
-            // Without data it only gives the event an id.
-            if event.data.trim().is_empty() || event.event.is_some_and(|e| e != "message") {
-                continue;
-            }
-            for message in Incoming::parse(event.data.as_bytes())? {
-                if answers(&message, id)
-                    && let Incoming::Answer { outcome, .. } = message
-                {
-                    return outcome;
-                }
-                if let Incoming::Request { id, method } = message {
-                    // If this fails, the server does not get on with the request either.
-                    let _ = self.post(self.headers(version), &reply(&id, &method)).await;
-                }
-            }
+            last_event = events.last_event_id().map(str::to_string).or(last_event);
+            let Some(last_event) = &last_event else {
+                return Err(end);
+            };
+            let wait = events.retry().unwrap_or(RESUME_AFTER);
+            tokio::time::sleep(wait.max(MIN_RESUME_AFTER)).await;
+            response = self.resume(version, last_event).await.ok_or(end)?;
         }
+    }
+
+    /// The events of a stream after `last_event`. `None` if the server does not have them, which
+    /// is always so without a handshake.
+    async fn resume(&self, version: Option<&'static str>, last_event: &str) -> Option<Response> {
+        if version == Some(MODERN) {
+            return None;
+        }
+        let mut headers = self.headers(version);
+        headers.insert(ACCEPT, HeaderValue::from_static(EVENTS));
+        let last_event = HeaderValue::from_bytes(last_event.as_bytes()).ok()?;
+        headers.insert(LAST_EVENT_ID, last_event);
+        let request = self.client.get(self.url.clone()).headers(headers);
+        let response = request.send().await.ok()?;
+        (response.status().is_success() && content_type(&response) == EVENTS).then_some(response)
     }
 
     /// Sends a message that has no answer.
@@ -173,25 +198,35 @@ impl Http {
         let _ = self.post(self.headers(Some(version)), message).await;
     }
 
-    /// Tells a server with a session that it is over, and that the request `unanswered` is not
-    /// needed any more. For any other server, closing the connection says so.
+    /// Tells a server with a session that it is over, also if the handshake was not completed, and
+    /// that the request `unanswered` is not needed any more. For any other server, closing the
+    /// connection says so.
     pub(super) async fn end(&self, version: Option<&'static str>, unanswered: Option<u64>) {
-        let Some(version) = version.filter(|v| *v != MODERN) else {
-            return;
-        };
         let farewell = async {
-            if let Some(id) = unanswered {
+            if let Some(id) = unanswered
+                && let Some(version) = version.filter(|v| *v != MODERN)
+            {
                 let cancelled = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
                     "params": {"requestId": id}});
                 self.notify(version, &cancelled).await;
             }
             if self.session.is_some() {
                 let request = self.client.delete(self.url.clone());
-                let _ = request.headers(self.headers(Some(version))).send().await;
+                let _ = request.headers(self.headers(version)).send().await;
             }
         };
         let _ = tokio::time::timeout(END_LIMIT, farewell).await;
     }
+}
+
+const EVENTS: &str = "text/event-stream";
+
+/// The type of the body, without parameters.
+fn content_type(response: &Response) -> String {
+    let kind = response.headers().get(CONTENT_TYPE);
+    let kind = kind.and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    kind.to_ascii_lowercase()
 }
 
 /// Whether `message` is the answer to the request `id`, or an error that names no request.
@@ -226,19 +261,17 @@ fn cause(e: reqwest::Error) -> String {
     cause.to_string()
 }
 
-/// The body of `response`, or the start of it if it has more than `max` bytes. Also returns whether
-/// that is all.
-async fn read(mut response: Response, max: usize) -> Result<(Vec<u8>, bool), Failure> {
+/// The whole body of `response`.
+async fn read(mut response: Response) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-            Ok(None) => return Ok((body, true)),
+            Ok(None) => return Ok(body),
             Err(e) => return Err(lost(e)),
         }
-        if body.len() > max {
-            body.truncate(max);
-            return Ok((body, false));
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err(too_long());
         }
     }
 }
@@ -258,8 +291,8 @@ async fn error(response: Response) -> Failure {
             ),
         };
     }
-    let body = read(response, MAX_ERROR_BYTES).await;
-    let body = body.map(|(body, _)| body).unwrap_or_default();
+    // Not only a part, which could end within a credential.
+    let body = read(response).await.unwrap_or_default();
     let mut messages = Incoming::parse(&body).unwrap_or_default();
     match messages.pop() {
         Some(Incoming::Answer {

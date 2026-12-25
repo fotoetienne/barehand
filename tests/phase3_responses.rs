@@ -92,6 +92,15 @@ async fn an_overlong_event_of_short_lines_is_an_error() {
     assert_eq!(read(3).await.unwrap().len(), 1);
     let err = read(5).await.unwrap_err();
     assert!(matches!(err, SseError::LineTooLong(_)), "{err:?}");
+    // Also if the stream ends before the end of the last line, whose length alone is allowed.
+    let at_eof = |lines: usize| {
+        let text = line.repeat(lines).trim_end().to_string().into_bytes();
+        let stream = stream::iter([Ok::<_, Infallible>(text)]);
+        collect_frames(stream, LONG, CancellationToken::new())
+    };
+    assert_eq!(at_eof(3).await.unwrap().len(), 1);
+    let err = at_eof(4).await.unwrap_err();
+    assert!(matches!(err, SseError::LineTooLong(_)), "{err:?}");
 }
 
 #[test]

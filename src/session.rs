@@ -1313,9 +1313,10 @@ pub fn build_context_block_in(
 fn mcp_section(cfg: &Config) -> Option<String> {
     let names: Vec<&str> = cfg.mcp_servers.keys().map(String::as_str).collect();
     (!names.is_empty()).then(|| {
+        let barehand = crate::bash::own_name(cfg);
         format!(
-            "<mcp_servers>\nConfigured servers: {}\nInvoke via: `barehand mcp tools <server>`, \
-             `barehand mcp tools <server> <tool>`, `barehand mcp call <server> <tool> '<json>'` \
+            "<mcp_servers>\nConfigured servers: {}\nInvoke via: `{barehand} mcp tools <server>`, \
+             `{barehand} mcp tools <server> <tool>`, `{barehand} mcp call <server> <tool> '<json>'` \
              (`-` instead of the JSON reads it from stdin)\n</mcp_servers>",
             names.join(", ")
         )

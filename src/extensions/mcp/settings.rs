@@ -279,14 +279,6 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
             let raw = value
                 .as_str()
                 .ok_or_else(|| format!("{key}.{name} is not a string"))?;
-            if !raw.contains("${") && names_credential(name) {
-                // Also the token alone in `Bearer <token>`.
-                for part in raw.split_whitespace().chain([raw]) {
-                    if !is_ordinary(part) {
-                        self.hide(part);
-                    }
-                }
-            }
             let value = self.expand(raw).map_err(|e| match e {
                 Unexpanded::Syntax => format!(
                     "{key}.{name} has a ${{ that does not start the name of a variable like ${{VAR}}"
@@ -294,9 +286,42 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
                 Unexpanded::Variable(e) => e,
             })?;
             self.hide_passwords(&value);
+            if names_credential(name) {
+                self.hide_literals(raw);
+            }
             map.insert(name.clone(), value);
         }
         Ok(map)
+    }
+
+    /// Notes what the credential `raw` has besides variables, whose values are noted already.
+    fn hide_literals(&mut self, raw: &str) {
+        static VARIABLE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\$\{\w+\}").expect("a valid pattern"));
+        if !VARIABLE.is_match(raw) && !is_ordinary(raw) {
+            self.hide(raw);
+        }
+        // Also the token alone in `Bearer <token>`.
+        for part in raw.split_whitespace() {
+            if !VARIABLE.is_match(part) {
+                if !is_ordinary(part) {
+                    self.hide(part);
+                }
+                continue;
+            }
+            let mut has_literals = false;
+            for literal in VARIABLE.split(part) {
+                let word = literal.trim_matches(|c: char| !c.is_alphanumeric());
+                has_literals |= !word.is_empty();
+                if !is_ordinary(word) {
+                    self.hide(word);
+                }
+            }
+            // One that looks like a word, as `user` in `user:${PASSWORD}`, at least there.
+            if has_literals && let Ok(whole) = self.expand(part) {
+                self.hide(&whole);
+            }
+        }
     }
 
     /// `text` with the value in place of each `${VAR}`. Nothing in a value is replaced again.
@@ -356,6 +381,12 @@ fn is_ordinary(value: &str) -> bool {
             }))
 }
 
+/// Whether other texts have `value` too: a short one, or a word whose replacement would leave
+/// invalid JSON behind.
+fn is_common(value: &str) -> bool {
+    matches!(value, "true" | "false" | "null") || value.chars().count() < MIN_SECRET_CHARS
+}
+
 /// Printed in place of a credential that has no name.
 const HIDDEN: &str = "<redacted>";
 
@@ -373,9 +404,7 @@ impl Secrets {
         let mut shown = BTreeMap::new();
         for (value, instead) in values {
             let value = value.trim();
-            // The words would leave invalid JSON behind.
-            let is_word = matches!(value, "true" | "false" | "null");
-            if is_word || value.chars().count() < MIN_SECRET_CHARS {
+            if is_common(value) {
                 continue;
             }
             // A private key can also appear line by line, and `clean` changes the ends of lines.
@@ -383,6 +412,10 @@ impl Secrets {
             let lines = clean.lines().map(str::trim);
             let lines = lines.filter(|line| line.len() >= MIN_TOKEN_CHARS);
             for part in [value, &clean].into_iter().chain(lines) {
+                // Of control sequences nothing is left, which would match everywhere.
+                if is_common(part.trim()) {
+                    continue;
+                }
                 for spelling in spellings(part) {
                     shown.entry(spelling).or_insert_with(|| instead.clone());
                 }
@@ -414,6 +447,20 @@ impl Secrets {
                 })
                 .into_owned(),
             None => text.to_string(),
+        }
+    }
+
+    /// [`hide`](Self::hide) for a text that otherwise stays as it is. Only if control sequences
+    /// split a credential, which a terminal would show whole, they are taken out.
+    pub(super) fn hide_split(&self, text: &str) -> String {
+        let is_split = self.pattern.as_ref().is_some_and(|pattern| {
+            // Without those that `hide` finds.
+            let others = pattern.replace_all(text, "\u{fffd}");
+            pattern.is_match(&sanitize(&others))
+        });
+        match is_split {
+            true => self.clean(text),
+            false => self.hide(text),
         }
     }
 
@@ -639,6 +686,60 @@ mod tests {
             secrets.hide("postgres 17 at postgres://postgres:postgres@h/db"),
             "postgres 17 at postgres://postgres:<redacted>@h/db"
         );
+    }
+
+    #[test]
+    fn literal_parts_around_a_variable_are_hidden_too() {
+        let headers = json!({"Authorization": "Bearer static-secret:${TOKEN}",
+            "X-Api-Key": "s3cret-1:${TOKEN}", "Cookie": "user:${WORD}", "X-Token": "(${TOKEN})"});
+        let secrets = parse(json!({"url": "https://h", "headers": headers}))
+            .unwrap()
+            .secrets;
+        for (text, shown) in [
+            ("got (hunter2/x)", "got (${TOKEN})"),
+            (
+                "got Bearer static-secret:hunter2/x",
+                "got Bearer <redacted>",
+            ),
+            ("got s3cret-1:hunter2/x", "got <redacted>"),
+            ("got s3cret-1", "got <redacted>"),
+            ("got user:oauth", "got <redacted>"),
+            // The variables alone, and the words in other texts.
+            ("Bearer hunter2/x", "Bearer ${TOKEN}"),
+            (
+                "user: Bearer of static-secret",
+                "user: Bearer of static-secret",
+            ),
+        ] {
+            assert_eq!(secrets.hide(text), shown);
+        }
+    }
+
+    #[test]
+    fn a_value_of_control_sequences_changes_nothing_else() {
+        for value in [
+            "\x1b[31m",
+            "\x1b[31m\x1b[0mab",
+            "\u{202e}\u{202e}\u{202e}\u{202e}",
+        ] {
+            let secrets = Secrets::new(vec![(value.into(), "${A}".into())]).unwrap();
+            assert_eq!(secrets.clean("abc"), "abc");
+            assert_eq!(secrets.hide(&format!("x{value}y")), "x${A}y");
+        }
+    }
+
+    #[test]
+    fn control_sequences_stay_unless_they_split_a_credential() {
+        let secrets = Secrets::new(vec![("hunter2/x".into(), "${TOKEN}".into())]).unwrap();
+        for (text, shown) in [
+            ("\x1b[1mbold\x1b[0m\r\n", "\x1b[1mbold\x1b[0m\r\n"),
+            ("\x1b[1mhunter2/x\x1b[0m", "\x1b[1m${TOKEN}\x1b[0m"),
+            ("\x1b[1mhun\x1b[0mter2/x", "${TOKEN}"),
+            // The first one is within a sequence that a terminal does not show.
+            ("\x1b]0;hunter2/x\x07 hun\x1b[0mter2/x", " ${TOKEN}"),
+        ] {
+            assert_eq!(secrets.hide_split(text), shown);
+        }
     }
 
     #[test]

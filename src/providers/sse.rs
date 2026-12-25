@@ -49,6 +49,10 @@ pub struct SseReader<S> {
     current_event: Option<String>,
     /// The data lines of the event so far, with a newline between them.
     data: Option<String>,
+    /// From the `id` field of the event so far.
+    id: Option<String>,
+    last_id: Option<String>,
+    retry: Option<Duration>,
     max_line: usize,
 }
 
@@ -70,6 +74,9 @@ where
             eof: false,
             current_event: None,
             data: None,
+            id: None,
+            last_id: None,
+            retry: None,
             max_line: MAX_LINE_BYTES,
         }
     }
@@ -81,6 +88,16 @@ where
         self
     }
 
+    /// The id of the last event that has arrived whole, with which its stream can be resumed.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// How long the server wants the client to wait before it resumes the stream.
+    pub fn retry(&self) -> Option<Duration> {
+        self.retry
+    }
+
     /// Next frame, or `Ok(None)` once the stream has ended and been flushed.
     pub async fn next_frame(&mut self) -> Result<Option<SseFrame>, SseError<E>> {
         loop {
@@ -88,7 +105,7 @@ where
                 return Ok(Some(frame));
             }
             if self.eof {
-                return Ok(self.flush_eof());
+                return self.flush_eof();
             }
             self.read_chunk().await?;
         }
@@ -149,24 +166,31 @@ where
             if let Some(frame) = self.process_line(&line) {
                 return Ok(Some(frame));
             }
-            if self.data.as_ref().is_some_and(|d| d.len() > self.max_line) {
-                return Err(SseError::LineTooLong(self.max_line));
-            }
+            self.check_event()?;
+        }
+    }
+
+    /// `Err` if the event so far is too long.
+    fn check_event(&self) -> Result<(), SseError<E>> {
+        match &self.data {
+            Some(data) if data.len() > self.max_line => Err(SseError::LineTooLong(self.max_line)),
+            _ => Ok(()),
         }
     }
 
     /// At EOF: treat an unterminated last line as a line, then flush data.
-    fn flush_eof(&mut self) -> Option<SseFrame> {
+    fn flush_eof(&mut self) -> Result<Option<SseFrame>, SseError<E>> {
         if self.cursor < self.buf.len() {
             let line = self.buf[self.cursor..].to_vec();
             self.cursor = self.buf.len();
             self.scanned = 0;
             if let Some(frame) = self.process_line(&line) {
-                return Some(frame);
+                return Ok(Some(frame));
             }
+            self.check_event()?;
         }
         let event = self.current_event.take();
-        self.take_frame(event)
+        Ok(self.take_frame(event))
     }
 
     fn take_frame(&mut self, event: Option<String>) -> Option<SseFrame> {
@@ -177,6 +201,7 @@ where
     fn process_line(&mut self, raw: &[u8]) -> Option<SseFrame> {
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.is_empty() {
+            self.last_id.clone_from(&self.id);
             let event = self.current_event.take();
             return self.take_frame(event);
         }
@@ -198,6 +223,10 @@ where
                 }
                 None => self.data = Some(value.to_string()),
             },
+            "id" if !value.contains('\0') => self.id = Some(value.to_string()),
+            "retry" if value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.retry = value.parse().ok().map(Duration::from_millis);
+            }
             _ => {}
         }
         None
