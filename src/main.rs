@@ -3,7 +3,7 @@ mod docs;
 mod skill;
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,6 +15,7 @@ use barehand::cli::{
 };
 use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
+use barehand::extensions::mcp;
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::StreamEvent;
 use barehand::providers::client::{RootSource, build_client_with_diagnostics};
@@ -285,6 +286,36 @@ enum Cmd {
     /// List skills, or install the one that teaches other agents to use barehand.
     #[command(subcommand)]
     Skill(SkillCmd),
+    /// Use the tools of the MCP servers in $BAREHAND_HOME/config.json (`mcp_servers`).
+    #[command(subcommand)]
+    Mcp(McpCmd),
+}
+
+#[derive(Clone, Subcommand)]
+enum McpCmd {
+    /// List the tools of a server, or print the whole description and input schema of one.
+    Tools {
+        /// The name of the server in the configuration.
+        server: String,
+        /// Only this tool.
+        tool: Option<String>,
+    },
+    /// Call a tool and print its result. Images and audio are saved to files, whose paths are
+    /// printed.
+    Call {
+        /// The name of the server in the configuration.
+        server: String,
+        tool: String,
+        /// The arguments, as a JSON object [default: {}].
+        json: Option<String>,
+    },
+    /// Store the value of a `${NAME}` in the settings of a server, in $BAREHAND_HOME/auth.json. It
+    /// is asked for without echo, or read from stdin, and used where the environment has no
+    /// variable of this name.
+    SetSecret {
+        /// The name of the variable.
+        name: String,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -440,24 +471,6 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         warn(&w);
     }
     cfg.validate().map_err(|e| e.to_string())
-}
-
-/// A warning for each setting in `cfg` that is accepted but has no effect in this version. Names
-/// the keys only: the values can hold credentials.
-fn unsupported_warnings(cfg: &Config) -> Vec<String> {
-    let settings = [(
-        // Without tools the servers would not be used anyway.
-        !cfg.mcp_servers.is_empty() && !cfg.no_tools,
-        "MCP servers",
-        "mcp_servers",
-    )];
-    settings
-        .into_iter()
-        .filter(|(is_set, ..)| *is_set)
-        .map(|(_, feature, key)| {
-            format!("this version does not support {feature}: the setting {key} has no effect")
-        })
-        .collect()
 }
 
 /// Names the custom headers of the configuration `cfg` if the preset in `cli` sends them to
@@ -670,9 +683,6 @@ fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Co
     }
     let mut cfg = loaded.config;
     apply_overrides(&mut cfg, cli)?;
-    for w in unsupported_warnings(&cfg) {
-        say(&format!("warning: {w}"));
-    }
     Ok(cfg)
 }
 
@@ -1111,18 +1121,34 @@ fn read_secret_line() -> std::io::Result<String> {
 
 fn login(service: &str) -> i32 {
     eprintln!("API key for {service}:");
-    let key = match read_secret_line() {
-        Ok(k) if !k.trim().is_empty() => k,
+    store_secret(service, "key")
+}
+
+/// Stores the value of the variable `name` for the MCP servers.
+fn set_secret(name: &str) -> i32 {
+    if !mcp::is_variable_name(name) {
+        // Not echoed: it may be the value.
+        eprintln!("barehand: that is not the name of a variable (letters, digits, and _)");
+        return 1;
+    }
+    eprintln!("Value of {name}:");
+    store_secret(name, "value")
+}
+
+/// Reads a secret, which messages call `what`, and stores it as `name` in `auth.json`.
+fn store_secret(name: &str, what: &str) -> i32 {
+    let secret = match read_secret_line() {
+        Ok(s) if !s.trim().is_empty() => s,
         Err(e) => {
-            eprintln!("barehand: cannot read the key: {e}");
+            eprintln!("barehand: cannot read the {what}: {e}");
             return 1;
         }
         Ok(_) => {
-            eprintln!("barehand: no key read from stdin");
+            eprintln!("barehand: no {what} read from stdin");
             return 1;
         }
     };
-    match barehand::auth::save_api_key(&barehand_home(), service, key.trim()) {
+    match barehand::auth::save_api_key(&barehand_home(), name, secret.trim()) {
         Ok(path) => {
             eprintln!("barehand: saved to {}", path.display());
             0
@@ -1150,7 +1176,6 @@ fn run_interactive(cli: Cli) -> i32 {
     let expanded = OnceLock::new();
     // The configuration is loaded more than once for a session.
     let headers_warned = Cell::new(false);
-    let unsupported_warned = RefCell::new(Vec::new());
     run(barehand::cli::Options {
         home,
         start,
@@ -1194,15 +1219,6 @@ fn run_interactive(cli: Cli) -> i32 {
             }
             let mut cfg = loaded.config;
             apply_overrides(&mut cfg, &flags)?;
-            if !looking {
-                let mut warned = unsupported_warned.borrow_mut();
-                for w in unsupported_warnings(&cfg) {
-                    if !warned.contains(&w) {
-                        warn(&w);
-                        warned.push(w);
-                    }
-                }
-            }
             Ok(cfg)
         }),
     })
@@ -1210,9 +1226,13 @@ fn run_interactive(cli: Cli) -> i32 {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some(TLS_CHECK_ARG) {
-        let url = args.next().unwrap_or_else(|| TLS_CHECK_DEFAULT_URL.into());
-        std::process::exit(tls_check(&url));
+    match args.next().as_deref() {
+        Some(TLS_CHECK_ARG) => {
+            let url = args.next().unwrap_or_else(|| TLS_CHECK_DEFAULT_URL.into());
+            std::process::exit(tls_check(&url));
+        }
+        Some(mcp::WATCH_ARG) => std::process::exit(mcp::watch()),
+        _ => {}
     }
     // Usage errors exit 1; exit code 2 is reserved for bounded stops.
     let mut cli = match Cli::try_parse() {
@@ -1273,6 +1293,13 @@ fn main() {
             dir,
             force,
         })) => std::process::exit(skill::install(*project, dir.clone(), *force)),
+        Some(Cmd::Mcp(McpCmd::Tools { server, tool })) => {
+            std::process::exit(mcp::tools(&barehand_home(), server, tool.as_deref()))
+        }
+        Some(Cmd::Mcp(McpCmd::Call { server, tool, json })) => {
+            std::process::exit(mcp::call(&barehand_home(), server, tool, json.as_deref()))
+        }
+        Some(Cmd::Mcp(McpCmd::SetSecret { name })) => std::process::exit(set_secret(name)),
         None => {}
     }
     if cli.rpc && std::io::stdin().is_terminal() {

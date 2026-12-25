@@ -13,7 +13,8 @@ use crate::config::Config;
 pub enum AuthError {
     #[error("I/O error accessing auth store: {0}")]
     Io(#[from] std::io::Error),
-    #[error("invalid JSON in auth store: {0}")]
+    // Not the message, which may quote a key.
+    #[error("invalid JSON in auth store (line {}, column {})", .0.line(), .0.column())]
     Json(#[from] serde_json::Error),
     #[error("missing API key (set {env_var} or run `barehand login {service}`)")]
     MissingKey { env_var: String, service: String },
@@ -27,6 +28,18 @@ pub struct AuthFile {
 
 pub fn auth_file_path(barehand_home: &Path) -> PathBuf {
     barehand_home.join("auth.json")
+}
+
+/// The value saved under `name` by [`save_api_key`], unless it is blank.
+#[cfg(feature = "cli")]
+pub(crate) fn stored_value(barehand_home: &Path, name: &str) -> Result<Option<String>, AuthError> {
+    let raw = match std::fs::read_to_string(auth_file_path(barehand_home)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AuthError::Io(e)),
+    };
+    let mut auth: AuthFile = serde_json::from_str(&raw)?;
+    Ok(auth.keys.remove(name).filter(|v| !v.trim().is_empty()))
 }
 
 /// Atomically writes `$BAREHAND_HOME/auth.json` creating the temporary file with

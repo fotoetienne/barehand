@@ -2117,7 +2117,7 @@ fn session_dir(home: &Path, session: &str) -> Result<PathBuf, String> {
 
 /// Writes the output of a command that only reads to stdout, or its error to stderr. Returns the
 /// exit code.
-fn print_result(result: Result<Vec<u8>, String>) -> i32 {
+pub(crate) fn print_result(result: Result<Vec<u8>, String>) -> i32 {
     use std::io::Write;
     let bytes = match result {
         Ok(bytes) => bytes,

@@ -32,7 +32,7 @@ pub enum SseError<E: std::error::Error + 'static> {
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Compact the buffer only once this many consumed bytes pile up.
 const COMPACT_THRESHOLD: usize = 8 * 1024;
-/// Longest accepted line (without its newline).
+/// Longest accepted line (without its newline), unless the reader is told otherwise.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct SseReader<S> {
@@ -47,6 +47,7 @@ pub struct SseReader<S> {
     eof: bool,
     current_event: Option<String>,
     data_lines: Vec<String>,
+    max_line: usize,
 }
 
 impl<S, B, E> SseReader<S>
@@ -67,7 +68,15 @@ where
             eof: false,
             current_event: None,
             data_lines: Vec::new(),
+            max_line: MAX_LINE_BYTES,
         }
+    }
+
+    /// Accepts lines of up to `bytes` instead of [`MAX_LINE_BYTES`].
+    #[cfg(feature = "cli")]
+    pub(crate) fn max_line(mut self, bytes: usize) -> Self {
+        self.max_line = bytes;
+        self
     }
 
     /// Next frame, or `Ok(None)` once the stream has ended and been flushed.
@@ -122,15 +131,15 @@ where
         loop {
             let pending = &self.buf[self.cursor..];
             let Some(rel) = pending[self.scanned..].iter().position(|&b| b == b'\n') else {
-                if pending.len() > MAX_LINE_BYTES {
-                    return Err(SseError::LineTooLong(MAX_LINE_BYTES));
+                if pending.len() > self.max_line {
+                    return Err(SseError::LineTooLong(self.max_line));
                 }
                 self.scanned = pending.len();
                 return Ok(None);
             };
             let len = self.scanned + rel;
-            if len > MAX_LINE_BYTES {
-                return Err(SseError::LineTooLong(MAX_LINE_BYTES));
+            if len > self.max_line {
+                return Err(SseError::LineTooLong(self.max_line));
             }
             let line = pending[..len].to_vec();
             self.cursor += len + 1;

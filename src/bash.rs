@@ -45,6 +45,11 @@ impl ProcessGroupGuard {
 
     pub fn kill_group(&self) {
         #[cfg(unix)]
+        self.signal_group(libc::SIGKILL);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn signal_group(&self, signal: libc::c_int) {
         if let Some(pid) = self.pid
             && pid > 1
             && let Ok(pgid) = libc::pid_t::try_from(pid)
@@ -52,7 +57,7 @@ impl ProcessGroupGuard {
             // SAFETY: `pgid > 1` guarantees we never signal PID 0 or -1; the child
             // was spawned with `.process_group(0)` so `pgid` owns its process group.
             unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+                libc::kill(-pgid, signal);
             }
         }
     }

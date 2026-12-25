@@ -2,5 +2,7 @@
 //! which only interactive mode takes.
 
 pub mod compaction;
+#[cfg(feature = "cli")]
+pub mod mcp;
 pub mod progress;
 pub mod snapshots;

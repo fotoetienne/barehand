@@ -1565,25 +1565,30 @@ fn redact_values(value: &mut Value, secret: bool) {
         Value::Object(map) => {
             for (key, v) in map {
                 let key = key.to_ascii_lowercase();
-                let names_secret = key != "prompt_cache_key"
-                    && [
-                        "key",
-                        "secret",
-                        "token",
-                        "auth",
-                        "passw",
-                        "cookie",
-                        "credential",
-                        "header",
-                    ]
-                    .iter()
-                    .any(|word| key.contains(word));
+                let names_secret =
+                    key != "prompt_cache_key" && (names_credential(&key) || key.contains("header"));
                 let is_limit = v.is_number() && key.ends_with("tokens");
                 redact_values(v, secret || (names_secret && !is_limit));
             }
         }
         _ => {}
     }
+}
+
+/// Whether what is called `name` is likely a credential.
+pub(crate) fn names_credential(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "key",
+        "secret",
+        "token",
+        "auth",
+        "passw",
+        "cookie",
+        "credential",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
 }
 
 /// The scheme, host, and port of `url`. Everything else can hold a credential, the path too.

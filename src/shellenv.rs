@@ -8,7 +8,8 @@ use glob_match::glob_match;
 
 use crate::config::ShellEnvironmentPolicy;
 
-const CORE_ENV_KEYS: &[&str] = &[
+/// What a program needs to run at all. None of these holds a credential.
+pub(crate) const CORE_ENV_KEYS: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
     "TZ",
 ];
