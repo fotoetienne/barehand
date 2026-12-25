@@ -632,7 +632,7 @@ async fn the_provider_flag_does_not_send_the_configured_key_to_another_provider(
     ];
     let base = env.server.api_base();
     let flags = ["--provider", "openai-chat", "--api-base", &base];
-    let warning = "--provider openai-chat uses OPENAI_API_KEY instead";
+    let warning = "with the provider anthropic, but OPENAI_API_KEY instead";
     for (args, input, warnings) in [
         (&[&["-p", "x"], &flags[..]].concat()[..], "", 1),
         // The session has the right key, with or without the flags.
@@ -644,15 +644,65 @@ async fn the_provider_flag_does_not_send_the_configured_key_to_another_provider(
         let (code, out, err) = env.run_with(&vars, args, input).await;
         assert_eq!(code, 0, "{args:?}: {err}");
         assert_eq!(err.matches(warning).count(), warnings, "{args:?}: {err}");
-        assert!(!format!("{out}{err}").contains("sk-"), "{out}{err}");
+        for (_, key) in vars {
+            assert!(!format!("{out}{err}").contains(key), "{out}{err}");
+        }
     }
-    let requests = env.server.requests();
-    assert_eq!(requests.len(), 5);
-    for request in requests {
+    assert_eq!(env.server.request_count(), 5);
+    assert_only_the_openai_key(&env);
+}
+
+fn assert_only_the_openai_key(env: &Env) {
+    for request in env.server.requests() {
         assert_eq!(request.header("authorization"), Some("Bearer sk-OPENAI"));
         let mut values = request.headers.values();
         assert!(!values.any(|v| v.as_bytes().ends_with(b"sk-ANTHROPIC")));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_flag_drops_the_key_configured_in_an_existing_session() {
+    let env = Env::new((0..5).map(|_| say_chat("ok")).collect()).await;
+    let vars = [
+        ("ANTHROPIC_API_KEY", "sk-ANTHROPIC"),
+        ("OPENAI_API_KEY", "sk-OPENAI"),
+    ];
+    let base = env.server.api_base();
+    let flags = ["--provider", "openai-chat", "--api-base", &base];
+    let warning = "with the provider anthropic, but OPENAI_API_KEY instead";
+    // At the usual address, so that the flag changes it.
+    let anthropic = json!({"provider": "anthropic", "api_key_env": "ANTHROPIC_API_KEY",
+                           "api_base": null});
+
+    // A container saves no flags, so they are needed for every run.
+    let dir = env.root.path().join("box");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("task.md"), "the task").unwrap();
+    std::fs::write(dir.join("config.json"), anthropic.to_string()).unwrap();
+    let container = [&["--session", dir.to_str().unwrap()], &flags[..]].concat();
+    for _ in 0..2 {
+        let (code, _, err) = env.run_with(&vars, &container, "").await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(err.matches(warning).count(), 1, "{err}");
+    }
+
+    // A session whose file names another provider than its history is for, and a fork of it.
+    let new = [&["-p", "x", "--api-key-env", "OPENAI_API_KEY"], &flags[..]].concat();
+    let (code, _, err) = env.run_with(&vars, &new, "").await;
+    assert_eq!(code, 0, "{err}");
+    let path = env.session().join("config.json");
+    let mut cfg = read_json(&path);
+    for (key, value) in anthropic.as_object().unwrap() {
+        cfg[key] = value.clone();
+    }
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let resumed = [&["-c", "--full"], &flags[..]].concat();
+    let (code, _, err) = env.run_with(&vars, &resumed, "y\n/fork\nz\n").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+    assert_eq!(env.sessions().len(), 2, "{err}");
+    assert_eq!(env.server.request_count(), 5);
+    assert_only_the_openai_key(&env);
 }
 
 #[tokio::test(flavor = "multi_thread")]

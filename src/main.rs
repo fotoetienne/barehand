@@ -497,9 +497,16 @@ fn drops_key_env(cfg: &Config, cli: &Cli, provider: ProviderKind) -> bool {
     if cfg.api_key_env.is_none() || cli.api_key_env.is_some() || cli.preset.is_some() {
         return false;
     }
+    if cfg.auth == GOOGLE_ADC {
+        // It did not use the key, so nothing says whom that is for.
+        return provider != ProviderKind::Anthropic;
+    }
     let same_key = provider.default_api_key_env() == cfg.provider.default_api_key_env();
-    // Such as a gateway for several providers. The Google sign-in sent the key nowhere.
-    let same_address = cfg.api_base.is_some() && cli.api_base.is_none() && cfg.auth != GOOGLE_ADC;
+    // Such as a gateway for several providers.
+    let same_address = cfg.api_base.as_deref().is_some_and(|old| {
+        let new = cli.api_base.as_deref().unwrap_or(old);
+        new.trim_end_matches('/') == old.trim_end_matches('/')
+    });
     !same_key && !same_address
 }
 
@@ -509,18 +516,13 @@ fn key_env_warning(cfg: &Config, cli: &Cli) -> Option<String> {
     // An invalid one is reported when it is applied.
     let provider: ProviderKind = parse_enum("provider", cli.provider.as_deref()?).ok()?;
     let var = provider.default_api_key_env();
-    let uses_key = match cfg.auth.as_str() {
-        "none" => false,
-        GOOGLE_ADC => provider != ProviderKind::Anthropic,
-        _ => true,
-    };
-    let changes = uses_key && cfg.api_key_env.as_deref() != Some(var);
+    let changes = cfg.auth != "none" && cfg.api_key_env.as_deref() != Some(var);
     (changes && drops_key_env(cfg, cli, provider)).then(|| {
         format!(
-            "the configured api_key_env is for {}, so --provider {} uses {var} instead; pass \
-             --api-key-env to choose another variable",
-            cfg.provider.name(),
-            provider.name()
+            "--provider {} does not use the api_key_env configured with the provider {}, but \
+             {var} instead; pass --api-key-env to choose another variable",
+            provider.name(),
+            cfg.provider.name()
         )
     })
 }
@@ -1458,15 +1460,21 @@ mod tests {
         // The sign-in used neither the key nor the address.
         let mut google = gateway.clone();
         google["auth"] = GOOGLE_ADC.into();
+        let google_alone = json!({"auth": GOOGLE_ADC, "api_key_env": "MY_KEY"});
         for (config, args) in [
             (anthropic, &CHAT[..]),
             (gateway, &elsewhere),
             (google, &CHAT),
+            (google_alone, &CHAT),
         ] {
             let (var, warning) = key_env_with(config.clone(), args);
             assert_eq!(var, "OPENAI_API_KEY", "{config} {args:?}");
             let warning = warning.unwrap();
-            for part in ["for anthropic", "uses OPENAI_API_KEY", "--api-key-env"] {
+            for part in [
+                "openai-chat does not",
+                "OPENAI_API_KEY instead",
+                "--api-key-env",
+            ] {
                 assert!(warning.contains(part), "{part}: {warning}");
             }
         }
@@ -1487,10 +1495,13 @@ mod tests {
         gateway["api_base"] = GATEWAY.into();
         let named = [&CHAT[..], &["--api-key-env", "NAMED_KEY"]].concat();
         let elsewhere = ["--api-base", "https://other.example.com"];
+        let slash = format!("{GATEWAY}/");
+        let repeated = [&CHAT[..], &["--api-base", &slash]].concat();
         for (config, args, expected) in [
             (&anthropic, &named[..], "NAMED_KEY"),
             (&openai, &CHAT, "MY_KEY"),
             (&gateway, &CHAT, "MY_KEY"),
+            (&gateway, &repeated, "MY_KEY"),
             // The provider is the configured one, named or not.
             (&anthropic, &["--provider", "anthropic"], "MY_KEY"),
             (&gateway, &elsewhere, "MY_KEY"),
