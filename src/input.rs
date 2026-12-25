@@ -1580,13 +1580,26 @@ fn erase(rows_above: usize) {
 fn suspend(stopping: impl Fn() -> bool, meanwhile: impl Fn()) {
     // The shell gets the terminal.
     leave_holding();
-    // SAFETY: signals the caller's own process group.
-    unsafe { libc::kill(0, libc::SIGTSTP) };
-    // Another thread may take the signal, so the stop can come a moment after `kill` returns.
-    std::thread::sleep(Duration::from_millis(50));
+    stop_group();
     while !in_foreground() && !stopping() {
         meanwhile();
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stops the process group, and returns once this process was continued. Returns at once if
+/// `SIGTSTP` does not stop it: when it is ignored or blocked, or no shell could continue the group.
+fn stop_group() {
+    // Another thread may take a signal for the whole process, which then stops at any time after
+    // `kill` has returned. Only one that a thread sends to itself stops it before the call returns.
+    // The process ignores the one for the group, or it could be stopped twice. (A command that is
+    // started in just that moment ignores it too, but it is about to leave the group anyway.)
+    // SAFETY: signals the caller's own process group, and puts back the action from before.
+    unsafe {
+        let before = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+        libc::kill(0, libc::SIGTSTP);
+        libc::signal(libc::SIGTSTP, before);
+        libc::raise(libc::SIGTSTP);
     }
 }
 
