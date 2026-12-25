@@ -2,7 +2,9 @@
 //! because a release build has no way to send a Google access token to another server.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Response, Uri};
@@ -14,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::client::build_client;
 use super::retry::Retried;
-use super::{AnthropicProvider, AnyProvider, ModelErrorKind, NormalizedResponse, SendContext};
+use super::{
+    Abandoned, AnthropicProvider, AnyProvider, ModelErrorKind, NormalizedResponse, SendContext,
+};
 use crate::config::{Config, GOOGLE_ADC, Meta, ProviderKind};
 use crate::{Agent, ModelSwitch};
 
@@ -46,6 +50,9 @@ impl Request {
         url.query_pairs().into_owned().collect()
     }
 }
+
+/// The type of a reply that never comes.
+const HANG: &str = "hang";
 
 struct Reply(u16, &'static str, String);
 
@@ -98,12 +105,19 @@ impl Server {
             let before = seen.iter().filter(|r| r.path == request.path).count();
             let Reply(status, kind, text) = reply(&request, before);
             seen.push(request);
+            drop(seen);
+            let hangs = kind == HANG;
             let response = Response::builder().status(status);
             let response = match kind {
                 "location" => response.header("location", text).body(Body::empty()),
                 kind => response.header("content-type", kind).body(text.into()),
             };
-            std::future::ready(response.unwrap())
+            async move {
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                response.unwrap()
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -208,6 +222,16 @@ async fn send(
     cfg: &Config,
     single: bool,
 ) -> Retried<NormalizedResponse> {
+    send_until(provider, cfg, single, CancellationToken::new(), None).await
+}
+
+async fn send_until(
+    provider: &AnthropicProvider,
+    cfg: &Config,
+    single: bool,
+    cancel: CancellationToken,
+    on_abandoned: Abandoned<'_>,
+) -> Retried<NormalizedResponse> {
     let meta = Meta::new(String::new(), String::new(), 0.0, None);
     let mut ctx = SendContext {
         cfg,
@@ -219,8 +243,8 @@ async fn send(
         images_dir: Path::new(""),
         trace: None,
         observer: None,
-        on_abandoned: None,
-        cancel: CancellationToken::new(),
+        on_abandoned,
+        cancel,
     };
     provider.send_with(&mut ctx, single).await
 }
@@ -657,8 +681,10 @@ async fn credentials_are_in_no_file_of_a_session() {
         agent.start().unwrap();
         agent.submit_user_message("hi").unwrap();
         agent.run_turn(false).await.unwrap();
-        // The cost is known: the global endpoint has Anthropic's prices.
+        // The cost is known: the global endpoint has Anthropic's prices, and the refused requests
+        // cost nothing.
         assert!(agent.meta().cost_known && agent.meta().cost_usd > 0.0);
+        assert!(agent.meta().usage_is_complete());
         agent.submit_user_message("again").unwrap();
         let _ = agent.run_turn(false).await;
         drop(agent);
@@ -718,4 +744,108 @@ async fn another_address_does_not_get_the_google_sign_in() {
     agent.switch(api).unwrap();
     assert_eq!(agent.config().auth, "api_key");
     assert!(!agent.config().uses_vertex());
+}
+
+#[tokio::test]
+async fn a_request_can_be_cancelled_while_it_waits_for_a_token() {
+    let server = Server::start(|request, before| match request.path.as_str() {
+        "/token" if before == 0 => Reply(200, HANG, String::new()),
+        "/token" => Reply::token(before + 1, 3599),
+        _ => Reply::text(),
+    })
+    .await;
+    let setup = setup(&user_credentials(), &server);
+    let cancel = CancellationToken::new();
+    let abandoned = AtomicUsize::new(0);
+    let count = || {
+        abandoned.fetch_add(1, Ordering::SeqCst);
+    };
+    let (sent, ()) = tokio::join!(
+        send_until(
+            &setup.provider,
+            &setup.cfg,
+            false,
+            cancel.clone(),
+            Some(&count)
+        ),
+        async {
+            while server.token_requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel.cancel();
+        }
+    );
+    assert!(sent.result.unwrap_err().is_cancelled());
+    assert!(server.model_requests().is_empty());
+    assert_eq!(abandoned.load(Ordering::SeqCst), 0, "nothing can be billed");
+    // The next request is not held up by it.
+    setup.send().await.result.unwrap();
+    assert_eq!(server.bearers(), ["Bearer ACCESS-2"]);
+}
+
+#[tokio::test]
+async fn an_error_inside_a_reply_shows_no_token() {
+    let server = Server::google(|request, _| {
+        let quoted = request.header("authorization").unwrap();
+        let error = json!({"type": "invalid_request_error", "message": format!("no: {quoted}")});
+        let event = json!({"type": "error", "error": error});
+        let events = format!("event: error\ndata: {event}\n\n");
+        Reply(200, "text/event-stream", events)
+    })
+    .await;
+    let error = setup(&user_credentials(), &server).error().await;
+    let ModelErrorKind::StreamFailure { body, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(body.contains("no: Bearer <redacted>"), "{body}");
+}
+
+/// Neither error says anything about the history.
+#[tokio::test]
+async fn an_error_about_the_setup_leaves_an_edit_of_the_transcript_alone() {
+    for bad_sign_in in [true, false] {
+        let server = Server::start(move |request, before| match request.path.as_str() {
+            "/token" if bad_sign_in && before > 0 => {
+                Reply::json(400, &json!({"error": "invalid_grant"}))
+            }
+            "/token" => Reply::token(before + 1, 0),
+            _ if before == 0 => Reply::text(),
+            _ => {
+                let message = "The project is not allowed to use this model.";
+                let error =
+                    json!({"code": 400, "message": message, "status": "FAILED_PRECONDITION"});
+                Reply::json(400, &json!({"error": error}))
+            }
+        })
+        .await;
+        let setup = setup(&user_credentials(), &server);
+        let root = TempDir::new().unwrap();
+        let mut agent = Agent::create(root.path().join("sessions"), setup.cfg)
+            .barehand_home(root.path())
+            .provider(AnyProvider::Anthropic(setup.provider))
+            .build()
+            .unwrap();
+        agent.submit_user_message("hi").unwrap();
+        agent.run_turn(false).await.unwrap();
+        let transcript = agent.session().transcript_path();
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        let edited = text.replace("Hello, world.", "Goodbye, moon.");
+        assert_ne!(text, edited);
+        std::fs::write(&transcript, edited).unwrap();
+        agent.submit_user_message("again").unwrap();
+        let outcome = agent.run_turn(false).await;
+        let (transcript, journal) = (
+            std::fs::read_to_string(&transcript).unwrap(),
+            std::fs::read_to_string(agent.session().dir.join("log/journal.jsonl")).unwrap(),
+        );
+        let expected = if bad_sign_in {
+            "invalid_grant"
+        } else {
+            "not allowed to use this model"
+        };
+        assert!(journal.contains(expected), "{outcome:?}\n{journal}");
+        assert!(transcript.contains("Goodbye, moon."), "{transcript}");
+        assert!(transcript.contains("again"), "{transcript}");
+        assert!(!transcript.contains("rejected"), "{transcript}");
+    }
 }

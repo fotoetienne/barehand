@@ -1396,6 +1396,12 @@ impl Config {
             validate_pricing_rate(model_key, rate)?;
         }
         to_header_map(&self.extra_headers)?;
+        // It decides who gets the conversation. Not shown: it could be a key.
+        if !["api_key", "none", GOOGLE_ADC].contains(&self.auth.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "auth must be \"api_key\", \"none\", or {GOOGLE_ADC:?}"
+            )));
+        }
         vertex::check_names(&self.vertex)?;
         Ok(())
     }

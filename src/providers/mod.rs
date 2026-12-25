@@ -596,6 +596,21 @@ impl ModelError {
         Self::new(ModelErrorKind::Cancelled)
     }
 
+    /// Changes the text that came from outside.
+    pub(crate) fn map_text(mut self, change: impl Fn(&str) -> String) -> Self {
+        match &mut self.kind {
+            ModelErrorKind::HttpStatus { body: text, .. }
+            | ModelErrorKind::StreamFailure { body: text, .. }
+            | ModelErrorKind::StreamInterrupted { message: text }
+            | ModelErrorKind::Connection { message: text, .. }
+            | ModelErrorKind::JsonDecode { message: text }
+            | ModelErrorKind::AuthMissing { message: text }
+            | ModelErrorKind::InvalidConfig { message: text } => *text = change(text),
+            ModelErrorKind::Cancelled => {}
+        }
+        self
+    }
+
     pub fn is_cancelled(&self) -> bool {
         matches!(self.kind, ModelErrorKind::Cancelled)
     }
@@ -702,7 +717,8 @@ impl ModelError {
     ///
     /// With a structured `error.param`, only a top-level parameter name counts. Without
     /// one (Anthropic), the message must begin with `max_tokens:`, `model:`, `output_config:`
-    /// or `thinking:`, or be an explicit diagnostic.
+    /// or `thinking:`, or be an explicit diagnostic. Google says with `FAILED_PRECONDITION`, or a
+    /// message about the "Publisher Model", that the project or the location lacks the model.
     pub fn is_non_history_config_error(&self) -> bool {
         const PARAMS: &[&str] = &[
             "max_tokens",
@@ -737,6 +753,8 @@ impl ModelError {
         let message = error_detail(body).to_ascii_lowercase();
         let message = message.trim();
         PREFIXES.iter().any(|p| message.starts_with(p))
+            || message.starts_with("publisher model")
+            || error_field(body, "status").is_some_and(|s| s == "FAILED_PRECONDITION")
             || message.contains("invalid reasoning effort")
             || message.contains("model not found")
             || message

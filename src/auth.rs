@@ -108,6 +108,9 @@ fn update(barehand_home: &Path, change: impl FnOnce(&mut AuthFile)) -> Result<Pa
     Ok(target)
 }
 
+/// The host that Google access tokens come from. An error about a connection to it names it.
+pub const GOOGLE_TOKEN_HOST: &str = crate::google_auth::TOKEN_HOST;
+
 /// Checks that there are Google credentials that `auth` [`GOOGLE_ADC`] can use. Sends nothing.
 pub fn check_google_credentials() -> Result<(), AuthError> {
     crate::google_auth::check().map_err(AuthError::Google)

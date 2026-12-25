@@ -31,6 +31,8 @@ use crate::providers::{ModelError, ModelErrorKind};
 const CREDENTIALS_ENV: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 const LOGIN: &str = "gcloud auth application-default login";
 
+/// The host of [`TOKEN_URL`].
+pub(crate) const TOKEN_HOST: &str = "oauth2.googleapis.com";
 /// Also the audience of the signed request for a token.
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
@@ -61,8 +63,9 @@ impl Token {
 
 struct Cached {
     token: Token,
-    /// By the system's clock, which goes on while the computer sleeps.
+    /// This and `expires_at` are by the system's clock, which goes on while the computer sleeps.
     renew_at: SystemTime,
+    expires_at: SystemTime,
 }
 
 /// Gets access tokens and keeps the current one in memory.
@@ -118,8 +121,17 @@ impl GoogleAuth {
         {
             return Ok(cached.token.clone());
         }
-        *cached = None;
-        let new = self.fetch().await?;
+        let new = match (self.fetch().await, &*cached) {
+            (Ok(new), _) => new,
+            // The old one still works, and the next request tries again.
+            (Err(e), Some(old))
+                if !matches!(e.kind, ModelErrorKind::AuthMissing { .. })
+                    && SystemTime::now() < old.expires_at =>
+            {
+                return Ok(old.token.clone());
+            }
+            (Err(e), _) => return Err(e),
+        };
         let token = new.token.clone();
         *cached = Some(new);
         Ok(token)
@@ -203,7 +215,7 @@ impl GoogleAuth {
 /// Says that the connection was not one to the model's API.
 fn while_getting_a_token(mut error: ModelError) -> ModelError {
     if let ModelErrorKind::Connection { message, .. } = &mut error.kind {
-        *message = format!("getting a Google access token: {message}");
+        *message = format!("getting a Google access token from {TOKEN_HOST}: {message}");
     }
     error
 }
@@ -412,6 +424,9 @@ impl Credentials {
     fn accept(&self, body: &[u8], asked_at: SystemTime) -> Option<Cached> {
         let body: Value = serde_json::from_slice(body).ok()?;
         let secret = body.get("access_token")?.as_str()?;
+        if secret.is_empty() {
+            return None;
+        }
         let mut bearer = HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
         bearer.set_sensitive(true);
         let lifetime = body.get("expires_in").and_then(Value::as_u64).unwrap_or(0);
@@ -423,6 +438,7 @@ impl Credentials {
                 quota_project: self.quota_project.clone(),
             },
             renew_at: asked_at + (lifetime - RENEW_EARLY.min(lifetime / 2)),
+            expires_at: asked_at + lifetime,
         })
     }
 
@@ -548,6 +564,38 @@ mod tests {
         assert!(broken.contains("line 1") && !broken.contains("SECRET"));
     }
 
+    /// Near the end of a token, when Google cannot be reached.
+    #[tokio::test]
+    async fn a_token_is_used_until_its_end_if_there_is_no_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(&path, user().to_string()).unwrap();
+        // Nothing listens there.
+        let base = "http://127.0.0.1:1";
+        let client = crate::providers::client::build_client(base).unwrap();
+        let auth = GoogleAuth::for_test(client, path.clone(), format!("{base}/token"));
+        let error = auth.token().await.err().unwrap();
+        assert!(error.to_string().contains(TOKEN_HOST), "{error}");
+        assert!(matches!(error.kind, ModelErrorKind::Connection { .. }));
+
+        let body = br#"{"access_token": "OLD", "expires_in": 3600}"#;
+        let minutes = |n: u64| Duration::from_secs(60 * n);
+        let mut got = Vec::new();
+        for age in [57, 61] {
+            let asked_at = SystemTime::now() - minutes(age);
+            let old = parse(&user()).unwrap().accept(body, asked_at);
+            *auth.cached.lock().await = old;
+            got.push(auth.token().await.ok().map(|token| token.redact("OLD")));
+        }
+        assert_eq!(got, [Some("<redacted>".to_string()), None]);
+
+        // Not if the credentials cannot be used any more.
+        let asked_at = SystemTime::now() - minutes(57);
+        *auth.cached.lock().await = parse(&user()).unwrap().accept(body, asked_at);
+        std::fs::remove_file(path).unwrap();
+        assert!(auth.token().await.is_err());
+    }
+
     #[test]
     fn a_token_is_replaced_before_its_end() {
         let credentials = parse(&user()).unwrap();
@@ -568,6 +616,7 @@ mod tests {
             "",
             "{}",
             r#"{"access_token": 1}"#,
+            r#"{"access_token": ""}"#,
             r#"{"access_token": "a\nb"}"#,
         ] {
             assert!(credentials.accept(body.as_bytes(), UNIX_EPOCH).is_none());

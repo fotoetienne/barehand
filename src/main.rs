@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use barehand::agent::{default_home as barehand_home, default_user_home};
+use barehand::auth::GOOGLE_TOKEN_HOST;
 use barehand::cli::{
     LateSignals, Start, Target, TrustChange, change_trust, exit_on_signals, resolve_start,
 };
@@ -410,9 +411,15 @@ fn api_host(cfg: &Config) -> String {
 fn warn_network_wait(event: &StreamEvent, api_host: &str) {
     if let StreamEvent::Retrying {
         network_wait: Some(1),
+        error,
         ..
     } = event
     {
+        let api_host = if error.contains(GOOGLE_TOKEN_HOST) {
+            GOOGLE_TOKEN_HOST
+        } else {
+            api_host
+        };
         warn(&format!(
             "cannot reach the API host {api_host:?}: the network is down, or the host (or a proxy) \
              is unreachable or its name does not resolve. Retrying without a limit, unless \

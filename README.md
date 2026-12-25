@@ -233,7 +233,7 @@ Then sign in with `gcloud auth application-default login`, or set `GOOGLE_APPLIC
 - `location` is `global` (the default), `us` or `eu` for a multi-region, or a region such as `us-east5`. Regions only have Claude Sonnet 4.6 and older models.
 - `model` is the ID on Vertex AI. From Claude 4.6 on it is the same as on the Claude API. Older ones have a date after an `@`: `claude-haiku-4-5@20251001`. Only Claude models work.
 - `api_base` must not be set: an access token goes only to Vertex AI, and the credentials go only to Google's token endpoint, even if their file names another one. `barehand` keeps the token in memory and writes neither into the session, the call trace, or the logs. The model runs commands as you, though, so it can read the file.
-- Prices are known for the global endpoint, where Google's are the same as Anthropic's. For the other locations, which cost more, for fast mode, and for models that are not in Google's list with every price (such as Claude Sonnet 4.5), the cost is unknown, and `--max-cost` does not count it. To change that, set `pricing_per_token`.
+- Prices are known for the global endpoint, where Google's are the same as Anthropic's. For the other locations, which cost more, for fast mode, and for models that are not in Google's list with every price (such as Claude Sonnet 4.5), the cost is unknown, and a run with `--max-cost` ends with an error after the first response. To avoid that, set `pricing_per_token`.
 - `/model` cannot switch to Vertex AI from another provider unless the session has used it before. Start the session with it.
 
 Some things differ from the Claude API:

@@ -339,6 +339,13 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelled_auth_does_not_go_to_the_anthropic_api() {
+        let error = Config::from_json_overlay(r#"{"auth": "google-adc"}"#, false).unwrap_err();
+        assert!(error.to_string().contains("\"google_adc\""), "{error}");
+        assert!(!error.to_string().contains("google-adc"), "{error}");
+    }
+
+    #[test]
     fn a_wrong_name_of_a_vertex_setting_is_an_error() {
         let parse = |raw: &str| Config::from_json_overlay(raw, false);
         let cfg = parse(r#"{"vertex": {"project": "p"}}"#).unwrap();

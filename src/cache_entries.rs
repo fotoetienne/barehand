@@ -46,7 +46,8 @@ pub struct AcceptedCall {
     pub sent_at: f64,
     /// All input tokens, cached or not.
     pub input_tokens: u64,
-    /// The input tokens that were read from the cache or written to it.
+    /// The input tokens that were read from the cache or written to it. An entry is only known for
+    /// a request with some.
     pub cached_tokens: u64,
     /// Those of them that were read: the length of the prefix it found.
     pub read_tokens: u64,
@@ -74,8 +75,9 @@ pub struct LiveEntry {
 /// gives the smallest prefix a model caches. Lines that cannot be read are skipped, such as one
 /// that is being written.
 ///
-/// Only those for the same model as the last one: no other model reads its entries. The trace
-/// does not always say which model a request was for, since Vertex AI has it in the URL.
+/// Those for another model than the last one count as not cached, since that one cannot read their
+/// entries. The trace does not always say which model a request was for: Vertex AI has it in the
+/// URL.
 pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<AcceptedCall> {
     let mut calls: Vec<AcceptedCall> = Vec::new();
     let mut models: Vec<String> = Vec::new();
@@ -109,8 +111,12 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
         });
         models.push(model.to_string());
     }
-    let mut same = models.iter().map(|model| Some(model) == models.last());
-    calls.retain(|_| same.next().unwrap_or_default());
+    for (call, model) in calls.iter_mut().zip(&models) {
+        if Some(model) != models.last() {
+            call.cached_tokens = 0;
+            call.read_tokens = 0;
+        }
+    }
     calls
 }
 

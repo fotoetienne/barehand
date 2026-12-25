@@ -421,6 +421,10 @@ fn another_model_does_not_read_the_entries_of_a_model() {
     assert_eq!(messages(&journal), [Some(0), Some(2)]);
     let first_two = journal.lines().take(2).collect::<Vec<_>>().join("\n");
     assert_eq!(messages(&first_two), [Some(1)]);
+    // The first request of the other model had nothing to read.
+    let calls = accepted_calls(first_two.as_bytes(), |_| 0);
+    let miss = explain_edit_miss(&trace, &calls, 1, 1000.0, 0).unwrap();
+    assert_eq!(miss.unwrap().cause, MissCause::NoEntry);
 }
 
 #[test]

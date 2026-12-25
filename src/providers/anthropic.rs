@@ -2,6 +2,7 @@
 //! breakpoints, the SSE state machine, non-stream validation, digesting, and call pairing.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use barehand_core::cache_points::{select_cache_breakpoints, validate_ttl_order};
@@ -258,12 +259,15 @@ impl AnthropicProvider {
                 // Last, so a custom header replaces a generated one with the same name.
                 req.headers(headers.clone())
             };
+            // The last access token that was sent.
+            let used = Mutex::new(None::<Token>);
             let attempt = async {
                 let mut token = match &self.credentials {
                     Credentials::ApiKey(_) => None,
                     Credentials::Google(google) => Some(google.token().await?),
                 };
                 let send = |req| send_billable(req, first_byte_wait, loopback, on_abandoned);
+                used.lock().unwrap().clone_from(&token);
                 let (mut resp, mut billable) = send(request(token.as_ref())).await?;
                 if let (Credentials::Google(google), Some(refused)) = (&self.credentials, &token)
                     && resp.status() == StatusCode::UNAUTHORIZED
@@ -272,6 +276,7 @@ impl AnthropicProvider {
                     if !single {
                         billable.settle();
                         let new = google.token().await?;
+                        *used.lock().unwrap() = Some(new.clone());
                         (resp, billable) = send(request(Some(&new))).await?;
                         if resp.status() == StatusCode::UNAUTHORIZED {
                             google.forget(&new).await;
@@ -291,10 +296,6 @@ impl AnthropicProvider {
                         Ok(Ok(text)) => text,
                         Ok(Err(e)) => format!("failed to read error body: {}", e.without_url()),
                         Err(_) => format!("failed to read error body: stalled for {idle:?}"),
-                    };
-                    let body = match &token {
-                        Some(token) => token.redact(&body),
-                        None => body,
                     };
                     if token.is_some() && status == StatusCode::UNAUTHORIZED {
                         let tried = if single { "the" } else { "a new" };
@@ -337,9 +338,14 @@ impl AnthropicProvider {
                 Ok(parsed)
             };
             // Here and not at the end, so that a retry reports it too.
-            attempt
-                .await
-                .map_err(|e: ModelError| e.with_sent_images(&body))
+            attempt.await.map_err(|e: ModelError| {
+                let e = e.with_sent_images(&body);
+                match &*used.lock().unwrap() {
+                    // The server may have quoted it.
+                    Some(token) => e.map_text(|text| token.redact(text)),
+                    None => e,
+                }
+            })
         })
         .await
     }
