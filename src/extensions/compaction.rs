@@ -465,7 +465,7 @@ fn splits_group(items: &[Value], at: usize) -> bool {
 }
 
 /// The ids of the calls that `item` has results of.
-fn result_ids(item: &Value) -> Vec<&str> {
+pub(crate) fn result_ids(item: &Value) -> Vec<&str> {
     if item["type"] == "function_call_output" {
         return item["call_id"].as_str().into_iter().collect();
     }

@@ -1692,12 +1692,12 @@ async fn run_async(opts: Options) -> i32 {
     }
 }
 
-/// Tries again to save queued messages that could not be saved after a turn, before `agent` is
-/// given up. Returns whether nothing is lost.
+/// Tries again to save what could not be saved after a turn, before `agent` is given up. Returns
+/// whether nothing is lost.
 fn save_left_over(agent: &mut Agent) -> bool {
     let saved = agent.save_queued_messages();
     if let Err(e) = &saved {
-        try_eprintln!("barehand: queued messages could not be saved: {e}");
+        try_eprintln!("barehand: messages could not be saved: {e}");
     }
     saved.is_ok()
 }
@@ -2726,7 +2726,7 @@ impl Ui {
                 };
                 format!("barehand: {messages} not answered; the model gets them with your next one")
             }
-            Err(e) => format!("barehand: queued messages could not be saved: {e}"),
+            Err(e) => format!("barehand: messages could not be saved: {e}"),
         });
     }
 

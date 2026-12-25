@@ -9,7 +9,7 @@ use std::process::Command;
 
 use barehand_core::types::{CacheKey, SessionId};
 use rand::Rng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
@@ -296,18 +296,52 @@ pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// One save of `meta.json`. Only the `save_id` tells it from another one, since that can describe
+/// the same transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct MetaSave {
+    /// `None` if a version of barehand wrote the file that has no such ids.
+    #[serde(default)]
+    save_id: Option<String>,
+    pub(crate) transcript_sha: String,
+}
+
+impl MetaSave {
+    /// A new save of `meta`, which [`write_meta_as`] can then do.
+    pub(crate) fn new(meta: &Meta) -> Self {
+        Self {
+            save_id: Some(Uuid::new_v4().simple().to_string()),
+            transcript_sha: meta.transcript_sha.clone(),
+        }
+    }
+
+    /// The save that left the `meta.json` at `path`.
+    pub(crate) fn read(path: &Path) -> Result<Self, SessionError> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+}
+
 /// Writes `meta.json` with a `save_id` that no other save has. A rollback saves metadata it had
 /// saved before, and the id still tells the two files apart (see [`ParentSnapshot::take`]).
-/// Every write of `meta.json` goes through here. The id is not part of [`Meta`], so restoring
-/// an old `Meta` cannot bring an old id back.
+/// Every write of `meta.json` goes through here or [`write_meta_as`]. The id is not part of
+/// [`Meta`], so restoring an old `Meta` cannot bring an old id back.
 pub fn write_meta(target: &Path, meta: &Meta) -> Result<(), SessionError> {
+    write_meta_as(target, meta, &MetaSave::new(meta))
+}
+
+/// [`write_meta`] as the save `save`, a new one of `meta`.
+pub(crate) fn write_meta_as(
+    target: &Path,
+    meta: &Meta,
+    save: &MetaSave,
+) -> Result<(), SessionError> {
     #[derive(Serialize)]
     struct Saved<'a> {
         #[serde(flatten)]
         meta: &'a Meta,
-        save_id: String,
+        save_id: &'a Option<String>,
     }
-    let save_id = Uuid::new_v4().simple().to_string();
+    let save_id = &save.save_id;
     write_json_atomic(target, &Saved { meta, save_id })?;
     Ok(())
 }
@@ -828,19 +862,32 @@ impl Session {
     ///
     /// Returns `Ok(true)` if another process committed a newer turn and `self.meta`
     /// was reloaded cleanly without counting as a manual edit.
-    pub fn sync(&mut self, _lock: &SessionLock) -> Result<bool, SessionError> {
+    pub fn sync(&mut self, lock: &SessionLock) -> Result<bool, SessionError> {
+        self.sync_unless(lock, |_| false)
+    }
+
+    /// [`Self::sync`] for a process that has saved the session itself. After a save that failed,
+    /// `self.meta` need not have the `transcript_sha` that `meta.json` has, so `is_own` says whether
+    /// `meta.json` is from this process.
+    pub(crate) fn sync_unless(
+        &mut self,
+        _lock: &SessionLock,
+        is_own: impl Fn(&MetaSave) -> bool,
+    ) -> Result<bool, SessionError> {
         crate::switch_undo::recover(&self.dir)?;
         let meta_path = self.meta_path();
         let transcript_path = self.transcript_path();
         if !meta_path.exists() || !transcript_path.exists() {
             return Ok(false);
         }
-        let disk_meta: Meta = serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
+        let raw_meta = std::fs::read(&meta_path)?;
+        let disk_meta: Meta = serde_json::from_slice(&raw_meta)?;
         let disk_transcript_bytes = std::fs::read(&transcript_path)?;
         let disk_sha = sha256_hex(&disk_transcript_bytes);
 
         if disk_meta.transcript_sha != self.meta.transcript_sha
             && disk_meta.transcript_sha == disk_sha
+            && !is_own(&serde_json::from_slice(&raw_meta)?)
         {
             self.meta = disk_meta;
             return Ok(true);
