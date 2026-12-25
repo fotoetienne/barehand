@@ -9,7 +9,7 @@
 As of 2026-12-19, `barehand` ships a runnable interactive, headless, and container CLI on `main`. The current implementation includes these pieces:
 
 - `crates/barehand-core`: zero-dependency pure types, cost accounting, UTF-8 middle truncation, image sniffing, retry decisions, and Anthropic cache-breakpoint selection with Kani proofs.
-- `src/providers/`: OpenAI Responses (`openai-responses`), Anthropic Messages (`anthropic`), and OpenAI Chat Completions (`openai-chat`, also for compatible hosts) providers with SSE streaming, 4-slot Anthropic prompt caching, custom HTTP headers, unified retries, and cross-provider transcript conversion.
+- `src/providers/`: OpenAI Responses (`openai-responses`), Anthropic Messages (`anthropic`, also for Claude on Google Cloud), and OpenAI Chat Completions (`openai-chat`, also for compatible hosts) providers with SSE streaming, 4-slot Anthropic prompt caching, custom HTTP headers, unified retries, and cross-provider transcript conversion.
 - `src/transcript.rs` and `src/agent.rs`: editable `transcript.json` persistence, two-stage rollback, `bash` execution, timed hooks, crash recovery, and the 8-step recovery cascade.
 - `src/cli.rs` and `src/main.rs`: interactive REPL with slash commands, headless (`-p`), and container (`--session`) modes, plus folder trust prompts and signal handling.
 - `verification/tla/`: TLA+ models for transcript lifecycle and recovery cascade invariants.
@@ -77,7 +77,7 @@ Start a line with `!` to run a shell command yourself, such as `!git status`. It
 
 `Tab` completes the command or skill at the start of a prompt (`/res` becomes `/resume`), and a file or folder after an `@` (`@src/ma`), one folder at a time. If there are several matches, it adds what they have in common and lists them; type on to narrow them down. Files that git ignores are left out, and hidden ones appear once you type the dot. Skills of a project are only offered if you trust the folder. Paths with spaces are escaped (`@my\ notes.txt`), or quoted if you started with a quote. Unless it is an image, the model gets the path as text, not the contents of the file.
 
-To show the model an image (PNG, JPEG, GIF, or WEBP), name it in the prompt as `@path/to/image.png`, or drop the file on the terminal. Quote a path with spaces (`@"my shot.png"`) or put a backslash in front of them. `Ctrl+V` puts the image on the clipboard into the prompt, and `/paste [message]` does the same as a command. On Linux that needs `wl-paste` (Wayland, in the package `wl-clipboard`) or `xclip` (X11). The session keeps a copy, so you can delete the file afterwards. A pasted image is also saved in the system's temporary folder, readable only by you. If an image is missing, unsupported, or too large (about 7.5 MB for the Claude API, 3.75 MB for the `anthropic` provider at another `api_base`, 20 MB for the others, or `image_max_bytes`), nothing is sent and your text stays in the prompt. The `anthropic` provider gets an image with a side over 3000 pixels as a smaller copy, so coordinates that the model gives refer to the copy, whose longest side is 3000 pixels. To mention such a file without attaching it, put its name in backquotes. With `-p`, `@path` is plain text.
+To show the model an image (PNG, JPEG, GIF, or WEBP), name it in the prompt as `@path/to/image.png`, or drop the file on the terminal. Quote a path with spaces (`@"my shot.png"`) or put a backslash in front of them. `Ctrl+V` puts the image on the clipboard into the prompt, and `/paste [message]` does the same as a command. On Linux that needs `wl-paste` (Wayland, in the package `wl-clipboard`) or `xclip` (X11). The session keeps a copy, so you can delete the file afterwards. A pasted image is also saved in the system's temporary folder, readable only by you. If an image is missing, unsupported, or too large (about 7.5 MB for the Claude API and Vertex AI, 3.75 MB for the `anthropic` provider at another `api_base`, 20 MB for the others, or `image_max_bytes`), nothing is sent and your text stays in the prompt. The `anthropic` provider gets an image with a side over 3000 pixels as a smaller copy, so coordinates that the model gives refer to the copy, whose longest side is 3000 pixels. To mention such a file without attaching it, put its name in backquotes. With `-p`, `@path` is plain text.
 
 You can also type while a turn runs. What you send then is queued, and the model gets it with its next call; if the turn ends before that, it is answered in a turn of its own. Of the slash commands, only `/help` works during a turn, and `!` commands do not. `Ctrl-C` stops the turn: your draft stays, and queued messages are saved, but not answered until you send the next one.
 
@@ -215,9 +215,44 @@ Reasoning effort with `openai-chat`:
 - From GPT-5.4 on, OpenAI's Chat Completions accepts tools only without reasoning, so `barehand` sends `reasoning_effort: "none"` whatever effort is configured. Use `openai-responses` to keep reasoning.
 - On compatible hosts it does not recognize, `barehand` sends an effort only for OpenAI and `gpt-oss` models, because some servers reject the field for models that cannot reason. Set it for other models with `"request_extra": {"reasoning_effort": "high"}`.
 
+### Claude on Google Cloud (Vertex AI)
+
+`barehand` can use Claude models on Google Cloud, with your Google sign-in in place of an API key. Set this in `$BAREHAND_HOME/config.json`:
+
+```json
+{
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
+  "auth": "google_adc",
+  "vertex": { "project": "my-project", "location": "global" }
+}
+```
+
+Then sign in with `gcloud auth application-default login`, or set `GOOGLE_APPLICATION_CREDENTIALS` to the file with the key of a service account. Other kinds of credentials, such as workload identity federation, service account impersonation, or the service account of a cloud VM, are not supported. The account needs the role `roles/aiplatform.user`, and the model has to be enabled in the project's Model Garden.
+
+- `location` is `global` (the default), `us` or `eu` for a multi-region, or a region such as `us-east5`. Regions only have Claude Sonnet 4.6 and older models.
+- `model` is the ID on Vertex AI. From Claude 4.6 on it is the same as on the Claude API. Older ones have a date after an `@`: `claude-haiku-4-5@20251001`. Only Claude models work.
+- `api_base` must not be set: an access token goes only to Vertex AI, and the credentials go only to Google's token endpoint, even if their file names another one. `barehand` keeps the token in memory and writes neither into the session, the call trace, or the logs. The model runs commands as you, though, so it can read the file.
+- Prices are known for the global endpoint, where Google's are the same as Anthropic's. For the other locations, which cost more, for fast mode, and for models that are not in Google's list with every price (such as Claude Sonnet 4.5), the cost is unknown, and a run with `--max-cost` ends with an error after the first response. To avoid that, set `pricing_per_token`.
+- `/model` cannot switch to Vertex AI from another provider unless the session has used it before. Start the session with it.
+
+Some things differ from the Claude API:
+
+| | On Vertex AI |
+|---|---|
+| Prompt cache | The same: 5 minutes and 1 hour, with the same `cache_ttl`. Each project has its own cache |
+| Thinking and effort | The same |
+| Images | The same limits. Only images that are sent with the request, as `barehand` does for a `path`. An image block with a URL or a file ID fails |
+| `request_extra` | No `inference_geo`, `fallbacks`, code execution, web fetch, MCP connector, or Skills. Web search only as `web_search_20250305` |
+| `extra_headers` | `anthropic-beta` works. `Authorization` must not be set |
+| Request size | At most 30 MB |
+| Claude Opus 5.6 | Fails with HTTP 403 until data sharing is turned on for the project |
+
+This is from the documentation of [Anthropic](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed) and [Google](https://cloud.google.com/model-garden/partner-models/pricing), checked on 2026-12-24.
+
 ## Reporting a bug
 
-`barehand bug-report` prints a block to paste into an issue: the version and commit, OS and architecture, the configured provider, model, and API base, where `BAREHAND_HOME` is, whether an API key was found, the latest session in the configured `workdir` (the current directory by default) and its status, and terminal details. Add `--session <id>` to include that session's provider, model, and counters (turns, tokens, cost, crashes).
+`barehand bug-report` prints a block to paste into an issue: the version and commit, OS and architecture, the configured provider, model, and API base, where `BAREHAND_HOME` is, whether an API key (or, for Vertex AI, Google credentials) was found, the latest session in the configured `workdir` (the current directory by default) and its status, and terminal details. Add `--session <id>` to include that session's provider, model, and counters (turns, tokens, cost, crashes).
 
 It never prints API keys, `auth.json`, extra headers, prompts, or transcripts. The API base is cut to its scheme, host, and port, and a broken config file is reported by the kind and position of the error, without its values. The report does show paths, such as your home directory.
 

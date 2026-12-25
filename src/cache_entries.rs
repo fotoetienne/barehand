@@ -46,7 +46,8 @@ pub struct AcceptedCall {
     pub sent_at: f64,
     /// All input tokens, cached or not.
     pub input_tokens: u64,
-    /// The input tokens that were read from the cache or written to it.
+    /// The input tokens that were read from the cache or written to it. An entry is only known for
+    /// a request with some.
     pub cached_tokens: u64,
     /// Those of them that were read: the length of the prefix it found.
     pub read_tokens: u64,
@@ -73,8 +74,14 @@ pub struct LiveEntry {
 /// The accepted requests that `journal` (the bytes of `log/journal.jsonl`) lists. `min_tokens`
 /// gives the smallest prefix a model caches. Lines that cannot be read are skipped, such as one
 /// that is being written.
+///
+/// Those for another model or backend (`Config::cache_backend`) than the last one count as not
+/// cached, since that one cannot read their entries. The trace does not say which backend a request
+/// went to, nor always the model: Vertex AI has it in the URL.
 pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<AcceptedCall> {
     let mut calls: Vec<AcceptedCall> = Vec::new();
+    // The model and the backend of each call.
+    let mut caches: Vec<(String, Option<String>)> = Vec::new();
     for line in journal.split(|&b| b == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -91,7 +98,9 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
         // one, which was rejected.
         if calls.last().is_some_and(|last| last.request >= request) {
             calls.clear();
+            caches.clear();
         }
+        let model = event["request_model"].as_str().unwrap_or_default();
         let tokens = |key: &str| event[key].as_u64().unwrap_or(0);
         calls.push(AcceptedCall {
             request,
@@ -99,8 +108,21 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
             input_tokens: tokens("input_tokens"),
             cached_tokens: tokens("cached_tokens") + tokens("cache_write_tokens"),
             read_tokens: tokens("cached_tokens"),
-            min_cache_tokens: min_tokens(event["request_model"].as_str().unwrap_or_default()),
+            min_cache_tokens: min_tokens(model),
         });
+        let backend = event["backend"].as_str().map(str::to_string);
+        caches.push((model.to_string(), backend));
+    }
+    let Some((last_model, last_backend)) = caches.last() else {
+        return calls;
+    };
+    for (call, (model, backend)) in calls.iter_mut().zip(&caches) {
+        // Older versions did not record it.
+        let known = backend.is_some() && last_backend.is_some();
+        if model != last_model || (known && backend != last_backend) {
+            call.cached_tokens = 0;
+            call.read_tokens = 0;
+        }
     }
     calls
 }

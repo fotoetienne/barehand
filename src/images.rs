@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use crate::config::ProviderKind;
+use crate::providers::vertex;
 use crate::session::{sha256_hex, write_bytes_atomic};
 use crate::shrink::smaller_copy;
 
@@ -34,14 +35,16 @@ impl SnapshotSummary {
 /// The size limit of `path` images, as the size of the file, for `provider` at `api_base` when
 /// `image_max_bytes` is unset.
 ///
-/// Anthropic's limit is for the base64-encoded image: 10 MB on the Claude API and 5 MB on
-/// Bedrock. Any other host gets the lower one, since its backend is unknown.
+/// Anthropic's limit is for the base64-encoded image: 10 MB on the Claude API and on Vertex AI, and
+/// 5 MB on Bedrock. Any other host gets the lower one, since its backend is unknown.
 pub fn default_max_bytes(provider: ProviderKind, api_base: &str) -> usize {
     match provider {
         ProviderKind::Anthropic => {
-            let claude_api = reqwest::Url::parse(api_base)
-                .is_ok_and(|url| url.host_str() == Some("api.anthropic.com"));
-            largest_file_encoded_in(if claude_api { 10 } else { 5 } * 1024 * 1024)
+            let high = reqwest::Url::parse(api_base).is_ok_and(|url| {
+                url.host_str()
+                    .is_some_and(|host| host == "api.anthropic.com" || vertex::is_host(host))
+            });
+            largest_file_encoded_in(if high { 10 } else { 5 } * 1024 * 1024)
         }
         ProviderKind::OpenaiResponses | ProviderKind::OpenaiChat => 20 * 1024 * 1024,
     }

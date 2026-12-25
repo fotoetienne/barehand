@@ -437,7 +437,7 @@ mod anthropic {
             trace: Option<&mut CallTrace>,
         ) -> Retried<NormalizedResponse> {
             let provider = AnyProvider::Anthropic(AnthropicProvider::new(
-                build_client(cfg.effective_api_base()).unwrap(),
+                build_client(&cfg.effective_api_base()).unwrap(),
                 Some("sk-ant-test".into()),
             ));
             let events = self.events.clone();
@@ -626,6 +626,11 @@ mod anthropic {
             body_for(&cfg("claude-3-5-sonnet-20241022"), &items, &[], &[])["max_tokens"],
             8192
         );
+        // The second one is an ID on Vertex AI.
+        for model in ["claude-opus-4-5-20251101", "claude-opus-4-5@20251101"] {
+            let body = body_for(&cfg(model), &items, &[], &[]);
+            assert_eq!(body["max_tokens"], 64_000, "{model}");
+        }
         for model in [
             "claude-3-haiku-20240307",
             "claude-3-sonnet-20240229",

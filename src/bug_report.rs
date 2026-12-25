@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use barehand::auth::AuthError;
 use barehand::cli::{SessionEntry, latest_in, list_sessions};
-use barehand::config::{Config, ConfigError, ProviderKind, SessionStatus};
+use barehand::config::{Config, ConfigError, GOOGLE_ADC, ProviderKind, SessionStatus};
 use serde_json::Value;
 
 /// What a meta field may hold. A value of another shape is printed as `"hidden"`: the field
@@ -90,7 +90,7 @@ fn is_status(name: &str) -> bool {
 }
 
 /// The values of `auth` that are printed. It is free text, so another one could be a key.
-const AUTH_MODES: &[&str] = &["api_key", "none"];
+const AUTH_MODES: &[&str] = &["api_key", "none", GOOGLE_ADC];
 
 /// Prints the report on stdout. `session` is an id prefix whose meta is added.
 pub fn run(home: &Path, session: Option<&str>) -> i32 {
@@ -230,6 +230,15 @@ fn config_lines(out: &mut String, home: &Path, cfg: &Config) {
         line(out, "api_key", &"not used (auth: none)");
         return;
     }
+    if cfg.auth == GOOGLE_ADC {
+        // Not why, which can name a directory of the user.
+        let found = match barehand::auth::check_google_credentials() {
+            Ok(()) => "found",
+            Err(_) => "missing or not usable; run barehand to see why",
+        };
+        line(out, "google_credentials", &found);
+        return;
+    }
     // The key is looked up only to say whether there is one.
     let key = match barehand::auth::resolve_api_key(cfg, home) {
         Ok(Some(_)) => "found".to_string(),
@@ -237,6 +246,8 @@ fn config_lines(out: &mut String, home: &Path, cfg: &Config) {
         Err(AuthError::MissingKey { .. }) => "missing".to_string(),
         Err(AuthError::Io(e)) => format!("auth.json unreadable ({})", e.kind()),
         Err(AuthError::Json(e)) => format!("auth.json invalid ({})", json_position(&e)),
+        // Only for `auth` "google_adc".
+        Err(AuthError::Google(_)) => "not used".to_string(),
     };
     line(
         out,
@@ -263,7 +274,7 @@ fn api_base(cfg: &Config) -> String {
     if url == cfg.provider.default_api_base() {
         return url.to_string();
     }
-    let shown = barehand::config::redact_url(url);
+    let shown = barehand::config::redact_url(&url);
     if shown == url {
         shown
     } else {

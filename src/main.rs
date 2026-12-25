@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use barehand::agent::{default_home as barehand_home, default_user_home};
+use barehand::auth::GOOGLE_TOKEN_HOST;
 use barehand::cli::{
     LateSignals, Start, Target, TrustChange, change_trust, exit_on_signals, resolve_start,
 };
-use barehand::config::{Config, ConfirmedHeaders, InterruptSignal, LoadedConfig};
+use barehand::config::{
+    Config, ConfirmedHeaders, GOOGLE_ADC, InterruptSignal, LoadedConfig, ProviderKind,
+};
 use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::extensions::mcp;
 use barehand::headers::{parse_header, set_header};
@@ -398,7 +401,7 @@ fn warn(message: &str) {
 
 /// The host of the API base URL, without the rest, which may hold credentials.
 fn api_host(cfg: &Config) -> String {
-    reqwest::Url::parse(cfg.effective_api_base())
+    reqwest::Url::parse(&cfg.effective_api_base())
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .unwrap_or_default()
@@ -408,9 +411,15 @@ fn api_host(cfg: &Config) -> String {
 fn warn_network_wait(event: &StreamEvent, api_host: &str) {
     if let StreamEvent::Retrying {
         network_wait: Some(1),
+        error,
         ..
     } = event
     {
+        let api_host = if error.contains(GOOGLE_TOKEN_HOST) {
+            GOOGLE_TOKEN_HOST
+        } else {
+            api_host
+        };
         warn(&format!(
             "cannot reach the API host {api_host:?}: the network is down, or the host (or a proxy) \
              is unreachable or its name does not resolve. Retrying without a limit, unless \
@@ -427,6 +436,11 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         let provider = parse_enum("provider", p)?;
         if cli.preset.is_some() {
             cfg.use_provider(provider);
+        }
+        if provider != ProviderKind::Anthropic && cfg.auth == GOOGLE_ADC {
+            // Only for Claude on Vertex AI. It did not use the key, which is not for the other one.
+            cfg.auth = "api_key".to_string();
+            cfg.api_key_env = None;
         }
         cfg.provider = provider;
     }
@@ -516,7 +530,7 @@ fn switched_flags_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     if cli
         .api_base
         .as_ref()
-        .is_some_and(|base| base != cfg.effective_api_base())
+        .is_some_and(|base| *base != cfg.effective_api_base())
     {
         flags.push("--api-base".into());
     }
@@ -1350,6 +1364,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_provider_does_not_get_the_google_sign_in() {
+        let auth_with = |args: &[&str]| {
+            let mut cfg = Config::defaults(true);
+            cfg.provider = ProviderKind::Anthropic;
+            cfg.auth = GOOGLE_ADC.into();
+            // Not used with it.
+            cfg.api_key_env = Some("ANTHROPIC_API_KEY".into());
+            let cli = Cli::try_parse_from([&["barehand"], args].concat()).unwrap();
+            apply_overrides(&mut cfg, &cli).unwrap();
+            let key = cfg.effective_api_key_env().to_string();
+            (cfg.auth, key)
+        };
+        let with = |auth: &str, key: &str| (auth.to_string(), key.to_string());
+        let chat = ["--provider", "openai-chat"];
+        assert_eq!(auth_with(&chat), with("api_key", "OPENAI_API_KEY"));
+        let named = [&chat[..], &["--api-key-env", "MY_KEY"]].concat();
+        assert_eq!(auth_with(&named), with("api_key", "MY_KEY"));
+        for args in [["--provider", "anthropic"], ["--model", "claude-opus-5-6"]] {
+            assert_eq!(auth_with(&args), with(GOOGLE_ADC, "ANTHROPIC_API_KEY"));
+        }
+    }
 
     #[test]
     fn a_prompt_may_start_with_a_hyphen_unless_it_is_a_flag() {

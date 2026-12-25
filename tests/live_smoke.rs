@@ -12,6 +12,15 @@
 //! `BAREHAND_LIVE_CHAT_CONFIG` each take a JSON object in the `config.json` format, to test
 //! another model or host.
 //!
+//! Claude on Vertex AI needs a Google Cloud project, and Google credentials: those that
+//! `gcloud auth application-default login` writes, or `GOOGLE_APPLICATION_CREDENTIALS`. Without
+//! `BAREHAND_LIVE_VERTEX_CONFIG` it is skipped:
+//!
+//! ```sh
+//! BAREHAND_LIVE_VERTEX_CONFIG='{"vertex": {"project": "<ID>", "location": "global"},
+//!   "model": "claude-sonnet-5-5"}'
+//! ```
+//!
 //! The default Chat Completions run has no reasoning to check: with tools, `barehand` sends
 //! `reasoning_effort: "none"` from GPT-5.4 on, so "0 reasoning" in its summary is expected, and
 //! OpenAI does not return the reasoning of older models there. The round trip is checked when a
@@ -30,7 +39,7 @@ use std::time::Duration;
 
 use barehand::cache_entries::{accepted_calls, live_entries};
 use barehand::calltrace::{TraceReader, default_trace_dir};
-use barehand::config::{ProviderKind, ShellEnvironmentPolicy};
+use barehand::config::{GOOGLE_ADC, ProviderKind, ShellEnvironmentPolicy};
 use barehand::{Agent, AgentEvent, Config, SessionStatus};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -41,6 +50,8 @@ use tempfile::TempDir;
 const MARKER: &str = "maple-4271-quartz";
 /// 128x128, left half pure blue, right half pure yellow.
 const SWATCH_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAA9ElEQVR42u3RAQkAMBADsfNvurOxh0AcpNppW6clQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQJ+8AB3YaWSrZyplAAAAABJRU5ErkJggg==";
+/// The name of the test of Claude on Vertex AI.
+const VERTEX: &str = "VERTEX";
 const MIN_PADDING_TOKENS: usize = 4_500;
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -69,7 +80,11 @@ fn provider_name(provider: ProviderKind) -> &'static str {
 
 /// The configuration to test `provider` with, or `None` (with a message) to skip it.
 fn live_config(provider: ProviderKind) -> Option<Config> {
-    let name = provider_name(provider);
+    live_config_named(provider_name(provider), provider)
+}
+
+/// The same with the configuration in `BAREHAND_LIVE_<name>_CONFIG`.
+fn live_config_named(name: &str, provider: ProviderKind) -> Option<Config> {
     if std::env::var("BAREHAND_LIVE_TESTS").as_deref() != Ok("1") {
         eprintln!("skipping {name}: BAREHAND_LIVE_TESTS is not 1");
         return None;
@@ -80,7 +95,13 @@ fn live_config(provider: ProviderKind) -> Option<Config> {
         Config::from_json_overlay(&overlay, true).unwrap_or_else(|e| panic!("{var}: {e}"));
     cfg.provider = provider;
     let key = cfg.effective_api_key_env();
-    if cfg.auth != "none" && std::env::var(key).map_or(true, |v| v.trim().is_empty()) {
+    if name == VERTEX {
+        cfg.auth = GOOGLE_ADC.into();
+        if cfg.vertex.project.is_none() {
+            eprintln!("skipping {name}: {var} has no project");
+            return None;
+        }
+    } else if cfg.auth != "none" && std::env::var(key).map_or(true, |v| v.trim().is_empty()) {
         eprintln!("skipping {name}: {key} is not set");
         return None;
     }
@@ -224,9 +245,13 @@ fn usage_of(events: &[AgentEvent], turn: u64) -> (u64, u64) {
 }
 
 async fn smoke(provider: ProviderKind) {
-    let Some(mut cfg) = live_config(provider) else {
-        return;
-    };
+    if let Some(cfg) = live_config(provider) {
+        smoke_with(provider_name(provider), cfg).await;
+    }
+}
+
+async fn smoke_with(name: &str, mut cfg: Config) {
+    let provider = cfg.provider;
     let root = TempDir::new().unwrap();
     let (home, work) = (root.path().join("home"), root.path().join("work"));
     std::fs::create_dir_all(&work).unwrap();
@@ -314,8 +339,7 @@ async fn smoke(provider: ProviderKind) {
         );
     }
     eprintln!(
-        "{}: {} calls, {} input tokens ({} cached), {} output tokens ({} reasoning)",
-        provider_name(provider),
+        "{name}: {} calls, {} input tokens ({} cached), {} output tokens ({} reasoning)",
         meta.model_calls,
         meta.input_tokens,
         meta.cached_tokens,
@@ -334,6 +358,34 @@ async fn live_openai_responses() {
 #[ignore = "calls the real Anthropic Messages API; needs BAREHAND_LIVE_TESTS=1"]
 async fn live_anthropic() {
     smoke(ProviderKind::Anthropic).await;
+}
+
+#[tokio::test]
+#[ignore = "calls Claude on Vertex AI; needs BAREHAND_LIVE_TESTS=1 and a Google Cloud project"]
+async fn live_vertex() {
+    let Some(mut cfg) = live_config_named(VERTEX, ProviderKind::Anthropic) else {
+        return;
+    };
+    smoke_with(VERTEX, cfg.clone()).await;
+    // `rawPredict` too.
+    cfg.stream = false;
+    smoke_with(VERTEX, cfg.clone()).await;
+    // Google wraps the errors of the two methods differently. This costs nothing.
+    cfg.model = Some("claude-no-such-model".into());
+    for stream in [true, false] {
+        cfg.stream = stream;
+        let root = TempDir::new().unwrap();
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg.clone())
+            .barehand_home(root.path())
+            .build()
+            .unwrap();
+        agent.submit_user_message("hi").unwrap();
+        let outcome = agent.run_turn(false).await.unwrap();
+        assert_eq!(outcome.status, SessionStatus::Error, "{}", outcome.text);
+        assert!(outcome.text.starts_with("HTTP 4"), "{}", outcome.text);
+        assert!(!outcome.text.contains('{'), "{}", outcome.text);
+    }
 }
 
 #[tokio::test]

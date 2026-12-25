@@ -52,6 +52,9 @@ token counts.
 
 - `test_root.pem`: a throwaway root certificate for TLS client tests.
 
+`throwaway_rsa_key.pem` is an RSA key that was made for the tests of Google service accounts. It
+belongs to no account.
+
 ## `provider_errors.json`
 
 Golden table for the recovery cascade (`tests/phase4_loop.rs`, `provider_error_table`).

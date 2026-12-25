@@ -23,7 +23,7 @@ Both decisions read one estimate.
 - Add `last_cache_ttl_s` to `.state/meta.json`, set after each accepted call from the TTL the request wrote (the `usage.cache_creation` breakdown on Anthropic, `prompt_cache_retention` on OpenAI), falling back to the configured TTL when the call wrote nothing.
 - Every cache read resets the provider's timer, so expiry is `last_call_ts + last_cache_ttl_s`. A running turn keeps the cache warm, so the clock only matters while the session is idle.
 - A pure function in `barehand-core`, `cache_state(now, last_call_ts, ttl_s) -> Warm { secs_left } | Cold { secs_since } | Unknown`.
-- The clock returns `Cold` when the next request would use another provider, model, or `prompt.md` than the last accepted call, which `.state/meta.json` records as `last_request`. Without that record it is `Unknown`. A fork copies the clock and the record, so the same rule decides whether it can use the parent's cache.
+- The clock returns `Cold` when the next request would use another provider, model, or `prompt.md`, or on Vertex AI another project or location, than the last accepted call, which `.state/meta.json` records as `last_request`. Without that record it is `Unknown`. A fork copies the clock and the record, so the same rule decides whether it can use the parent's cache.
 - The clock returns `Cold` when `meta.version` differs from the running binary, because a changed tool schema or `prompt.md` template breaks the byte match regardless of time.
 - OpenAI's in-memory retention has no published TTL, so OpenAI sessions without `24h` retention report `Unknown` once a few minutes pass. Both decisions do nothing on `Unknown`.
 

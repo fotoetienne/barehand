@@ -2,11 +2,13 @@
 //! breakpoints, the SSE state machine, non-stream validation, digesting, and call pairing.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use barehand_core::cache_points::{select_cache_breakpoints, validate_ttl_order};
 use barehand_core::types::{CacheTtl, WireIdx};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER, USER_AGENT};
 use serde_json::{Map, Value, json};
 
 use super::client::is_loopback_api_base;
@@ -17,11 +19,14 @@ use super::retry::{
 use super::sse::{SseError, SseFrame, SseReader};
 use super::{
     Digest, ModelError, ModelErrorKind, NormalizedResponse, ResponseStatus, SendContext,
-    StreamEvent, ToolCall, Usage, canonicalize_json, send_billable,
+    StreamEvent, ToolCall, Usage, canonicalize_json, error_detail, send_billable, vertex,
 };
+use crate::auth::AuthError;
 use crate::config::{
-    Config, ProviderKind, base_model, claude_version, default_max_output_tokens, min_cache_tokens,
+    Config, ConfigError, GOOGLE_ADC, ProviderKind, base_model, claude_version,
+    default_max_output_tokens, min_cache_tokens,
 };
+use crate::google_auth::{GoogleAuth, Token};
 use crate::headers::custom_headers;
 use crate::images::{materialize_path_image, materialize_unless_cancelled, wrap_bare_image_item};
 
@@ -44,12 +49,80 @@ const MIN_BUDGET_TOKENS: u64 = 1024;
 
 pub struct AnthropicProvider {
     client: reqwest::Client,
-    api_key: Option<String>,
+    credentials: Credentials,
+    /// Instead of the address of Vertex AI.
+    #[cfg(test)]
+    vertex_base: Option<String>,
+}
+
+enum Credentials {
+    ApiKey(Option<String>),
+    /// For Vertex AI and nothing else.
+    Google(Box<GoogleAuth>),
 }
 
 impl AnthropicProvider {
     pub fn new(client: reqwest::Client, api_key: Option<String>) -> Self {
-        Self { client, api_key }
+        Self {
+            client,
+            credentials: Credentials::ApiKey(api_key),
+            #[cfg(test)]
+            vertex_base: None,
+        }
+    }
+
+    /// For Claude on Vertex AI. Finds the Google credentials, but sends nothing. `client` must be
+    /// from [`super::client::build_client`], because it must not follow a redirect with the
+    /// access token.
+    pub(crate) fn vertex(client: reqwest::Client) -> Result<Self, AuthError> {
+        let google = GoogleAuth::new(client.clone())?;
+        Ok(Self {
+            client,
+            credentials: Credentials::Google(Box::new(google)),
+            #[cfg(test)]
+            vertex_base: None,
+        })
+    }
+
+    /// Takes the server at `base` for both Vertex AI and Google's token endpoint (at `/token`).
+    #[cfg(test)]
+    pub(crate) fn vertex_for_test(credentials: std::path::PathBuf, base: &str) -> Self {
+        let client = super::client::build_client(base).unwrap();
+        let token_url = format!("{base}/token");
+        let google = GoogleAuth::for_test(client.clone(), credentials, token_url);
+        Self {
+            client,
+            credentials: Credentials::Google(Box::new(google)),
+            vertex_base: Some(base.to_string()),
+        }
+    }
+
+    /// The URL of a request, after a check that the credentials may go there.
+    fn url(&self, cfg: &Config, headers: &HeaderMap, stream: bool) -> Result<String, ConfigError> {
+        let invalid = |message: String| Err(ConfigError::Validation(message));
+        match (&self.credentials, cfg.auth == GOOGLE_ADC) {
+            (Credentials::ApiKey(_), false) => {
+                let api_base = cfg.effective_api_base();
+                return Ok(format!("{}/v1/messages", api_base.trim_end_matches('/')));
+            }
+            (Credentials::Google(_), true) => {}
+            _ => {
+                return invalid(format!(
+                    "auth {GOOGLE_ADC:?} does not go with the credentials of this provider"
+                ));
+            }
+        }
+        vertex::check_headers(headers)?;
+        let base = cfg.effective_api_base();
+        #[cfg(test)]
+        if let Some(base) = &self.vertex_base {
+            return vertex::request_url(cfg, base, stream);
+        }
+        let url = vertex::request_url(cfg, &base, stream)?;
+        if !vertex::takes_token(&url) {
+            return invalid("this is not an address of Vertex AI".to_string());
+        }
+        Ok(url)
     }
 
     /// Send one request through the unified retry loop.
@@ -119,36 +192,52 @@ impl AnthropicProvider {
                 };
             }
         };
-        if let Some(trace) = ctx.trace.as_deref_mut() {
-            // A trace failure must never fail the model call.
-            let _ = trace.record_value(&body, &bytes);
-        }
-
         let cfg = ctx.cfg;
-        let api_base = cfg.effective_api_base().trim_end_matches('/').to_string();
-        let url = format!("{api_base}/v1/messages");
-        let loopback = is_loopback_api_base(&api_base);
-        let retry_cfg = ctx.retry_config(single);
-        let cancel = ctx.cancel.clone();
-        let observer = ctx.observer;
-        let on_abandoned = ctx.on_abandoned;
         // `request_extra` may override `stream`, so read the final body.
         let stream = body
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(cfg.stream);
+        let url = match self.url(cfg, &headers, stream) {
+            Ok(url) => url,
+            Err(e) => {
+                return Retried {
+                    result: Err(ModelError::new(ModelErrorKind::InvalidConfig {
+                        message: e.to_string(),
+                    })),
+                    retry_sleep: std::time::Duration::ZERO,
+                    last_attempt_after: std::time::Duration::ZERO,
+                };
+            }
+        };
+        if let Some(trace) = ctx.trace.as_deref_mut() {
+            // A trace failure must never fail the model call.
+            let _ = trace.record_value(&body, &bytes);
+        }
+
+        let loopback = is_loopback_api_base(&url);
+        let retry_cfg = ctx.retry_config(single);
+        let cancel = ctx.cancel.clone();
+        let observer = ctx.observer;
+        let on_abandoned = ctx.on_abandoned;
         let ttl = cfg.cache_ttl;
         let idle = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
         let user_agent = format!("barehand/{}", env!("CARGO_PKG_VERSION"));
 
+        // A new token was asked for after an HTTP 401. That is done once, whatever else a retry is for.
+        let mut renewed = false;
         run_with_retry(&retry_cfg, observer, &cancel, async |started| {
-            let attempt = async {
+            let request = |token: Option<&Token>| {
                 let mut req = self
                     .client
                     .post(&url)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header(CONTENT_TYPE, "application/json");
+                if token.is_none() {
+                    // Vertex AI has it in the body.
+                    req = req.header("anthropic-version", ANTHROPIC_VERSION);
+                }
+                req = req
                     .header(USER_AGENT, &user_agent)
                     .header(
                         ACCEPT,
@@ -159,13 +248,45 @@ impl AnthropicProvider {
                         },
                     )
                     .body(bytes.clone());
-                if let Some(key) = &self.api_key {
-                    req = req.header("x-api-key", key);
+                match (&self.credentials, token) {
+                    (Credentials::ApiKey(Some(key)), _) => req = req.header("x-api-key", key),
+                    (_, Some(token)) => {
+                        req = req.header(AUTHORIZATION, token.bearer.clone());
+                        if let Some(project) = &token.quota_project {
+                            req = req.header("x-goog-user-project", project.clone());
+                        }
+                    }
+                    _ => {}
                 }
                 // Last, so a custom header replaces a generated one with the same name.
-                req = req.headers(headers.clone());
-                let (resp, billable) =
-                    send_billable(req, first_byte_wait, loopback, on_abandoned).await?;
+                req.headers(headers.clone())
+            };
+            // The last access token that was sent.
+            let used = Mutex::new(None::<Token>);
+            let attempt = async {
+                let mut token = match &self.credentials {
+                    Credentials::ApiKey(_) => None,
+                    Credentials::Google(google) => Some(google.token().await?),
+                };
+                let send = |req| send_billable(req, first_byte_wait, loopback, on_abandoned);
+                used.lock().unwrap().clone_from(&token);
+                let (mut resp, mut billable) = send(request(token.as_ref())).await?;
+                if let (Credentials::Google(google), Some(refused)) = (&self.credentials, &token)
+                    && resp.status() == StatusCode::UNAUTHORIZED
+                {
+                    google.forget(refused).await;
+                    if !single && !renewed {
+                        renewed = true;
+                        billable.settle();
+                        let new = google.token().await?;
+                        *used.lock().unwrap() = Some(new.clone());
+                        (resp, billable) = send(request(Some(&new))).await?;
+                        if resp.status() == StatusCode::UNAUTHORIZED {
+                            google.forget(&new).await;
+                        }
+                        token = Some(new);
+                    }
+                }
                 let status = resp.status();
                 if !status.is_success() {
                     billable.settle();
@@ -179,6 +300,16 @@ impl AnthropicProvider {
                         Ok(Err(e)) => format!("failed to read error body: {}", e.without_url()),
                         Err(_) => format!("failed to read error body: stalled for {idle:?}"),
                     };
+                    if token.is_some() && status == StatusCode::UNAUTHORIZED {
+                        let tried = if renewed { "a new" } else { "the" };
+                        return Err(ModelError::new(ModelErrorKind::AuthMissing {
+                            message: format!(
+                                "Vertex AI refused {tried} access token for the Google \
+                                 credentials (HTTP 401): {}",
+                                error_detail(&body)
+                            ),
+                        }));
+                    }
                     let retry_after = retry_after.or_else(|| retry_after_ms_from_body(&body));
                     return Err(ModelError::new(ModelErrorKind::HttpStatus {
                         status: status.as_u16(),
@@ -210,9 +341,14 @@ impl AnthropicProvider {
                 Ok(parsed)
             };
             // Here and not at the end, so that a retry reports it too.
-            attempt
-                .await
-                .map_err(|e: ModelError| e.with_sent_images(&body))
+            attempt.await.map_err(|e: ModelError| {
+                let e = e.with_sent_images(&body);
+                match &*used.lock().unwrap() {
+                    // The server may have quoted it.
+                    Some(token) => e.map_text(|text| token.redact(text)),
+                    None => e,
+                }
+            })
         })
         .await
     }
@@ -617,7 +753,13 @@ fn cache_control_obj(ttl: CacheTtl) -> Value {
 /// sanitized and canonicalized.
 pub fn build_body(ctx: &SendContext<'_>) -> Value {
     let cfg = ctx.cfg;
-    let model = cfg.effective_model();
+    let vertex = cfg.uses_vertex();
+    let model = if vertex {
+        // `request_extra.model` goes into the URL, so it cannot be the alias of a gateway.
+        cfg.request_model()
+    } else {
+        cfg.effective_model()
+    };
     let stream = cfg
         .request_extra
         .get("stream")
@@ -666,7 +808,12 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
     );
 
     let mut body = Map::new();
-    body.insert("model".into(), json!(model));
+    if vertex {
+        // The URL has the model.
+        body.insert("anthropic_version".into(), json!(vertex::ANTHROPIC_VERSION));
+    } else {
+        body.insert("model".into(), json!(model));
+    }
     body.insert("max_tokens".into(), json!(max_tokens));
     body.insert("system".into(), final_system);
     body.insert("messages".into(), Value::Array(wire.messages));
@@ -720,7 +867,9 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         body.insert("service_tier".into(), json!(tier));
     }
     for (k, v) in &cfg.request_extra {
-        body.insert(k.clone(), v.clone());
+        if !(vertex && k == "model") {
+            body.insert(k.clone(), v.clone());
+        }
     }
     Value::Object(body)
 }
@@ -1691,6 +1840,11 @@ mod tests {
                 "us.anthropic.claude-sonnet-4-6-v1:0",
                 ThinkingMode::Adaptive,
             ),
+            // On Vertex AI.
+            ("claude-opus-4-7@default", ThinkingMode::Adaptive),
+            ("claude-haiku-4-5@20251001", ThinkingMode::Budget),
+            ("claude-opus-4@20250514", ThinkingMode::Budget),
+            ("claude-3-5-haiku@20241022", ThinkingMode::None),
             ("gpt-5.4", ThinkingMode::None),
         ] {
             assert_eq!(thinking_mode(model), want, "{model}");

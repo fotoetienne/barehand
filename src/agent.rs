@@ -29,10 +29,10 @@ use crate::bash::{BashError, BashExecutor, bash_tool_schema};
 use crate::cache_entries::{self, MissCause, explain_edit_miss};
 use crate::calltrace::{CallTrace, TraceReader, default_trace_dir};
 use crate::config::{
-    CachedRequest, Config, ConfigError, InterruptSignal, Meta, PendingPrompt, PromptOverride,
-    ProviderKind, ProviderSettings, SessionStatus, append_to_prompt, is_generated_prompt,
-    min_cache_tokens, read_optional_file, redact_url, render_overridden_prompt,
-    rerender_for_tool_mode, strip_appended,
+    CachedRequest, Config, ConfigError, GOOGLE_ADC, InterruptSignal, Meta, PendingPrompt,
+    PromptOverride, ProviderKind, ProviderSettings, SessionStatus, append_to_prompt,
+    is_generated_prompt, min_cache_tokens, read_optional_file, redact_url,
+    render_overridden_prompt, rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{
     AgentEvent, IMAGE_NOT_STORED, REPLACED_EDIT, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH,
@@ -50,7 +50,7 @@ use crate::meter;
 use crate::providers::client::build_client;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
-    ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item,
+    ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item, vertex,
 };
 use crate::resume::{PriorSession, latest_savepoint};
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
@@ -735,20 +735,26 @@ fn check_format(format: Option<ProviderKind>, other: ProviderKind) -> Result<(),
 }
 
 fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> {
+    if cfg.auth == GOOGLE_ADC {
+        // Fails for the other providers.
+        vertex::check(cfg)?;
+        let client = build_client(&cfg.effective_api_base())?;
+        return Ok(AnyProvider::Anthropic(AnthropicProvider::vertex(client)?));
+    }
     match cfg.provider {
         ProviderKind::OpenaiResponses => {
             let key = resolve_api_key(cfg, home)?;
-            let client = build_client(cfg.effective_api_base())?;
+            let client = build_client(&cfg.effective_api_base())?;
             Ok(AnyProvider::Responses(ResponsesProvider::new(client, key)))
         }
         ProviderKind::Anthropic => {
             let key = resolve_api_key(cfg, home)?;
-            let client = build_client(cfg.effective_api_base())?;
+            let client = build_client(&cfg.effective_api_base())?;
             Ok(AnyProvider::Anthropic(AnthropicProvider::new(client, key)))
         }
         ProviderKind::OpenaiChat => {
             let key = resolve_api_key(cfg, home)?;
-            let client = build_client(cfg.effective_api_base())?;
+            let client = build_client(&cfg.effective_api_base())?;
             Ok(AnyProvider::Chat(ChatProvider::new(client, key)))
         }
     }
@@ -1796,6 +1802,10 @@ impl Agent {
             settings.api_base = Some(base.clone());
             // A key named for another address is not for this one.
             settings.api_key_env = None;
+            if settings.auth == GOOGLE_ADC {
+                // Only for Vertex AI.
+                settings.auth = "api_key".to_string();
+            }
             // Nor is the provider's usual key, unless the user says so.
             let usual = base.trim_end_matches('/') == dst.default_api_base();
             if !usual && !to.no_key && to.api_key_env.is_none() {
@@ -3995,6 +4005,7 @@ impl Agent {
                 "request": request,
                 "model": model,
                 "request_model": self.cfg.request_model(),
+                "backend": self.session.meta.last_call_backend,
                 "status": match resp.status {
                     ResponseStatus::Completed => "completed",
                     ResponseStatus::Incomplete => "incomplete",

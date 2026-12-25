@@ -15,6 +15,7 @@ pub mod config;
 pub mod digest;
 pub mod events;
 pub mod extensions;
+mod google_auth;
 pub mod headers;
 pub mod hooks;
 pub mod images;

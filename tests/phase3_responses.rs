@@ -845,6 +845,12 @@ mod retry_loop {
         );
         assert_eq!(error_detail("plain text"), "plain text");
         assert_eq!(error_detail(r#"{"message":"x"}"#), "x");
+        // Vertex AI sends the error of a streaming request in an array.
+        assert_eq!(error_detail(&format!("[{outer}\n]")), "rate limited");
+        // Nothing is left out.
+        for other in [r#"[{"message":"x"},{"message":"y"}]"#, r#"["x"]"#, "[]"] {
+            assert_eq!(error_detail(other), other);
+        }
     }
 
     #[test]
@@ -945,7 +951,7 @@ mod responses {
             trace: Option<&mut CallTrace>,
         ) -> Retried<NormalizedResponse> {
             let provider = AnyProvider::Responses(ResponsesProvider::new(
-                build_client(cfg.effective_api_base()).unwrap(),
+                build_client(&cfg.effective_api_base()).unwrap(),
                 Some("sk-test".into()),
             ));
             let events = self.events.clone();
