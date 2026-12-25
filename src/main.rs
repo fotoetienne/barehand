@@ -436,6 +436,8 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         let provider = parse_enum("provider", p)?;
         if cli.preset.is_some() {
             cfg.use_provider(provider);
+        } else if drops_key_env(cfg, cli, provider) {
+            cfg.api_key_env = None;
         }
         if provider != ProviderKind::Anthropic && cfg.auth == GOOGLE_ADC {
             // Only for Claude on Vertex AI. It did not use the key, which is not for the other one.
@@ -486,6 +488,44 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
         warn(&w);
     }
     cfg.validate().map_err(|e| e.to_string())
+}
+
+/// Whether `--provider`, which names `provider`, drops the `api_key_env` of the configuration
+/// `cfg`: it would send the key of one company to another. With a preset,
+/// [`Config::use_provider`] decides that.
+fn drops_key_env(cfg: &Config, cli: &Cli, provider: ProviderKind) -> bool {
+    if cfg.api_key_env.is_none() || cli.api_key_env.is_some() || cli.preset.is_some() {
+        return false;
+    }
+    if cfg.auth == GOOGLE_ADC {
+        // It did not use the key, so nothing says whom that is for.
+        return provider != ProviderKind::Anthropic;
+    }
+    let same_key = provider.default_api_key_env() == cfg.provider.default_api_key_env();
+    // Such as a gateway for several providers.
+    let same_address = cfg.api_base.as_deref().is_some_and(|old| {
+        let new = cli.api_base.as_deref().unwrap_or(old);
+        new.trim_end_matches('/') == old.trim_end_matches('/')
+    });
+    !same_key && !same_address
+}
+
+/// Names the variable that is used if `--provider` drops the one configured in `cfg`, which is
+/// not shown: it may be a key, pasted where the name belongs. Nor does it say whose key that is:
+/// a container's file can name the provider, and the user's the variable.
+fn key_env_warning(cfg: &Config, cli: &Cli) -> Option<String> {
+    // An invalid one is reported when it is applied.
+    let provider: ProviderKind = parse_enum("provider", cli.provider.as_deref()?).ok()?;
+    let var = provider.default_api_key_env();
+    let changes = cfg.auth != "none" && cfg.api_key_env.as_deref() != Some(var);
+    (changes && drops_key_env(cfg, cli, provider)).then(|| {
+        format!(
+            "--provider {} replaces the configured provider {} and uses {var} instead of the \
+             configured api_key_env; pass --api-key-env to choose another variable",
+            provider.name(),
+            cfg.provider.name()
+        )
+    })
 }
 
 /// Names the custom headers of the configuration `cfg` if the preset in `cli` sends them to
@@ -694,6 +734,9 @@ fn load_headless_config(cli: &Cli, home: &Path, dir: Option<&Path>) -> Result<Co
         say(&format!("warning: {w}"));
     }
     if let Some(w) = preset_headers_warning(&loaded.config, cli) {
+        say(&format!("warning: {w}"));
+    }
+    if let Some(w) = key_env_warning(&loaded.config, cli) {
         say(&format!("warning: {w}"));
     }
     let mut cfg = loaded.config;
@@ -1207,6 +1250,7 @@ fn run_interactive(cli: Cli) -> i32 {
     let expanded = OnceLock::new();
     // The configuration is loaded more than once for a session.
     let headers_warned = Cell::new(false);
+    let key_env_warned = Cell::new(false);
     run(barehand::cli::Options {
         home,
         start,
@@ -1245,6 +1289,12 @@ fn run_interactive(cli: Cli) -> i32 {
             if !looking
                 && let Some(w) = preset_headers_warning(&loaded.config, &flags)
                 && !headers_warned.replace(true)
+            {
+                warn(&w);
+            }
+            if !looking
+                && let Some(w) = key_env_warning(&loaded.config, &flags)
+                && !key_env_warned.replace(true)
             {
                 warn(&w);
             }
@@ -1364,6 +1414,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn another_provider_does_not_get_the_google_sign_in() {
@@ -1386,6 +1437,100 @@ mod tests {
         for args in [["--provider", "anthropic"], ["--model", "claude-opus-5-6"]] {
             assert_eq!(auth_with(&args), with(GOOGLE_ADC, "ANTHROPIC_API_KEY"));
         }
+    }
+
+    /// The key variable in use after `args` are applied to `config`, and the warning about it.
+    fn key_env_with(config: Value, args: &[&str]) -> (String, Option<String>) {
+        let mut cfg = Config::from_json_overlay(&config.to_string(), true).unwrap();
+        let cli = Cli::try_parse_from([&["barehand"], args].concat()).unwrap();
+        let cli = cli.expand_preset(&cfg).unwrap();
+        let warning = key_env_warning(&cfg, &cli);
+        apply_overrides(&mut cfg, &cli).unwrap();
+        (cfg.effective_api_key_env().to_string(), warning)
+    }
+
+    const CHAT: [&str; 2] = ["--provider", "openai-chat"];
+    const GATEWAY: &str = "https://gateway.example.com";
+
+    #[test]
+    fn another_provider_does_not_get_the_configured_key() {
+        let anthropic = json!({"provider": "anthropic", "api_key_env": "ANTHROPIC_API_KEY"});
+        let mut gateway = anthropic.clone();
+        gateway["api_base"] = GATEWAY.into();
+        let elsewhere = [&CHAT[..], &["--api-base", "https://other.example.com"]].concat();
+        // The sign-in used neither the key nor the address.
+        let mut google = gateway.clone();
+        google["auth"] = GOOGLE_ADC.into();
+        let google_alone = json!({"auth": GOOGLE_ADC, "api_key_env": "MY_KEY"});
+        for (config, args) in [
+            (anthropic, &CHAT[..]),
+            (gateway, &elsewhere),
+            (google, &CHAT),
+            (google_alone, &CHAT),
+        ] {
+            let (var, warning) = key_env_with(config.clone(), args);
+            assert_eq!(var, "OPENAI_API_KEY", "{config} {args:?}");
+            // The default, if the configuration names none.
+            let old = config["provider"].as_str().unwrap_or("openai-responses");
+            let expected = format!(
+                "--provider openai-chat replaces the configured provider {old} and uses \
+                 OPENAI_API_KEY instead of the configured api_key_env; pass --api-key-env to \
+                 choose another variable"
+            );
+            assert_eq!(warning, Some(expected), "{config} {args:?}");
+        }
+        // A key pasted in place of the name is not shown.
+        let pasted = json!({"api_key_env": "sk-SECRET"});
+        let (var, warning) = key_env_with(pasted, &["--provider", "anthropic"]);
+        assert_eq!(var, "ANTHROPIC_API_KEY");
+        let warning = warning.unwrap();
+        assert!(warning.contains("ANTHROPIC_API_KEY"), "{warning}");
+        assert!(!warning.contains("SECRET"), "{warning}");
+    }
+
+    #[test]
+    fn the_configured_key_stays_where_it_is_not_for_another_company() {
+        let anthropic = json!({"provider": "anthropic", "api_key_env": "MY_KEY"});
+        let openai = json!({"provider": "openai-responses", "api_key_env": "MY_KEY"});
+        let mut gateway = anthropic.clone();
+        gateway["api_base"] = GATEWAY.into();
+        let named = [&CHAT[..], &["--api-key-env", "NAMED_KEY"]].concat();
+        let elsewhere = ["--api-base", "https://other.example.com"];
+        let slash = format!("{GATEWAY}/");
+        let repeated = [&CHAT[..], &["--api-base", &slash]].concat();
+        for (config, args, expected) in [
+            (&anthropic, &named[..], "NAMED_KEY"),
+            (&openai, &CHAT, "MY_KEY"),
+            (&gateway, &CHAT, "MY_KEY"),
+            (&gateway, &repeated, "MY_KEY"),
+            // The provider is the configured one, named or not.
+            (&anthropic, &["--provider", "anthropic"], "MY_KEY"),
+            (&gateway, &elsewhere, "MY_KEY"),
+        ] {
+            let with = key_env_with(config.clone(), args);
+            assert_eq!(with, (expected.to_string(), None), "{config} {args:?}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_key_variable_is_only_worth_a_warning_if_the_key_changes() {
+        let named = |var: &str| json!({"provider": "anthropic", "api_key_env": var});
+        let mut no_key = named("MY_KEY");
+        no_key["auth"] = "none".into();
+        let not_configured = json!({"provider": "anthropic"});
+        for config in [named("OPENAI_API_KEY"), no_key, not_configured] {
+            let with = key_env_with(config.clone(), &CHAT);
+            assert_eq!(with, ("OPENAI_API_KEY".to_string(), None), "{config}");
+        }
+        // Vertex AI, with the provider named only by the flag.
+        let google = json!({"auth": GOOGLE_ADC, "api_key_env": "MY_KEY"});
+        let (_, warning) = key_env_with(google, &["--provider", "anthropic"]);
+        assert_eq!(warning, None);
+        // Presets have rules of their own.
+        let mut preset = named("MY_KEY");
+        preset["presets"] = json!({"gpt": {"provider": "openai-chat", "model": "gpt-5.4"}});
+        let with = key_env_with(preset, &["--model", "gpt"]);
+        assert_eq!(with, ("OPENAI_API_KEY".to_string(), None));
     }
 
     #[test]

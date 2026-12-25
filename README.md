@@ -32,6 +32,8 @@ Store an API key with `barehand login`, or export `ANTHROPIC_API_KEY` or `OPENAI
 
 With a custom `api_key_env`, the key comes from that variable, or from `barehand login <VAR>`. If `api_base` is custom too, the key stored with `barehand login anthropic` (or `openai`) is not used, so that it never goes to another host.
 
+Without a [preset](#presets), which has rules of its own, `--provider` with another provider than the one in `config.json` does not use the `api_key_env` there, so that the key of one company does not go to another. The new provider's usual variable applies. barehand prints a warning that names it, unless it is the one that was configured, or no key is used (`"auth": "none"`, or [Claude on Vertex AI](#claude-on-google-cloud-vertex-ai)). To choose another variable, pass `--api-key-env`. The configured one stays in use if both providers have the same usual variable (`openai-responses` and `openai-chat`), or if the key goes to the same address as before: with an `api_base` in `config.json` that `--api-base` does not change, such as a gateway for several providers. A `config.json` without a `provider` counts as one for `openai-responses`, the default.
+
 Start an interactive session with Anthropic or OpenAI Responses:
 
 ```sh
