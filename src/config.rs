@@ -132,6 +132,54 @@ pub struct LoadedConfig {
     /// The custom headers that may go to `config.provider`, as recorded when the session's
     /// provider was switched. Empty for a session that never switched.
     pub confirmed_headers: ConfirmedHeaders,
+    /// Whom the configured key is for, also when `config` does not use it because it is for
+    /// another provider. `None` if no `api_key_env` is configured.
+    pub configured_key: Option<ConfiguredKey>,
+}
+
+/// An `api_key_env`, with the settings that say whom its key is for. `provider` and `auth` are
+/// those that go with the file it comes from, which need not be the ones in use.
+#[derive(Debug, Clone)]
+pub struct ConfiguredKey {
+    /// The value of `api_key_env`. It may be a key, pasted by mistake, so do not show it.
+    pub env: String,
+    pub provider: ProviderKind,
+    auth: String,
+    /// Where the key goes with the settings in the files. If they do not use it, where it goes
+    /// with those of its own file.
+    api_base: Option<String>,
+}
+
+impl ConfiguredKey {
+    /// The one in use in `cfg`.
+    fn of(cfg: &Config) -> Option<Self> {
+        Some(Self {
+            env: cfg.api_key_env.clone()?,
+            provider: cfg.provider,
+            auth: cfg.auth.clone(),
+            api_base: cfg.api_base.clone(),
+        })
+    }
+
+    /// Whether the key may go to `provider` at the configured address `api_base`. Otherwise it
+    /// would be the key of one company, sent to another.
+    pub fn is_for(&self, provider: ProviderKind, api_base: Option<&str>) -> bool {
+        // Such as a gateway for several providers. Without `api_key`, the key never went there.
+        let same_address = self.auth == "api_key"
+            && match (&self.api_base, api_base) {
+                (Some(old), Some(new)) => old.trim_end_matches('/') == new.trim_end_matches('/'),
+                _ => false,
+            };
+        same_address || self.is_for_provider(provider)
+    }
+
+    /// Whether the key is for `provider`, whatever the address.
+    fn is_for_provider(&self, provider: ProviderKind) -> bool {
+        // The sign-in is only for Claude, and did not use the key. So nothing says that the key is
+        // for another provider, even if the file names that one, or none.
+        let known = self.auth != GOOGLE_ADC || provider == ProviderKind::Anthropic;
+        known && provider.default_api_key_env() == self.provider.default_api_key_env()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -1147,7 +1195,8 @@ impl Config {
     /// user-level-only keys ([`USER_LEVEL_ONLY_KEYS`]) removed before overlaying.
     /// `no_tools` is an exception to the layering: either file can turn it on, and neither
     /// can turn off the other's. So is `request_extra`: that of a session for another provider
-    /// than the user's replaces it instead of adding to it.
+    /// than the user's replaces it instead of adding to it. And such a session only gets the
+    /// user's `api_key_env` if the key is for its provider too ([`ConfiguredKey::is_for`]).
     ///
     /// Returns a warning for each user-level-only key found in the session JSON so the
     /// caller can queue it as a harness note.
@@ -1168,6 +1217,7 @@ impl Config {
         }
         let mut warnings = Vec::new();
         let user_no_tools = base.no_tools;
+        let mut configured_key = ConfiguredKey::of(&base);
         let mut config = match session_raw {
             Some(raw) => {
                 let mut overlay = parse_config_object(raw)?;
@@ -1182,7 +1232,20 @@ impl Config {
                     // Fields for one provider's API, which another one rejects.
                     base.request_extra.clear();
                 }
-                base.apply_json_overlay(overlay)?
+                // `null` counts: it asks for the default variable.
+                let own_key = overlay.get("api_key_env").is_some();
+                let mut config = base.apply_json_overlay(overlay)?;
+                match &mut configured_key {
+                    Some(key) if !own_key && config.provider != key.provider => {
+                        if key.is_for(config.provider, config.api_base.as_deref()) {
+                            key.api_base.clone_from(&config.api_base);
+                        } else {
+                            config.api_key_env = None;
+                        }
+                    }
+                    key => *key = ConfiguredKey::of(&config),
+                }
+                config
             }
             None => base,
         };
@@ -1193,6 +1256,7 @@ impl Config {
             warnings,
             switched_from: None,
             confirmed_headers: ConfirmedHeaders::default(),
+            configured_key,
         })
     }
 
@@ -1234,10 +1298,18 @@ impl Config {
                 loaded.switched_from = Some(old);
                 if let Some(settings) = settings {
                     settings.apply_to(config);
+                    loaded.configured_key = ConfiguredKey::of(config);
                     let warning = config.unconfirmed_headers(old, &loaded.confirmed_headers);
                     loaded.warnings.extend(warning);
                 } else {
-                    loaded.warnings.extend(config.leftover_warning(old));
+                    let key = loaded.configured_key.as_ref();
+                    loaded.warnings.extend(config.leftover_warning(old, key));
+                    // The user's key may be for this provider, though not for the session file's.
+                    if let Some(key) = key
+                        && key.is_for(format, config.api_base.as_deref())
+                    {
+                        config.api_key_env = Some(key.env.clone());
+                    }
                 }
             }
         }
@@ -1268,8 +1340,10 @@ impl Config {
     }
 
     /// Names the settings that were configured for the provider `old` and may not fit the
-    /// recorded one, which is used instead. `None` when there are none.
-    fn leftover_warning(&self, old: ProviderKind) -> Option<String> {
+    /// recorded one, which is used instead. `None` when there are none. `key` is the configured
+    /// one: if it is for the recorded provider, it fits.
+    fn leftover_warning(&self, old: ProviderKind, key: Option<&ConfiguredKey>) -> Option<String> {
+        let key_fits = key.is_some_and(|key| key.is_for_provider(self.provider));
         let mut set = Vec::new();
         if self.model.is_some() {
             set.push("model");
@@ -1278,7 +1352,7 @@ impl Config {
         if self.auth != "none" {
             let keys = [
                 ("api_base", self.api_base.is_some()),
-                ("api_key_env", self.api_key_env.is_some()),
+                ("api_key_env", self.api_key_env.is_some() && !key_fits),
             ];
             for (name, _) in keys.into_iter().filter(|(_, is_set)| *is_set) {
                 set.push(name);
