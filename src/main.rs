@@ -529,16 +529,21 @@ fn key_env_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     if !changes || configured_key_env(loaded, cli).is_some() {
         return None;
     }
-    let cause = match named.filter(|_| cli.preset.is_none()) {
-        Some(new) => {
-            let old = loaded.configured_key.as_ref()?.provider.name();
-            format!("--provider {new} replaces the configured provider {old}")
-        }
-        None => "--api-base replaces the configured api_base".to_string(),
+    let old = loaded.configured_key.as_ref()?.provider.name();
+    // The provider in use may need the same key as the one that `--provider` names.
+    let by_address = cli.api_base.is_some() && cfg.provider.default_api_key_env() == var;
+    let change = match named.filter(|_| cli.preset.is_none() && !by_address) {
+        Some(new) => format!(
+            "--provider {new} replaces the configured provider {old} and uses {var} instead of \
+             the configured api_key_env"
+        ),
+        None => format!(
+            "with --api-base, {var} is used instead of the api_key_env configured for the \
+             provider {old}"
+        ),
     };
     Some(format!(
-        "{cause} and uses {var} instead of the configured api_key_env; pass --api-key-env to \
-         choose another variable"
+        "{change}; pass --api-key-env to choose another variable"
     ))
 }
 
@@ -1460,7 +1465,13 @@ mod tests {
         args: &[&str],
     ) -> (String, Option<String>) {
         let (user, session) = (user.to_string(), session.to_string());
-        let loaded = Config::load_from_json(Some(&user), Some(&session), true).unwrap();
+        loaded_key_env_with(
+            Config::load_from_json(Some(&user), Some(&session), true).unwrap(),
+            args,
+        )
+    }
+
+    fn loaded_key_env_with(loaded: LoadedConfig, args: &[&str]) -> (String, Option<String>) {
         let cli = Cli::try_parse_from([&["barehand"], args].concat()).unwrap();
         let cli = cli.expand_preset(&loaded.config).unwrap();
         let warning = key_env_warning(&loaded, &cli);
@@ -1580,6 +1591,8 @@ mod tests {
             (&gateway, &chat, &CHAT, "MY_KEY"),
             (&gateway, &elsewhere, &CHAT, "OPENAI_API_KEY"),
             (&gateway, &elsewhere, &to_gateway, "MY_KEY"),
+            // Also the container's own one, if the user's key goes there without the flag.
+            (&openai, &elsewhere, &to_claude, "MY_KEY"),
             // The container's own is for its provider, and `null` is one.
             (&anthropic, &with_key, &CHAT, "BOX_KEY"),
             (&anthropic, &no_key, &to_claude, "ANTHROPIC_API_KEY"),
@@ -1597,30 +1610,56 @@ mod tests {
             assert_eq!(with, expected, "{user} {session} {args:?}");
         }
 
-        // What the container could use, and the flags take away.
+        // What the container could use, and the flags take away. It is the address that does:
+        // the container's provider needs the same key as the one of the flag.
         let away = ["--api-base", "https://other.example.com"];
         let chat_away = [&CHAT[..], &away].concat();
-        let provider = "--provider openai-chat replaces the configured provider anthropic";
-        let address = "--api-base replaces the configured api_base";
+        let responses_away = [&["--provider", "openai-responses"][..], &away].concat();
         let mut preset = gateway.clone();
         preset["presets"] = json!({"gpt": {"provider": "openai-chat", "model": "gpt-5.4"}});
         let preset_away = [&["--model", "gpt"][..], &away].concat();
-        for (user, session, args, cause) in [
-            (&gateway, &chat, &chat_away[..], provider),
-            (&gateway, &chat, &away, address),
-            (&preset, &chat, &preset_away, address),
+        for (user, args) in [
+            (&gateway, &away[..]),
+            (&gateway, &chat_away),
+            (&gateway, &responses_away),
+            (&preset, &preset_away),
         ] {
-            let (var, warning) = container_key_env_with(user, session, args);
-            assert_eq!(var, "OPENAI_API_KEY", "{user} {session} {args:?}");
-            let warning = warning.unwrap();
-            let expected = format!("{cause} and uses OPENAI_API_KEY instead");
-            assert!(warning.starts_with(&expected), "{args:?}: {warning}");
+            let with = container_key_env_with(user, &chat, args);
+            let expected = address_warning("OPENAI_API_KEY", "anthropic");
+            assert_eq!(with, expected, "{user} {args:?}");
         }
         // The container's own key replaces the user's, but is not for the provider of the flag.
         let (var, warning) = container_key_env_with(&anthropic, &with_key, &to_claude);
         assert_eq!(var, "ANTHROPIC_API_KEY");
         let expected = "--provider anthropic replaces the configured provider openai-chat";
         assert!(warning.unwrap().starts_with(expected));
+    }
+
+    /// The key variable in use if `--api-base` drops the one configured for `old`, and the warning.
+    fn address_warning(var: &str, old: &str) -> (String, Option<String>) {
+        let warning = format!(
+            "with --api-base, {var} is used instead of the api_key_env configured for the \
+             provider {old}; pass --api-key-env to choose another variable"
+        );
+        (var.to_string(), Some(warning))
+    }
+
+    #[test]
+    fn another_address_does_not_get_the_key_of_the_provider_before_a_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, dir) = (root.path().join("home"), root.path().join("session"));
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        // As `Agent::switch_api` leaves it: no address is configured, and no settings recorded.
+        let config = json!({"provider": "openai-chat", "api_key_env": "BOX_KEY"}).to_string();
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let meta = json!({"transcript_format": "anthropic"}).to_string();
+        std::fs::write(dir.join(".state/meta.json"), meta).unwrap();
+        let with = |args: &[&str]| {
+            loaded_key_env_with(Config::load(&home, Some(&dir), true).unwrap(), args)
+        };
+        assert_eq!(with(&[]), ("BOX_KEY".to_string(), None));
+        let expected = address_warning("ANTHROPIC_API_KEY", "openai-chat");
+        assert_eq!(with(&["--api-base", GATEWAY]), expected);
     }
 
     #[test]
