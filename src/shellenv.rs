@@ -14,6 +14,10 @@ pub(crate) const CORE_ENV_KEYS: &[&str] = &[
     "TZ",
 ];
 
+/// The commands get this with the core variables, so that `barehand` finds the same settings there.
+/// MCP servers do not.
+const HOME_KEY: &str = "BAREHAND_HOME";
+
 const DEFAULT_SECRET_PATTERNS: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*", "*CUSTOM_HEADERS*"];
 
 /// Filters `base_env` (preserving non-UTF-8 `OsString` keys/values without panicking)
@@ -34,7 +38,10 @@ where
                 "none" => BTreeMap::new(),
                 "core" => base_env
                     .into_iter()
-                    .filter(|(k, _)| k.to_str().is_some_and(|s| CORE_ENV_KEYS.contains(&s)))
+                    .filter(|(k, _)| {
+                        k.to_str()
+                            .is_some_and(|s| CORE_ENV_KEYS.contains(&s) || s == HOME_KEY)
+                    })
                     .collect(),
                 _ => base_env.into_iter().collect(),
             };

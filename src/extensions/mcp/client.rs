@@ -32,6 +32,10 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 /// ignore what they do not know. An answer that comes later still counts.
 const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
+/// How long the answer to `server/discover` may still take after the error for an `initialize` that
+/// was sent after it. A new server can handle both at the same time.
+const REFUSED_LIMIT: Duration = Duration::from_secs(10);
+
 /// How much of a message from the server an error quotes.
 const MAX_QUOTE_CHARS: usize = 500;
 
@@ -222,6 +226,8 @@ impl<'a> Client<'a> {
                 stdio.send(&discover).await;
                 match tokio::time::timeout(PROBE_LIMIT, stdio.answer(&[probe])).await {
                     Ok(Ok((_, outcome))) => outcome,
+                    // It names no request, but there is only this one.
+                    Ok(Err(e @ Failure::Rpc { .. })) => Err(e),
                     Ok(Err(e)) => return self.start_again(e).await,
                     Err(_) => return self.connect_to_slow(probe).await,
                 }
@@ -231,7 +237,11 @@ impl<'a> Client<'a> {
             self.version = Some(MODERN);
             return Ok(());
         }
-        self.handshake().await
+        match self.handshake().await {
+            // It can also end after it has refused the probe.
+            Err(e @ Failure::Lost(_)) => self.start_again(e).await,
+            done => done,
+        }
     }
 
     async fn handshake(&mut self) -> Result<(), Failure> {
@@ -250,8 +260,8 @@ impl<'a> Client<'a> {
         self.initialized(answer?).await
     }
 
-    /// Goes on after `failure`, which a program gave instead of an answer to `server/discover`.
-    /// Some end when the first message is not `initialize`, so if this one has ended, it is
+    /// Goes on after `failure`, which ended the connection before the handshake was done. Some
+    /// programs end when the first message is not `initialize`, so if this one has ended, it is
     /// started again to get that.
     async fn start_again(&mut self, failure: Failure) -> Result<(), Failure> {
         let (Connection::Stdio(stdio), Transport::Stdio { command, args, env }) =
@@ -271,29 +281,46 @@ impl<'a> Client<'a> {
     /// Goes on with a program that has not answered the request `probe` yet: it is either slow to
     /// start or for an earlier version.
     async fn connect_to_slow(&mut self, probe: u64) -> Result<(), Failure> {
-        let mut initialize = Some(self.initialize());
-        let mut probing = true;
+        let initialize = self.initialize();
         let id = self.last_id;
-        loop {
-            let Connection::Stdio(stdio) = &mut self.connection else {
-                unreachable!("only programs are sent both requests");
+        let both = [probe, id];
+        let Connection::Stdio(stdio) = &mut self.connection else {
+            unreachable!("only programs are sent both requests");
+        };
+        stdio.send(&initialize).await;
+        // Whether the probe has the answer of a server for an earlier version.
+        let mut is_old = false;
+        // The error for `initialize`, which counts only if the server is not a new one.
+        let mut refusal = None;
+        while !(is_old && refusal.is_some()) {
+            let limit = match refusal {
+                Some(_) => REFUSED_LIMIT,
+                // The caller has a limit that is over earlier.
+                None => self.server.timeout,
             };
-            if let Some(initialize) = initialize.take() {
-                stdio.send(&initialize).await;
-            }
-            let (answered, outcome) = match stdio.answer(&[probe, id]).await {
-                Err(e) if probing => return self.start_again(e).await,
-                answer => answer?,
+            let answer = tokio::time::timeout(limit, stdio.answer(&both));
+            let (answered, outcome) = match answer.await {
+                Err(_) => break,
+                Ok(Ok(answer)) => answer,
+                // It names no request. The first of these is for the first request.
+                Ok(Err(e @ Failure::Rpc { .. })) if is_old => (id, Err(e)),
+                Ok(Err(e @ Failure::Rpc { .. })) => (probe, Err(e)),
+                Ok(Err(e)) => return self.start_again(e).await,
             };
-            if answered == id {
-                return self.initialized(outcome?).await;
+            if answered == probe {
+                if is_modern(outcome).inspect_err(|_| self.method = "server/discover")? {
+                    self.version = Some(MODERN);
+                    return Ok(());
+                }
+                is_old = true;
+            } else {
+                match outcome {
+                    Ok(result) => return self.initialized(result).await,
+                    Err(e) => refusal = Some(e),
+                }
             }
-            if is_modern(outcome)? {
-                self.version = Some(MODERN);
-                return Ok(());
-            }
-            probing = false;
         }
+        Err(refusal.unwrap_or(Failure::Timeout))
     }
 
     fn initialize(&mut self) -> Value {

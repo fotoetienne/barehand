@@ -12,6 +12,7 @@ mod http;
 mod settings;
 mod stdio;
 
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -52,10 +53,21 @@ pub fn tools(home: &Path, server: &str, tool: Option<&str>) -> i32 {
     })
 }
 
-/// Calls `tool` of `server` with `arguments`, a JSON object (none if left out), and prints the
-/// result. Images and audio are saved to files, whose paths are printed. Returns the exit code.
+/// Calls `tool` of `server` with `arguments`, a JSON object (none if left out, `-` reads it from
+/// stdin), and prints the result. Images and audio are saved to files, whose paths are printed.
+/// Returns the exit code.
 pub fn call(home: &Path, server: &str, tool: &str, arguments: Option<&str>) -> i32 {
-    let arguments = match arguments.map(serde_json::from_str::<Value>) {
+    let arguments = match arguments {
+        Some("-") => match std::io::read_to_string(std::io::stdin()) {
+            Ok(read) => Some(Cow::Owned(read)),
+            Err(e) => {
+                try_eprintln!("barehand: cannot read the arguments from stdin: {e}");
+                return 1;
+            }
+        },
+        arguments => arguments.map(Cow::Borrowed),
+    };
+    let arguments = match arguments.map(|raw| serde_json::from_str::<Value>(&raw)) {
         None => json!({}),
         Some(Ok(arguments)) if arguments.is_object() => arguments,
         Some(Ok(_)) => {
@@ -281,7 +293,7 @@ fn render(result: &Value, files: &mut Files) -> (String, Option<String>) {
             Ok(path) => shown.push_str(&format!("[{kind} saved to {}]\n", path.display())),
             Err(e) => {
                 shown.push_str(&format!("[{kind} left out: {e}]\n"));
-                problem = Some(format!("the result has an {kind} that was left out: {e}"));
+                problem = Some(format!("the {kind} in the result was left out: {e}"));
             }
         }
     }
@@ -419,7 +431,10 @@ mod tests {
         let mut files = Files::default();
         let (shown, problem) = render(&result, &mut files);
         assert_eq!(shown, "[image left out: it is not valid base64]\ndone\n");
-        assert!(problem.unwrap().contains("not valid base64"));
+        assert_eq!(
+            problem.unwrap(),
+            "the image in the result was left out: it is not valid base64"
+        );
         assert_eq!(files.dir, None);
     }
 

@@ -709,6 +709,28 @@ fn shellenv_scrubs_secrets_and_preserves_barehand_session() {
     );
 }
 
+#[test]
+fn the_core_variables_include_the_folder_of_the_settings() {
+    let kept = |inherit: &str, exclude: &[&str]| {
+        let policy = ShellEnvironmentPolicy {
+            inherit: Some(inherit.to_string()),
+            ignore_default_excludes: false,
+            exclude: exclude.iter().map(ToString::to_string).collect(),
+            include_only: vec![],
+            set: BTreeMap::new(),
+        };
+        let base = ["HOME", "BAREHAND_HOME", "OTHER"].map(|k| (k.to_string(), "/x".to_string()));
+        let env = filter_env(base, Some(&policy), Path::new("/sess/dir"));
+        env.into_keys().collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kept("core", &[]),
+        ["BAREHAND_HOME", "BAREHAND_SESSION", "HOME"]
+    );
+    assert_eq!(kept("core", &["BAREHAND_*"]), ["BAREHAND_SESSION", "HOME"]);
+    assert_eq!(kept("none", &[]), ["BAREHAND_SESSION"]);
+}
+
 proptest! {
     #[test]
     fn prop_filter_env_never_leaks_default_secrets_and_always_sets_session(

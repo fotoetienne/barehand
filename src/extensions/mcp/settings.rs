@@ -29,8 +29,9 @@ const MAX_TIMEOUT_S: u64 = 86_400;
 /// part of too many words.
 const MIN_SECRET_CHARS: usize = 4;
 
-/// The shortest part of a URL that is taken for a credential if nothing says that it is one, and
-/// the shortest line of a longer value that is recognized by itself.
+/// The shortest part of a URL that is taken for a credential if nothing says that it is one, the
+/// shortest line of a longer value that is recognized by itself, and the shortest word or number
+/// that can be a credential (see [`is_ordinary`]).
 const MIN_TOKEN_CHARS: usize = 16;
 
 pub(super) struct Server {
@@ -191,9 +192,9 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
         self.hide_passwords(raw);
         let path = url.path_segments().into_iter().flatten();
         let path = path.filter(|part| looks_random(part)).map(str::to_string);
-        let query = url
-            .query_pairs()
-            .filter(|(key, value)| names_credential(key) || looks_random(value));
+        let query = url.query_pairs().filter(|(key, value)| {
+            (names_credential(key) && !is_ordinary(value)) || looks_random(value)
+        });
         let query = query.map(|(_, value)| value.into_owned());
         for value in path.chain(query) {
             self.hide(&value);
@@ -219,8 +220,7 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
 
     /// Notes a `password` in a URL.
     fn hide_password(&mut self, password: &str) {
-        if password.bytes().all(|b| b.is_ascii_lowercase()) {
-            // A word, such as `postgres`, that other texts have too.
+        if is_ordinary(password) {
             let shown = format!(":{HIDDEN}@");
             self.secrets.push((format!(":{password}@"), shown));
         } else {
@@ -282,7 +282,7 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
             if !raw.contains("${") && names_credential(name) {
                 // Also the token alone in `Bearer <token>`.
                 for part in raw.split_whitespace().chain([raw]) {
-                    if !["bearer", "basic", "token"].contains(&&*part.to_ascii_lowercase()) {
+                    if !is_ordinary(part) {
                         self.hide(part);
                     }
                 }
@@ -342,6 +342,18 @@ fn looks_random(text: &str) -> bool {
         && text
             .bytes()
             .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+}
+
+/// Whether the literal `value` is a number or a word, such as those of `MAX_TOKENS`, `AUTH_MODE`, or
+/// a password like `postgres`. Other texts have it too, and would be wrong without it.
+fn is_ordinary(value: &str) -> bool {
+    value.len() < MIN_TOKEN_CHARS
+        && (value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || value.bytes().enumerate().all(|(at, b)| {
+                b.is_ascii_lowercase()
+                    || matches!(b, b'-' | b'_')
+                    || (at == 0 && b.is_ascii_uppercase())
+            }))
 }
 
 /// Printed in place of a credential that has no name.
@@ -443,6 +455,7 @@ mod tests {
                 "HOME" => Some("/home/me".into()),
                 "FLAG" => Some("1".into()),
                 "DEBUG" => Some("true".into()),
+                "WORD" => Some("oauth".into()),
                 "DB" => Some("postgres://me:hunter4%2B@h/db".into()),
                 _ => None,
             })
@@ -643,12 +656,42 @@ mod tests {
             "<redacted> <redacted> <redacted> us-east-1 Bearer \
              https://me:<redacted>@h/mcp?api_key=<redacted>"
         );
-        let env = json!({"API_KEY": "s3cret-4", "MODE": "production", "USE_AUTH": "false"});
+        let env = json!({"API_KEY": "s3cret-4", "MODE": "Production", "USE_AUTH": "False"});
         let secrets = parse(json!({"command": "x", "env": env})).unwrap().secrets;
         assert_eq!(
-            secrets.hide("s3cret-4 production false"),
-            "<redacted> production false"
+            secrets.hide("s3cret-4 Production False"),
+            "<redacted> Production False"
         );
+    }
+
+    #[test]
+    fn a_literal_number_or_word_stays_whatever_its_name_is() {
+        let env = json!({"MAX_TOKENS": "4096", "KEYSPACE": "users", "AUTH_MODE": "oauth",
+            "TOKEN_TTL": "0.25", "KEY_TYPE": "api-key", "API_KEY": "abcdefghijklmnop",
+            "SECRET": "1234567890123456"});
+        let secrets = parse(json!({"command": "x", "env": env})).unwrap().secrets;
+        let result =
+            r#"{"size": 4096, "table": "users", "login": "oauth", "ttl": 0.25, "a": "api-key"}"#;
+        assert_eq!(secrets.hide(result), result);
+        assert_eq!(
+            secrets.hide("abcdefghijklmnop 1234567890123456"),
+            "<redacted> <redacted>"
+        );
+        let url = "https://h/mcp?auth=oauth&max_tokens=4096";
+        let headers = json!({"Authorization": "Bearer hunter"});
+        let secrets = parse(json!({"url": url, "headers": headers}))
+            .unwrap()
+            .secrets;
+        assert_eq!(secrets.hide(result), result);
+        assert_eq!(
+            secrets.hide("a hunter sent Bearer hunter"),
+            "a hunter sent <redacted>"
+        );
+
+        // As a variable, it is one that was meant to be hidden.
+        let env = json!({"AUTH_MODE": "${WORD}"});
+        let secrets = parse(json!({"command": "x", "env": env})).unwrap().secrets;
+        assert_eq!(secrets.hide("oauth"), "${WORD}");
     }
 
     #[test]

@@ -306,7 +306,8 @@ enum McpCmd {
         /// The name of the server in the configuration.
         server: String,
         tool: String,
-        /// The arguments, as a JSON object [default: {}].
+        /// The arguments, as a JSON object [default: {}]. `-` reads them from stdin, for example
+        /// if they are too long for the command line.
         json: Option<String>,
     },
     /// Store the value of a `${NAME}` in the settings of a server, in $BAREHAND_HOME/auth.json. It

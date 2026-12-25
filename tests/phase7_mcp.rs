@@ -117,11 +117,16 @@ impl Env {
 
     /// Stores `value` with `barehand mcp set-secret`.
     async fn store(&self, name: &str, value: &str) -> Out {
+        self.run_with_input(&["mcp", "set-secret", name], &format!("{value}\n"))
+            .await
+    }
+
+    async fn run_with_input(&self, args: &[&str], input: &str) -> Out {
         use tokio::io::AsyncWriteExt as _;
-        let mut command = self.command(&["mcp", "set-secret", name]);
+        let mut command = self.command(args);
         let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        let _ = stdin.write_all(format!("{value}\n").as_bytes()).await;
+        let _ = stdin.write_all(input.as_bytes()).await;
         drop(stdin);
         let out = child.wait_with_output().await.unwrap();
         Out {
@@ -294,11 +299,22 @@ async fn a_program_with_or_without_a_handshake_lists_and_runs_its_tools() {
         discover: "echo 'expected initialize' >&2; exit 1".into(),
         ..Script::default()
     };
+    // The same with an error first, and with one that does not say what it is for.
+    let polite = Script {
+        discover: "error -32600 'expected initialize'; exit 1".into(),
+        ..Script::default()
+    };
+    let unsure = Script {
+        discover: "id=null; error -32600 'Invalid Request'".into(),
+        ..Script::default()
+    };
     for (script, starts) in [
         (Script::default(), 3),
         (Script::modern(), 3),
         (silent, 3),
         (strict, 6),
+        (polite, 6),
+        (unsure, 3),
     ] {
         let env = Env::new(json!({}));
         env.script(&script, json!({}));
@@ -319,15 +335,48 @@ async fn a_program_with_or_without_a_handshake_lists_and_runs_its_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_starts_slowly_is_still_recognized() {
+    let modern = Script::modern();
     let strict = Script {
         discover: "exit 1".into(),
         ..Script::default()
     };
-    let runs = [Script::modern(), strict].map(|script| async move {
+    let unsure = Script {
+        discover: "id=null; error -32600 'Invalid Request'".into(),
+        ..Script::default()
+    };
+    // Handles both requests at the same time, and is faster to refuse the one it does not know.
+    let late = format!(r#"id=$late; result '{{"supportedVersions":["{MODERN}"]}}'"#);
+    let concurrent = Script {
+        discover: "late=$id".into(),
+        initialize: format!("{}\nsleep 1; {late}", modern.initialize),
+        ..Script::modern()
+    };
+    let runs = [modern, strict, unsure, concurrent].map(|script| async move {
         let env = Env::new(json!({}));
         let start = "sleep 3".into();
         env.script(&Script { start, ..script }, json!({}));
         assert_eq!(env.ok(&["mcp", "call", "srv", "echo"]).await, "called\n");
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_refuses_the_handshake_is_reported_with_its_error() {
+    // One answers the probe too, and one ignores it.
+    let runs = [Script::default().discover, ":".into()].map(|discover| async move {
+        let env = Env::new(json!({}));
+        let script = Script {
+            start: "sleep 3".into(),
+            discover,
+            initialize: "error -32001 'no license'".into(),
+            ..Script::default()
+        };
+        env.script(&script, json!({}));
+        let e = env.fails(&["mcp", "call", "srv", "echo"]).await;
+        assert!(
+            e.contains("answered initialize with the error -32001: no license"),
+            "{e}"
+        );
     });
     futures_util::future::join_all(runs).await;
 }
@@ -344,7 +393,7 @@ async fn arguments_reach_the_tool_as_they_are() {
         ..Script::default()
     };
     env.script(&script, json!({}));
-    // More than fits into a pipe.
+    // More than fits into a pipe, and on Linux into an argument.
     let long = "x".repeat(200_000);
     for arguments in [
         json!({"text": "it's \"a\"\nb\\n é", "n": [1, null]}),
@@ -352,15 +401,27 @@ async fn arguments_reach_the_tool_as_they_are() {
         json!({}),
     ] {
         let raw = arguments.to_string();
-        let out = env.ok(&["mcp", "call", "srv", "echo", &raw]).await;
-        assert_eq!(out, "");
+        if raw.len() < 1_000 {
+            let out = env.ok(&["mcp", "call", "srv", "echo", &raw]).await;
+            assert_eq!(out, "");
+        }
+        let direct = std::fs::read(&copy).unwrap_or_default();
+        let from_stdin = ["mcp", "call", "srv", "echo", "-"];
+        let out = env.run_with_input(&from_stdin, &raw).await;
+        assert_eq!((out.code, out.stdout.as_str()), (Some(0), ""), "{out:?}");
+        assert!(raw.len() > 1_000 || std::fs::read(&copy).unwrap() == direct);
         let sent: Value = serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
         assert_eq!(
             sent["params"],
             json!({"name": "echo", "arguments": arguments})
         );
     }
-    for (raw, expected) in [("{", "not valid JSON"), ("[1]", "a JSON object")] {
+    // There is nothing on stdin.
+    for (raw, expected) in [
+        ("{", "not valid JSON"),
+        ("[1]", "a JSON object"),
+        ("-", "not valid JSON"),
+    ] {
         let e = env.fails(&["mcp", "call", "srv", "echo", raw]).await;
         assert!(e.contains(expected), "{e}");
     }
@@ -1191,8 +1252,8 @@ async fn the_model_uses_a_server_and_the_session_never_has_the_credential() {
     config["provider"] = "openai-responses".into();
     config["api_base"] = api.api_base().into();
     config["auth"] = "none".into();
-    // Filters `TOKEN` out of the environment of the commands.
-    config["shell_environment_policy"] = json!({"inherit": "all"});
+    // Filters `TOKEN` out of the environment of the commands, but not the folder of the settings.
+    config["shell_environment_policy"] = json!({"inherit": "core"});
     env.configure(config);
     env.store("TOKEN", SECRET).await;
 

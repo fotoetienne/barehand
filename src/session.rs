@@ -1315,8 +1315,8 @@ fn mcp_section(cfg: &Config) -> Option<String> {
     (!names.is_empty()).then(|| {
         format!(
             "<mcp_servers>\nConfigured servers: {}\nInvoke via: `barehand mcp tools <server>`, \
-             `barehand mcp tools <server> <tool>`, `barehand mcp call <server> <tool> '<json>'`\n\
-             </mcp_servers>",
+             `barehand mcp tools <server> <tool>`, `barehand mcp call <server> <tool> '<json>'` \
+             (`-` instead of the JSON reads it from stdin)\n</mcp_servers>",
             names.join(", ")
         )
     })
@@ -2630,7 +2630,8 @@ disable-model-invocation: false
             let with_tools = build_context_block(&work, None, &home, false, &cfg);
             let section = "\n\n<mcp_servers>\nConfigured servers: a, b\nInvoke via: \
                            `barehand mcp tools <server>`, `barehand mcp tools <server> <tool>`, \
-                           `barehand mcp call <server> <tool> '<json>'`\n</mcp_servers>\n</context>";
+                           `barehand mcp call <server> <tool> '<json>'` (`-` instead of the JSON \
+                           reads it from stdin)\n</mcp_servers>\n</context>";
             assert_eq!(with_tools.ends_with(section), mcp, "{with_tools}");
             assert!(!with_tools.contains("S3CRET"));
             cfg.no_tools = true;
