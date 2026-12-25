@@ -369,7 +369,23 @@ async fn live_vertex() {
     smoke_with(VERTEX, cfg.clone()).await;
     // `rawPredict` too.
     cfg.stream = false;
-    smoke_with(VERTEX, cfg).await;
+    smoke_with(VERTEX, cfg.clone()).await;
+    // Google wraps the errors of the two methods differently. This costs nothing.
+    cfg.model = Some("claude-no-such-model".into());
+    for stream in [true, false] {
+        cfg.stream = stream;
+        let root = TempDir::new().unwrap();
+        cfg.workdir = root.path().to_path_buf();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg.clone())
+            .barehand_home(root.path())
+            .build()
+            .unwrap();
+        agent.submit_user_message("hi").unwrap();
+        let outcome = agent.run_turn(false).await.unwrap();
+        assert_eq!(outcome.status, SessionStatus::Error, "{}", outcome.text);
+        assert!(outcome.text.starts_with("HTTP 4"), "{}", outcome.text);
+        assert!(!outcome.text.contains('{'), "{}", outcome.text);
+    }
 }
 
 #[tokio::test]

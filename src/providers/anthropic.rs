@@ -1832,6 +1832,11 @@ mod tests {
                 "us.anthropic.claude-sonnet-4-6-v1:0",
                 ThinkingMode::Adaptive,
             ),
+            // On Vertex AI.
+            ("claude-opus-4-7@default", ThinkingMode::Adaptive),
+            ("claude-haiku-4-5@20251001", ThinkingMode::Budget),
+            ("claude-opus-4@20250514", ThinkingMode::Budget),
+            ("claude-3-5-haiku@20241022", ThinkingMode::None),
             ("gpt-5.4", ThinkingMode::None),
         ] {
             assert_eq!(thinking_mode(model), want, "{model}");

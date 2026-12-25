@@ -1849,11 +1849,12 @@ pub fn min_cache_tokens(cfg: &Config, model: &str) -> u64 {
 }
 
 /// `(major, minor)` of a Claude model ID (`claude-sonnet-4-6` is `(4, 6)`, `claude-3-7-sonnet`
-/// is `(3, 7)`, `claude-opus-4-20250514` is `(4, 0)`). `None` for a non-Claude ID or an alias
-/// with no version (`claude-opus-latest`).
+/// is `(3, 7)`, `claude-opus-4-20250514` is `(4, 0)`, and `claude-opus-4-5@20251101`, an ID on
+/// Vertex AI, is `(4, 5)`). `None` for a non-Claude ID or an alias with no version
+/// (`claude-opus-latest`).
 pub fn claude_version(model: &str) -> Option<(u32, u32)> {
     let m = base_model(model).to_ascii_lowercase();
-    let rest = m.strip_prefix("claude-")?;
+    let rest = m.strip_prefix("claude-")?.split('@').next()?;
     let mut parts = rest.split('-');
     let first = parts.next()?;
     let number = |s: &str| s.parse::<u32>().ok().filter(|_| s.len() <= 2);

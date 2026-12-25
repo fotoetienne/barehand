@@ -845,6 +845,12 @@ mod retry_loop {
         );
         assert_eq!(error_detail("plain text"), "plain text");
         assert_eq!(error_detail(r#"{"message":"x"}"#), "x");
+        // Vertex AI sends the error of a streaming request in an array.
+        assert_eq!(error_detail(&format!("[{outer}\n]")), "rate limited");
+        // Nothing is left out.
+        for other in [r#"[{"message":"x"},{"message":"y"}]"#, r#"["x"]"#, "[]"] {
+            assert_eq!(error_detail(other), other);
+        }
     }
 
     #[test]

@@ -1509,6 +1509,155 @@
    "expected_step": 3
   },
   {
+   "name": "vertex streaming: model that the location does not have, after an edit",
+   "provider": "anthropic",
+   "source": "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/api-errors (error shape and status); the array as captured from streamRawPredict for an invalid access token; message as reported for models that a location lacks",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": [
+     {
+      "error": {
+       "code": 400,
+       "message": "Publisher Model `projects/p/locations/us-east5/publishers/anthropic/models/claude-opus-5-6` is not servable in region us-east5.",
+       "status": "FAILED_PRECONDITION"
+      }
+     }
+    ]
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": true
+   },
+   "expected_step": 1
+  },
+  {
+   "name": "vertex streaming: project that lacks something, after an edit",
+   "provider": "anthropic",
+   "source": "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/api-errors (error shape and status); the array as captured from streamRawPredict for an invalid access token; message made up",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": [
+     {
+      "error": {
+       "code": 400,
+       "message": "The project is not allowed to use this feature.",
+       "status": "FAILED_PRECONDITION"
+      }
+     }
+    ]
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 1
+  },
+  {
+   "name": "vertex request over 30 MB",
+   "provider": "anthropic",
+   "source": "https://github.com/anthropics/claude-code/issues/106148 (message, status, and array as reported)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "code": 400,
+      "message": "The message size (30037042 bytes) exceeds 30.000MB limit.",
+      "status": "FAILED_PRECONDITION"
+     }
+    }
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "vertex request over 30 MB after an edit that grew it",
+   "provider": "anthropic",
+   "source": "https://github.com/anthropics/claude-code/issues/106148 (message, status, and array as reported)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": {
+     "error": {
+      "code": 400,
+      "message": "The message size (30037042 bytes) exceeds 30.000MB limit.",
+      "status": "FAILED_PRECONDITION"
+     }
+    }
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "vertex streaming: request over 30 MB",
+   "provider": "anthropic",
+   "source": "https://github.com/anthropics/claude-code/issues/106148 (message, status, and array as reported)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": [
+     {
+      "error": {
+       "code": 400,
+       "message": "The message size (30037042 bytes) exceeds 30.000MB limit.",
+       "status": "FAILED_PRECONDITION"
+      }
+     }
+    ]
+   },
+   "facts": {},
+   "expected_step": 2
+  },
+  {
+   "name": "vertex streaming: request over 30 MB after an edit that grew it",
+   "provider": "anthropic",
+   "source": "https://github.com/anthropics/claude-code/issues/106148 (message, status, and array as reported)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": [
+     {
+      "error": {
+       "code": 400,
+       "message": "The message size (30037042 bytes) exceeds 30.000MB limit.",
+       "status": "FAILED_PRECONDITION"
+      }
+     }
+    ]
+   },
+   "facts": {
+    "edit_pending": true,
+    "edit_grew_context": true
+   },
+   "expected_step": 3
+  },
+  {
+   "name": "vertex streaming: request over 30 MB after an edit that did not grow it",
+   "provider": "anthropic",
+   "source": "https://github.com/anthropics/claude-code/issues/106148 (message, status, and array as reported)",
+   "error": {
+    "kind": "http",
+    "status": 400,
+    "body": [
+     {
+      "error": {
+       "code": 400,
+       "message": "The message size (30037042 bytes) exceeds 30.000MB limit.",
+       "status": "FAILED_PRECONDITION"
+      }
+     }
+    ]
+   },
+   "facts": {
+    "edit_pending": true
+   },
+   "expected_step": 2
+  },
+  {
    "name": "stream validation failure about something else is not an edit rejection",
    "provider": "openai-responses",
    "source": "design-spec step 3: a stream that fails validation because of unpaired tool calls",

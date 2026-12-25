@@ -630,7 +630,7 @@ impl ModelError {
             return false;
         }
         // 413 is a size rejection whatever the body says, also as a code inside a stream.
-        self.is_413() || text.contains(REQUEST_TOO_LARGE) || names_context_window(&text)
+        self.is_413() || names_request_size(&text) || names_context_window(&text)
     }
 
     /// Whether [`Self::is_context_overflow`] is about the size of the request in bytes, which
@@ -642,7 +642,7 @@ impl ModelError {
             && self.kind.error_text().is_some_and(|text| {
                 // GitHub Models: "Request body too large", but the limit is in tokens.
                 let tokens = names_context_window(&text) || text.contains("tokens_limit_reached");
-                !tokens && (self.is_413() || text.contains(REQUEST_TOO_LARGE))
+                !tokens && (self.is_413() || names_request_size(&text))
             })
     }
 
@@ -718,7 +718,8 @@ impl ModelError {
     /// With a structured `error.param`, only a top-level parameter name counts. Without
     /// one (Anthropic), the message must begin with `max_tokens:`, `model:`, `output_config:`
     /// or `thinking:`, or be an explicit diagnostic. Google says with `FAILED_PRECONDITION`, or a
-    /// message about the "Publisher Model", that the project or the location lacks the model.
+    /// message about the "Publisher Model", that the project or the location lacks the model. It
+    /// has the same status for a request with too many bytes, which is about the history.
     pub fn is_non_history_config_error(&self) -> bool {
         const PARAMS: &[&str] = &[
             "max_tokens",
@@ -740,7 +741,7 @@ impl ModelError {
         if references_history_item(body) {
             return false;
         }
-        let parsed = serde_json::from_str::<Value>(body).ok();
+        let parsed = parse_error_body(body);
         let param = parsed.as_ref().and_then(|v| {
             v.pointer("/error/param")
                 .or_else(|| v.get("param"))
@@ -754,7 +755,8 @@ impl ModelError {
         let message = message.trim();
         PREFIXES.iter().any(|p| message.starts_with(p))
             || message.starts_with("publisher model")
-            || error_field(body, "status").is_some_and(|s| s == "FAILED_PRECONDITION")
+            || (error_field(body, "status").is_some_and(|s| s == "FAILED_PRECONDITION")
+                && !self.is_context_overflow())
             || message.contains("invalid reasoning effort")
             || message.contains("model not found")
             || message
@@ -920,8 +922,8 @@ impl ModelErrorKind {
         match self {
             ModelErrorKind::HttpStatus { body, .. } => Some(body.to_ascii_lowercase()),
             ModelErrorKind::StreamFailure { code, body, .. } => {
-                let detail = match serde_json::from_str::<Value>(body) {
-                    Ok(v) => {
+                let detail = match parse_error_body(body) {
+                    Some(v) => {
                         // The whole error, because the cause may be in `details` or `metadata`.
                         let whole = [
                             v.get("error"),
@@ -936,7 +938,7 @@ impl ModelErrorKind {
                         let parts: Vec<_> = whole.map(Value::to_string).chain(flat).collect();
                         parts.join(" ")
                     }
-                    Err(_) => body.clone(),
+                    None => body.clone(),
                 };
                 Some(format!("{} {}", code.as_deref().unwrap_or(""), detail).to_ascii_lowercase())
             }
@@ -945,8 +947,16 @@ impl ModelErrorKind {
     }
 }
 
-/// The error type of a request with too many bytes.
-const REQUEST_TOO_LARGE: &str = "request_too_large";
+/// Whether lowercased error text says that the request has too many bytes: with Anthropic's error
+/// type, or as Vertex AI does in an HTTP 400, "The message size (30037042 bytes) exceeds 30.000MB
+/// limit."
+fn names_request_size(text: &str) -> bool {
+    text.contains("request_too_large")
+        || text.split("message size (").skip(1).any(|rest| {
+            rest.trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(" bytes) exceeds")
+        })
+}
 
 /// Whether lowercased error text says that the context window of the model is too small.
 fn names_context_window(text: &str) -> bool {
@@ -990,11 +1000,20 @@ fn first_choice(v: &Value) -> Option<&Value> {
         .or(all.first())
 }
 
+/// The JSON of an error body. Vertex AI sends the error of a streaming request as the only item of
+/// an array, `[{"error": ...}]`, and that of any other request without one.
+fn parse_error_body(body: &str) -> Option<Value> {
+    match serde_json::from_str(body).ok()? {
+        Value::Array(mut items) if items.len() == 1 && items[0].is_object() => items.pop(),
+        value => Some(value),
+    }
+}
+
 /// A string field of the error object in an error body: an HTTP body, a stream `error` event,
 /// a `response.failed` event, or the choice that the Chat provider reads (its `error`, or the
 /// choice itself when the fields are flat).
 fn error_field(body: &str, key: &str) -> Option<String> {
-    let v = serde_json::from_str::<Value>(body).ok()?;
+    let v = parse_error_body(body)?;
     let choice = first_choice(&v);
     [
         v.get("error"),
@@ -1194,7 +1213,7 @@ pub fn error_detail(body: &str) -> String {
     const MAX_DEPTH: usize = 8;
     let mut current = body.trim().to_string();
     for _ in 0..MAX_DEPTH {
-        let Ok(value) = serde_json::from_str::<Value>(&current) else {
+        let Some(value) = parse_error_body(&current) else {
             break;
         };
         match inner_message(&value) {
@@ -1227,6 +1246,9 @@ mod overflow_tests {
     use serde_json::json;
 
     use super::*;
+
+    /// From Vertex AI, for a streaming request.
+    const TOO_MANY_BYTES: &str = r#"[{"error": {"code": 400, "message": "The message size (30037042 bytes) exceeds 30.000MB limit.", "status": "FAILED_PRECONDITION"}}]"#;
 
     fn http(status: u16, body: &str) -> ModelError {
         ModelError::new(ModelErrorKind::HttpStatus {
@@ -1270,6 +1292,13 @@ mod overflow_tests {
             ),
             ("422 marker", http(422, "context window exceeded"), true),
             ("413 bare", http(413, "Request Entity Too Large"), true),
+            ("400 bytes", http(400, TOO_MANY_BYTES), true),
+            ("429 bytes", http(429, TOO_MANY_BYTES), false),
+            (
+                "400 size without a limit",
+                http(400, "the message size (12 bytes) is not a multiple of 16"),
+                false,
+            ),
             ("400 unrelated", http(400, "bad request"), false),
             ("500 marker", http(500, "context_length_exceeded"), false),
             ("429 marker", http(429, "context window"), false),
@@ -1306,6 +1335,7 @@ mod overflow_tests {
             (http(413, "Request Entity Too Large"), true),
             (http(413, ""), true),
             (http(400, r#"{"error":{"type":"request_too_large"}}"#), true),
+            (http(400, TOO_MANY_BYTES), true),
             (stream(Some("request_too_large"), "too big"), true),
             (stream(Some("413"), "too big"), true),
             // Tokens, not bytes.
@@ -1456,6 +1486,9 @@ mod classifier_tests {
             http(400, r#"{"error":{"message":"max_tokens: 9 > 5"}}"#),
             http(400, "model: foo does not exist"),
             http(400, "Invalid reasoning effort"),
+            // In an array, as Vertex AI sends it for a streaming request.
+            http(400, r#"[{"error":{"message":"x","param":"max_tokens"}}]"#),
+            http(400, r#"[{"error":{"message":"max_tokens: 9 > 5"}}]"#),
         ];
         for e in yes {
             assert!(e.is_non_history_config_error(), "{e}");
@@ -1467,6 +1500,7 @@ mod classifier_tests {
                 r#"{"error":{"message":"max_tokens: 1","param":"input[1]"}}"#,
             ),
             http(400, r#"{"error":{"message":"bad","param":"tools"}}"#),
+            http(400, r#"[{"error":{"message":"model: 1","param":"tools"}}]"#),
             http(400, "messages.3: max_tokens: nope"),
             http(404, "model: foo does not exist"),
             http(500, "max_tokens: 1"),

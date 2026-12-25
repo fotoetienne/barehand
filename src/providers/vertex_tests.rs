@@ -71,7 +71,12 @@ impl Reply {
 
     fn unauthorized() -> Self {
         let message = "Request had invalid authentication credentials.";
-        Self::json(401, &json!({"error": {"code": 401, "message": message}}))
+        Self::error(401, "UNAUTHENTICATED", message)
+    }
+
+    fn error(code: u16, status: &str, message: &str) -> Self {
+        let error = json!({"code": code, "message": message, "status": status});
+        Self::json(code, &json!({"error": error}))
     }
 
     /// Token number `n`, valid for `expires_in` seconds.
@@ -103,7 +108,11 @@ impl Server {
             };
             let mut seen = seen.lock().unwrap();
             let before = seen.iter().filter(|r| r.path == request.path).count();
-            let Reply(status, kind, text) = reply(&request, before);
+            let Reply(status, kind, mut text) = reply(&request, before);
+            // As Google does.
+            if status >= 400 && request.path.ends_with(":streamRawPredict") {
+                text = format!("[{text}\n]");
+            }
             seen.push(request);
             drop(seen);
             let hangs = kind == HANG;
@@ -463,21 +472,24 @@ async fn a_refused_token_is_replaced_once_and_the_request_repeated() {
 
 #[tokio::test]
 async fn a_second_401_ends_with_a_clear_error() {
-    let server = Server::google(|_, _| Reply::unauthorized()).await;
-    let setup = setup(&user_credentials(), &server);
-    let message = auth_message(setup.error().await);
-    assert_eq!(
-        message,
-        "Vertex AI refused a new access token for the Google credentials (HTTP 401): Request had \
-         invalid authentication credentials."
-    );
-    assert_eq!(server.bearers(), ["Bearer ACCESS-1", "Bearer ACCESS-2"]);
-    // A later request does not try the refused one again.
-    auth_message(setup.error().await);
-    assert_eq!(
-        server.bearers()[2..],
-        ["Bearer ACCESS-3", "Bearer ACCESS-4"]
-    );
+    for stream in [true, false] {
+        let server = Server::google(|_, _| Reply::unauthorized()).await;
+        let mut setup = setup(&user_credentials(), &server);
+        setup.cfg.stream = stream;
+        let message = auth_message(setup.error().await);
+        assert_eq!(
+            message,
+            "Vertex AI refused a new access token for the Google credentials (HTTP 401): Request \
+             had invalid authentication credentials."
+        );
+        assert_eq!(server.bearers(), ["Bearer ACCESS-1", "Bearer ACCESS-2"]);
+        // A later request does not try the refused one again.
+        auth_message(setup.error().await);
+        assert_eq!(
+            server.bearers()[2..],
+            ["Bearer ACCESS-3", "Bearer ACCESS-4"]
+        );
+    }
 }
 
 #[tokio::test]
@@ -803,7 +815,7 @@ async fn an_error_inside_a_reply_shows_no_token() {
 /// Neither error says anything about the history.
 #[tokio::test]
 async fn an_error_about_the_setup_leaves_an_edit_of_the_transcript_alone() {
-    for bad_sign_in in [true, false] {
+    for (bad_sign_in, stream) in [(true, true), (false, true), (false, false)] {
         let server = Server::start(move |request, before| match request.path.as_str() {
             "/token" if bad_sign_in && before > 0 => {
                 Reply::json(400, &json!({"error": "invalid_grant"}))
@@ -812,13 +824,12 @@ async fn an_error_about_the_setup_leaves_an_edit_of_the_transcript_alone() {
             _ if before == 0 => Reply::text(),
             _ => {
                 let message = "The project is not allowed to use this model.";
-                let error =
-                    json!({"code": 400, "message": message, "status": "FAILED_PRECONDITION"});
-                Reply::json(400, &json!({"error": error}))
+                Reply::error(400, "FAILED_PRECONDITION", message)
             }
         })
         .await;
-        let setup = setup(&user_credentials(), &server);
+        let mut setup = setup(&user_credentials(), &server);
+        setup.cfg.stream = stream;
         let root = TempDir::new().unwrap();
         let mut agent = Agent::create(root.path().join("sessions"), setup.cfg)
             .barehand_home(root.path())
@@ -841,11 +852,49 @@ async fn an_error_about_the_setup_leaves_an_edit_of_the_transcript_alone() {
         let expected = if bad_sign_in {
             "invalid_grant"
         } else {
-            "not allowed to use this model"
+            "\"HTTP 400: The project is not allowed to use this model.\""
         };
         assert!(journal.contains(expected), "{outcome:?}\n{journal}");
         assert!(transcript.contains("Goodbye, moon."), "{transcript}");
         assert!(transcript.contains("again"), "{transcript}");
         assert!(!transcript.contains("rejected"), "{transcript}");
+    }
+}
+
+/// Vertex AI has the same status for its limit of 30 MB as for a problem with the setup.
+#[tokio::test]
+async fn a_request_over_the_size_limit_is_compacted() {
+    for stream in [true, false] {
+        let server = Server::google(|_, before| match before {
+            2 => {
+                let message = "The message size (30037042 bytes) exceeds 30.000MB limit.";
+                Reply::error(400, "FAILED_PRECONDITION", message)
+            }
+            _ => Reply::text(),
+        })
+        .await;
+        let mut setup = setup(&user_credentials(), &server);
+        setup.cfg.stream = stream;
+        setup.cfg.compaction.enabled = true;
+        setup.cfg.compaction.keep_recent_tokens = Some(500);
+        let root = TempDir::new().unwrap();
+        let mut agent = Agent::create(root.path().join("sessions"), setup.cfg)
+            .barehand_home(root.path())
+            .provider(AnyProvider::Anthropic(setup.provider))
+            .build()
+            .unwrap();
+        let long = "LONG ".repeat(4000);
+        for message in ["hi", &long] {
+            agent.submit_user_message(message).unwrap();
+            agent.run_turn(false).await.unwrap();
+        }
+        agent.submit_user_message("again").unwrap();
+        let outcome = agent.run_turn(false).await.unwrap();
+        assert_eq!(outcome.text, "Hello, world.", "{outcome:?}");
+        // The third turn was refused, summarized, and sent again.
+        let sent = server.model_requests();
+        let long = |n: usize| sent[n].json()["messages"].to_string().contains(&long);
+        assert_eq!(sent.len(), 5);
+        assert!(long(2) && !long(4));
     }
 }
