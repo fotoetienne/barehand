@@ -524,8 +524,11 @@ fn key_env_warning(loaded: &LoadedConfig, cli: &Cli) -> Option<String> {
     let named = cli.provider.as_deref();
     // An invalid one is reported when it is applied.
     let provider = named.map_or(Ok(cfg.provider), |p| parse_enum("provider", p));
-    let var = provider.ok()?.default_api_key_env();
-    let changes = cli.api_key_env.is_none() && cfg.auth != "none" && old != var;
+    let provider = provider.ok()?;
+    let var = provider.default_api_key_env();
+    let vertex = cfg.auth == GOOGLE_ADC && provider == ProviderKind::Anthropic;
+    let uses_key = cfg.auth != "none" && !vertex;
+    let changes = uses_key && cli.api_key_env.is_none() && old != var;
     if !changes || configured_key_env(loaded, cli).is_some() {
         return None;
     }
@@ -1550,8 +1553,13 @@ mod tests {
         gateway["api_base"] = GATEWAY.into();
         let mut google = anthropic.clone();
         google["auth"] = GOOGLE_ADC.into();
+        let google_alone = json!({"auth": GOOGLE_ADC, "api_key_env": "MY_KEY"});
+        let mut no_auth = gateway.clone();
+        no_auth["auth"] = "none".into();
         let chat = json!({"provider": "openai-chat"});
         let claude = json!({"provider": "anthropic"});
+        let chat_with_key = json!({"provider": "openai-chat", "auth": "api_key"});
+        let claude_with_key = json!({"provider": "anthropic", "auth": "api_key"});
         let vertex = json!({"provider": "anthropic", "auth": GOOGLE_ADC});
         let elsewhere = json!({"provider": "openai-chat", "api_base": "https://other.example.com"});
         let with_key = json!({"provider": "openai-chat", "api_key_env": "BOX_KEY"});
@@ -1580,7 +1588,21 @@ mod tests {
                 &[],
                 "OPENAI_API_KEY",
             ),
+            // It is for Claude if its file says so, not if that names no provider.
+            (&google, &chat_with_key, &to_claude, "MY_KEY"),
+            (&google_alone, &claude_with_key, &[], "ANTHROPIC_API_KEY"),
+            (
+                &google_alone,
+                &chat_with_key,
+                &to_claude,
+                "ANTHROPIC_API_KEY",
+            ),
+            // It never went to that address.
+            (&no_auth, &chat_with_key, &[], "OPENAI_API_KEY"),
+            (&no_auth, &chat_with_key, &CHAT, "OPENAI_API_KEY"),
+            (&no_auth, &chat_with_key, &to_claude, "MY_KEY"),
             // But the container uses it, at an address that stays.
+            (&no_auth, &json!({"auth": "api_key"}), &CHAT, "MY_KEY"),
             (
                 &google,
                 &json!({"auth": "api_key", "api_base": GATEWAY}),

@@ -479,6 +479,9 @@ fn a_session_for_another_provider_does_not_get_the_users_key() {
     let anthropic = json!({"provider": "anthropic", "api_key_env": "MY_KEY"});
     let openai = json!({"api_key_env": "MY_KEY"});
     let at_gateway = json!({"provider": "anthropic", "api_key_env": "MY_KEY", "api_base": gateway});
+    let mut no_auth = at_gateway.clone();
+    no_auth["auth"] = "none".into();
+    let google = json!({"auth": "google_adc", "api_key_env": "MY_KEY"});
     let chat = |key: &str, value: Value| json!({"provider": "openai-chat", key: value});
     for (user, session, expected) in [
         (&anthropic, json!({"provider": "openai-chat"}), None),
@@ -508,6 +511,15 @@ fn a_session_for_another_provider_does_not_get_the_users_key() {
             None,
         ),
         (&at_gateway, chat("api_base", Value::Null), None),
+        // With `none`, the user's key never went to that address. It is still for its provider.
+        (&no_auth, chat("auth", "api_key".into()), None),
+        (&no_auth, json!({"auth": "api_key"}), Some("MY_KEY")),
+        // The sign-in did not use the key, and the user's file names no provider.
+        (
+            &google,
+            json!({"provider": "anthropic", "auth": "api_key"}),
+            None,
+        ),
         // Its own stays, also if that is the usual one.
         (
             &anthropic,

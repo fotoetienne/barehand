@@ -1463,13 +1463,15 @@ fn a_switched_session_gets_the_users_key_if_it_is_for_the_recorded_provider() {
     let (home, dir) = (root.path().join("home"), root.path().join("session"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(dir.join(".state")).unwrap();
-    let user = r#"{"provider": "anthropic", "api_key_env": "MY_ANTHROPIC"}"#;
-    std::fs::write(home.join("config.json"), user).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"provider": "openai-chat"}"#).unwrap();
-    for (recorded, expected) in [
-        ("anthropic", Some("MY_ANTHROPIC")),
-        ("openai-responses", None),
+    for (user, recorded, expected) in [
+        ("anthropic", "anthropic", Some("MY_KEY")),
+        ("anthropic", "openai-responses", None),
+        // The session's file gets this one too.
+        ("openai-responses", "openai-responses", Some("MY_KEY")),
     ] {
+        let user = serde_json::json!({"provider": user, "api_key_env": "MY_KEY"}).to_string();
+        std::fs::write(home.join("config.json"), user).unwrap();
         let meta = serde_json::json!({"transcript_format": recorded}).to_string();
         std::fs::write(dir.join(".state/meta.json"), meta).unwrap();
         let loaded = Config::load(&home, Some(&dir), false).unwrap();

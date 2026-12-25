@@ -164,17 +164,21 @@ impl ConfiguredKey {
     /// Whether the key may go to `provider` at the configured address `api_base`. Otherwise it
     /// would be the key of one company, sent to another.
     pub fn is_for(&self, provider: ProviderKind, api_base: Option<&str>) -> bool {
-        if self.auth == GOOGLE_ADC {
-            // It did not use the key, so nothing says whom that is for.
-            return provider == ProviderKind::Anthropic;
-        }
-        let same_key = provider.default_api_key_env() == self.provider.default_api_key_env();
-        // Such as a gateway for several providers.
-        let same_address = match (&self.api_base, api_base) {
-            (Some(old), Some(new)) => old.trim_end_matches('/') == new.trim_end_matches('/'),
-            _ => false,
-        };
-        same_key || same_address
+        // Such as a gateway for several providers. Without `api_key`, the key never went there.
+        let same_address = self.auth == "api_key"
+            && match (&self.api_base, api_base) {
+                (Some(old), Some(new)) => old.trim_end_matches('/') == new.trim_end_matches('/'),
+                _ => false,
+            };
+        same_address || self.is_for_provider(provider)
+    }
+
+    /// Whether the key is for `provider`, whatever the address.
+    fn is_for_provider(&self, provider: ProviderKind) -> bool {
+        // The sign-in is only for Claude, and did not use the key. So nothing says that the key is
+        // for another provider, even if the file names that one, or none.
+        let known = self.auth != GOOGLE_ADC || provider == ProviderKind::Anthropic;
+        known && provider.default_api_key_env() == self.provider.default_api_key_env()
     }
 }
 
@@ -1298,10 +1302,10 @@ impl Config {
                     let warning = config.unconfirmed_headers(old, &loaded.confirmed_headers);
                     loaded.warnings.extend(warning);
                 } else {
-                    loaded.warnings.extend(config.leftover_warning(old));
+                    let key = loaded.configured_key.as_ref();
+                    loaded.warnings.extend(config.leftover_warning(old, key));
                     // The user's key may be for this provider, though not for the session file's.
-                    // Then it fits, so the warning does not name it.
-                    if let Some(key) = &loaded.configured_key
+                    if let Some(key) = key
                         && key.is_for(format, config.api_base.as_deref())
                     {
                         config.api_key_env = Some(key.env.clone());
@@ -1336,8 +1340,10 @@ impl Config {
     }
 
     /// Names the settings that were configured for the provider `old` and may not fit the
-    /// recorded one, which is used instead. `None` when there are none.
-    fn leftover_warning(&self, old: ProviderKind) -> Option<String> {
+    /// recorded one, which is used instead. `None` when there are none. `key` is the configured
+    /// one: if it is for the recorded provider, it fits.
+    fn leftover_warning(&self, old: ProviderKind, key: Option<&ConfiguredKey>) -> Option<String> {
+        let key_fits = key.is_some_and(|key| key.is_for_provider(self.provider));
         let mut set = Vec::new();
         if self.model.is_some() {
             set.push("model");
@@ -1346,7 +1352,7 @@ impl Config {
         if self.auth != "none" {
             let keys = [
                 ("api_base", self.api_base.is_some()),
-                ("api_key_env", self.api_key_env.is_some()),
+                ("api_key_env", self.api_key_env.is_some() && !key_fits),
             ];
             for (name, _) in keys.into_iter().filter(|(_, is_set)| *is_set) {
                 set.push(name);
