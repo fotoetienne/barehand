@@ -1240,8 +1240,6 @@ async fn a_headless_run_says_once_that_it_waits_for_the_network() {
     }
 }
 
-const UNSUPPORTED: &str = "barehand: warning: this version does not support ";
-
 impl Env {
     /// [`Env::write_home_config`] with `keys` added.
     fn write_home_config_with(&self, keys: &Value) {
@@ -1253,72 +1251,48 @@ impl Env {
         }
         std::fs::write(&path, cfg.to_string()).unwrap();
     }
-
-    /// Starts an interactive session, ends it, and returns its stderr.
-    async fn interactive_stderr(&self, args: &[&str]) -> String {
-        let mut p = self.spawn(args);
-        p.wait_for("barehand: session ", 1).await;
-        p.close_stdin();
-        assert_eq!(p.exit_code().await, Some(0));
-        p.stderr()
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn settings_without_an_effect_give_one_warning_each() {
-    let mcp = json!({"mcp_servers": {"demo-srv": {"command": "x", "env": {"K": "hunter2"}}}});
-    let cases: [(Value, &[&str], &[&str]); 5] = [
-        (mcp.clone(), &[], &["mcp_servers"]),
-        (mcp, &["--no-tools"], &[]),
-        (json!({"mcp_servers": {}}), &[], &[]),
-        (
-            json!({"compaction": {"enabled": true}, "progress_updates": true}),
-            &[],
-            &[],
-        ),
-        (json!({}), &[], &[]),
-    ];
-    for (keys, flags, expected) in cases {
-        let env = Env::new(vec![say("ok"), say("ok")]).await;
-        env.write_home_config_with(&keys);
+async fn the_first_message_names_the_mcp_servers_unless_there_are_no_tools() {
+    const NAMES: &str = "<mcp_servers>\\nConfigured servers: demo-srv, other\\nInvoke via: ";
+    let servers = json!({"mcp_servers": {
+        "other": {"url": "https://hunter2@h"},
+        "demo-srv": {"command": "x", "env": {"K": "hunter2"}},
+    }});
+    let cases: [(&[&str], bool); 2] = [(&[], true), (&["--no-tools"], false)];
+    for (flags, named) in cases {
+        let env = Env::new(vec![say("ok"), say("fine")]).await;
+        env.write_home_config_with(&servers);
         let args = [flags, &["-p", "go"]].concat();
         let (code, _, headless) = env.run_to_exit(&env.work(), &args).await;
         assert_eq!(code, Some(0), "{headless}");
-        let sent = first_request_text(&env);
-        assert!(sent.contains("<environment>"), "{sent}");
-        assert!(!sent.contains("mcp"), "{sent}");
-        let new = env.interactive_stderr(flags).await;
-        let continued = env.interactive_stderr(&[flags, &["-c"]].concat()).await;
-        for err in [headless, new, continued] {
+        let mut p = env.spawn(flags);
+        p.wait_for("barehand: session ", 1).await;
+        p.send("hello");
+        p.wait_for("fine", 1).await;
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+        for request in env.server.requests() {
+            let sent = request.json();
+            let text = sent.to_string();
+            assert_eq!(text.contains(NAMES), named, "{flags:?}: {text}");
+            assert_eq!(text.contains("mcp"), named, "{text}");
+            // It is not on the `PATH`.
             assert_eq!(
-                err.matches(UNSUPPORTED).count(),
-                expected.len(),
-                "{keys}: {err}"
+                text.contains(env!("CARGO_BIN_EXE_barehand")),
+                named,
+                "{text}"
             );
-            for key in expected {
-                let warning = format!("the setting {key} has no effect\n");
-                assert_eq!(err.matches(&warning).count(), 1, "{keys}: {err}");
-            }
-            assert!(
-                !err.contains("demo-srv") && !err.contains("hunter2"),
-                "{err}"
-            );
+            assert!(!text.contains("hunter2"), "{text}");
+            // They are used through `bash`.
+            let tools = sent["tools"].as_array().map_or(0, Vec::len);
+            assert_eq!(tools, usize::from(flags.is_empty()), "{sent}");
+        }
+        for err in [headless, p.stderr()] {
+            assert!(!err.contains("warning"), "{err}");
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_second_session_does_not_repeat_the_warning_about_a_setting_without_an_effect() {
-    let env = Env::new(vec![]).await;
-    env.write_home_config_with(&json!({"mcp_servers": {"demo-srv": {"command": "x"}}}));
-    let mut p = env.spawn(&[]);
-    p.wait_for("barehand: session ", 1).await;
-    p.send("/new");
-    p.wait_for("barehand: session ", 2).await;
-    p.close_stdin();
-    assert_eq!(p.exit_code().await, Some(0));
-    let err = p.stderr();
-    assert_eq!(err.matches(UNSUPPORTED).count(), 1, "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1535,18 +1509,6 @@ async fn a_signal_stops_an_undo_that_still_waits() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     p.signal(libc::SIGTERM);
     assert_eq!(p.exit_code().await, Some(143));
-}
-
-/// `-c` first looks at the configuration for new sessions, which has tools.
-#[tokio::test(flavor = "multi_thread")]
-async fn continuing_a_session_without_tools_gives_no_warning_about_mcp_servers() {
-    let env = Env::new(vec![say("ok")]).await;
-    env.write_home_config_with(&json!({"mcp_servers": {"demo": {"command": "x"}}}));
-    let args = ["--no-tools", "-p", "go"];
-    let (code, _, err) = env.run_to_exit(&env.work(), &args).await;
-    assert_eq!(code, Some(0), "{err}");
-    let err = env.interactive_stderr(&["-c"]).await;
-    assert!(!err.contains(UNSUPPORTED), "{err}");
 }
 
 const SKIPPED: &str = "barehand: warning: not loaded, because the folder has no trust decision: ";

@@ -514,12 +514,12 @@ Execute phases strictly in order. Do not advance until every test listed under t
 
 ### Phase 7: Optional extensions (post-v1)
 
-Implement behind modular structs so core headless runs stay untouched. Until the MCP client exists, `mcp_servers` only gives a warning (`unsupported_warnings` in `src/main.rs`): the change that adds the client removes the warning and puts the `<mcp_servers>` section back into the first message.
+Implement behind modular structs so core headless runs stay untouched.
 
 1. **Compaction (done):** `src/extensions/compaction.rs`: Opt-in rolling summarization (`enabled: false` default) with tool-pair-safe boundary splitting, isolated no-tool summary call, concurrent-edit SHA guard, archive to `log/outputs/compaction-*.json`, and size-reduction check. The behavior is in [design-spec.md](design-spec.md#9-optional-extensions-outside-the-core-loop).
 2. **Progress reminders (done):** `src/extensions/progress.rs`: Opt-in silence-budget reminders (5 tool-only turns or 60s, max 3 per user turn) riding existing requests.
 3. **Undo snapshots (done):** `src/extensions/snapshots.rs` and `src/extensions/snapshots/restore.rs`: Private shared git store per `workdir` borrowing project objects via `objects/info/alternates`, excluding `.gitignore`, >1 MB files, and cache dirs, running pre-turn checkpoints asynchronously behind `tools_gate`, restoring files relative to open folders, and `/undo [--force]` in interactive mode. The behavior is in [design-spec.md](design-spec.md#9-optional-extensions-outside-the-core-loop).
-4. `src/extensions/mcp.rs`: `barehand mcp tools|call` over stdio (with optional 0600 Unix-socket idle daemon) and streamable HTTP, `${VAR}` expansion, and `^[a-z0-9]{1,10}$` MIME extension sanitization.
+4. **MCP client (done):** `src/extensions/mcp.rs` and `src/extensions/mcp/`: `barehand mcp tools|call|set-secret` over stdio (one server process for each call) and streamable HTTP, `${VAR}` expansion from the environment or `auth.json`, credentials taken out of the output, and `^[a-z0-9]{1,10}$` MIME extension sanitization. The behavior is in [design-spec.md](design-spec.md#9-optional-extensions-outside-the-core-loop). Servers that keep state between calls are a follow-up (#256).
 5. OAuth and Google Cloud ADC auth (with 401 token refresh and official-host guard) plus optional WebSocket mid-turn steering inside `src/providers/responses.rs` via `tokio-tungstenite` with automatic HTTPS SSE fallback.
 6. `bench/interactive_eval.py`: Tier 3 scripted multi-turn interactive caching benchmark (4K-token `AGENTS.md` prefix, pauses over 5 minutes, session resumes, and screenshot updates) comparing `barehand`, FreeHand, Pi, and Claude Code per [docs/benchmark-plan.md](benchmark-plan.md).
 

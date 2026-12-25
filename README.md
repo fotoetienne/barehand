@@ -165,6 +165,45 @@ Then start with `barehand -m sonnet` (`-m` is short for `--model`), or type `/mo
 - A new session saves the provider, model, and effort, not the name, so changing a preset later does not change old sessions. (Not with `--session <dir>`, whose `config.json` is yours: pass the preset for every run.) A `/model` that stays with the same provider lasts for the current run only, also with a preset, and so does a preset given with `-c` or `--resume`.
 - To use a preset for another provider in an existing session, open the session without it and type `/model <preset>`.
 
+### MCP servers
+
+The model can use the tools of MCP servers that you add to `$BAREHAND_HOME/config.json`, over stdio or streamable HTTP:
+
+```json
+{
+  "mcp_servers": {
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" }
+    },
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/docs"],
+      "env": { "LOG_LEVEL": "info" }
+    }
+  }
+}
+```
+
+The first message of a new session names the servers, and the model runs `barehand mcp` through `bash` to use them. You can run it yourself too:
+
+```sh
+barehand mcp tools github
+barehand mcp tools github get_issue
+barehand mcp call files list_directory '{"path": "/srv/docs"}'
+barehand mcp call files write_file - < arguments.json
+```
+
+- `${VAR}` in `headers` and `env`, but not in `url`, `command`, or `args`, stands for a variable of the environment. If the shell of the model does not have it, for example because of `shell_environment_policy`, store the value with `barehand mcp set-secret VAR`, which asks for it without showing it. One with several lines can be piped in. Spaces are kept.
+- `barehand mcp` prints `${VAR}` in place of such a value, wherever the server sends it. That keeps it out of the transcript, but is not a security boundary: the model runs commands as you, so it can read `config.json`, `$BAREHAND_HOME/auth.json`, and, unless you set `shell_environment_policy`, the whole environment.
+- A server that is a program is started for each call and ended after it, so it keeps nothing from one call to the next. It gets basic variables such as `PATH` and `HOME`, and otherwise only what is in its `env`.
+- It is started in the current directory, and some programs run code that they find there: `npx` prefers a package in the project's `node_modules` to the one it would download. That code gets the `env` of the server. If you work in projects that you do not trust, install the server and use its absolute path as `command`.
+- Images and audio are saved to files, whose paths are printed.
+- A call may take 100 seconds. To change that, set `"timeout_s"` for the server; the model also has to allow the command that long.
+- Servers that a project defines are ignored.
+
+The details are in [docs/design-spec.md](docs/design-spec.md#9-optional-extensions-outside-the-core-loop).
+
 ### Headers and local servers
 
 You can also pass custom headers per invocation with repeatable `-H "Name: Value"` flags. For the Anthropic provider, `barehand` also reads newline-separated `Name: Value` pairs from `ANTHROPIC_CUSTOM_HEADERS` below config and CLI headers.

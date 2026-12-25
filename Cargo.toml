@@ -104,6 +104,10 @@ name = "phase6_rpc"
 required-features = ["cli"]
 
 [[test]]
+name = "phase7_mcp"
+required-features = ["cli"]
+
+[[test]]
 name = "phase8_cache_entries"
 required-features = ["cli"]
 

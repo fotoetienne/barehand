@@ -709,12 +709,7 @@ impl AgentBuilder {
 
 /// `$BAREHAND_HOME`, else `~/.barehand`.
 pub fn default_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("BAREHAND_HOME") {
-        return PathBuf::from(h);
-    }
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".barehand"))
-        .unwrap_or_else(|| PathBuf::from(".barehand"))
+    crate::shellenv::home_in(|name| std::env::var_os(name))
 }
 
 /// `~` as `$HOME` has it. `None` if that is unset or empty.

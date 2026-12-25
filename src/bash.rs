@@ -1,7 +1,8 @@
 //! Single `bash` tool execution engine with process-group cleanup, file-backed stdio,
 //! seeked header stripping, 4 MB body read cap, and UTF-8 char-safe middle truncation.
 
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, HooksConfig};
 use crate::hooks::HookRunner;
-use crate::shellenv::filter_env_os;
+use crate::shellenv::{filter_env_os, keep_home};
 
 const MAX_READ_BODY_BYTES: u64 = 4_000_000;
 const HALF_READ_BODY_BYTES: usize = 2_000_000;
@@ -45,6 +46,11 @@ impl ProcessGroupGuard {
 
     pub fn kill_group(&self) {
         #[cfg(unix)]
+        self.signal_group(libc::SIGKILL);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn signal_group(&self, signal: libc::c_int) {
         if let Some(pid) = self.pid
             && pid > 1
             && let Ok(pgid) = libc::pid_t::try_from(pid)
@@ -52,7 +58,7 @@ impl ProcessGroupGuard {
             // SAFETY: `pgid > 1` guarantees we never signal PID 0 or -1; the child
             // was spawned with [`own_group`] or [`own_session`], so `pgid` owns its process group.
             unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+                libc::kill(-pgid, signal);
             }
         }
     }
@@ -73,6 +79,13 @@ impl Drop for ProcessGroupGuard {
 pub(crate) fn own_group(cmd: &mut std::process::Command) {
     // SAFETY: `setpgid` is async-signal-safe.
     leave_group(cmd, || unsafe { libc::setpgid(0, 0) });
+}
+
+/// Has `cmd` run in the process group `group`, which another child of this process leads.
+#[cfg(all(unix, feature = "cli"))]
+pub(crate) fn join_group(cmd: &mut std::process::Command, group: libc::pid_t) {
+    // SAFETY: `setpgid` is async-signal-safe.
+    leave_group(cmd, move || unsafe { libc::setpgid(0, group) });
 }
 
 /// Has `cmd` run in a session of its own, so also in a process group of its own, and without the
@@ -172,14 +185,66 @@ fn find_in_parent_path(bin: &str) -> Option<PathBuf> {
     find_in_path_with_cwd(bin, &path_var, parent_cwd.as_deref())
 }
 
+/// The environment of commands: what `shell_environment_policy` allows, and what `barehand` needs to
+/// find this session and its settings.
+fn shell_env(cfg: &Config, session_dir: &Path) -> BTreeMap<OsString, OsString> {
+    let policy = cfg.shell_environment_policy.as_ref();
+    let mut env = filter_env_os(std::env::vars_os(), policy, session_dir);
+    let home = crate::agent::default_home();
+    let home = match std::env::current_dir() {
+        Ok(dir) => dir.join(home),
+        Err(_) => home,
+    };
+    keep_home(&mut env, policy, &home);
+    env
+}
+
+/// What starts this program in a command: its name, or its path if the shell would not find it, or
+/// another version of it.
+pub(crate) fn own_name(cfg: &Config) -> String {
+    let env = shell_env(cfg, Path::new(""));
+    let path = env.get(OsStr::new("PATH")).map(OsString::as_os_str);
+    // On some systems it is as it was entered, such as `./barehand`.
+    match std::env::current_exe().and_then(std::path::absolute) {
+        Ok(exe) => name_of(&exe, path.unwrap_or_default()),
+        Err(_) => OWN_NAME.to_string(),
+    }
+}
+
+const OWN_NAME: &str = "barehand";
+
+/// [`own_name`] of the program `exe` with `path` as the `PATH`.
+fn name_of(exe: &Path, path: &OsStr) -> String {
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    // Another program that uses this library cannot do what `barehand` can.
+    let is_own = [exe, &real].map(|path| path.file_name() == Some(OWN_NAME.as_ref()));
+    let Some(exe_path) = exe.to_str().filter(|_| is_own.contains(&true)) else {
+        return OWN_NAME.to_string();
+    };
+    // A relative folder is another one after a `cd`.
+    let found = std::env::split_paths(path)
+        .take_while(|dir| dir.is_absolute())
+        .map(|dir| dir.join(OWN_NAME))
+        .find(|path| is_executable_file(path));
+    match found.is_some_and(|found| found.canonicalize().is_ok_and(|found| found == real)) {
+        true => OWN_NAME.to_string(),
+        false => shell_word(exe_path),
+    }
+}
+
+/// `text` as one word for a shell.
+pub(crate) fn shell_word(text: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+    if text.chars().all(is_plain) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// `command` for the shell, in the working directory, with the environment that
 /// `shell_environment_policy` allows and no input.
 pub(crate) fn shell_command(command: &str, cfg: &Config, session_dir: &Path) -> Command {
-    let env = filter_env_os(
-        std::env::vars_os(),
-        cfg.shell_environment_policy.as_ref(),
-        session_dir,
-    );
+    let env = shell_env(cfg, session_dir);
     let (_, shell_path, shell_flag) = detect_shell_resolved();
     let mut cmd = Command::new(&shell_path);
     cmd.arg(shell_flag)
@@ -686,5 +751,60 @@ mod tests {
         }
         job.kill().unwrap();
         job.wait().unwrap();
+    }
+
+    #[test]
+    fn a_command_that_the_shell_would_not_find_is_named_by_its_path() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::TempDir::new().unwrap();
+        let folder = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let program = |dir: &Path, name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let (own, linked, other, empty) = (
+            folder("own"),
+            folder("linked"),
+            folder("another version"),
+            folder("empty"),
+        );
+        let exe = program(&own, OWN_NAME);
+        symlink(&exe, linked.join(OWN_NAME)).unwrap();
+        let quoted = program(&other, OWN_NAME);
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+        for dirs in [
+            &[&*empty, &*own][..],
+            &[&linked, &other],
+            &[&own, Path::new(".")],
+        ] {
+            assert_eq!(name_of(&exe, &path(dirs)), "barehand", "{dirs:?}");
+        }
+        for dirs in [
+            &[&*empty][..],
+            &[&other, &own],
+            &[Path::new("."), &own],
+            &[],
+        ] {
+            assert_eq!(
+                name_of(&exe, &path(dirs)),
+                exe.to_str().unwrap(),
+                "{dirs:?}"
+            );
+        }
+        let short = empty.join("bh");
+        symlink(&exe, &short).unwrap();
+        assert_eq!(name_of(&short, &path(&[&empty])), short.to_str().unwrap());
+        assert_eq!(name_of(&short, &path(&[&own])), "barehand");
+        let shown = name_of(&quoted, &path(&[&own]));
+        assert_eq!(shown, format!("'{}'", quoted.display()));
+        // A program that uses the library.
+        assert_eq!(name_of(&program(&own, "app"), &path(&[&empty])), "barehand");
     }
 }

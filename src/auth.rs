@@ -13,7 +13,8 @@ use crate::config::Config;
 pub enum AuthError {
     #[error("I/O error accessing auth store: {0}")]
     Io(#[from] std::io::Error),
-    #[error("invalid JSON in auth store: {0}")]
+    // Not the message, which may quote a key.
+    #[error("invalid JSON in auth store (line {}, column {})", .0.line(), .0.column())]
     Json(#[from] serde_json::Error),
     #[error("missing API key (set {env_var} or run `barehand login {service}`)")]
     MissingKey { env_var: String, service: String },
@@ -23,26 +24,68 @@ pub enum AuthError {
 pub struct AuthFile {
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
+    /// The values of variables in the settings of MCP servers. Not in `keys`, so that none of them
+    /// is taken for the key of a provider, or replaces one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: BTreeMap<String, String>,
 }
 
 pub fn auth_file_path(barehand_home: &Path) -> PathBuf {
     barehand_home.join("auth.json")
 }
 
+/// What is in `auth.json`: nothing if there is no such file.
+fn load(barehand_home: &Path) -> Result<AuthFile, AuthError> {
+    match std::fs::read_to_string(auth_file_path(barehand_home)) {
+        Ok(raw) => Ok(serde_json::from_str(&raw)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthFile::default()),
+        Err(e) => Err(AuthError::Io(e)),
+    }
+}
+
+/// The value that [`save_mcp_secret`] saved for the variable `name`, unless it is blank.
+#[cfg(feature = "cli")]
+pub(crate) fn mcp_secret(barehand_home: &Path, name: &str) -> Result<Option<String>, AuthError> {
+    let value = load(barehand_home)?.mcp.remove(name);
+    Ok(value.filter(|v| !v.trim().is_empty()))
+}
+
+/// Saves the value of the variable `name` in the settings of MCP servers.
+#[cfg(feature = "cli")]
+pub fn save_mcp_secret(
+    barehand_home: &Path,
+    name: &str,
+    value: &str,
+) -> Result<PathBuf, AuthError> {
+    update(barehand_home, |auth| {
+        auth.mcp.insert(name.to_string(), value.to_string());
+    })
+}
+
+/// Saves the API key of `service`, or of the variable with that name.
+pub fn save_api_key(barehand_home: &Path, service: &str, key: &str) -> Result<PathBuf, AuthError> {
+    update(barehand_home, |auth| {
+        auth.keys.insert(service.to_string(), key.to_string());
+    })
+}
+
 /// Atomically writes `$BAREHAND_HOME/auth.json` creating the temporary file with
 /// mode `0600` on Unix before writing any secret bytes.
-pub fn save_api_key(barehand_home: &Path, service: &str, key: &str) -> Result<PathBuf, AuthError> {
+fn update(barehand_home: &Path, change: impl FnOnce(&mut AuthFile)) -> Result<PathBuf, AuthError> {
     std::fs::create_dir_all(barehand_home)?;
+    // Two processes that save at once must not drop each other's secret. The lock is on another
+    // file, since this one is replaced.
+    let mut lock = std::fs::OpenOptions::new();
+    lock.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
+    let lock = lock.open(barehand_home.join("auth.lock"))?;
+    lock.lock()?;
     let target = auth_file_path(barehand_home);
-    let mut auth = if target.exists() {
-        let raw = std::fs::read_to_string(&target)?;
-        // A corrupt store is an error, not an empty one: replacing it would silently
-        // drop every other saved key.
-        serde_json::from_str::<AuthFile>(&raw)?
-    } else {
-        AuthFile::default()
-    };
-    auth.keys.insert(service.to_string(), key.to_string());
+    // A corrupt store is an error, not an empty one: replacing it would silently
+    // drop every other saved key.
+    let mut auth = load(barehand_home)?;
+    change(&mut auth);
 
     let mut payload = serde_json::to_vec_pretty(&auth)?;
     payload.push(b'\n');
@@ -83,17 +126,13 @@ pub fn resolve_api_key(cfg: &Config, barehand_home: &Path) -> Result<Option<Stri
     {
         return Ok(Some(val));
     }
-    let target = auth_file_path(barehand_home);
-    if target.exists() {
-        let raw = std::fs::read_to_string(&target)?;
-        let auth: AuthFile = serde_json::from_str(&raw)?;
-        let stored = auth.keys.get(env_var);
-        let stored = stored.or_else(|| auth.keys.get(service).filter(|_| !foreign));
-        if let Some(val) = stored
-            && !val.trim().is_empty()
-        {
-            return Ok(Some(val.clone()));
-        }
+    let auth = load(barehand_home)?;
+    let stored = auth.keys.get(env_var);
+    let stored = stored.or_else(|| auth.keys.get(service).filter(|_| !foreign));
+    if let Some(val) = stored
+        && !val.trim().is_empty()
+    {
+        return Ok(Some(val.clone()));
     }
     Err(AuthError::MissingKey {
         env_var: env_var.to_string(),
@@ -125,6 +164,48 @@ mod tests {
             api_base: base.map(str::to_string),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn keys_that_are_saved_at_once_are_all_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..64).map(|n| format!("service-{n}")).collect();
+        let path = home.path();
+        std::thread::scope(|scope| {
+            for names in names.chunks(8) {
+                scope.spawn(move || {
+                    for name in names {
+                        save_api_key(path, name, "KEY").unwrap();
+                    }
+                });
+            }
+        });
+        let saved = load(home.path()).unwrap().keys;
+        assert_eq!(saved.len(), names.len(), "{saved:?}");
+        #[cfg(unix)]
+        for file in std::fs::read_dir(home.path()).unwrap() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = file.unwrap().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_value_for_an_mcp_server_is_no_key_of_a_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let var = "BH_AUTH_TEST_UNSET";
+        save_mcp_secret(home.path(), "openai", "VALUE-1").unwrap();
+        save_mcp_secret(home.path(), var, "VALUE-2").unwrap();
+        let cfg = cfg(ProviderKind::OpenaiResponses, var, None);
+        resolve_api_key(&cfg, home.path()).unwrap_err();
+        save_api_key(home.path(), "openai", "KEY-O").unwrap();
+        let key = resolve_api_key(&cfg, home.path()).unwrap();
+        assert_eq!(key.as_deref(), Some("KEY-O"));
+        let value = |name: &str| mcp_secret(home.path(), name).unwrap();
+        assert_eq!(value("openai").as_deref(), Some("VALUE-1"));
+        assert_eq!(value(var).as_deref(), Some("VALUE-2"));
+        assert_eq!(value("anthropic"), None);
     }
 
     #[test]

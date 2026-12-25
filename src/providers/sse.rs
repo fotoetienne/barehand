@@ -23,7 +23,7 @@ pub enum SseError<E: std::error::Error + 'static> {
     IdleTimeout(Duration),
     #[error("cancelled")]
     Cancelled,
-    #[error("SSE line exceeded {0} bytes")]
+    #[error("SSE line or event exceeded {0} bytes")]
     LineTooLong(usize),
     #[error("stream error: {0}")]
     Stream(#[source] E),
@@ -32,7 +32,8 @@ pub enum SseError<E: std::error::Error + 'static> {
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Compact the buffer only once this many consumed bytes pile up.
 const COMPACT_THRESHOLD: usize = 8 * 1024;
-/// Longest accepted line (without its newline).
+/// Longest accepted line (without its newline), and most data in one event, unless the reader is told
+/// otherwise.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct SseReader<S> {
@@ -46,7 +47,13 @@ pub struct SseReader<S> {
     bom_checked: bool,
     eof: bool,
     current_event: Option<String>,
-    data_lines: Vec<String>,
+    /// The data lines of the event so far, with a newline between them.
+    data: Option<String>,
+    /// From the `id` field of the event so far.
+    id: Option<String>,
+    last_id: Option<String>,
+    retry: Option<Duration>,
+    max_line: usize,
 }
 
 impl<S, B, E> SseReader<S>
@@ -66,8 +73,29 @@ where
             bom_checked: false,
             eof: false,
             current_event: None,
-            data_lines: Vec::new(),
+            data: None,
+            id: None,
+            last_id: None,
+            retry: None,
+            max_line: MAX_LINE_BYTES,
         }
+    }
+
+    /// Accepts lines and events of up to `bytes` instead of [`MAX_LINE_BYTES`].
+    #[cfg(feature = "cli")]
+    pub(crate) fn max_line(mut self, bytes: usize) -> Self {
+        self.max_line = bytes;
+        self
+    }
+
+    /// The id of the last event that has arrived whole, with which its stream can be resumed.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// How long the server wants the client to wait before it resumes the stream.
+    pub fn retry(&self) -> Option<Duration> {
+        self.retry
     }
 
     /// Next frame, or `Ok(None)` once the stream has ended and been flushed.
@@ -77,7 +105,7 @@ where
                 return Ok(Some(frame));
             }
             if self.eof {
-                return Ok(self.flush_eof());
+                return self.flush_eof();
             }
             self.read_chunk().await?;
         }
@@ -122,15 +150,15 @@ where
         loop {
             let pending = &self.buf[self.cursor..];
             let Some(rel) = pending[self.scanned..].iter().position(|&b| b == b'\n') else {
-                if pending.len() > MAX_LINE_BYTES {
-                    return Err(SseError::LineTooLong(MAX_LINE_BYTES));
+                if pending.len() > self.max_line {
+                    return Err(SseError::LineTooLong(self.max_line));
                 }
                 self.scanned = pending.len();
                 return Ok(None);
             };
             let len = self.scanned + rel;
-            if len > MAX_LINE_BYTES {
-                return Err(SseError::LineTooLong(MAX_LINE_BYTES));
+            if len > self.max_line {
+                return Err(SseError::LineTooLong(self.max_line));
             }
             let line = pending[..len].to_vec();
             self.cursor += len + 1;
@@ -138,35 +166,42 @@ where
             if let Some(frame) = self.process_line(&line) {
                 return Ok(Some(frame));
             }
+            self.check_event()?;
+        }
+    }
+
+    /// `Err` if the event so far is too long.
+    fn check_event(&self) -> Result<(), SseError<E>> {
+        match &self.data {
+            Some(data) if data.len() > self.max_line => Err(SseError::LineTooLong(self.max_line)),
+            _ => Ok(()),
         }
     }
 
     /// At EOF: treat an unterminated last line as a line, then flush data.
-    fn flush_eof(&mut self) -> Option<SseFrame> {
+    fn flush_eof(&mut self) -> Result<Option<SseFrame>, SseError<E>> {
         if self.cursor < self.buf.len() {
             let line = self.buf[self.cursor..].to_vec();
             self.cursor = self.buf.len();
             self.scanned = 0;
             if let Some(frame) = self.process_line(&line) {
-                return Some(frame);
+                return Ok(Some(frame));
             }
+            self.check_event()?;
         }
         let event = self.current_event.take();
-        self.take_frame(event)
+        Ok(self.take_frame(event))
     }
 
     fn take_frame(&mut self, event: Option<String>) -> Option<SseFrame> {
-        if self.data_lines.is_empty() {
-            return None;
-        }
-        let data = self.data_lines.join("\n");
-        self.data_lines.clear();
+        let data = self.data.take()?;
         Some(SseFrame { event, data })
     }
 
     fn process_line(&mut self, raw: &[u8]) -> Option<SseFrame> {
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.is_empty() {
+            self.last_id.clone_from(&self.id);
             let event = self.current_event.take();
             return self.take_frame(event);
         }
@@ -181,7 +216,17 @@ where
         match field {
             // An empty event name means the default event, same as none.
             "event" => self.current_event = (!value.is_empty()).then(|| value.to_string()),
-            "data" => self.data_lines.push(value.to_string()),
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_string()),
+            },
+            "id" if !value.contains('\0') => self.id = Some(value.to_string()),
+            "retry" if value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.retry = value.parse().ok().map(Duration::from_millis);
+            }
             _ => {}
         }
         None

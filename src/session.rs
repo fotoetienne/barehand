@@ -1146,7 +1146,7 @@ impl SkillSummary {
 }
 
 /// `text` in at most `max` characters. If it is longer, it ends with `...`.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     const MARK: &str = "...";
     if text.chars().count() <= max {
         return text.to_string();
@@ -1190,8 +1190,7 @@ pub(crate) fn without_tool_hints(items: &[serde_json::Value]) -> Option<Vec<serd
 
 /// Removes the generated `shell` line, `<skills>`, and `<mcp_servers>` from a `<context>`
 /// block. Only their exact generated positions are matched (the first section, and the last
-/// ones), so lookalikes inside user or project instructions stay. Only earlier versions wrote
-/// `<mcp_servers>`.
+/// ones), so lookalikes inside user or project instructions stay.
 fn strip_tool_hints(context: &str) -> Option<String> {
     let body = context
         .strip_prefix("<context>\n<environment>\n")?
@@ -1237,8 +1236,8 @@ pub fn build_context_block(
 /// skills come only from `trust_root` and the directories below it, never from a Git root
 /// above it. `None` means untrusted.
 ///
-/// With `cfg.no_tools` the block leaves out what only a shell can use: the `shell` line and
-/// `<skills>` (the model cannot open skill files).
+/// With `cfg.no_tools` the block leaves out what only a shell can use: the `shell` line,
+/// `<skills>` (the model cannot open skill files), and `<mcp_servers>`.
 pub fn build_context_block_in(
     workdir: &Path,
     user_home: Option<&Path>,
@@ -1303,9 +1302,25 @@ pub fn build_context_block_in(
     let skills = find_skills(user_home, barehand_home, walk_root.as_deref());
     if !cfg.no_tools {
         sections.extend(skills_section(&for_model(skills)));
+        sections.extend(mcp_section(cfg));
     }
 
     format!("<context>\n{}\n</context>", sections.join("\n\n"))
+}
+
+/// The `<mcp_servers>` section: the names of the servers in the user-level configuration, and how
+/// to use them. Their settings can hold credentials.
+fn mcp_section(cfg: &Config) -> Option<String> {
+    let names: Vec<&str> = cfg.mcp_servers.keys().map(String::as_str).collect();
+    (!names.is_empty()).then(|| {
+        let barehand = crate::bash::own_name(cfg);
+        format!(
+            "<mcp_servers>\nConfigured servers: {}\nInvoke via: `{barehand} mcp tools <server>`, \
+             `{barehand} mcp tools <server> <tool>`, `{barehand} mcp call <server> <tool> '<json>'` \
+             (`-` instead of the JSON reads it from stdin)\n</mcp_servers>",
+            names.join(", ")
+        )
+    })
 }
 
 /// Where agents look for skills, below the home directory or a project. The same as in `skill.rs`.
@@ -1744,7 +1759,7 @@ fn collect_block_scalar(lines: &[&str], start: usize, style: BlockScalarStyle) -
     (text.trim().to_string(), idx)
 }
 
-fn collapse_newlines(s: &str) -> String {
+pub(crate) fn collapse_newlines(s: &str) -> String {
     s.split(['\n', '\r'])
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -2609,15 +2624,17 @@ disable-model-invocation: false
                 let _ = std::fs::remove_dir_all(home.join("skills"));
             }
             let mut cfg = Config::defaults(false);
-            let mut with_tools = build_context_block(&work, None, &home, false, &cfg);
             if mcp {
-                // As earlier versions wrote it.
-                let end = with_tools.len() - "\n</context>".len();
-                with_tools.insert_str(
-                    end,
-                    "\n\n<mcp_servers>\nConfigured servers: srv\n</mcp_servers>",
-                );
+                let settings = serde_json::json!({"command": "S3CRET"});
+                cfg.mcp_servers = [("b".into(), settings.clone()), ("a".into(), settings)].into();
             }
+            let with_tools = build_context_block(&work, None, &home, false, &cfg);
+            let section = "\n\n<mcp_servers>\nConfigured servers: a, b\nInvoke via: \
+                           `barehand mcp tools <server>`, `barehand mcp tools <server> <tool>`, \
+                           `barehand mcp call <server> <tool> '<json>'` (`-` instead of the JSON \
+                           reads it from stdin)\n</mcp_servers>\n</context>";
+            assert_eq!(with_tools.ends_with(section), mcp, "{with_tools}");
+            assert!(!with_tools.contains("S3CRET"));
             cfg.no_tools = true;
             let no_tools = build_context_block(&work, None, &home, false, &cfg);
             assert!(no_tools.contains(lookalikes));
