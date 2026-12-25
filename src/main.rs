@@ -511,7 +511,8 @@ fn drops_key_env(cfg: &Config, cli: &Cli, provider: ProviderKind) -> bool {
 }
 
 /// Names the variable that is used if `--provider` drops the one configured in `cfg`, which is
-/// not shown: it may be a key, pasted where the name belongs.
+/// not shown: it may be a key, pasted where the name belongs. Nor does it say whose key that is:
+/// a container's file can name the provider, and the user's the variable.
 fn key_env_warning(cfg: &Config, cli: &Cli) -> Option<String> {
     // An invalid one is reported when it is applied.
     let provider: ProviderKind = parse_enum("provider", cli.provider.as_deref()?).ok()?;
@@ -519,8 +520,8 @@ fn key_env_warning(cfg: &Config, cli: &Cli) -> Option<String> {
     let changes = cfg.auth != "none" && cfg.api_key_env.as_deref() != Some(var);
     (changes && drops_key_env(cfg, cli, provider)).then(|| {
         format!(
-            "--provider {} does not use the api_key_env configured with the provider {}, but \
-             {var} instead; pass --api-key-env to choose another variable",
+            "--provider {} replaces the configured provider {} and uses {var} instead of the \
+             configured api_key_env; pass --api-key-env to choose another variable",
             provider.name(),
             cfg.provider.name()
         )
@@ -1469,14 +1470,14 @@ mod tests {
         ] {
             let (var, warning) = key_env_with(config.clone(), args);
             assert_eq!(var, "OPENAI_API_KEY", "{config} {args:?}");
-            let warning = warning.unwrap();
-            for part in [
-                "openai-chat does not",
-                "OPENAI_API_KEY instead",
-                "--api-key-env",
-            ] {
-                assert!(warning.contains(part), "{part}: {warning}");
-            }
+            // The default, if the configuration names none.
+            let old = config["provider"].as_str().unwrap_or("openai-responses");
+            let expected = format!(
+                "--provider openai-chat replaces the configured provider {old} and uses \
+                 OPENAI_API_KEY instead of the configured api_key_env; pass --api-key-env to \
+                 choose another variable"
+            );
+            assert_eq!(warning, Some(expected), "{config} {args:?}");
         }
         // A key pasted in place of the name is not shown.
         let pasted = json!({"api_key_env": "sk-SECRET"});

@@ -632,7 +632,7 @@ async fn the_provider_flag_does_not_send_the_configured_key_to_another_provider(
     ];
     let base = env.server.api_base();
     let flags = ["--provider", "openai-chat", "--api-base", &base];
-    let warning = "with the provider anthropic, but OPENAI_API_KEY instead";
+    let warning = "replaces the configured provider anthropic and uses OPENAI_API_KEY instead";
     for (args, input, warnings) in [
         (&[&["-p", "x"], &flags[..]].concat()[..], "", 1),
         // The session has the right key, with or without the flags.
@@ -669,7 +669,7 @@ async fn the_provider_flag_drops_the_key_configured_in_an_existing_session() {
     ];
     let base = env.server.api_base();
     let flags = ["--provider", "openai-chat", "--api-base", &base];
-    let warning = "with the provider anthropic, but OPENAI_API_KEY instead";
+    let warning = "replaces the configured provider anthropic and uses OPENAI_API_KEY instead";
     // At the usual address, so that the flag changes it.
     let anthropic = json!({"provider": "anthropic", "api_key_env": "ANTHROPIC_API_KEY",
                            "api_base": null});
