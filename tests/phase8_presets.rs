@@ -655,8 +655,10 @@ async fn the_provider_flag_does_not_send_the_configured_key_to_another_provider(
 fn assert_only_the_openai_key(env: &Env) {
     for request in env.server.requests() {
         assert_eq!(request.header("authorization"), Some("Bearer sk-OPENAI"));
-        let mut values = request.headers.values();
-        assert!(!values.any(|v| v.as_bytes().ends_with(b"sk-ANTHROPIC")));
+        for (name, value) in &request.headers {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            assert!(!value.contains("sk-ANTHROPIC"), "{name}: {value}");
+        }
     }
 }
 
