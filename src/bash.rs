@@ -567,13 +567,62 @@ pub fn read_and_truncate_output(
 mod tests {
     use super::*;
 
+    /// Each signal arrives when the child has left the group, but is not the command yet.
+    /// In a session of its own, the kernel drops it then, also without the protection.
+    #[test]
+    fn a_late_stop_does_nothing_until_the_command_runs() {
+        use std::os::unix::process::CommandExt as _;
+        let starts = [
+            ("group", own_group as fn(&mut std::process::Command)),
+            ("session", own_session),
+        ];
+        for (kind, start) in starts {
+            for stop in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                let mut cmd = std::process::Command::new("true");
+                start(&mut cmd);
+                let (mut child, to_parent) = std::io::pipe().unwrap();
+                let (parent, mut to_child) = std::io::pipe().unwrap();
+                let wait_for_stop = move || {
+                    // SAFETY: `getpid` is async-signal-safe.
+                    let pid = unsafe { libc::getpid() };
+                    (&to_parent).write_all(&pid.to_ne_bytes())?;
+                    (&parent).read_exact(&mut [0])
+                };
+                // SAFETY: the closure only calls `getpid`, `write`, and `read`, and does not
+                // allocate. It runs after the one that `start` has added.
+                unsafe { cmd.pre_exec(wait_for_stop) };
+                let (done, is_done) = std::sync::mpsc::channel::<()>();
+                // On a thread, because `status` only returns when the child is the command.
+                let sender = std::thread::spawn(move || {
+                    let mut pid = [0; 4];
+                    child.read_exact(&mut pid).unwrap();
+                    let signal = |sig| {
+                        // SAFETY: `status` still waits for the child, so the pid is its own.
+                        unsafe { libc::kill(libc::pid_t::from_ne_bytes(pid), sig) }
+                    };
+                    signal(stop);
+                    to_child.write_all(&[0]).unwrap();
+                    let waited = is_done.recv_timeout(Duration::from_secs(30));
+                    if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        signal(libc::SIGKILL);
+                    }
+                });
+                let status = cmd.status().unwrap();
+                drop(done);
+                sender.join().unwrap();
+                assert!(status.success(), "signal {stop}, own {kind}: {status}");
+            }
+        }
+    }
+
     /// Starts commands in a process of its own, whose group is stopped and continued again and
     /// again, as a shell does with a job.
     #[test]
     fn a_stop_while_a_command_starts_does_not_block_it() {
         use std::os::unix::process::CommandExt as _;
         const CHILD: &str = "BH_TEST_STOPS_DURING_START";
-        // Without the protection, one of about 20 gets stuck.
+        // With `CommandExt::process_group`, one of about 20 gets stuck. With a bare `setsid`, macOS
+        // stops one now and then, and Linux none.
         const COMMANDS: usize = 300;
         if std::env::var_os(CHILD).is_some() {
             for i in 0..COMMANDS {
@@ -601,8 +650,7 @@ mod tests {
             // SAFETY: the group of our own child, which was not waited for yet.
             unsafe {
                 if Instant::now() > deadline {
-                    libc::kill(group, libc::SIGKILL);
-                    job.wait().unwrap();
+                    kill_with_commands(&mut job);
                     panic!("a command got stuck, or this machine is very slow");
                 }
                 libc::kill(group, libc::SIGTSTP);
@@ -614,5 +662,29 @@ mod tests {
         let out = job.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stdout).contains("all have run"));
+    }
+
+    /// Kills `job` and the command it is starting. macOS would keep one that is stopped in a session
+    /// of its own forever.
+    fn kill_with_commands(job: &mut std::process::Child) {
+        let id = job.id() as libc::pid_t;
+        // Then it starts no more commands, and does not wait for those that end.
+        // SAFETY: our own child, which was not waited for yet.
+        unsafe { libc::kill(id, libc::SIGSTOP) };
+        let list = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .output();
+        let list = list.map(|l| l.stdout).unwrap_or_default();
+        for line in String::from_utf8_lossy(&list).lines() {
+            let ids: Vec<libc::pid_t> = line.split_whitespace().flat_map(str::parse).collect();
+            if let [pid, parent] = ids[..]
+                && parent == id
+            {
+                // SAFETY: `job` cannot wait for its child now, so the pid is still its own.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        job.kill().unwrap();
+        job.wait().unwrap();
     }
 }
