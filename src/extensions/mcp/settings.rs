@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
@@ -12,10 +13,12 @@ use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderName};
 use serde_json::{Map, Value};
 
-use crate::auth::stored_value;
-use crate::config::{names_credential, read_optional_file, redact_url};
+use crate::attach::percent_decode;
+use crate::auth::mcp_secret;
+use crate::config::{names_credential, read_optional_file};
 use crate::headers::to_header_map;
 use crate::markdown::sanitize;
+use crate::shellenv::CORE_ENV_KEYS;
 
 /// How long a call may take, with the start of the server. Less than the default of
 /// `bash_timeout_s`, so that the model gets an error that says more than that `bash` was killed.
@@ -25,6 +28,10 @@ const MAX_TIMEOUT_S: u64 = 86_400;
 /// The shortest value that is taken out of what is printed. Shorter ones protect nothing, and are
 /// part of too many words.
 const MIN_SECRET_CHARS: usize = 4;
+
+/// The shortest part of a URL that is taken for a credential if nothing says that it is one, and
+/// the shortest line of a longer value that is recognized by itself.
+const MIN_TOKEN_CHARS: usize = 16;
 
 pub(super) struct Server {
     pub name: String,
@@ -114,7 +121,7 @@ impl Server {
                 }
                 Transport::Stdio {
                     command,
-                    args: args(&settings["args"])?,
+                    args: found.args(&settings["args"])?,
                     env: found.env(&settings["env"])?,
                 }
             }
@@ -140,19 +147,6 @@ impl Server {
     }
 }
 
-fn args(value: &Value) -> Result<Vec<String>, String> {
-    let error = || "\"args\" is not a list of strings".to_string();
-    match value {
-        Value::Null => Ok(Vec::new()),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| item.as_str().filter(|s| !s.contains('\0')))
-            .map(|item| item.map(str::to_string).ok_or_else(error))
-            .collect(),
-        _ => Err(error()),
-    }
-}
-
 /// The value of the variable `name`: from the environment, or else the one stored in `auth.json`.
 /// `None` if there is neither. A blank one counts as missing, as for API keys.
 fn lookup(home: &Path, name: &str) -> Result<Option<String>, String> {
@@ -161,7 +155,7 @@ fn lookup(home: &Path, name: &str) -> Result<Option<String>, String> {
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(format!("the variable {name} is not valid UTF-8"))
         }
-        _ => stored_value(home, name).map_err(|e| e.to_string()),
+        _ => mcp_secret(home, name).map_err(|e| e.to_string()),
     }
 }
 
@@ -189,18 +183,65 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
             .ok_or("\"url\" is not an http or https URL")?;
-        let shown = redact_url(raw);
-        if shown != raw {
-            for whole in [raw, url.as_str()] {
-                self.secrets.push((whole.into(), shown.clone()));
-            }
+        match url.password() {
+            Some(password) => self.hide_password(password),
+            // A user without a password is a token.
+            None => self.hide(url.username()),
         }
-        let query = url.query_pairs().filter(|(key, _)| names_credential(key));
+        self.hide_passwords(raw);
+        let path = url.path_segments().into_iter().flatten();
+        let path = path.filter(|part| looks_random(part)).map(str::to_string);
+        let query = url
+            .query_pairs()
+            .filter(|(key, value)| names_credential(key) || looks_random(value));
         let query = query.map(|(_, value)| value.into_owned());
-        for value in url.password().map(str::to_string).into_iter().chain(query) {
-            self.secrets.push((value, HIDDEN.into()));
+        for value in path.chain(query) {
+            self.hide(&value);
         }
         Ok(url)
+    }
+
+    /// Notes the credential `value`, which has no name.
+    fn hide(&mut self, value: &str) {
+        for value in [Some(value.to_string()), percent_decode(value)] {
+            self.secrets.extend(value.map(|v| (v, HIDDEN.into())));
+        }
+    }
+
+    /// Notes the passwords in the URLs in `text`.
+    fn hide_passwords(&mut self, text: &str) {
+        static PASSWORD: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"://[^/\s:@]*:([^/\s]+)@").expect("a valid pattern"));
+        for found in PASSWORD.captures_iter(text) {
+            self.hide_password(&found[1]);
+        }
+    }
+
+    /// Notes a `password` in a URL.
+    fn hide_password(&mut self, password: &str) {
+        if password.bytes().all(|b| b.is_ascii_lowercase()) {
+            // A word, such as `postgres`, that other texts have too.
+            let shown = format!(":{HIDDEN}@");
+            self.secrets.push((format!(":{password}@"), shown));
+        } else {
+            self.hide(password);
+        }
+    }
+
+    fn args(&mut self, value: &Value) -> Result<Vec<String>, String> {
+        let error = || "\"args\" is not a list of strings".to_string();
+        let items = match value {
+            Value::Null => return Ok(Vec::new()),
+            Value::Array(items) => items.iter(),
+            _ => return Err(error()),
+        };
+        let args: Option<Vec<String>> = items
+            .map(|item| item.as_str().filter(|s| !s.contains('\0')))
+            .map(|item| item.map(str::to_string))
+            .collect();
+        let args = args.ok_or_else(error)?;
+        args.iter().for_each(|arg| self.hide_passwords(arg));
+        Ok(args)
     }
 
     fn headers(&mut self, value: &Value) -> Result<HeaderMap, String> {
@@ -242,7 +283,7 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
                 // Also the token alone in `Bearer <token>`.
                 for part in raw.split_whitespace().chain([raw]) {
                     if !["bearer", "basic", "token"].contains(&&*part.to_ascii_lowercase()) {
-                        self.secrets.push((part.into(), HIDDEN.into()));
+                        self.hide(part);
                     }
                 }
             }
@@ -252,6 +293,7 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
                 ),
                 Unexpanded::Variable(e) => e,
             })?;
+            self.hide_passwords(&value);
             map.insert(name.clone(), value);
         }
         Ok(map)
@@ -276,7 +318,10 @@ impl<L: Fn(&str) -> Result<Option<String>, String>> Found<L> {
                 })?;
             expanded.push_str(before);
             expanded.push_str(&value);
-            self.secrets.push((value, format!("${{{name}}}")));
+            // The server has the values of these anyway.
+            if !CORE_ENV_KEYS.contains(&name) {
+                self.secrets.push((value, format!("${{{name}}}")));
+            }
             rest = after;
         }
         expanded.push_str(rest);
@@ -289,6 +334,14 @@ enum Unexpanded {
     Syntax,
     /// What is wrong with a variable.
     Variable(String),
+}
+
+/// Whether `text`, a part of a URL, looks like a token and not like words.
+fn looks_random(text: &str) -> bool {
+    text.len() >= MIN_TOKEN_CHARS
+        && text
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
 }
 
 /// Printed in place of a credential that has no name.
@@ -308,11 +361,19 @@ impl Secrets {
         let mut shown = BTreeMap::new();
         for (value, instead) in values {
             let value = value.trim();
-            if value.chars().count() < MIN_SECRET_CHARS {
+            // The words would leave invalid JSON behind.
+            let is_word = matches!(value, "true" | "false" | "null");
+            if is_word || value.chars().count() < MIN_SECRET_CHARS {
                 continue;
             }
-            for spelling in spellings(value) {
-                shown.entry(spelling).or_insert_with(|| instead.clone());
+            // A private key can also appear line by line, and `clean` changes the ends of lines.
+            let clean = sanitize(value);
+            let lines = clean.lines().map(str::trim);
+            let lines = lines.filter(|line| line.len() >= MIN_TOKEN_CHARS);
+            for part in [value, &clean].into_iter().chain(lines) {
+                for spelling in spellings(part) {
+                    shown.entry(spelling).or_insert_with(|| instead.clone());
+                }
             }
         }
         // The longest first, because one can be a part of another.
@@ -331,8 +392,8 @@ impl Secrets {
         Ok(Self { pattern, shown })
     }
 
-    /// `text` without the credentials. A `${VAR}` takes the place of its value, so a path that
-    /// starts with `${HOME}` still works in a shell.
+    /// `text` without the credentials. A `${VAR}` takes the place of its value, which still works
+    /// in a shell.
     pub(super) fn hide(&self, text: &str) -> String {
         match &self.pattern {
             Some(pattern) => pattern
@@ -381,6 +442,8 @@ mod tests {
                 "NESTED" => Some("${TOKEN}".into()),
                 "HOME" => Some("/home/me".into()),
                 "FLAG" => Some("1".into()),
+                "DEBUG" => Some("true".into()),
+                "DB" => Some("postgres://me:hunter4%2B@h/db".into()),
                 _ => None,
             })
         })
@@ -484,13 +547,19 @@ mod tests {
 
     #[test]
     fn the_values_of_variables_are_replaced_by_their_names() {
-        let env = json!({"A": "${TOKEN}", "B": "${HOME}/x", "C": "${FLAG}", "D": "${NESTED}"});
+        let env = json!({"A": "${TOKEN}", "B": "${HOME}/x", "C": "${FLAG}", "D": "${NESTED}",
+            "E": "${DEBUG}", "F": "${DB}", "G": "http://me:${TOKEN}@h/"});
         let secrets = parse(json!({"command": "x", "env": env})).unwrap().secrets;
         for (text, shown) in [
             ("a hunter2/x b", "a ${TOKEN} b"),
             (r#"{"t":"hunter2\/x"}"#, r#"{"t":"${TOKEN}"}"#),
             ("https://h/?t=hunter2%2Fx&u=1", "https://h/?t=${TOKEN}&u=1"),
-            ("/home/me/x/a.txt", "${HOME}/x/a.txt"),
+            // A path would not work any more in the arguments of the next call.
+            ("/home/me/x/a.txt", "/home/me/x/a.txt"),
+            ("{\"ok\":true}", "{\"ok\":true}"),
+            ("at postgres://me:hunter4%2B@h/db", "at ${DB}"),
+            ("no user me with hunter4+", "no user me with <redacted>"),
+            ("http://me:hunter2/x@h/", "http://me:${TOKEN}@h/"),
             // Too short to be one.
             ("11", "11"),
         ] {
@@ -508,6 +577,58 @@ mod tests {
     }
 
     #[test]
+    fn a_value_with_several_lines_is_found_however_they_end() {
+        let pem = "-----BEGIN KEY-----\r\nMIIhunter2hunter2\r\nx=\r\n-----END KEY-----";
+        let secrets = Secrets::new(vec![(pem.into(), "${PEM}".into())]).unwrap();
+        assert_eq!(secrets.hide(pem), "${PEM}");
+        assert_eq!(secrets.clean(pem), "${PEM}");
+        assert_eq!(secrets.clean(&pem.replace('\r', "")), "${PEM}");
+        assert_eq!(secrets.clean("2 | MIIhunter2hunter2\n"), "2 | ${PEM}\n");
+    }
+
+    #[test]
+    fn credentials_in_urls_are_hidden_and_the_rest_is_not() {
+        for (url, shown) in [
+            ("https://me:s3cret-2@h/mcp", "https://me:<redacted>@h/mcp"),
+            ("https://s3cret-2@h/mcp", "https://<redacted>@h/mcp"),
+            (
+                "https://h/api/mcp/s/s3cretPathToken/mcp",
+                "https://h/api/mcp/s/s3cretPathToken/mcp",
+            ),
+            (
+                "https://h/api/mcp/s/s3cretPathToken0/mcp",
+                "https://h/api/mcp/s/<redacted>/mcp",
+            ),
+            (
+                "https://h/model-context-protocol/mcp?mode=read&v=s3cretQueryToken0",
+                "https://h/model-context-protocol/mcp?mode=read&v=<redacted>",
+            ),
+        ] {
+            let secrets = parse(json!({"url": url})).unwrap().secrets;
+            assert_eq!(secrets.hide(url), shown);
+            let other = "https://h/mcp-guide/intro";
+            assert_eq!(secrets.hide(other), other);
+        }
+        let args = json!(["postgres://me:s3cret@1@h/db", "--db=redis://:s3cret-2@h"]);
+        let secrets = parse(json!({"command": "x", "args": args}))
+            .unwrap()
+            .secrets;
+        assert_eq!(
+            secrets.hide("me s3cret@1 s3cret-2"),
+            "me <redacted> <redacted>"
+        );
+        // A word is only one in its place.
+        let args = json!(["postgres://postgres:postgres@h/db"]);
+        let secrets = parse(json!({"command": "x", "args": args}))
+            .unwrap()
+            .secrets;
+        assert_eq!(
+            secrets.hide("postgres 17 at postgres://postgres:postgres@h/db"),
+            "postgres 17 at postgres://postgres:<redacted>@h/db"
+        );
+    }
+
+    #[test]
     fn literal_credentials_are_hidden_if_their_name_says_so() {
         let headers = json!({"Authorization": "Bearer s3cret-1", "X-Region": "us-east-1"});
         let url = "https://me:s3cret-2@h/mcp?api_key=s3cret-3";
@@ -519,11 +640,15 @@ mod tests {
         ));
         assert_eq!(
             shown,
-            "<redacted> <redacted> <redacted> us-east-1 Bearer https://h/"
+            "<redacted> <redacted> <redacted> us-east-1 Bearer \
+             https://me:<redacted>@h/mcp?api_key=<redacted>"
         );
-        let env = json!({"API_KEY": "s3cret-4", "MODE": "production"});
+        let env = json!({"API_KEY": "s3cret-4", "MODE": "production", "USE_AUTH": "false"});
         let secrets = parse(json!({"command": "x", "env": env})).unwrap().secrets;
-        assert_eq!(secrets.hide("s3cret-4 production"), "<redacted> production");
+        assert_eq!(
+            secrets.hide("s3cret-4 production false"),
+            "<redacted> production false"
+        );
     }
 
     #[test]

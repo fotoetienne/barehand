@@ -59,6 +59,8 @@ pub(super) enum Failure {
     },
     /// The server sent this, which is not a message of the protocol.
     Invalid(String),
+    /// There is no connection. Says why.
+    Unreachable(String),
     /// The connection failed. Says what the server did.
     Lost(String),
     /// The answer cannot be used. Says what the server did.
@@ -177,7 +179,7 @@ impl<'a> Client<'a> {
     /// Ends the connection, and the server if it was started.
     pub(super) async fn end(self) {
         match self.connection {
-            Connection::Stdio(stdio) => stdio.end().await,
+            Connection::Stdio(mut stdio) => stdio.end().await,
             Connection::Http(http) => {
                 let unanswered = self.waiting.then_some(self.last_id);
                 http.end(self.version, unanswered).await;
@@ -188,7 +190,11 @@ impl<'a> Client<'a> {
     pub(super) async fn run(&mut self, request: &Request<'_>) -> Result<Value, Failure> {
         self.connect().await?;
         match request {
-            Request::Tools => self.tools().await.map(Value::Array),
+            Request::Tools => {
+                let mut tools = self.tools().await?;
+                tools.retain(|tool| self.is_usable(tool));
+                Ok(Value::Array(tools))
+            }
             Request::Call { tool, arguments } => {
                 let headers = self.headers_for(tool, arguments).await?;
                 let params = json!({"name": tool, "arguments": arguments});
@@ -213,9 +219,10 @@ impl<'a> Client<'a> {
                 http.request(Some(MODERN), probe, &discover, &headers).await
             }
             Connection::Stdio(stdio) => {
-                stdio.send(&discover);
+                stdio.send(&discover).await;
                 match tokio::time::timeout(PROBE_LIMIT, stdio.answer(&[probe])).await {
-                    Ok(answer) => answer?.1,
+                    Ok(Ok((_, outcome))) => outcome,
+                    Ok(Err(e)) => return self.start_again(e).await,
                     Err(_) => return self.connect_to_slow(probe).await,
                 }
             }
@@ -224,6 +231,10 @@ impl<'a> Client<'a> {
             self.version = Some(MODERN);
             return Ok(());
         }
+        self.handshake().await
+    }
+
+    async fn handshake(&mut self) -> Result<(), Failure> {
         let initialize = self.initialize();
         let id = self.last_id;
         let answer = match &mut self.connection {
@@ -232,26 +243,48 @@ impl<'a> Client<'a> {
                 http.request(None, id, &initialize, &headers).await
             }
             Connection::Stdio(stdio) => {
-                stdio.send(&initialize);
+                stdio.send(&initialize).await;
                 stdio.answer(&[id]).await?.1
             }
         };
         self.initialized(answer?).await
     }
 
+    /// Goes on after `failure`, which a program gave instead of an answer to `server/discover`.
+    /// Some end when the first message is not `initialize`, so if this one has ended, it is
+    /// started again to get that.
+    async fn start_again(&mut self, failure: Failure) -> Result<(), Failure> {
+        let (Connection::Stdio(stdio), Transport::Stdio { command, args, env }) =
+            (&mut self.connection, &self.server.transport)
+        else {
+            return Err(failure);
+        };
+        if !stdio.has_ended() {
+            return Err(failure);
+        }
+        stdio.end().await;
+        **stdio = Stdio::start(command, args, env)
+            .map_err(|e| Failure::Lost(format!("cannot be started again: {e}")))?;
+        self.handshake().await
+    }
+
     /// Goes on with a program that has not answered the request `probe` yet: it is either slow to
     /// start or for an earlier version.
     async fn connect_to_slow(&mut self, probe: u64) -> Result<(), Failure> {
         let mut initialize = Some(self.initialize());
+        let mut probing = true;
         let id = self.last_id;
         loop {
             let Connection::Stdio(stdio) = &mut self.connection else {
                 unreachable!("only programs are sent both requests");
             };
             if let Some(initialize) = initialize.take() {
-                stdio.send(&initialize);
+                stdio.send(&initialize).await;
             }
-            let (answered, outcome) = stdio.answer(&[probe, id]).await?;
+            let (answered, outcome) = match stdio.answer(&[probe, id]).await {
+                Err(e) if probing => return self.start_again(e).await,
+                answer => answer?,
+            };
             if answered == id {
                 return self.initialized(outcome?).await;
             }
@@ -259,6 +292,7 @@ impl<'a> Client<'a> {
                 self.version = Some(MODERN);
                 return Ok(());
             }
+            probing = false;
         }
     }
 
@@ -282,7 +316,7 @@ impl<'a> Client<'a> {
         self.version = Some(known);
         let done = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         match &mut self.connection {
-            Connection::Stdio(stdio) => stdio.send(&done),
+            Connection::Stdio(stdio) => stdio.send(&done).await,
             // If that failed, so does the next request.
             Connection::Http(http) => http.notify(known, &done).await,
         }
@@ -318,7 +352,7 @@ impl<'a> Client<'a> {
         self.waiting = true;
         let result = match &mut self.connection {
             Connection::Stdio(stdio) => {
-                stdio.send(&request);
+                stdio.send(&request).await;
                 stdio.answer(&[id]).await?.1
             }
             Connection::Http(http) => http.request(self.version, id, &request, headers).await,
@@ -337,7 +371,7 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// The tools of the server, without those that must not be used (see [`Client::rejected`]).
+    /// The tools of the server.
     async fn tools(&mut self) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
         let mut cursor = None;
@@ -350,21 +384,7 @@ impl<'a> Client<'a> {
             let Some(Value::Array(found)) = page.get_mut("tools").map(Value::take) else {
                 return Err(Failure::Unusable("sent an invalid list of tools".into()));
             };
-            for tool in found {
-                match self.rejected(&tool) {
-                    None => tools.push(tool),
-                    Some(why) => {
-                        let warning = format!(
-                            "warning: left out the tool {:?}: {why}",
-                            text(&tool, "name")
-                        );
-                        crate::events::try_eprintln!(
-                            "barehand: {}",
-                            self.server.secrets.clean(&warning)
-                        );
-                    }
-                }
-            }
+            tools.extend(found);
             let next = page["nextCursor"].as_str().map(str::to_string);
             if next.is_none() {
                 return Ok(tools);
@@ -383,12 +403,19 @@ impl<'a> Client<'a> {
         self.version == Some(MODERN) && matches!(self.connection, Connection::Http(_))
     }
 
-    /// Why `tool` must not be used, if so: it wants parameters as headers in an invalid way.
-    fn rejected(&self, tool: &Value) -> Option<String> {
+    /// Whether `tool` may be called. Says why not if it wants parameters as headers in an invalid
+    /// way.
+    fn is_usable(&self, tool: &Value) -> bool {
         if !self.repeats_parameters() {
-            return None;
+            return true;
         }
-        check_parameter_headers(&tool["inputSchema"]).err()
+        let Err(why) = check_parameter_headers(&tool["inputSchema"]) else {
+            return true;
+        };
+        let name = text(tool, "name");
+        let warning = format!("warning: left out the tool {name:?}: {why}");
+        crate::events::try_eprintln!("barehand: {}", self.server.secrets.clean(&warning));
+        false
     }
 
     /// The headers that repeat some of the `arguments`, if the server wants that for `tool`.
@@ -400,7 +427,7 @@ impl<'a> Client<'a> {
         match tools.iter().find(|t| text(t, "name") == tool) {
             Some(found) => parameter_headers(&found["inputSchema"], arguments)
                 .map_err(|e| Failure::Unusable(format!("has an invalid tool {tool:?}: {e}"))),
-            // It was left out, or the server says that it does not exist.
+            // The server says that it does not exist.
             None => Ok(HeaderMap::new()),
         }
     }
@@ -438,7 +465,9 @@ impl<'a> Client<'a> {
                 "sent something that is not a message of the protocol: {}",
                 quote(raw)
             ),
-            Failure::Lost(what) | Failure::Unusable(what) => clean(what),
+            Failure::Unreachable(what) | Failure::Lost(what) | Failure::Unusable(what) => {
+                clean(what)
+            }
             Failure::Timeout => format!(
                 "did not answer {method} within {} s (\"timeout_s\" in its settings)",
                 self.server.timeout.as_secs()
@@ -496,6 +525,8 @@ fn is_modern(found: Result<Value, Failure>) -> Result<bool, Failure> {
         {
             return Ok(false);
         }
+        // No answer, or one that makes no sense, over HTTP.
+        Err(Failure::Lost(_) | Failure::Invalid(_) | Failure::Unusable(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
     let Value::Array(versions) = versions else {
@@ -548,6 +579,8 @@ mod tests {
             (http(400), false),
             (http(404), false),
             (http(500), false),
+            (Err(Failure::Lost(String::new())), false),
+            (Err(Failure::Invalid(String::new())), false),
         ] {
             assert_eq!(is_modern(found).unwrap(), modern);
         }
@@ -559,7 +592,7 @@ mod tests {
             http(401),
             http(403),
             http(307),
-            Err(Failure::Lost(String::new())),
+            Err(Failure::Unreachable(String::new())),
         ] {
             is_modern(found).unwrap_err();
         }

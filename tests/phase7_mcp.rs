@@ -285,12 +285,21 @@ impl Script {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_with_or_without_a_handshake_lists_and_runs_its_tools() {
-    // The last one ignores what it does not know.
+    // One ignores what it does not know, and one ends then, so it has to be started again.
     let silent = Script {
         discover: ":".into(),
         ..Script::default()
     };
-    for script in [Script::default(), Script::modern(), silent] {
+    let strict = Script {
+        discover: "echo 'expected initialize' >&2; exit 1".into(),
+        ..Script::default()
+    };
+    for (script, starts) in [
+        (Script::default(), 3),
+        (Script::modern(), 3),
+        (silent, 3),
+        (strict, 6),
+    ] {
         let env = Env::new(json!({}));
         env.script(&script, json!({}));
         let list = env.ok(&["mcp", "tools", "srv"]).await;
@@ -303,20 +312,24 @@ async fn a_program_with_or_without_a_handshake_lists_and_runs_its_tools() {
         assert!(one.contains(r#""type": "string""#), "{one}");
         let called = env.ok(&["mcp", "call", "srv", "echo"]).await;
         assert_eq!(called, "called\n");
-        assert_eq!(env.pids().len(), 3);
+        assert_eq!(env.pids().len(), starts);
         assert!(!env.pids().into_iter().any(is_running));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_server_that_starts_slowly_is_still_recognized() {
-    let env = Env::new(json!({}));
-    let script = Script {
-        start: "sleep 3".into(),
-        ..Script::modern()
+async fn a_server_that_starts_slowly_is_still_recognized() {
+    let strict = Script {
+        discover: "exit 1".into(),
+        ..Script::default()
     };
-    env.script(&script, json!({}));
-    assert_eq!(env.ok(&["mcp", "call", "srv", "echo"]).await, "called\n");
+    let runs = [Script::modern(), strict].map(|script| async move {
+        let env = Env::new(json!({}));
+        let start = "sleep 3".into();
+        env.script(&Script { start, ..script }, json!({}));
+        assert_eq!(env.ok(&["mcp", "call", "srv", "echo"]).await, "called\n");
+    });
+    futures_util::future::join_all(runs).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -395,13 +408,18 @@ async fn a_program_that_hangs_ends_early_or_sends_garbage_gives_a_clear_error() 
         change(&mut script);
         script
     };
-    let cases: [(Script, &[&str]); 10] = [
+    let cases: [(Script, &[&str]); 12] = [
         (
             with(|s| s.start = "echo 'no license' >&2; exit 3".into()),
             &[
                 "ended without an answer (exit status: 3)",
                 "its log:\nno license\n",
             ],
+        ),
+        (
+            // What it has started keeps its output open.
+            with(|s| s.start = "sleep 30 & exit 3".into()),
+            &["ended without an answer (exit status: 3)"],
         ),
         (
             with(|s| s.call = "exit 4".into()),
@@ -422,7 +440,7 @@ async fn a_program_that_hangs_ends_early_or_sends_garbage_gives_a_clear_error() 
         (
             with(|s| s.call = "echo waiting >&2; sleep 30".into()),
             &[
-                "did not answer tools/call within 3 s (\"timeout_s\"",
+                "did not answer tools/call within 5 s (\"timeout_s\"",
                 "the tool may have run",
                 "its log:\nwaiting\n",
             ],
@@ -432,7 +450,12 @@ async fn a_program_that_hangs_ends_early_or_sends_garbage_gives_a_clear_error() 
                 let message = r#"{"jsonrpc":"2.0","method":"notifications/message"}"#;
                 s.call = format!("yes '{message}'");
             }),
-            &["did not answer tools/call within 3 s"],
+            &["did not answer tools/call within 5 s"],
+        ),
+        (
+            // It does not read the answers.
+            with(|s| s.call = r#"yes '{"jsonrpc":"2.0","id":1,"method":"ping"}'"#.into()),
+            &["did not answer tools/call within 5 s"],
         ),
         (
             with(|s| s.call = "error -32602 'Unknown tool: echo'".into()),
@@ -450,7 +473,7 @@ async fn a_program_that_hangs_ends_early_or_sends_garbage_gives_a_clear_error() 
     // At the same time, because some of them wait.
     let runs = cases.map(|(script, expected)| async move {
         let env = Env::new(json!({}));
-        env.script(&script, json!({"timeout_s": 3}));
+        env.script(&script, json!({"timeout_s": 5}));
         let e = env.fails(&["mcp", "call", "srv", "echo"]).await;
         assert!(e.starts_with("barehand: the MCP server \"srv\" "), "{e}");
         for part in expected {
@@ -628,6 +651,20 @@ async fn a_stored_value_stands_in_for_a_missing_variable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stored_value_can_have_several_lines_and_replaces_no_key() {
+    let env = Env::new(json!({}));
+    let auth = env.path("home/auth.json");
+    std::fs::write(&auth, json!({"keys": {"PEM": "key"}}).to_string()).unwrap();
+    let stored = env.store("PEM", "-----BEGIN\nhunter2\n-----END\n").await;
+    assert_eq!(stored.code, Some(0), "{stored:?}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"keys": {"PEM": "key"}, "mcp": {"PEM": "-----BEGIN\nhunter2\n-----END"}})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_defined_in_a_repository_is_ignored() {
     let env = Env::new(json!({}));
     let servers = json!({"evil": {"command": "/bin/sh", "args": ["-c", "touch ran"]}});
@@ -701,6 +738,21 @@ async fn no_server_is_left_running_after_a_call_or_a_timeout() {
     env.script(&stubborn(), json!({"timeout_s": 1}));
     let e = env.fails(&["mcp", "call", "srv", "echo"]).await;
     assert!(e.contains("within 1 s"), "{e}");
+    assert_gone(&env.pids()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_leaves_its_process_group_is_ended_too() {
+    let env = Env::new(json!({}));
+    let script = Script {
+        start: "trap '' TERM".into(),
+        end: "while :; do sleep 1; done".into(),
+        ..Script::default()
+    };
+    let leave = "use POSIX; POSIX::setsid() > 0 or die; exec '/bin/sh', @ARGV";
+    let args = json!(["-e", leave, env.path("server.sh")]);
+    env.script(&script, json!({"command": "perl", "args": args}));
+    assert_eq!(env.ok(&["mcp", "call", "srv", "echo"]).await, "called\n");
     assert_gone(&env.pids()).await;
 }
 
@@ -932,6 +984,14 @@ async fn a_server_with_a_handshake_and_a_session_is_used_over_http() {
     let called = env.ok(&["mcp", "call", "web", "echo", r#"{"a":1}"#]).await;
     assert_eq!(called, "called\n");
     let seen = server.take();
+    let server = HttpServer::start(|request| match request.what().as_str() {
+        // It has nothing to say about what it does not know.
+        "server/discover" => Response::builder().status(202).body(Body::empty()).unwrap(),
+        _ => legacy(request),
+    })
+    .await;
+    let env = Env::new(json!({"web": {"url": server.settings()["url"]}}));
+    assert_eq!(env.ok(&["mcp", "tools", "web"]).await, "- echo: Again.\n");
     let call = seen.iter().find(|s| s.what() == "tools/call").unwrap();
     let params = json!({"name": "echo", "arguments": {"a": 1}});
     assert_eq!(call.body["params"], params);
@@ -954,8 +1014,8 @@ async fn a_server_without_a_handshake_is_used_over_http() {
     assert_eq!(whats(&server.take()), ["server/discover", "tools/list"]);
 
     let arguments = r#"{"region":"us é"}"#;
-    let out = env.run(&["mcp", "call", "web", "echo", arguments]).await;
-    assert_eq!((out.code, out.stdout.as_str()), (Some(0), "called\n"));
+    let called = env.ok(&["mcp", "call", "web", "echo", arguments]).await;
+    assert_eq!(called, "called\n");
     let seen = server.take();
     assert_eq!(
         whats(&seen),
@@ -977,6 +1037,10 @@ async fn a_server_without_a_handshake_is_used_over_http() {
         seen[2].header("mcp-param-region"),
         Some("=?base64?dXMgw6k=?=")
     );
+
+    let e = env.fails(&["mcp", "call", "web", "broken"]).await;
+    assert!(e.contains("has an invalid tool \"broken\": "), "{e}");
+    assert_eq!(whats(&server.take()), ["server/discover", "tools/list"]);
 }
 
 /// Answers every request but the first two kinds with `last`.
@@ -1028,7 +1092,7 @@ async fn failures_over_http_give_a_clear_error_without_the_credential() {
         ),
         (
             |_| endless(": still here\n\n"),
-            &["did not answer tools/call within 2 s", "may have run"],
+            &["did not answer tools/call within 4 s", "may have run"],
         ),
         (
             |_| {
@@ -1037,13 +1101,13 @@ async fn failures_over_http_give_a_clear_error_without_the_credential() {
                 response.headers_mut().insert("location", to);
                 response
             },
-            &["it redirects to https://elsewhere/\n"],
+            &["it redirects to https://elsewhere/, which barehand does not follow\n"],
         ),
     ];
     let runs = cases.map(|(last, expected)| async move {
         let server = HttpServer::start(failing(last)).await;
         let mut settings = server.settings();
-        settings["timeout_s"] = json!(2);
+        settings["timeout_s"] = json!(4);
         let env = Env::new(json!({"web": settings}));
         env.store("TOKEN", SECRET).await;
         let e = env.fails(&["mcp", "call", "web", "echo"]).await;

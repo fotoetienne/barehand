@@ -81,6 +81,19 @@ async fn overlong_line_is_an_error() {
     assert!(matches!(err, SseError::LineTooLong(_)), "{err:?}");
 }
 
+#[tokio::test]
+async fn an_overlong_event_of_short_lines_is_an_error() {
+    use barehand::providers::sse::MAX_LINE_BYTES;
+    let line = format!("data: {}\n", "a".repeat(MAX_LINE_BYTES / 4));
+    let read = |lines: usize| {
+        let stream = stream::iter(vec![Ok::<_, Infallible>(line.clone().into_bytes()); lines]);
+        collect_frames(stream, LONG, CancellationToken::new())
+    };
+    assert_eq!(read(3).await.unwrap().len(), 1);
+    let err = read(5).await.unwrap_err();
+    assert!(matches!(err, SseError::LineTooLong(_)), "{err:?}");
+}
+
 #[test]
 fn data_at_eof_without_blank_line_is_flushed() {
     assert_eq!(frames(b"event: e\ndata: tail"), vec![f(Some("e"), "tail")]);

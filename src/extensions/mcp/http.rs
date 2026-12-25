@@ -67,7 +67,10 @@ impl Http {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let request = self.client.post(self.url.clone()).headers(headers);
         let sent = request.body(message.to_string()).send().await;
-        sent.map_err(|e| Failure::Lost(format!("cannot be reached: {}", cause(e))))
+        sent.map_err(|e| match e.is_connect() {
+            true => Failure::Unreachable(format!("cannot be reached: {}", cause(e))),
+            false => lost(e),
+        })
     }
 
     /// Sends the request `message`, called `id`, with the additional headers `more`, and waits for
@@ -141,7 +144,7 @@ impl Http {
         loop {
             let event = events.next_frame().await.map_err(|e| match e {
                 SseError::LineTooLong(_) => too_long(),
-                SseError::Stream(e) => Failure::Lost(format!("lost the connection: {}", cause(e))),
+                SseError::Stream(e) => lost(e),
                 SseError::IdleTimeout(_) | SseError::Cancelled => Failure::Timeout,
             })?;
             let Some(event) = event else {
@@ -205,6 +208,10 @@ fn no_answer() -> Failure {
     Failure::Lost("closed the connection without an answer".into())
 }
 
+fn lost(e: reqwest::Error) -> Failure {
+    Failure::Lost(format!("lost the connection: {}", cause(e)))
+}
+
 fn too_long() -> Failure {
     Failure::Lost("sent a message of over 64 MB".into())
 }
@@ -227,10 +234,7 @@ async fn read(mut response: Response, max: usize) -> Result<(Vec<u8>, bool), Fai
         match response.chunk().await {
             Ok(Some(chunk)) => body.extend_from_slice(&chunk),
             Ok(None) => return Ok((body, true)),
-            Err(e) => {
-                let e = format!("lost the connection: {}", cause(e));
-                return Err(Failure::Lost(e));
-            }
+            Err(e) => return Err(lost(e)),
         }
         if body.len() > max {
             body.truncate(max);
@@ -244,10 +248,14 @@ async fn error(response: Response) -> Failure {
     let status = response.status();
     if status.is_redirection() {
         let to = response.headers().get(reqwest::header::LOCATION);
-        let to = to.and_then(|v| v.to_str().ok()).map(redact_url);
+        let to = to.and_then(|v| v.to_str().ok());
+        let to = to.map(|to| redirection(response.url(), to));
         return Failure::Http {
             status,
-            body: format!("it redirects to {}", to.unwrap_or_default()),
+            body: format!(
+                "it redirects to {}, which barehand does not follow",
+                to.as_deref().unwrap_or("nothing")
+            ),
         };
     }
     let body = read(response, MAX_ERROR_BYTES).await;
@@ -261,6 +269,22 @@ async fn error(response: Response) -> Failure {
             status,
             body: String::from_utf8_lossy(&body).into_owned(),
         },
+    }
+}
+
+/// Where the redirection `to` from `url` leads, without what could be a credential. On the same
+/// host the path is shown, which often differs only by a slash.
+fn redirection(url: &Url, to: &str) -> String {
+    match url.join(to) {
+        Ok(mut to) if to.host_str() == url.host_str() => {
+            let path = to.path().to_string();
+            // This fails only for a URL without a host.
+            to = Url::parse(&redact_url(to.as_str())).unwrap_or(to);
+            to.set_path(&path);
+            to.to_string()
+        }
+        Ok(to) => redact_url(to.as_str()),
+        Err(_) => redact_url(to),
     }
 }
 
@@ -381,6 +405,20 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(header_value(value), header, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_redirection_on_the_same_host_shows_the_path() {
+        let url = Url::parse("https://u:s3cret@h/mcp?key=s3cret").unwrap();
+        for (to, shown) in [
+            ("/mcp/?key=s3cret#s3cret", "https://h/mcp/"),
+            ("other", "https://h/other"),
+            ("http://h:81/mcp", "http://h:81/mcp"),
+            ("https://login/s3cret?next=/mcp", "https://login/"),
+            ("https://", "<redacted>"),
+        ] {
+            assert_eq!(redirection(&url, to), shown);
         }
     }
 

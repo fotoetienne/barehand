@@ -23,7 +23,7 @@ pub enum SseError<E: std::error::Error + 'static> {
     IdleTimeout(Duration),
     #[error("cancelled")]
     Cancelled,
-    #[error("SSE line exceeded {0} bytes")]
+    #[error("SSE line or event exceeded {0} bytes")]
     LineTooLong(usize),
     #[error("stream error: {0}")]
     Stream(#[source] E),
@@ -32,7 +32,8 @@ pub enum SseError<E: std::error::Error + 'static> {
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Compact the buffer only once this many consumed bytes pile up.
 const COMPACT_THRESHOLD: usize = 8 * 1024;
-/// Longest accepted line (without its newline), unless the reader is told otherwise.
+/// Longest accepted line (without its newline), and most data in one event, unless the reader is told
+/// otherwise.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct SseReader<S> {
@@ -46,7 +47,8 @@ pub struct SseReader<S> {
     bom_checked: bool,
     eof: bool,
     current_event: Option<String>,
-    data_lines: Vec<String>,
+    /// The data lines of the event so far, with a newline between them.
+    data: Option<String>,
     max_line: usize,
 }
 
@@ -67,12 +69,12 @@ where
             bom_checked: false,
             eof: false,
             current_event: None,
-            data_lines: Vec::new(),
+            data: None,
             max_line: MAX_LINE_BYTES,
         }
     }
 
-    /// Accepts lines of up to `bytes` instead of [`MAX_LINE_BYTES`].
+    /// Accepts lines and events of up to `bytes` instead of [`MAX_LINE_BYTES`].
     #[cfg(feature = "cli")]
     pub(crate) fn max_line(mut self, bytes: usize) -> Self {
         self.max_line = bytes;
@@ -147,6 +149,9 @@ where
             if let Some(frame) = self.process_line(&line) {
                 return Ok(Some(frame));
             }
+            if self.data.as_ref().is_some_and(|d| d.len() > self.max_line) {
+                return Err(SseError::LineTooLong(self.max_line));
+            }
         }
     }
 
@@ -165,11 +170,7 @@ where
     }
 
     fn take_frame(&mut self, event: Option<String>) -> Option<SseFrame> {
-        if self.data_lines.is_empty() {
-            return None;
-        }
-        let data = self.data_lines.join("\n");
-        self.data_lines.clear();
+        let data = self.data.take()?;
         Some(SseFrame { event, data })
     }
 
@@ -190,7 +191,13 @@ where
         match field {
             // An empty event name means the default event, same as none.
             "event" => self.current_event = (!value.is_empty()).then(|| value.to_string()),
-            "data" => self.data_lines.push(value.to_string()),
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_string()),
+            },
             _ => {}
         }
         None

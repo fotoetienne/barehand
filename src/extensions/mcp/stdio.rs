@@ -3,7 +3,8 @@
 //! `bash` ends a command at its timeout or `Ctrl-C` with `SIGKILL`, which this process cannot act
 //! on, and which must not leave the server behind. So the server runs in the process group of a
 //! second process, [`watch`], which only waits until this one is gone and then ends the group. A
-//! program that a server puts into a session of its own is not covered.
+//! program that puts itself into a session of its own is not covered, unless it is the server and
+//! this process can end it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio as Io;
@@ -13,8 +14,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::time::timeout;
+use tokio::sync::mpsc::{Sender, channel};
+use tokio::time::{sleep, timeout};
 
 use super::MAX_MESSAGE_BYTES;
 use super::client::{Failure, Incoming, reply};
@@ -27,15 +28,19 @@ pub const WATCH_ARG: &str = "__mcp-watch";
 /// How long a server may take to end after its stdin was closed, and again after `SIGTERM`.
 const GRACE: Duration = Duration::from_secs(1);
 
-/// How long to wait for the exit status and the last output of a server that has closed its stdout.
+/// How long to wait for the exit status and the last output of a server that has closed its stdout,
+/// and for more output of one that has ended.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// How much of the end of a server's stderr is kept.
 const MAX_LOG_BYTES: usize = 64 * 1024;
 
+/// How many messages can wait until the server reads them. After that, it is not read from either.
+const MAX_UNREAD: usize = 256;
+
 pub(super) struct Stdio {
-    /// To the server's stdin, which is closed when this is dropped and everything is written.
-    lines: UnboundedSender<Vec<u8>>,
+    /// To the server's stdin, which is closed when this is gone and everything is written.
+    lines: Option<Sender<Vec<u8>>>,
     stdout: BufReader<ChildStdout>,
     /// The start of a line whose end has not come yet.
     partial: Vec<u8>,
@@ -101,7 +106,7 @@ impl Stdio {
         ) else {
             unreachable!("all three are piped");
         };
-        let (lines, mut to_write) = unbounded_channel::<Vec<u8>>();
+        let (lines, mut to_write) = channel::<Vec<u8>>(MAX_UNREAD);
         // Apart from reading, so that neither side can wait for the other one to read.
         tokio::spawn(async move {
             while let Some(line) = to_write.recv().await {
@@ -114,7 +119,7 @@ impl Stdio {
         let log = Arc::new(Mutex::new(Log::default()));
         let log_reader = tokio::spawn(read_log(stderr, log.clone()));
         Ok(Self {
-            lines,
+            lines: Some(lines),
             stdout: BufReader::new(stdout),
             partial: Vec::new(),
             waiting: VecDeque::new(),
@@ -126,9 +131,16 @@ impl Stdio {
         })
     }
 
-    pub(super) fn send(&self, message: &Value) {
-        // JSON has no newline outside of strings, and escapes those inside.
-        let _ = self.lines.send(format!("{message}\n").into_bytes());
+    pub(super) async fn send(&self, message: &Value) {
+        if let Some(lines) = &self.lines {
+            // JSON has no newline outside of strings, and escapes those inside.
+            let _ = lines.send(format!("{message}\n").into_bytes()).await;
+        }
+    }
+
+    /// Whether the server has ended by itself.
+    pub(super) fn has_ended(&mut self) -> bool {
+        matches!(self.server.try_wait(), Ok(Some(_)))
     }
 
     /// Waits for the answer to one of the requests `ids`, and says which one it is. `Err` if there
@@ -155,7 +167,7 @@ impl Stdio {
                         _ => {}
                     }
                 }
-                Incoming::Request { id, method } => self.send(&reply(&id, &method)),
+                Incoming::Request { id, method } => self.send(&reply(&id, &method)).await,
                 Incoming::Notification => {}
             }
         }
@@ -163,8 +175,18 @@ impl Stdio {
 
     /// The next line from the server, without its end.
     async fn read_line(&mut self) -> Result<Vec<u8>, Failure> {
+        let Self { stdout, server, .. } = self;
         loop {
-            let read = self.stdout.fill_buf().await;
+            // A program that it has started can keep its stdout open.
+            let ended = async {
+                let _ = server.wait().await;
+                sleep(LAST_WORDS).await;
+            };
+            let read = tokio::select! {
+                biased;
+                read = stdout.fill_buf() => read,
+                () = ended => Ok(&[][..]),
+            };
             let read = read.map_err(|e| Failure::Lost(format!("cannot be read from: {e}")))?;
             if read.is_empty() {
                 if !self.partial.is_empty() {
@@ -176,7 +198,7 @@ impl Stdio {
             self.partial
                 .extend_from_slice(&read[..end.unwrap_or(read.len())]);
             let used = end.map_or(read.len(), |at| at + 1);
-            self.stdout.consume(used);
+            stdout.consume(used);
             if self.partial.len() > MAX_MESSAGE_BYTES {
                 return Err(Failure::Lost("sent a message of over 64 MB".into()));
             }
@@ -209,14 +231,17 @@ impl Stdio {
     }
 
     /// Ends the server and all it has started: asks first, by closing its stdin and with `SIGTERM`.
-    pub(super) async fn end(mut self) {
-        drop(self.lines);
+    /// Can be called again if it was cancelled.
+    pub(super) async fn end(&mut self) {
+        self.lines = None;
         if timeout(GRACE, self.server.wait()).await.is_err() {
             self.group.signal_group(libc::SIGTERM);
             let _ = timeout(GRACE, self.server.wait()).await;
         }
         self.group.kill_group();
-        let _ = self.server.wait().await;
+        // It may have left the group.
+        let _ = self.server.start_kill();
+        let _ = timeout(GRACE, self.server.wait()).await;
         let _ = self.watcher.wait().await;
         self.group.disarm();
     }

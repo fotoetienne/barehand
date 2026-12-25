@@ -310,8 +310,8 @@ enum McpCmd {
         json: Option<String>,
     },
     /// Store the value of a `${NAME}` in the settings of a server, in $BAREHAND_HOME/auth.json. It
-    /// is asked for without echo, or read from stdin, and used where the environment has no
-    /// variable of this name.
+    /// is asked for without echo, or read from stdin (then with all its lines), and used where the
+    /// environment has no variable of this name.
     SetSecret {
         /// The name of the variable.
         name: String,
@@ -1121,7 +1121,9 @@ fn read_secret_line() -> std::io::Result<String> {
 
 fn login(service: &str) -> i32 {
     eprintln!("API key for {service}:");
-    store_secret(service, "key")
+    store_secret("key", read_secret_line(), |home, key| {
+        barehand::auth::save_api_key(home, service, key)
+    })
 }
 
 /// Stores the value of the variable `name` for the MCP servers.
@@ -1132,12 +1134,23 @@ fn set_secret(name: &str) -> i32 {
         return 1;
     }
     eprintln!("Value of {name}:");
-    store_secret(name, "value")
+    // A value from a pipe can have several lines, as a private key does.
+    let value = match std::io::stdin().is_terminal() {
+        true => read_secret_line(),
+        false => std::io::read_to_string(std::io::stdin()),
+    };
+    store_secret("value", value, |home, value| {
+        barehand::auth::save_mcp_secret(home, name, value)
+    })
 }
 
-/// Reads a secret, which messages call `what`, and stores it as `name` in `auth.json`.
-fn store_secret(name: &str, what: &str) -> i32 {
-    let secret = match read_secret_line() {
+/// Stores the secret `read`, which messages call `what`, in `auth.json` with `save`.
+fn store_secret(
+    what: &str,
+    read: std::io::Result<String>,
+    save: impl FnOnce(&Path, &str) -> Result<PathBuf, barehand::auth::AuthError>,
+) -> i32 {
+    let secret = match read {
         Ok(s) if !s.trim().is_empty() => s,
         Err(e) => {
             eprintln!("barehand: cannot read the {what}: {e}");
@@ -1148,7 +1161,7 @@ fn store_secret(name: &str, what: &str) -> i32 {
             return 1;
         }
     };
-    match barehand::auth::save_api_key(&barehand_home(), name, secret.trim()) {
+    match save(&barehand_home(), secret.trim()) {
         Ok(path) => {
             eprintln!("barehand: saved to {}", path.display());
             0

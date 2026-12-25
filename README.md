@@ -193,7 +193,7 @@ barehand mcp tools github get_issue
 barehand mcp call files list_directory '{"path": "/srv/docs"}'
 ```
 
-- `${VAR}` in `headers` and `env` stands for a variable of the environment. If the shell of the model does not have it, for example because of `shell_environment_policy`, store the value with `barehand mcp set-secret VAR`, which asks for it without showing it.
+- `${VAR}` in `headers` and `env`, but not in `url`, `command`, or `args`, stands for a variable of the environment. If the shell of the model does not have it, for example because of `shell_environment_policy`, store the value with `barehand mcp set-secret VAR`, which asks for it without showing it. One with several lines can be piped in.
 - `barehand mcp` prints `${VAR}` in place of such a value, wherever the server sends it. That keeps it out of the transcript, but is not a security boundary: the model runs commands as you, so it can read `config.json`, `$BAREHAND_HOME/auth.json`, and, unless you set `shell_environment_policy`, the whole environment.
 - A server that is a program is started for each call and ended after it, so it keeps nothing from one call to the next. It gets basic variables such as `PATH` and `HOME`, and otherwise only what is in its `env`.
 - Images and audio are saved to files, whose paths are printed.
