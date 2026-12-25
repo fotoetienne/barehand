@@ -427,6 +427,35 @@ fn another_model_does_not_read_the_entries_of_a_model() {
     assert_eq!(miss.unwrap().cause, MissCause::NoEntry);
 }
 
+/// Such as another project on Vertex AI, or another `api_base`.
+#[test]
+fn another_backend_does_not_read_the_entries_of_a_backend() {
+    let all = texts(0..4);
+    let (_dir, trace) = record(&[1, 2, 3].map(|n| request(&all[..n], &[], Some(FIVE_MIN))));
+    let messages = |backends: [Option<&str>; 3]| {
+        let events = backends.iter().enumerate().map(|(n, backend)| {
+            let tokens = 100 * (n + 1);
+            let mut event = json!({
+                "ts": 1000.0, "kind": "model_call", "request": n, "request_model": "m",
+                "input_tokens": tokens, "cache_write_tokens": tokens,
+            });
+            if let Some(backend) = backend {
+                event["backend"] = json!(backend);
+            }
+            format!("{event}\n")
+        });
+        let calls = accepted_calls(events.collect::<String>().as_bytes(), |_| 0);
+        let live = live_entries(&trace, &calls, 1010.0).unwrap();
+        live.iter().map(|e| e.message).collect::<Vec<_>>()
+    };
+    let [a, b] = [Some("a"), Some("b")];
+    assert_eq!(messages([a, a, a]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(messages([a, a, b]), [Some(2)]);
+    assert_eq!(messages([a, b, a]), [Some(0), Some(2)]);
+    // A call from before the journal had it.
+    assert_eq!(messages([None, a, a]), [Some(0), Some(1), Some(2)]);
+}
+
 #[test]
 fn a_new_trace_replaces_the_calls_of_a_lost_one() {
     let line = |request: usize, ts: f64| {

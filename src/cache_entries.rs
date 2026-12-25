@@ -75,12 +75,13 @@ pub struct LiveEntry {
 /// gives the smallest prefix a model caches. Lines that cannot be read are skipped, such as one
 /// that is being written.
 ///
-/// Those for another model than the last one count as not cached, since that one cannot read their
-/// entries. The trace does not always say which model a request was for: Vertex AI has it in the
-/// URL.
+/// Those for another model or backend (`Config::cache_backend`) than the last one count as not
+/// cached, since that one cannot read their entries. The trace does not say which backend a request
+/// went to, nor always the model: Vertex AI has it in the URL.
 pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<AcceptedCall> {
     let mut calls: Vec<AcceptedCall> = Vec::new();
-    let mut models: Vec<String> = Vec::new();
+    // The model and the backend of each call.
+    let mut caches: Vec<(String, Option<String>)> = Vec::new();
     for line in journal.split(|&b| b == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -97,7 +98,7 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
         // one, which was rejected.
         if calls.last().is_some_and(|last| last.request >= request) {
             calls.clear();
-            models.clear();
+            caches.clear();
         }
         let model = event["request_model"].as_str().unwrap_or_default();
         let tokens = |key: &str| event[key].as_u64().unwrap_or(0);
@@ -109,10 +110,16 @@ pub fn accepted_calls(journal: &[u8], min_tokens: impl Fn(&str) -> u64) -> Vec<A
             read_tokens: tokens("cached_tokens"),
             min_cache_tokens: min_tokens(model),
         });
-        models.push(model.to_string());
+        let backend = event["backend"].as_str().map(str::to_string);
+        caches.push((model.to_string(), backend));
     }
-    for (call, model) in calls.iter_mut().zip(&models) {
-        if Some(model) != models.last() {
+    let Some((last_model, last_backend)) = caches.last() else {
+        return calls;
+    };
+    for (call, (model, backend)) in calls.iter_mut().zip(&caches) {
+        // Older versions did not record it.
+        let known = backend.is_some() && last_backend.is_some();
+        if model != last_model || (known && backend != last_backend) {
             call.cached_tokens = 0;
             call.read_tokens = 0;
         }

@@ -19,7 +19,7 @@ use super::retry::Retried;
 use super::{
     Abandoned, AnthropicProvider, AnyProvider, ModelErrorKind, NormalizedResponse, SendContext,
 };
-use crate::config::{Config, GOOGLE_ADC, Meta, ProviderKind};
+use crate::config::{CacheState, Config, GOOGLE_ADC, Meta, ProviderKind};
 use crate::{Agent, ModelSwitch};
 
 const SSE: &str = include_str!("../../tests/fixtures/anthropic_text.sse");
@@ -348,6 +348,25 @@ async fn a_request_has_the_model_in_the_url_and_the_version_in_the_body() {
     assert_eq!(token.header("authorization"), None);
 }
 
+/// An older model with other limits than the configured one, by the kind of ID that it has here.
+#[tokio::test]
+async fn the_limits_are_those_of_the_model_in_the_url() {
+    let server = Server::google(|_, _| Reply::text()).await;
+    let mut setup = setup(&user_credentials(), &server);
+    setup.cfg.model = Some("claude-sonnet-4-6".into());
+    setup.send().await.result.unwrap();
+    let replaced = json!("claude-opus-4@20250514");
+    setup.cfg.request_extra.insert("model".into(), replaced);
+    setup.send().await.result.unwrap();
+    let sent = server.model_requests();
+    assert!(sent[1].path.contains("/claude-opus-4@20250514:"));
+    let [configured, replaced] = [0, 1].map(|n| sent[n].json());
+    assert_eq!(configured["max_tokens"], 64_000);
+    assert_eq!(configured["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(replaced["max_tokens"], 32_000);
+    assert_eq!(replaced["thinking"]["type"], "enabled");
+}
+
 /// The rest of the body is that of the Anthropic API, and a request there is as it was.
 #[tokio::test]
 async fn only_the_model_and_the_version_differ_from_the_anthropic_api() {
@@ -492,6 +511,27 @@ async fn a_second_401_ends_with_a_clear_error() {
     }
 }
 
+/// A problem that passes, between the two, does not allow another new token.
+#[tokio::test]
+async fn a_second_401_after_a_retry_ends_too() {
+    let server = Server::google(|_, before| match before {
+        1 => Reply::error(503, "UNAVAILABLE", "busy"),
+        _ => Reply::unauthorized(),
+    })
+    .await;
+    let setup = setup(&user_credentials(), &server);
+    let message = auth_message(setup.error().await);
+    assert!(message.contains("refused a new access token"), "{message}");
+    assert_eq!(
+        server.bearers(),
+        ["Bearer ACCESS-1", "Bearer ACCESS-2", "Bearer ACCESS-2"]
+    );
+    assert_eq!(server.token_requests().len(), 2);
+    // The next request may get one again.
+    auth_message(setup.error().await);
+    assert_eq!(server.bearers()[3..].len(), 2);
+}
+
 #[tokio::test]
 async fn a_single_request_is_not_repeated() {
     let server = Server::google(|_, _| Reply::unauthorized()).await;
@@ -575,10 +615,11 @@ async fn the_token_endpoint_in_the_file_is_not_used() {
 #[tokio::test]
 async fn refused_credentials_are_an_error_without_anything_secret() {
     let server = Server::start(|request, _| {
-        // Whatever it was asked with.
+        // Whatever it was asked with, also as it was sent: `REFRESH%2FTOKEN%2B1`.
         let form = request.form();
         let secrets: Vec<&str> = form.iter().map(|(_, value)| value.as_str()).collect();
-        let description = format!("Token\n has been revoked: {}", secrets.join(" "));
+        let sent = String::from_utf8(request.body.clone()).unwrap();
+        let description = format!("Token\n has been revoked: {} {sent}", secrets.join(" "));
         let error = json!({"error": "invalid_grant", "error_description": description});
         Reply::json(400, &error)
     })
@@ -595,7 +636,7 @@ async fn refused_credentials_are_an_error_without_anything_secret() {
         assert!(message.contains("has been revoked"), "{message}");
         assert!(message.contains(advice), "{message}");
         assert!(!message.contains('\n'), "{message}");
-        for secret in ["CLIENT-SECRET", "REFRESH", "eyJ"] {
+        for secret in ["CLIENT-SECRET", "REFRESH", "TOKEN", "eyJ"] {
             assert!(!message.contains(secret), "{message}");
         }
     }
@@ -795,21 +836,38 @@ async fn a_request_can_be_cancelled_while_it_waits_for_a_token() {
     assert_eq!(server.bearers(), ["Bearer ACCESS-2"]);
 }
 
+/// JSON can write any character as an escape, and an error can have JSON inside of a string.
+#[tokio::test]
+async fn an_escaped_token_is_not_shown_either() {
+    let inner = r#"{"error": {"message": "no: \u0041CCESS-\u0031"}}"#;
+    let nested = json!({"error": {"message": inner}}).to_string();
+    for body in [inner.to_string(), nested] {
+        let server = Server::google(move |_, _| Reply(403, "application/json", body.clone())).await;
+        let error = setup(&user_credentials(), &server).send().await.result;
+        let error = error.unwrap_err();
+        assert_eq!(error.to_string(), "HTTP 403: no: <redacted>");
+        assert!(!format!("{error:?}").contains("CCESS-"), "{error:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_error_inside_a_reply_shows_no_token() {
     let server = Server::google(|request, _| {
         let quoted = request.header("authorization").unwrap();
-        let error = json!({"type": "invalid_request_error", "message": format!("no: {quoted}")});
+        let error = json!({"type": format!("not {quoted}"), "message": format!("no: {quoted}")});
         let event = json!({"type": "error", "error": error});
         let events = format!("event: error\ndata: {event}\n\n");
         Reply(200, "text/event-stream", events)
     })
     .await;
-    let error = setup(&user_credentials(), &server).error().await;
-    let ModelErrorKind::StreamFailure { body, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert!(body.contains("no: Bearer <redacted>"), "{body}");
+    let mut setup = setup(&user_credentials(), &server);
+    setup.cfg.stream_max_retries = 0;
+    let error = setup.send().await.result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "stream failure (not Bearer <redacted>): no: Bearer <redacted>"
+    );
+    assert!(!format!("{error:?}").contains("ACCESS-"), "{error:?}");
 }
 
 /// Neither error says anything about the history.
@@ -897,4 +955,64 @@ async fn a_request_over_the_size_limit_is_compacted() {
         assert_eq!(sent.len(), 5);
         assert!(long(2) && !long(4));
     }
+}
+
+/// Each project and location has a prompt cache of its own.
+#[tokio::test]
+async fn a_session_that_goes_on_in_another_project_is_cold() {
+    let server = Server::google(|_, _| Reply::text()).await;
+    let setup = setup(&user_credentials(), &server);
+    let root = TempDir::new().unwrap();
+    let mut agent = Agent::create(root.path().join("sessions"), setup.cfg.clone())
+        .barehand_home(root.path())
+        .provider(AnyProvider::Anthropic(setup.provider))
+        .build()
+        .unwrap();
+    agent.submit_user_message("hi").unwrap();
+    agent.run_turn(false).await.unwrap();
+    let dir = agent.session().dir.clone();
+    let a_second_later = agent.meta().last_call_ts + 1.0;
+    drop(agent);
+
+    let mut project = setup.cfg.clone();
+    project.vertex.project = Some("other".into());
+    let mut location = setup.cfg.clone();
+    location.vertex.location = "us".into();
+    let mut api = setup.cfg.clone();
+    api.auth = "none".into();
+    let open = |cfg: &Config| {
+        let provider = AnthropicProvider::vertex_for_test(setup.credentials.clone(), &server.base);
+        Agent::open(&dir)
+            .config(cfg.clone())
+            .barehand_home(root.path())
+            .provider(AnyProvider::Anthropic(provider))
+            .build()
+            .unwrap()
+    };
+    for (cfg, warm) in [
+        (&project, false),
+        (&location, false),
+        (&api, false),
+        (&setup.cfg, true),
+    ] {
+        let state = open(cfg).cache_state(a_second_later);
+        assert_eq!(matches!(state, CacheState::Warm { .. }), warm, "{state:?}");
+    }
+
+    // Nor does it read the entries of the first call.
+    let mut agent = open(&project);
+    agent.submit_user_message("again").unwrap();
+    agent.run_turn(false).await.unwrap();
+    let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+    let events = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    let calls: Vec<Value> = events
+        .filter(|e: &Value| e["kind"] == "model_call")
+        .collect();
+    let [first, second] = &calls[..] else {
+        panic!("{journal}");
+    };
+    assert_eq!(second["backend"], json!(agent.meta().last_call_backend));
+    assert!(first["backend"].is_string() && first["backend"] != second["backend"]);
 }

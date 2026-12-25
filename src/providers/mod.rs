@@ -598,6 +598,12 @@ impl ModelError {
 
     /// Changes the text that came from outside.
     pub(crate) fn map_text(mut self, change: impl Fn(&str) -> String) -> Self {
+        if let ModelErrorKind::StreamFailure {
+            code: Some(code), ..
+        } = &mut self.kind
+        {
+            *code = change(code);
+        }
         match &mut self.kind {
             ModelErrorKind::HttpStatus { body: text, .. }
             | ModelErrorKind::StreamFailure { body: text, .. }

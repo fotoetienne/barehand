@@ -57,8 +57,54 @@ pub(crate) struct Token {
 impl Token {
     /// `text` without the token.
     pub(crate) fn redact(&self, text: &str) -> String {
-        text.replace(&*self.secret, "<redacted>")
+        redact(text, &self.secret)
     }
+}
+
+/// `text` without `secret`, also where a character of it is written as in a JSON string (`\u0041`,
+/// `\/`) or in a form (`%2F`). Reading an error decodes the former. Tokens and credentials have no
+/// character that starts one of these.
+fn redact(text: &str, secret: &str) -> String {
+    let mut redacted = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        match secret.chars().try_fold(rest, strip_char) {
+            Some(after) if !secret.is_empty() => {
+                redacted.push_str("<redacted>");
+                rest = after;
+            }
+            _ => {
+                redacted.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+    }
+    redacted
+}
+
+/// What follows `c` at the start of `text`, however it is written there.
+fn strip_char(text: &str, c: char) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix(c) {
+        return Some(rest);
+    }
+    if let Some(code) = text.strip_prefix('%') {
+        return strip_code(code, 2, c);
+    }
+    // More than one if the JSON is itself in a JSON string.
+    let escaped = text.trim_start_matches('\\');
+    if escaped.len() == text.len() {
+        return None;
+    }
+    let code = escaped.strip_prefix('u');
+    code.and_then(|code| strip_code(code, 4, c))
+        .or_else(|| escaped.strip_prefix(c))
+}
+
+/// What follows the number of `c`, in hexadecimal `digits`, at the start of `text`.
+fn strip_code(text: &str, digits: usize, c: char) -> Option<&str> {
+    let (code, rest) = text.split_at_checked(digits)?;
+    let is_hex = code.bytes().all(|b| b.is_ascii_hexdigit());
+    (is_hex && u32::from_str_radix(code, 16) == Ok(c.into())).then_some(rest)
 }
 
 struct Cached {
@@ -226,17 +272,15 @@ fn refusal(status: StatusCode, body: &[u8], grant: &[(&str, String)]) -> String 
     let said = ["error", "error_description"]
         .iter()
         .filter_map(|key| body.get(key)?.as_str());
-    let mut said: String = said.collect::<Vec<_>>().join(", ");
+    let mut said = said.collect::<Vec<_>>().join(", ");
+    // First, so that none is left inside of a secret.
+    said.retain(|c| !c.is_control());
     for (key, value) in grant {
-        if !matches!(*key, "grant_type" | "client_id") && !value.is_empty() {
-            said = said.replace(value.as_str(), "<redacted>");
+        if !matches!(*key, "grant_type" | "client_id") {
+            said = redact(&said, value);
         }
     }
-    let said: String = said
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_DESCRIPTION)
-        .collect();
+    let said: String = said.chars().take(MAX_DESCRIPTION).collect();
     let said = said.trim_end_matches('.');
     if said.is_empty() {
         format!("HTTP {}", status.as_u16())
@@ -562,6 +606,39 @@ mod tests {
         let broken = Credentials::parse(b"{\"refresh_token\": \"SECRET\" 1}");
         let broken = broken.err().unwrap();
         assert!(broken.contains("line 1") && !broken.contains("SECRET"));
+    }
+
+    #[test]
+    fn a_secret_is_removed_however_it_is_written() {
+        let secret = "1/aB+9";
+        for written in [
+            "1/aB+9",
+            r"1\/aB+9",
+            r"\u0031/\u0061B\u002b9",
+            r"\u0031\u002F\u0061\u0042\u002B\u0039",
+            // JSON inside of a JSON string, once and twice.
+            r"1\\\/aB\\u002b9",
+            r"\\\\u0031/aB+9",
+            "1%2FaB%2B9",
+            "1%2faB%2b9",
+        ] {
+            let text = format!("é{written}{written}, \\n%");
+            let want = "é<redacted><redacted>, \\n%";
+            assert_eq!(redact(&text, secret), want, "{written}");
+        }
+        for other in [
+            "1/aB+8",
+            "1/aB",
+            "1%2FaB%2",
+            "1%é",
+            r"1\u002",
+            r"1\u+02faB+9",
+            r"\",
+            "",
+        ] {
+            assert_eq!(redact(other, secret), other);
+        }
+        assert_eq!(redact("text", ""), "text");
     }
 
     /// Near the end of a token, when Google cannot be reached.

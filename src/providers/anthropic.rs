@@ -225,6 +225,8 @@ impl AnthropicProvider {
         let first_byte_wait = if stream { idle } else { NON_STREAM_WAIT };
         let user_agent = format!("barehand/{}", env!("CARGO_PKG_VERSION"));
 
+        // A new token was asked for after an HTTP 401. That is done once, whatever else a retry is for.
+        let mut renewed = false;
         run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let request = |token: Option<&Token>| {
                 let mut req = self
@@ -273,7 +275,8 @@ impl AnthropicProvider {
                     && resp.status() == StatusCode::UNAUTHORIZED
                 {
                     google.forget(refused).await;
-                    if !single {
+                    if !single && !renewed {
+                        renewed = true;
                         billable.settle();
                         let new = google.token().await?;
                         *used.lock().unwrap() = Some(new.clone());
@@ -298,7 +301,7 @@ impl AnthropicProvider {
                         Err(_) => format!("failed to read error body: stalled for {idle:?}"),
                     };
                     if token.is_some() && status == StatusCode::UNAUTHORIZED {
-                        let tried = if single { "the" } else { "a new" };
+                        let tried = if renewed { "a new" } else { "the" };
                         return Err(ModelError::new(ModelErrorKind::AuthMissing {
                             message: format!(
                                 "Vertex AI refused {tried} access token for the Google \
@@ -750,7 +753,13 @@ fn cache_control_obj(ttl: CacheTtl) -> Value {
 /// sanitized and canonicalized.
 pub fn build_body(ctx: &SendContext<'_>) -> Value {
     let cfg = ctx.cfg;
-    let model = cfg.effective_model();
+    let vertex = cfg.uses_vertex();
+    let model = if vertex {
+        // `request_extra.model` goes into the URL, so it cannot be the alias of a gateway.
+        cfg.request_model()
+    } else {
+        cfg.effective_model()
+    };
     let stream = cfg
         .request_extra
         .get("stream")
@@ -798,7 +807,6 @@ pub fn build_body(ctx: &SendContext<'_>) -> Value {
         explicit_top_ttl,
     );
 
-    let vertex = cfg.uses_vertex();
     let mut body = Map::new();
     if vertex {
         // The URL has the model.

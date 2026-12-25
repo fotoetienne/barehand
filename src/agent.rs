@@ -4005,6 +4005,7 @@ impl Agent {
                 "request": request,
                 "model": model,
                 "request_model": self.cfg.request_model(),
+                "backend": self.session.meta.last_call_backend,
                 "status": match resp.status {
                     ResponseStatus::Completed => "completed",
                     ResponseStatus::Incomplete => "incomplete",

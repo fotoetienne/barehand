@@ -438,8 +438,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
             cfg.use_provider(provider);
         }
         if provider != ProviderKind::Anthropic && cfg.auth == GOOGLE_ADC {
-            // Only for Claude on Vertex AI.
+            // Only for Claude on Vertex AI. It did not use the key, which is not for the other one.
             cfg.auth = "api_key".to_string();
+            cfg.api_key_env = None;
         }
         cfg.provider = provider;
     }
@@ -1370,13 +1371,21 @@ mod tests {
             let mut cfg = Config::defaults(true);
             cfg.provider = ProviderKind::Anthropic;
             cfg.auth = GOOGLE_ADC.into();
+            // Not used with it.
+            cfg.api_key_env = Some("ANTHROPIC_API_KEY".into());
             let cli = Cli::try_parse_from([&["barehand"], args].concat()).unwrap();
             apply_overrides(&mut cfg, &cli).unwrap();
-            cfg.auth
+            let key = cfg.effective_api_key_env().to_string();
+            (cfg.auth, key)
         };
-        assert_eq!(auth_with(&["--provider", "openai-chat"]), "api_key");
-        assert_eq!(auth_with(&["--provider", "anthropic"]), GOOGLE_ADC);
-        assert_eq!(auth_with(&["--model", "claude-opus-5-6"]), GOOGLE_ADC);
+        let with = |auth: &str, key: &str| (auth.to_string(), key.to_string());
+        let chat = ["--provider", "openai-chat"];
+        assert_eq!(auth_with(&chat), with("api_key", "OPENAI_API_KEY"));
+        let named = [&chat[..], &["--api-key-env", "MY_KEY"]].concat();
+        assert_eq!(auth_with(&named), with("api_key", "MY_KEY"));
+        for args in [["--provider", "anthropic"], ["--model", "claude-opus-5-6"]] {
+            assert_eq!(auth_with(&args), with(GOOGLE_ADC, "ANTHROPIC_API_KEY"));
+        }
     }
 
     #[test]

@@ -332,6 +332,9 @@ pub struct CachedRequest {
     pub model: String,
     /// SHA-256 of `prompt.md`. A system prompt in `request_extra` is not looked at.
     pub prompt_sha: String,
+    /// On Vertex AI, where each project and location has a cache of its own. `None` elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertex: Option<VertexConfig>,
 }
 
 impl CachedRequest {
@@ -341,6 +344,7 @@ impl CachedRequest {
             provider: cfg.provider,
             model: cfg.request_model().to_string(),
             prompt_sha: sha256_hex(prompt.as_bytes()),
+            vertex: cfg.uses_vertex().then(|| cfg.vertex.clone()),
         }
     }
 }
