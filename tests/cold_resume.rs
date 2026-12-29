@@ -690,7 +690,11 @@ async fn context_after_a_resume_is_that_of_the_session() {
     let text = p.text();
     let before = text.split(" tokens |").next().unwrap();
     let size = before.rsplit(['\n', ' ']).next().unwrap();
-    assert!(!["", "0", "500k"].contains(&size), "{text}");
+    // Four characters of JSON per token, in a history without images.
+    let history: Value = serde_json::from_str(&transcript(&old)).unwrap();
+    let expected = history["items"].to_string().chars().count() / 4;
+    assert!((1..1_000).contains(&expected), "shown in full: {expected}");
+    assert_eq!(size, expected.to_string(), "{text}");
     p.finish().await;
 
     let mut p = env.spawn(&[]);
