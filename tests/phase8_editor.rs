@@ -3664,9 +3664,10 @@ async fn start_turn(env: &Env) -> Term {
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_that_only_read_work_during_a_turn() {
     let first = format!("echo from-first; {}", wait_for("one"));
+    let gate = Arc::new(tokio::sync::Notify::new());
     let env = Env::new(
         vec![
-            bash_call_with(30_000, &first).delay(Duration::from_secs(10)),
+            bash_call_with(30_000, &first).hold(&gate),
             bash_call_with(50_000, &wait_for("two")),
             say("done"),
         ],
@@ -3686,6 +3687,7 @@ async fn commands_that_only_read_work_during_a_turn() {
     term.keys("/cost\r");
     term.shows("| no model calls yet").await;
     assert!(!term.output().contains(AS_OF_LAST_CALL));
+    gate.notify_one();
 
     term.turn_prompt_after("$ echo from-first").await;
     term.keys("/session\r");

@@ -190,7 +190,8 @@ const BUILTINS: &[BuiltinHelp] = &[
     BuiltinHelp {
         command: Builtin::Output,
         names: &["output"],
-        help: "/output [n]               show the full output of tool call n, or of the last one",
+        help: "/output [n]               show the full output of tool call n, or of the last one;
+                          while a turn runs, at most its last 200 lines",
     },
     BuiltinHelp {
         command: Builtin::Paste,
@@ -3460,7 +3461,7 @@ fn context_report(agent: &Agent) -> String {
 }
 
 /// What `/session`, `/context`, and `/cost` say during a turn: the values after its last model call,
-/// or from before the turn.
+/// or from before the turn. After a compaction, the size of the context is an estimate of what is left.
 #[derive(Default)]
 struct Reports {
     session: String,

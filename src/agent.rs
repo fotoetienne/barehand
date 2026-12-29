@@ -5482,6 +5482,43 @@ mod tests {
         assert!(crashes >= 3, "{crashes}");
     }
 
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_compaction_and_its_rollback_report_the_new_size_of_the_context() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::defaults(false);
+        cfg.auth = "none".into();
+        cfg.workdir = root.path().to_path_buf();
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = sizes.clone();
+        let mut agent = Agent::create(root.path().join("sessions"), cfg)
+            .barehand_home(root.path())
+            .on_counted(move |agent| sink.lock().unwrap().push(agent.context_tokens()))
+            .build()
+            .unwrap();
+        agent.start().unwrap();
+        for text in ["task", &"old ".repeat(1000)] {
+            agent.push_item(agent.provider.user_message(&[text]));
+        }
+        agent.commit(true).unwrap();
+        agent.session.meta.last_context_tokens = 5_000;
+        assert_eq!(agent.context_tokens(), 5_000);
+
+        let compacted = ["task", "s"].map(|text| agent.provider.user_message(&[text]));
+        let after = agent.replace_history(compacted.into(), 5_000).unwrap();
+        let after = after.unwrap();
+        assert!(after < 5_000, "{after}");
+        assert_eq!(*sizes.lock().unwrap(), [after]);
+
+        let err = ModelError::new(ModelErrorKind::HttpStatus {
+            status: 400,
+            body: "Invalid 'input[1].content'".into(),
+            retry_after: None,
+        });
+        assert_eq!(agent.recover_model_error(&err).unwrap(), Recovery::Retry);
+        assert_eq!(*sizes.lock().unwrap(), [after, 5_000]);
+    }
+
     #[test]
     fn the_limit_starts_a_compaction_again_within_the_window() {
         let root = tempfile::TempDir::new().unwrap();
