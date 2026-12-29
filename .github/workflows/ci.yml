@@ -13,10 +13,13 @@ concurrency:
 # main's out of the repository's cache quota.
 env:
   CARGO_TERM_COLOR: always
+  # Debug info makes the builds slower and the caches larger, and CI does not use it.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  check:
-    name: Format, Clippy, Tests, and Deny
+  lint:
+    name: Format, Clippy, Deny, and doc tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -38,11 +41,6 @@ jobs:
           COUNT=$(cargo tree -p rustls --depth 0 | grep -c '^rustls ')
           echo "rustls versions found: $COUNT"
           test "$COUNT" -eq 1
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@cargo-nextest
-      # Runs the tests of all binaries together, where `cargo test` runs one binary at a time.
-      - name: Run workspace tests
-        run: cargo nextest run --workspace --locked --profile ci
       # nextest does not run these.
       - name: Run documentation tests
         run: cargo test --workspace --locked --doc
@@ -52,6 +50,48 @@ jobs:
         uses: taiki-e/install-action@cargo-deny
       - name: Cargo deny
         run: cargo deny check
+
+  # The tests are split over two runners: they take about 1000 test-seconds, so their time on one
+  # runner depends on the total work, not on the slowest test.
+  test:
+    name: Tests (${{ matrix.partition }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # Both partitions build the same thing, so they share one cache that the first one saves.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cargo-nextest
+      # Runs the tests of all binaries together, where `cargo test` runs one binary at a time.
+      - name: Run workspace tests (${{ matrix.partition }}/2)
+        run: cargo nextest run --workspace --locked --profile ci --partition hash:${{ matrix.partition }}/2
+
+  # The "Main" ruleset requires a check with this name. It runs even when a job it needs fails,
+  # because a skipped required check counts as passing.
+  check:
+    name: Format, Clippy, Tests, and Deny
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require lint and every test partition to succeed
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          if [ "$LINT" != "success" ] || [ "$TEST" != "success" ]; then
+            echo "::error::lint: $LINT, tests: $TEST"
+            exit 1
+          fi
 
   msrv:
     name: MSRV (Rust 1.89) build and tests
@@ -65,10 +105,16 @@ jobs:
       # `+1.89` overrides the `stable` channel in rust-toolchain.toml.
       - name: Build the workspace and its tests on the MSRV
         run: cargo +1.89 test --workspace --locked --no-run
+      - name: Install cargo-nextest
+        if: github.event_name != 'pull_request'
+        uses: taiki-e/install-action@cargo-nextest
       # Pull requests run the tests on stable only.
       - name: Run workspace tests on the MSRV
         if: github.event_name != 'pull_request'
-        run: cargo +1.89 test --workspace --locked
+        run: cargo +1.89 nextest run --workspace --locked --profile ci
+      - name: Run documentation tests on the MSRV
+        if: github.event_name != 'pull_request'
+        run: cargo +1.89 test --workspace --locked --doc
 
   kani:
     name: Kani proofs (barehand-core)
