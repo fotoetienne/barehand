@@ -290,7 +290,7 @@ async fn continue_and_resume_switch_and_continue_follows_the_chain() {
         p.send("/resume");
         p.wait_for(&format!("continued in {}", id_of(&fresh))).await;
         p.send("/cost");
-        p.wait_for("cost $1000.0000 (and $1000.0000 in earlier sessions)")
+        p.wait_for("$1000.00 (+ $1000.00 earlier) | 1 call | 1k tokens in (0% cached), 10 out")
             .await;
         p.finish().await;
 
@@ -668,6 +668,42 @@ async fn reopen_keeps_all_prompts_also_at_the_cap() {
     assert_eq!(meta(&old)["prior_cost_usd"], 2.0 * CALL_USD);
 }
 
+/// The history is only loaded with the first message.
+#[tokio::test(flavor = "multi_thread")]
+async fn context_after_a_resume_is_that_of_the_session() {
+    let env = Env::new(vec![say("one")]).await;
+    let old = env.cold_session().await;
+    let args = ["--resume", &id_of(&old)];
+    let mut p = env.spawn(&args);
+    p.send("/context");
+    p.wait_for("1k tokens | cache cold | turn 1").await;
+    p.finish().await;
+
+    // An edit that no request was sent with yet: the size of the last call is not that of the file.
+    let mut saved = meta(&old);
+    saved["transcript_edit_pending"] = json!(true);
+    saved["last_context_tokens"] = json!(500_000);
+    std::fs::write(old.join(".state/meta.json"), saved.to_string()).unwrap();
+    let mut p = env.spawn(&args);
+    p.send("/context");
+    p.wait_for(" tokens | cache cold | turn 1").await;
+    let text = p.text();
+    let before = text.split(" tokens |").next().unwrap();
+    let size = before.rsplit(['\n', ' ']).next().unwrap();
+    // Four characters of JSON per token, in a history without images.
+    let history: Value = serde_json::from_str(&transcript(&old)).unwrap();
+    let expected = history["items"].to_string().chars().count() / 4;
+    assert!((1..1_000).contains(&expected), "shown in full: {expected}");
+    assert_eq!(size, expected.to_string(), "{text}");
+    p.finish().await;
+
+    let mut p = env.spawn(&[]);
+    p.send("/context");
+    p.wait_for("no model calls yet").await;
+    p.finish().await;
+    assert_eq!(env.server.request_count(), 1);
+}
+
 /// The price of a session stays unknown in the one that continues it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_cost_is_passed_on() {
@@ -681,7 +717,7 @@ async fn an_unknown_cost_is_passed_on() {
     p.send("new prompt");
     p.wait_for("two").await;
     p.send("/cost");
-    p.wait_for("an unknown amount in earlier sessions").await;
+    p.wait_for("$1000.00 (+ unknown earlier) | 1 call | ").await;
     p.finish().await;
     let args = ["-c", "-p", "x", "--max-cost", "9999999"];
     let (code, _, err) = env.run(&args).await;

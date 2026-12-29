@@ -354,7 +354,7 @@ async fn sigint_closes_open_calls_returns_to_the_prompt_and_stays_resumable() {
 
     // The prompt works again and the next turn reaches the model.
     p.send("/cost");
-    p.wait_for("cost $", 1).await;
+    p.wait_for("$0.01 | 1 call | ", 1).await;
     p.send("carry on");
     p.wait_for("second reply", 1).await;
     assert_eq!(env.server.request_count(), 2);
@@ -560,9 +560,10 @@ async fn slash_commands_work_end_to_end() {
     p.send("hi");
     p.wait_for("first reply", 1).await;
     p.send("/context");
-    p.wait_for("context 100 tokens", 1).await;
+    p.wait_for("100 tokens | 40% cached, warm for ", 1).await;
     p.send("/cost");
-    p.wait_for("calls 1", 1).await;
+    p.wait_for("$0.01 | 1 call | 100 tokens in (40% cached), 10 out", 1)
+        .await;
 
     // /model changes the model of the next request.
     p.send("/model gpt-5.5");
@@ -2188,10 +2189,10 @@ async fn signals_stop_output_that_nobody_reads() {
         p.wait_for("> ", 3).await;
         p.read_stdout();
         p.send("/cost");
-        p.wait_for("cost ", 1).await;
+        p.wait_for("$0.01 | ", 1).await;
         let out = p.stdout();
         // What follows starts on a line of its own, and the output was cut short.
-        assert!(out.contains("\ncost "), "{}", &out[out.len() - 200..]);
+        assert!(out.contains("\n<$0.01 | "), "{}", &out[out.len() - 200..]);
         assert_eq!(out.matches("(exit 0, ").count(), 1);
         p.close_stdin();
         assert_eq!(p.exit_code().await, Some(0));
@@ -2462,7 +2463,7 @@ async fn a_skill_command_tells_the_model_to_use_the_skill() {
     let mut p = spawn_with(&env, &[], &[]);
     p.wait_for("> ", 1).await;
     p.send("/cost");
-    p.wait_for("cost $", 1).await;
+    p.wait_for("$0.00 | no model calls yet", 1).await;
     p.send("/deploy  to  staging ");
     p.wait_for("reply 0", 1).await;
     let text = user_text(&env, 0);
@@ -2530,7 +2531,7 @@ async fn a_shell_command_prints_its_output_and_stays_out_of_the_transcript() {
     p.wait_for("first reply", 1).await;
     // The turn is over and saved when this is answered.
     p.send("/cost");
-    p.wait_for("cost $", 1).await;
+    p.wait_for("$0.01 | 1 call | ", 1).await;
     let dir = env.session_dirs().remove(0);
     let before = transcript_text(&dir);
 

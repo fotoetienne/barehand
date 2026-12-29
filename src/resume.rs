@@ -128,10 +128,13 @@ impl ResumeDecision {
 }
 
 pub(crate) fn format_tokens(n: u64) -> String {
-    if n < 1_000 {
-        n.to_string()
-    } else {
-        format!("{}k", (n + 500) / 1_000)
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}k", (n + 500) / 1_000),
+        _ => {
+            let tenths = n.saturating_add(50_000) / 100_000;
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
     }
 }
 
@@ -645,6 +648,27 @@ mod tests {
         check("b");
         // Being counted elsewhere is no reason to open another session.
         assert_eq!(end_of_chain(dir("c")), dir("c"));
+    }
+
+    #[test]
+    fn token_counts_have_a_unit_that_fits() {
+        for (n, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1k"),
+            (1_499, "1k"),
+            (1_500, "2k"),
+            (999_499, "999k"),
+            (999_999, "1000k"),
+            (1_000_000, "1.0M"),
+            (1_049_999, "1.0M"),
+            (1_050_000, "1.1M"),
+            (3_400_000, "3.4M"),
+            (12_960_000, "13.0M"),
+        ] {
+            assert_eq!(format_tokens(n), text, "{n}");
+        }
+        assert!(format_tokens(u64::MAX).ends_with('M'));
     }
 
     #[test]
