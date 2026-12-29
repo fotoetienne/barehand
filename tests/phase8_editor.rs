@@ -2230,7 +2230,12 @@ async fn the_label_does_not_move_the_cursor_or_the_draft() {
             let shown = || (term.lines_without_time(), term.cursor());
             // Until all keys are handled.
             let (mut last, mut same) = (shown(), 0);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while same < 5 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the screen does not settle for {draft:?}: {last:#?}"
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let now = shown();
                 same = if now == last { same + 1 } else { 0 };
@@ -2247,8 +2252,16 @@ async fn the_label_does_not_move_the_cursor_or_the_draft() {
             let drawn = term.output()[before..].to_string();
             assert_eq!(!drawn.is_empty(), moves, "{draft:?}: {drawn:?}");
             assert!(!drawn.contains("\x1b[J"), "{drawn:?}");
+            // The draft was whole, and the cursor where it was meant to be.
+            term.keys("X\r");
+            term.shows("| 1 queued").await;
             std::fs::write(env.path("work/go"), "").unwrap();
             term.prompt(if n > 1 { 3 } else { 2 }).await;
+            let mut sent: Vec<char> = draft.chars().collect();
+            sent.insert(sent.len() - back, 'X');
+            let sent: String = sent.into_iter().collect();
+            // Spaces around a message are not sent.
+            assert_eq!(env.user_text(1), sent.trim());
         });
     }
     while let Some(done) = tests.join_next().await {
