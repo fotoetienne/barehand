@@ -3972,6 +3972,10 @@ impl Agent {
     /// They stay listed until the events are known to be delivered. This agent reports each only
     /// once, but the next process does it again if that was not confirmed.
     pub(crate) fn report_edits_set_aside(&mut self) {
+        if self.unsaved.is_some() {
+            // There are none, and its directory may be another session's.
+            return;
+        }
         if let Some(events) = &self.events
             && !self.hold_edit_reports
             && !self.store.switch_is_unfinished()
@@ -4879,6 +4883,33 @@ mod tests {
                 assert_eq!(contents(&build(true, true)), at_once, "{change:?}, moved");
             }
         }
+    }
+
+    /// The directory of a session that is not on disk yet can be another one's.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_session_not_saved_yet_reports_no_edits_of_another() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = Config::defaults(true);
+        cfg.auth = "none".into();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut agent = Agent::create(home.path().join("sessions"), cfg)
+            .barehand_home(home.path())
+            .on_event(move |e| sink.lock().unwrap().push(e))
+            .save_when_needed()
+            .build()
+            .unwrap();
+        let state = agent.session.state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("stale_edit.abc.json"), "[]").unwrap();
+        let list = state.join("switch_edits.unreported");
+        std::fs::write(&list, "stale_edit.abc.json\n").unwrap();
+        assert_eq!(unreported_edits(&state).unwrap().len(), 1);
+        agent.hold_edit_reports(true);
+        assert!(!agent.hold_edit_reports(false));
+        assert!(events.lock().unwrap().is_empty());
+        assert!(list.exists());
     }
 
     /// The loop closes open calls before every request, so this cascade step is only a

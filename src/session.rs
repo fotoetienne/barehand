@@ -419,14 +419,25 @@ impl SessionLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match LockedFile::try_lock(file) {
-            Ok(file) => Ok(Self {
-                _file: file,
-                path: lock_path,
-            }),
-            Err(TryLockError::WouldBlock) => Err(SessionError::SessionBusy),
-            Err(TryLockError::Error(err)) => Err(SessionError::Io(err)),
+        Self::lock(file, lock_path)
+    }
+
+    /// Locks `file`, which was opened at `path`.
+    fn lock(file: File, path: PathBuf) -> Result<Self, SessionError> {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let file = match LockedFile::try_lock(file) {
+            Ok(file) => file,
+            Err(TryLockError::WouldBlock) => return Err(SessionError::SessionBusy),
+            Err(TryLockError::Error(err)) => return Err(SessionError::Io(err)),
+        };
+        // Whoever held the lock may have removed the directory, because it could not write a new
+        // session there. This file then protects nothing, and there can be another one at `path`.
+        let same = |now: std::fs::Metadata| (now.dev(), now.ino()) == (opened.dev(), opened.ino());
+        if !std::fs::metadata(&path).is_ok_and(same) {
+            return Err(SessionError::SessionBusy);
         }
+        Ok(Self { _file: file, path })
     }
 }
 
@@ -1103,8 +1114,8 @@ fn remove_unlocked_dir(dir: &Path, error: &SessionError) {
     if matches!(error, SessionError::SessionBusy) || state.join("meta.json").exists() {
         return;
     }
-    // Not recursive: without the lock, anything else in there can be another process's.
-    let _ = std::fs::remove_file(state.join("session.lock"));
+    // Without the lock, anything in there can be another process's, also a lock file. So this only
+    // removes directories that are empty.
     let _ = std::fs::remove_dir(&state);
     let _ = std::fs::remove_dir(dir);
 }
@@ -1920,6 +1931,28 @@ fn unquote_yaml_scalar(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_file_that_was_removed_or_replaced_locks_nothing() {
+        let root = tempfile::TempDir::new().unwrap();
+        let dir = root.path().join("s");
+        for replaced in [false, true] {
+            // Another process opened the file before the directory was removed.
+            let lock = SessionLock::acquire(&dir).unwrap();
+            let open = || File::open(&lock.path).unwrap();
+            let (early, late) = (open(), open());
+            let path = lock.path.clone();
+            let busy = SessionLock::lock(early, path.clone());
+            assert!(matches!(busy, Err(SessionError::SessionBusy)));
+            std::fs::remove_dir_all(&dir).unwrap();
+            drop(lock);
+            let ours = replaced.then(|| SessionLock::acquire(&dir).unwrap());
+            let stale = SessionLock::lock(late, path);
+            assert!(matches!(stale, Err(SessionError::SessionBusy)));
+            drop(ours);
+        }
+        SessionLock::acquire(&dir).unwrap();
+    }
 
     #[test]
     fn a_dropped_session_lock_is_free_although_a_copy_of_its_descriptor_is_open() {

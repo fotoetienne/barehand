@@ -1030,6 +1030,56 @@ async fn new_without_a_message_leaves_no_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_not_saved_yet_is_none_of_those_on_disk() {
+    let env = Env::new(vec![say("one"), say("two")]).await;
+    env.write_home_config(true);
+    let other = env.new_headless(&env.work(), "of another").await;
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    // Another session gets the directory meanwhile.
+    let shown = shown_dir(&p, 0);
+    std::fs::rename(&other, &shown).unwrap();
+    p.send(&format!("/resume {}", id_of(&shown)));
+    p.wait_for("barehand: session ", 2).await;
+    p.send("hello");
+    p.wait_for("two", 1).await;
+    let text = transcript_text(&shown);
+    assert!(text.contains("of another") && text.contains("hello"));
+    assert_eq!(env.session_dirs(), [shown]);
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_message_that_looks_like_a_command_stays_one_when_entered_again() {
+    for text in ["!echo ran", "/exit"] {
+        let env = Env::new(vec![say("one")]).await;
+        env.write_home_config(true);
+        std::fs::write(env.sessions(), "").unwrap();
+        let mut p = env.spawn(&["--", text]);
+        for count in 1..=2 {
+            p.wait_for(&format!("enter it again: {text}"), count).await;
+            if count == 2 {
+                std::fs::remove_file(env.sessions()).unwrap();
+            }
+            p.send(text);
+        }
+        p.wait_for("one", 1).await;
+        assert!(user_text(&env, 0).ends_with(text));
+        // Once it was sent, the same line is a command.
+        p.send(text);
+        if text == "/exit" {
+            assert_eq!(p.exit_code().await, Some(0));
+        } else {
+            p.wait_for("(exit 0, ", 1).await;
+            p.close_stdin();
+            assert_eq!(p.exit_code().await, Some(0));
+        }
+        assert_eq!(env.server.request_count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn input_is_given_back_if_the_session_cannot_be_created() {
     let env = Env::new(vec![say("one")]).await;
     env.write_home_config(true);

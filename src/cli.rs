@@ -1506,21 +1506,32 @@ async fn run_async(opts: Options) -> i32 {
     let mut watch = ExpiryWatch::default();
     // What `!!` ran since the last message.
     let mut outputs: Vec<Attached> = Vec::new();
+    // The first message, until it is sent. If it is given back and entered again as it was, it is
+    // still a message, also if it looks like a command.
+    let mut unsent_initial: Option<String> = None;
     loop {
-        let is_initial = initial.is_some();
+        let mut is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
             Some(line) => {
                 input.remember(&line).await;
                 input.echo(&line, is_initial);
+                unsent_initial = is_initial.then(|| line.clone());
                 line
             }
             None => match watch
                 .message(&mut input, &mut agent, &resuming, &mut signals)
                 .await
             {
-                Read::Text(line) => line,
+                Read::Text(line) => {
+                    unsent_initial = unsent_initial.filter(|i| i.trim_end() == line.trim_end());
+                    is_initial = unsent_initial.is_some();
+                    unsent_initial.clone().unwrap_or(line)
+                }
                 // Ctrl-C at an idle prompt only abandons what was being typed.
-                Read::Interrupted => continue,
+                Read::Interrupted => {
+                    unsent_initial = None;
+                    continue;
+                }
                 Read::Terminate(sig) => {
                     save_left_over(&mut agent);
                     return terminate(&mut agent, sig);
@@ -1720,6 +1731,7 @@ async fn run_async(opts: Options) -> i32 {
             input.give_back(line);
             continue;
         }
+        unsent_initial = None;
         outputs.drain(..).for_each(Attached::sent);
         // They hold their images, so they are only kept while `/reopen` is possible.
         let mut sent = undo
@@ -2851,9 +2863,9 @@ enum Command {
 
 /// Whether the session in `dir` is the one `agent` has open. Compares directory names: the listed path
 /// is relative when `BAREHAND_HOME` is, and a copied directory keeps the original's
-/// `session_id`.
+/// `session_id`. A session that is not on disk yet is none of those there.
 fn is_open(agent: &Agent, dir: &Path) -> bool {
-    agent.session().dir.file_name() == dir.file_name()
+    agent.unsaved_config().is_none() && agent.session().dir.file_name() == dir.file_name()
 }
 
 /// Switches to the session in `dir`, which the user chose. `exact` is [`Start::Resume`]'s.
