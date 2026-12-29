@@ -117,7 +117,8 @@ impl<T: Send + Sync + 'static> Loader<T> {
         });
     }
 
-    /// Waits until [`Loader::get`] does not block, without blocking the runtime.
+    /// Waits until [`Loader::get`] does not block, without blocking the runtime. Only if the
+    /// thread has failed, `get` still has to load the value.
     async fn ready(&'static self) {
         if self.value.get().is_none() {
             self.start();
@@ -136,7 +137,7 @@ pub fn preload_roots() {
 }
 
 /// Waits until the certificates of the system are loaded. After that, [`build_client`] does not
-/// block.
+/// block, unless the thread that loads them has failed, and it has to do that itself.
 pub async fn roots_loaded() {
     ROOTS.ready().await;
 }

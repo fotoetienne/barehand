@@ -1250,8 +1250,10 @@ async fn a_signal_ends_the_wait_for_the_certificates() {
         .env("SSL_CERT_FILE", &pipe)
         .env_remove("SSL_CERT_DIR");
     let child = command.process_group(0).spawn().unwrap();
-    // Returns once the process has opened it to read. It gets nothing while this is open.
-    let open = tokio::task::spawn_blocking(|| OpenOptions::new().write(true).open(pipe));
+    // Opened once the process has opened it to read, which gets nothing while this is open. The
+    // runtime would wait for a thread of its own.
+    let (done, open) = tokio::sync::oneshot::channel();
+    std::thread::spawn(|| done.send(OpenOptions::new().write(true).open(pipe)));
     let open = tokio::time::timeout(Duration::from_secs(30), open).await;
     let _held = open.expect("nobody loads them").unwrap().unwrap();
     kill_group(&child, libc::SIGINT);

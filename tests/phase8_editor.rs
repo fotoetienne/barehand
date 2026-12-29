@@ -273,9 +273,12 @@ impl Env {
 
     async fn release_certificates(&self) {
         let path = self.path(CERTIFICATES);
-        // Blocks until a process opens it to read.
-        let write = move || std::fs::write(path, include_bytes!("fixtures/test_root.pem"));
-        let written = tokio::task::spawn_blocking(write);
+        let (done, written) = tokio::sync::oneshot::channel();
+        // Blocks until a process opens it to read. The runtime would wait for a thread of its own.
+        std::thread::spawn(move || {
+            let pem = include_bytes!("fixtures/test_root.pem");
+            let _ = done.send(std::fs::write(path, pem));
+        });
         let written = tokio::time::timeout(Duration::from_secs(30), written).await;
         written.expect("nobody loads them").unwrap().unwrap();
     }
@@ -4100,13 +4103,67 @@ async fn ctrl_c_and_ctrl_d_do_not_wait_for_the_certificates() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
     assert_eq!(env.server.request_count(), 0);
-    // Nothing was sent, so nothing is missing from the cost.
+    assert_usage_is_complete(&only_meta(&env));
+}
+
+/// The `meta.json` of the only session.
+fn only_meta(env: &Env) -> Value {
     let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
-    let dir = sessions.map(|e| e.unwrap().path()).next().unwrap();
-    let meta = std::fs::read(dir.join(".state/meta.json")).unwrap();
-    let meta: Value = serde_json::from_slice(&meta).unwrap();
+    let dirs: Vec<PathBuf> = sessions.map(|e| e.unwrap().path()).collect();
+    assert_eq!(dirs.len(), 1);
+    let meta = std::fs::read(dirs[0].join(".state/meta.json")).unwrap();
+    serde_json::from_slice(&meta).unwrap()
+}
+
+/// Nothing was sent, so nothing may be missing from the cost.
+fn assert_usage_is_complete(meta: &Value) {
     assert_eq!(meta["usage_complete"], true, "{meta}");
     assert_ne!(meta["usage_pending"], true, "{meta}");
+}
+
+/// The summary is a request of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_during_compact_does_not_wait_for_the_certificates() {
+    let replies = vec![say(&"word ".repeat(4_000)), say("short")];
+    let config = json!({"compaction": {"keep_recent_tokens": 100}});
+    let env = Env::new(replies, config).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("one\r");
+    term.prompt(2).await;
+    term.keys("two\r");
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    env.hold_certificates();
+    let term = env.spawn_as(r#"run "$@" --continue; code=$?"#);
+    term.prompt(1).await;
+    term.keys("/compact\r");
+    term.shows("writing a summary; Ctrl-C stops it").await;
+    term.keys(CTRL_C);
+    term.shows("stopped; the conversation is unchanged").await;
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 2);
+    assert_usage_is_complete(&only_meta(&env));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_ends_a_headless_run_that_waits_for_the_certificates() {
+    let env = Env::new(vec![], json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn_as(r#"run "$@" -p hi --json; code=$?"#);
+    // From then on, signals are handled.
+    term.shows("session_start").await;
+    env.kill(libc::SIGTERM);
+    wait_until("the exit code", &term, || env.read("code").ends_with('\n')).await;
+    assert_eq!(env.read("code"), "143\n");
+    assert_eq!(env.server.request_count(), 0);
+    let meta = only_meta(&env);
+    assert_eq!(meta["status"], "interrupted");
+    assert_usage_is_complete(&meta);
 }
 
 #[tokio::test(flavor = "multi_thread")]
