@@ -1037,15 +1037,25 @@ async fn input_is_given_back_if_the_session_cannot_be_created() {
     std::fs::write(env.sessions(), "").unwrap();
     let mut p = env.spawn(&[]);
     p.wait_for("> ", 1).await;
-    for (i, text) in ["hello", "!echo ran", "hello"].into_iter().enumerate() {
+    let model = format!(
+        "/model anthropic claude-new --api-base {} --api-key-env BH_TEST_API_KEY",
+        env.server.api_base()
+    );
+    let inputs = ["hello", "!echo ran", "/fork", &model, "hello"];
+    for (i, text) in inputs.into_iter().enumerate() {
         p.send(text);
         let back = format!("not sent, enter it again: {text}");
-        let count = if i == 2 { 2 } else { 1 };
+        let count = if i == 4 { 2 } else { 1 };
         p.wait_for(&back, count).await;
         p.wait_for("I/O error", i + 1).await;
     }
-    p.send("/fork");
-    p.wait_for("cannot fork: ", 1).await;
+    assert!(p.stderr().contains("cannot fork: "));
+    // The command itself is wrong, so it does not come back.
+    p.send("/model anthropic claude-new --no-key --api-key-env BH_TEST_API_KEY");
+    p.wait_for("cannot both be given", 1).await;
+    p.send("/model");
+    p.wait_for("(openai-responses)", 1).await;
+    assert_eq!(p.stderr().matches("enter it again").count(), inputs.len());
     assert!(!p.stdout().contains("ran"), "{}", p.stdout());
     assert_eq!(env.server.request_count(), 0);
 

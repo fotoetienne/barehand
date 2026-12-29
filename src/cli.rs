@@ -1576,6 +1576,7 @@ async fn run_async(opts: Options) -> i32 {
             );
             match command.await {
                 Command::Continue => {}
+                Command::GiveBack => input.give_back(line),
                 Command::Terminate(sig) => {
                     save_left_over(&mut agent);
                     return terminate(&mut agent, sig);
@@ -2833,6 +2834,8 @@ pub(crate) fn terminate(agent: &mut Agent, sig: Sig) -> i32 {
 
 enum Command {
     Continue,
+    /// The session it needs could not be created. The user may want to try it again.
+    GiveBack,
     Exit,
     /// `SIGTERM` or `SIGHUP` arrived.
     Terminate(Sig),
@@ -2901,10 +2904,7 @@ async fn command(
             ui.printer.line(&help());
             Command::Continue
         }
-        Builtin::Model => {
-            model_command(&ui.printer, &ui.sessions.home, agent, &args);
-            Command::Continue
-        }
+        Builtin::Model => model_command(&ui.printer, &ui.sessions.home, agent, &args),
         Builtin::Session => {
             ui.printer.line(&session_report(agent));
             Command::Continue
@@ -2952,7 +2952,7 @@ async fn command(
             // The copy is made from its files.
             if let Err(e) = save_new_session(agent) {
                 try_eprintln!("barehand: cannot fork: {}", sanitize(&e.to_string()));
-                return Command::Continue;
+                return Command::GiveBack;
             }
             Command::Switch(Target::Fork {
                 dir: agent.session().dir.clone(),
@@ -3266,7 +3266,7 @@ fn parse_model_args(args: &[&str], cfg: &Config) -> Result<(ModelSwitch, Option<
     Ok((to, preset))
 }
 
-fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str]) {
+fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str]) -> Command {
     if args.is_empty() {
         let cfg = agent.config();
         printer.line(&format!(
@@ -3274,13 +3274,13 @@ fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str
             cfg.effective_model(),
             cfg.provider.name()
         ));
-        return;
+        return Command::Continue;
     }
     let (to, preset) = match parse_model_args(args, agent.config()) {
         Ok(parsed) => parsed,
         Err(e) => {
             try_eprintln!("barehand: {e}");
-            return;
+            return Command::Continue;
         }
     };
     let old = agent.config().clone();
@@ -3314,8 +3314,15 @@ fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
             try_eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }
-        Err(e) => try_eprintln!("barehand: {e}"),
+        Err(e) => {
+            try_eprintln!("barehand: {e}");
+            // Not after an error in the command itself, which is found before the session is saved.
+            if matches!(e, AgentError::Session(_)) && agent.unsaved_config().is_some() {
+                return Command::GiveBack;
+            }
+        }
     }
+    Command::Continue
 }
 
 /// What `/model` changed. Nothing was sent to a new provider yet, so the user can still go back.

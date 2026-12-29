@@ -1694,9 +1694,11 @@ impl Agent {
         self.report_edits_set_aside();
         let store = &self.store;
         let ours = self.session.meta.clone();
-        // `start` has saved a new session, so there is a lock.
+        // `start` has saved a new session, so there is a lock. `Ok(false)` would hide the turn of
+        // another process if that ever changes.
         let Some(lock) = &self._lock else {
-            return Ok(false);
+            let error = std::io::Error::other("the session is not locked");
+            return Err(SessionError::Io(error).into());
         };
         let synced = (self.session).sync_unless(lock, |save| store.is_own_save(save));
         // It undoes a switch that another process left behind.
@@ -4809,6 +4811,9 @@ pub(crate) static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::con
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ModelErrorKind;
+    use crate::session::{ParentSnapshot, failpoint};
+    use crate::switch_undo::SwitchUndo;
 
     /// A session saved when it is needed has the same files as one saved at once.
     #[cfg(feature = "cli")]
@@ -4875,9 +4880,6 @@ mod tests {
             }
         }
     }
-    use crate::providers::ModelErrorKind;
-    use crate::session::{ParentSnapshot, failpoint};
-    use crate::switch_undo::SwitchUndo;
 
     /// The loop closes open calls before every request, so this cascade step is only a
     /// safety net and cannot be reached through a session.
