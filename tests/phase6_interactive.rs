@@ -937,6 +937,70 @@ async fn a_directory_taken_meanwhile_is_left_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_is_saved_when_the_provider_changes() {
+    for taken in [false, true] {
+        let env = Env::new(vec![]).await;
+        env.write_home_config(true);
+        let mut p = env.spawn(&[]);
+        p.wait_for("> ", 1).await;
+        let shown = shown_dir(&p, 0);
+        if taken {
+            std::fs::create_dir_all(&shown).unwrap();
+        }
+        p.send(&format!(
+            "/model anthropic claude-new --api-base {} --api-key-env BH_TEST_API_KEY",
+            env.server.api_base()
+        ));
+        p.wait_for("model is now claude-new (anthropic)", 1).await;
+        let dir = if taken {
+            // The new one is shown.
+            p.wait_for("barehand: session ", 2).await;
+            assert!(files_in(&shown).is_empty());
+            shown_dir(&p, 1)
+        } else {
+            shown.clone()
+        };
+        assert_eq!(dir != shown, taken);
+        assert_eq!(meta(&dir)["transcript_format"], "anthropic");
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_cannot_be_locked_leaves_no_directory() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        // Permissions do not stop root.
+        return;
+    }
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    std::fs::create_dir_all(env.sessions()).unwrap();
+    let mut cmd = env.command(&env.work(), &env.home(), &[]);
+    // SAFETY: `umask` is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            // Nothing can be created in a new directory.
+            libc::umask(0o333);
+            Ok(())
+        });
+    }
+    let mut p = Interactive::start(cmd);
+    p.read_stdout();
+    p.wait_for("> ", 1).await;
+    for _ in 0..2 {
+        p.send("!true");
+    }
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+    let err = p.stderr();
+    assert_eq!(err.matches("Permission denied").count(), 2, "{err}");
+    assert!(!err.contains("taken meanwhile"), "{err}");
+    assert!(env.session_dirs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_without_a_message_leaves_no_session() {
     let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
     env.write_home_config(true);

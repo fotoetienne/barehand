@@ -624,7 +624,7 @@ impl Session {
         let (session_id, dir) = create_unique_session_dir(parent_dir(&self.dir), || {
             chosen.take().unwrap_or_else(generate_session_id)
         })?;
-        let lock = lock_new_dir(&dir)?;
+        let lock = lock_new_dir(&dir).inspect_err(|e| remove_unlocked_dir(&dir, e))?;
         let (mut session, mut new_files) = (self.clone(), files.clone());
         if session_id != self.session_id {
             let transcript = dir.join("transcript.json").to_string_lossy().into_owned();
@@ -1094,6 +1094,19 @@ fn lock_new_dir(dir: &Path) -> Result<SessionLock, SessionError> {
         )));
     }
     Ok(lock)
+}
+
+/// Removes the directory `dir`, which this process has just created but could not lock because of
+/// `error`. Leaves it alone if another process uses it.
+fn remove_unlocked_dir(dir: &Path, error: &SessionError) {
+    let state = dir.join(".state");
+    if matches!(error, SessionError::SessionBusy) || state.join("meta.json").exists() {
+        return;
+    }
+    // Not recursive: without the lock, anything else in there can be another process's.
+    let _ = std::fs::remove_file(state.join("session.lock"));
+    let _ = std::fs::remove_dir(&state);
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// The system prompt `prompt` of the session in `parent_dir`, for one whose transcript is

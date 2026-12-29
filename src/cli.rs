@@ -1740,11 +1740,16 @@ async fn run_async(opts: Options) -> i32 {
 fn save_new_session(agent: &mut Agent) -> Result<(), AgentError> {
     let shown = agent.session().dir.clone();
     agent.save_new_session()?;
+    show_if_moved(agent, &shown);
+    Ok(())
+}
+
+/// Shows the line about the session again if it is no longer in the directory `shown`.
+fn show_if_moved(agent: &Agent, shown: &Path) {
     if agent.session().dir != shown {
         try_eprintln!("barehand: {} was taken meanwhile", shown.display());
         banner(agent);
     }
-    Ok(())
 }
 
 /// Tries again to save what could not be saved after a turn, before `agent` is given up. Returns
@@ -3282,7 +3287,11 @@ fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str
     let known: Vec<_> = agent.meta().provider_settings.keys().copied().collect();
     // Only a preset names one.
     let effort = to.effort.clone();
-    match agent.switch(to) {
+    let shown = agent.session().dir.clone();
+    let switched = agent.switch(to);
+    // Another provider is recorded in the session, which saves a new one.
+    show_if_moved(agent, &shown);
+    match switched {
         Ok(()) => {
             // What the session has when it is opened again without flags.
             let saved = match agent.unsaved_config() {
