@@ -47,7 +47,8 @@ use crate::images::{attachment_block, max_side};
 use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::message::{ImageReader, UserMessage};
 use crate::meter;
-use crate::providers::client::build_client;
+use crate::providers::client::LazyClient;
+use crate::providers::retry::Retried;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
     ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item, vertex,
@@ -82,6 +83,8 @@ pub enum AgentError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Auth(#[from] AuthError),
+    /// For callers that use [`crate::providers::client::build_client`]. [`Agent`] does not return
+    /// it: its client is built for the first request, and an error is one of that turn.
     #[error("cannot build the HTTP client: {0}")]
     Client(#[from] reqwest::Error),
     #[error("I/O error: {0}")]
@@ -748,29 +751,20 @@ fn check_format(format: Option<ProviderKind>, other: ProviderKind) -> Result<(),
 }
 
 fn build_provider(cfg: &Config, home: &Path) -> Result<AnyProvider, AgentError> {
+    let client = LazyClient::new(cfg.effective_api_base());
     if cfg.auth == GOOGLE_ADC {
         // Fails for the other providers.
         vertex::check(cfg)?;
-        let client = build_client(&cfg.effective_api_base())?;
         return Ok(AnyProvider::Anthropic(AnthropicProvider::vertex(client)?));
     }
-    match cfg.provider {
+    let key = resolve_api_key(cfg, home)?;
+    Ok(match cfg.provider {
         ProviderKind::OpenaiResponses => {
-            let key = resolve_api_key(cfg, home)?;
-            let client = build_client(&cfg.effective_api_base())?;
-            Ok(AnyProvider::Responses(ResponsesProvider::new(client, key)))
+            AnyProvider::Responses(ResponsesProvider::new(client, key))
         }
-        ProviderKind::Anthropic => {
-            let key = resolve_api_key(cfg, home)?;
-            let client = build_client(&cfg.effective_api_base())?;
-            Ok(AnyProvider::Anthropic(AnthropicProvider::new(client, key)))
-        }
-        ProviderKind::OpenaiChat => {
-            let key = resolve_api_key(cfg, home)?;
-            let client = build_client(&cfg.effective_api_base())?;
-            Ok(AnyProvider::Chat(ChatProvider::new(client, key)))
-        }
-    }
+        ProviderKind::Anthropic => AnyProvider::Anthropic(AnthropicProvider::new(client, key)),
+        ProviderKind::OpenaiChat => AnyProvider::Chat(ChatProvider::new(client, key)),
+    })
 }
 
 /// Loads `.state/meta.json`, or initializes the state of a directory that holds only
@@ -2383,6 +2377,14 @@ impl Agent {
             // After the save, which would overwrite an edit that an event handler makes.
             self.report_lost_images(lost);
             saved?;
+            // The history can be edited and messages can come in during the wait, so this starts
+            // anew after it.
+            if !self.is_ready() {
+                self.report_model_call(true);
+                self.wait_until_ready().await;
+                self.report_model_call(false);
+                continue;
+            }
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
@@ -2422,16 +2424,16 @@ impl Agent {
                 );
                 let sent_item_count = self.store.items.len();
                 let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
+                self.report_model_call(true);
+                // Not a part of the call. There is nothing to wait for any more, but the client may
+                // not be built yet, which can fail.
+                let ready = self.provider.ready(&self.cancel).await;
                 let started = Instant::now();
-                let model_calls = self.model_calls.clone();
-                let report_call = |starts| {
-                    if let Some(f) = &model_calls {
-                        f(starts);
-                    }
+                let retried = match ready {
+                    Ok(()) => self.call_model(false).await,
+                    Err(e) => Ok(Retried::not_sent(e)),
                 };
-                report_call(true);
-                let retried = self.call_model(false).await;
-                report_call(false);
+                self.report_model_call(false);
                 let retried = retried?;
                 let times = CallTimes {
                     trace_before,
@@ -2875,8 +2877,12 @@ impl Agent {
         cost_usd: &mut Option<f64>,
     ) -> Result<Result<(Vec<Value>, String), SavepointOutcome>, AgentError> {
         let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
+        let ready = self.provider.ready(&self.cancel).await;
         let started = Instant::now();
-        let retried = self.call_model(true).await?;
+        let retried = match ready {
+            Ok(()) => self.call_model(true).await?,
+            Err(e) => Retried::not_sent(e),
+        };
         let times = CallTimes {
             trace_before,
             latency_s: started.elapsed().as_secs_f64(),
@@ -2919,6 +2925,9 @@ impl Agent {
         text: &str,
         limit: Option<Duration>,
     ) -> Result<Result<Aside, ModelError>, AgentError> {
+        if let Err(e) = self.provider.ready(&self.cancel).await {
+            return Ok(Err(e));
+        }
         let meta_path = self.session.meta_path();
         // As in `call_model`: its usage is never silently missing.
         self.session.meta.settle_usage(false);
@@ -3401,6 +3410,25 @@ impl Agent {
 
     // ----- helpers -----
 
+    /// Whether a request would not wait for the certificates of the system.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.provider.is_ready()
+    }
+
+    /// Waits until [`Agent::is_ready`], or until the turn is cancelled. Whatever depends on the
+    /// time, the history, or the queue is to be looked at after this.
+    pub(crate) async fn wait_until_ready(&self) {
+        // The request reports an error.
+        let _ = self.provider.ready(&self.cancel).await;
+    }
+
+    /// See [`AgentBuilder::on_model_call`].
+    fn report_model_call(&self, starts: bool) {
+        if let Some(f) = &self.model_calls {
+            f(starts);
+        }
+    }
+
     pub(crate) fn event(&self, event: AgentEvent) {
         if let Some(sink) = &self.events {
             sink(event);
@@ -3440,7 +3468,7 @@ impl Agent {
     async fn call_model(
         &mut self,
         single_request: bool,
-    ) -> Result<crate::providers::retry::Retried<NormalizedResponse>, AgentError> {
+    ) -> Result<Retried<NormalizedResponse>, AgentError> {
         // Still pending: the previous call was dropped before it returned.
         self.session.meta.settle_usage(false);
         self.session.meta.usage_pending = true;
@@ -5406,7 +5434,7 @@ mod tests {
         let switch = |s: &Crashable, arm: &dyn Fn()| {
             let mut agent = s.open(false, None)?;
             agent.start()?;
-            let client = build_client("http://127.0.0.1:1")?;
+            let client = LazyClient::new("http://127.0.0.1:1");
             let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
             arm();
             agent.switch_api(ProviderKind::Anthropic, provider)
@@ -5832,7 +5860,7 @@ mod tests {
     }
 
     fn switch_to_anthropic(agent: &mut Agent) -> Result<(), AgentError> {
-        let client = build_client("http://127.0.0.1:1").unwrap();
+        let client = LazyClient::new("http://127.0.0.1:1");
         let provider = AnyProvider::Anthropic(AnthropicProvider::new(client, None));
         agent.switch_api(ProviderKind::Anthropic, provider)
     }
@@ -6685,7 +6713,7 @@ mod tests {
             let mut cfg = Config::defaults(false);
             cfg.auth = "none".into();
             cfg.workdir = session.root.path().to_path_buf();
-            let client = build_client("http://127.0.0.1:1").unwrap();
+            let client = LazyClient::new("http://127.0.0.1:1");
             if undo_fails {
                 failpoint::arm(None, 0);
             }

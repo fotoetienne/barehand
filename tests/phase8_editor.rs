@@ -36,6 +36,8 @@ const CURSOR_ON: &str = "\x1b[?25h";
 /// The label of the prompt during a turn: the spinner, the phase, the time, and the queue.
 const TURN_LABEL: &str = "([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?(working|waiting for model|thinking|writing|running|retrying) \
                      ([0-9]+h [0-9]+m|([0-9]+m )?[0-9]+s)( \\| [0-9]+ queued)?";
+/// The pipe in the folder of an [`Env`] that stands for the certificates of the system.
+const CERTIFICATES: &str = "certificates";
 const COLUMNS: u16 = 80;
 const ROWS: u16 = 24;
 
@@ -207,6 +209,10 @@ impl Env {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
+        if self.path(CERTIFICATES).exists() {
+            cmd.env("SSL_CERT_FILE", self.path(CERTIFICATES));
+            cmd.env_remove("SSL_CERT_DIR");
+        }
         // SAFETY: signal, setsid, and ioctl are async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
@@ -254,6 +260,27 @@ impl Env {
             out,
             screen,
         }
+    }
+
+    /// From now on, a process that loads the certificates of the system waits until
+    /// [`Env::release_certificates`] is called, once for each time that it loads them.
+    fn hold_certificates(&self) {
+        let path = self.path(CERTIFICATES);
+        let path = std::ffi::CString::new(path.into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    async fn release_certificates(&self) {
+        let path = self.path(CERTIFICATES);
+        let (done, written) = tokio::sync::oneshot::channel();
+        // Blocks until a process opens it to read. The runtime would wait for a thread of its own.
+        std::thread::spawn(move || {
+            let pem = include_bytes!("fixtures/test_root.pem");
+            let _ = done.send(std::fs::write(path, pem));
+        });
+        let written = tokio::time::timeout(Duration::from_secs(30), written).await;
+        written.expect("nobody loads them").unwrap().unwrap();
     }
 
     /// Text of the last user message in request `n`.
@@ -4011,6 +4038,263 @@ async fn a_cancelled_turn_does_not_notify() {
     term.keys("again\r");
     term.prompt(3).await;
     assert_eq!(term.output().matches(BELL).count(), 1);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+// ----- the certificates of the system -----
+
+/// The second load would wait forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_request_waits_for_the_certificates_and_the_prompt_does_not() {
+    let replies = vec![
+        say("first reply"),
+        say("second reply"),
+        Reply::sse("anthropic_text.sse"),
+    ];
+    let env = Env::new(replies, json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello");
+    term.shows("hello").await;
+    term.keys("\r");
+    term.phase("waiting for model", 0).await;
+    // The turn does not block anything else.
+    term.keys("a draft");
+    term.shows("a draft").await;
+    assert_eq!(env.server.request_count(), 0);
+    env.release_certificates().await;
+    term.shows("first reply").await;
+    assert!(env.user_text(0).ends_with("hello"));
+    term.prompt(2).await;
+    term.keys(CTRL_C);
+
+    term.prompt(3).await;
+    term.keys("/new\r");
+    term.next_session(2).await;
+    term.keys("again\r");
+    term.prompt(5).await;
+    term.shows("second reply").await;
+    let switch = "/model anthropic claude-opus-5-6 --api-key-env BH_TEST_API_KEY --api-base";
+    term.keys(&format!("{switch} {}\r", env.server.root()));
+    term.prompt_after("claude-opus-5-6 (anthropic)").await;
+    term.keys("to another provider\r");
+    term.prompt(7).await;
+    term.shows("Hello, world.").await;
+    let requests = env.server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].header("anthropic-version").is_some());
+    term.keys("/new\r");
+    term.next_session(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_and_ctrl_d_do_not_wait_for_the_certificates() {
+    let env = Env::new(vec![], json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.phase("waiting for model", 0).await;
+    term.keys(CTRL_C);
+    term.shows("interrupted; the session can be resumed").await;
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 0);
+    assert_usage_is_complete(&only_meta(&env));
+}
+
+fn only_session(env: &Env) -> PathBuf {
+    let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+    let mut dirs: Vec<PathBuf> = sessions.map(|e| e.unwrap().path()).collect();
+    assert_eq!(dirs.len(), 1);
+    dirs.remove(0)
+}
+
+/// The `meta.json` of the only session.
+fn only_meta(env: &Env) -> Value {
+    let meta = std::fs::read(only_session(env).join(".state/meta.json")).unwrap();
+    serde_json::from_slice(&meta).unwrap()
+}
+
+/// Nothing was sent, so nothing may be missing from the cost.
+fn assert_usage_is_complete(meta: &Value) {
+    assert_eq!(meta["usage_complete"], true, "{meta}");
+    assert_ne!(meta["usage_pending"], true, "{meta}");
+}
+
+/// The summary is a request of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_during_compact_does_not_wait_for_the_certificates() {
+    let replies = vec![say(&"word ".repeat(4_000)), say("short")];
+    let config = json!({"compaction": {"keep_recent_tokens": 100}});
+    let env = Env::new(replies, config).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("one\r");
+    term.prompt(2).await;
+    term.keys("two\r");
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    env.hold_certificates();
+    let term = env.spawn_as(r#"run "$@" --continue; code=$?"#);
+    term.prompt(1).await;
+    term.keys("/compact\r");
+    term.shows("writing a summary; Ctrl-C stops it").await;
+    term.keys(CTRL_C);
+    term.shows("stopped; the conversation is unchanged").await;
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 2);
+    assert_usage_is_complete(&only_meta(&env));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_ends_a_headless_run_that_waits_for_the_certificates() {
+    let env = Env::new(vec![], json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn_as(r#"run "$@" -p hi --json; code=$?"#);
+    // From then on, signals are handled.
+    term.shows("session_start").await;
+    env.kill(libc::SIGTERM);
+    wait_until("the exit code", &term, || env.read("code").ends_with('\n')).await;
+    assert_eq!(env.read("code"), "143\n");
+    assert_eq!(env.server.request_count(), 0);
+    let meta = only_meta(&env);
+    assert_eq!(meta["status"], "interrupted");
+    assert_usage_is_complete(&meta);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_key_is_reported_without_the_certificates() {
+    for args in [r#""$@""#, r#""$@" -p hi"#] {
+        let env = Env::new(vec![], json!({})).await;
+        env.hold_certificates();
+        let term = env.spawn_as(&format!("unset BH_TEST_API_KEY; run {args}; code=$?"));
+        wait_until("the exit code", &term, || env.read("code").ends_with('\n')).await;
+        assert_eq!(env.read("code"), "1\n");
+        assert!(term.output().contains("BH_TEST_API_KEY"));
+    }
+}
+
+/// The request has what is there when the wait is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_and_a_message_during_the_wait_for_the_certificates_are_sent() {
+    let env = Env::new(vec![say("done")], json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("REMOVED\r");
+    term.phase("waiting for model", 0).await;
+    let transcript = only_session(&env).join("transcript.json");
+    let text = std::fs::read_to_string(&transcript).unwrap();
+    assert!(text.contains("REMOVED"));
+    std::fs::write(&transcript, text.replace("REMOVED", "EDITED")).unwrap();
+    term.keys("typed later\r");
+    term.shows("1 queued").await;
+    env.release_certificates().await;
+    term.shows("done").await;
+    let sent = env.server.requests()[0].json().to_string();
+    assert!(!sent.contains("REMOVED"), "{sent}");
+    assert!(
+        sent.contains("EDITED") && sent.contains("typed later"),
+        "{sent}"
+    );
+    term.prompt(2).await;
+    assert_eq!(env.server.request_count(), 1);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_savepoint_is_asked_for_if_the_cache_expires_before_the_certificates_are_there() {
+    let env = Env::new(
+        vec![say_with(10, "first"), say_with(10, "never")],
+        json!({
+            "prompt_cache_retention": "24h",
+            "resume_fresh_tokens": 5,
+            "resume_fresh_tokens_with_savepoint": 5,
+            "auto_savepoint": true,
+            "savepoint_lead": 60,
+        }),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    env.hold_certificates();
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_secs_f64()
+    };
+    // The savepoint is due at once. It takes 15 s, which are left for the first part of this.
+    let too_late = now() + 15.0;
+    let mut meta = only_meta(&env);
+    let turn = meta["turn"].clone();
+    meta["last_call_ts"] = json!(too_late + 15.0 - 86_400.0);
+    let session = only_session(&env);
+    std::fs::write(session.join(".state/meta.json"), meta.to_string()).unwrap();
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    term.shows("writing a savepoint").await;
+    while now() < too_late {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    env.release_certificates().await;
+    let journal = session.join("log/journal.jsonl");
+    wait_until("the check", &term, || {
+        let journal = std::fs::read_to_string(&journal).unwrap();
+        journal.contains(r#""stopped_by":"cache_not_warm""#)
+    })
+    .await;
+    assert_eq!(env.server.request_count(), 1);
+    assert_eq!(only_meta(&env)["turn"], turn);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// In a session whose cache is warm, the wait comes before the choice between it and a fresh one.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_during_the_wait_for_the_certificates_gives_the_message_back() {
+    let config = json!({"prompt_cache_retention": "24h", "resume_fresh_tokens": 5});
+    let env = Env::new(vec![say_with(10, "first"), say("second")], config).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    env.hold_certificates();
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    term.prompt(1).await;
+    term.keys("again\r");
+    term.shows("loading the certificates of the system").await;
+    term.keys(CTRL_C);
+    term.prompt_after("stopped; the message was not sent").await;
+    // The label about the cache is on the same line.
+    wait_until("the message at the prompt", &term, || {
+        let lines = term.lines();
+        let last = lines.iter().rfind(|l| !l.is_empty());
+        last.is_some_and(|l| l.starts_with("> again"))
+    })
+    .await;
+    assert_eq!(env.server.request_count(), 1);
+    // The next try works.
+    env.release_certificates().await;
+    term.keys("\r");
+    term.prompt(3).await;
+    assert!(env.user_text(1).ends_with("again"));
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }

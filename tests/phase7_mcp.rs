@@ -4,6 +4,7 @@
 #[path = "support/mock_server.rs"]
 mod mock_server;
 
+use std::fs::OpenOptions;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -1233,6 +1234,33 @@ async fn a_session_is_ended_also_if_the_handshake_fails() {
         assert_eq!(seen[2].header("mcp-protocol-version"), None);
     });
     futures_util::future::join_all(runs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_ends_the_wait_for_the_certificates() {
+    let server = HttpServer::start(modern).await;
+    let env = Env::new(json!({"web": server.settings()}));
+    env.store("TOKEN", "t0ken").await;
+    let pipe = env.path("certificates");
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut command = env.command(&["mcp", "tools", "web"]);
+    command
+        .env("SSL_CERT_FILE", &pipe)
+        .env_remove("SSL_CERT_DIR");
+    let child = command.process_group(0).spawn().unwrap();
+    // Opened once the process has opened it to read, which gets nothing while this is open. The
+    // runtime would wait for a thread of its own.
+    let (done, open) = tokio::sync::oneshot::channel();
+    std::thread::spawn(|| done.send(OpenOptions::new().write(true).open(pipe)));
+    let open = tokio::time::timeout(Duration::from_secs(30), open).await;
+    let _held = open.expect("nobody loads them").unwrap().unwrap();
+    kill_group(&child, libc::SIGINT);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(out.status.code(), Some(128 + libc::SIGINT), "{out:?}");
+    assert_eq!(out.stderr, b"barehand: interrupted\n");
+    assert!(server.take().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

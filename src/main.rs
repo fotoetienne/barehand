@@ -21,7 +21,9 @@ use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::extensions::mcp;
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::StreamEvent;
-use barehand::providers::client::{RootSource, build_client_with_diagnostics};
+use barehand::providers::client::{
+    RootSource, build_client_with_diagnostics, load_roots, preload_roots,
+};
 use barehand::resume::ColdPolicy;
 use barehand::{Agent, AgentBuilder, PromptOverride, Session, SessionStatus};
 use clap::{Parser, Subcommand};
@@ -919,6 +921,10 @@ fn build_agent(cli: &Cli, home: &Path, events: &Events) -> Result<Headless, Stri
         e.to_string()
     })?;
     if let Some(policy) = policy {
+        if matches!(policy, ColdPolicy::Auto | ColdPolicy::Fail) {
+            // The cache could expire while the request waits for them.
+            load_roots();
+        }
         let fresh_held = events.clone().map(|w| Held::new(w, true));
         let fresh = agent.continue_if_cold(policy, |b| {
             let task = cli.prompt.clone().unwrap_or_default();
@@ -1405,6 +1411,8 @@ fn main() {
         say("--rpc reads commands from another program, but stdin is a terminal");
         std::process::exit(1);
     }
+    // The slowest part of the start on macOS. The first request waits for it, not the prompt.
+    preload_roots();
     if cli.prompt.is_none() && cli.session.is_none() {
         std::process::exit(run_interactive(cli));
     }

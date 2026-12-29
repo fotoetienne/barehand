@@ -339,12 +339,25 @@ async fn run_session(opts: Options, mut client: Client, signals: &mut Signals) -
         // That process died during a turn, which nobody is running now.
         let _ = agent.set_idle();
     }
+    let mut resuming = Resuming::new(opts.cold, ColdPolicy::Reopen, &agent, forked);
+    // Before `ready`, because a client does not expect a command to wait for this.
+    while resuming.waits_first(&agent) {
+        let stopped = tokio::select! {
+            biased;
+            sig = signals.next() => Some(sig),
+            () = agent.wait_until_ready() => None,
+        };
+        // No turn to cancel for a `SIGINT`.
+        if let Some(sig) = stopped.filter(|sig| *sig != Sig::Int) {
+            let exit_code = terminate(&mut agent, sig);
+            return End::saved(&client, agent, exit_code);
+        }
+    }
     client.out.write(&RpcEvent::Ready {
         protocol: PROTOCOL,
         workdir: &agent.config().workdir.to_string_lossy(),
         status: agent.meta().status,
     });
-    let mut resuming = Resuming::new(opts.cold, ColdPolicy::Reopen, &agent, forked);
 
     loop {
         let input = match next_input(signals, &mut client).await {

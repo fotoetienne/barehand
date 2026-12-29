@@ -24,9 +24,10 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::print_result;
 use crate::events::try_eprintln;
+use crate::providers::client::roots_loaded;
 use crate::session::{collapse_newlines, cut};
 use client::{Client, Failure, Request};
-use settings::{Secrets, Server};
+use settings::{Secrets, Server, Transport};
 
 pub use settings::is_variable_name;
 pub use stdio::{WATCH_ARG, watch};
@@ -162,13 +163,22 @@ async fn exchange(server: &Server, request: &Request<'_>) -> Outcome {
         Ok(interrupted) => interrupted,
         Err(e) => return Outcome::Failed(format!("cannot watch for signals: {e}")),
     };
+    tokio::pin!(interrupted);
+    if matches!(server.transport, Transport::Http { .. }) {
+        // Before the time of the server starts to count.
+        tokio::select! {
+            biased;
+            signal = &mut interrupted => return Outcome::Interrupted(signal),
+            () = roots_loaded() => {}
+        }
+    }
     let mut client = match Client::new(server) {
         Ok(client) => client,
         Err(e) => return Outcome::Failed(e),
     };
     let outcome = tokio::select! {
         biased;
-        signal = interrupted => Outcome::Interrupted(signal),
+        signal = &mut interrupted => Outcome::Interrupted(signal),
         // Before the answer: a server that never stops sending could keep it from being looked at.
         () = tokio::time::sleep(server.timeout) => {
             Outcome::Failed(client.explain(&Failure::Timeout))

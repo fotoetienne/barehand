@@ -209,6 +209,30 @@ impl AnyProvider {
         }
     }
 
+    fn client(&self) -> &client::LazyClient {
+        match self {
+            Self::Responses(p) => p.client(),
+            Self::Anthropic(p) => p.client(),
+            Self::Chat(p) => p.client(),
+        }
+    }
+
+    /// Whether [`Self::ready`] has nothing to wait for.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.client().is_ready()
+    }
+
+    /// Waits until a request does not have to wait for the certificates of the system. Fails if
+    /// `cancel` comes first, or if the client cannot be built: then no request can be sent.
+    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> Result<(), ModelError> {
+        let client = self.client();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ModelError::cancelled()),
+            client = client.get() => client.map(drop),
+        }
+    }
+
     /// Send one request through the retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
         self.send_with(ctx, false).await

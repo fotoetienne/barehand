@@ -11,7 +11,7 @@ use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER, USER_AGENT};
 use serde_json::{Map, Value, json};
 
-use super::client::is_loopback_api_base;
+use super::client::{LazyClient, is_loopback_api_base};
 use super::responses::{ContentKind, content_kind, within};
 use super::retry::{
     Observer, ResponseStarted, Retried, parse_retry_after, retry_after_ms_from_body, run_with_retry,
@@ -48,7 +48,7 @@ const CHARS_PER_TOKEN: usize = 4;
 const MIN_BUDGET_TOKENS: u64 = 1024;
 
 pub struct AnthropicProvider {
-    client: reqwest::Client,
+    client: LazyClient,
     credentials: Credentials,
     /// Instead of the address of Vertex AI.
     #[cfg(test)]
@@ -62,19 +62,19 @@ enum Credentials {
 }
 
 impl AnthropicProvider {
-    pub fn new(client: reqwest::Client, api_key: Option<String>) -> Self {
+    pub fn new(client: impl Into<LazyClient>, api_key: Option<String>) -> Self {
         Self {
-            client,
+            client: client.into(),
             credentials: Credentials::ApiKey(api_key),
             #[cfg(test)]
             vertex_base: None,
         }
     }
 
-    /// For Claude on Vertex AI. Finds the Google credentials, but sends nothing. `client` must be
-    /// from [`super::client::build_client`], because it must not follow a redirect with the
+    /// For Claude on Vertex AI. Finds the Google credentials, but sends nothing. `client` must
+    /// be one that [`LazyClient::new`] made, because it must not follow a redirect with the
     /// access token.
-    pub(crate) fn vertex(client: reqwest::Client) -> Result<Self, AuthError> {
+    pub(crate) fn vertex(client: LazyClient) -> Result<Self, AuthError> {
         let google = GoogleAuth::new(client.clone())?;
         Ok(Self {
             client,
@@ -87,7 +87,7 @@ impl AnthropicProvider {
     /// Takes the server at `base` for both Vertex AI and Google's token endpoint (at `/token`).
     #[cfg(test)]
     pub(crate) fn vertex_for_test(credentials: std::path::PathBuf, base: &str) -> Self {
-        let client = super::client::build_client(base).unwrap();
+        let client = LazyClient::new(base);
         let token_url = format!("{base}/token");
         let google = GoogleAuth::for_test(client.clone(), credentials, token_url);
         Self {
@@ -123,6 +123,10 @@ impl AnthropicProvider {
             return invalid("this is not an address of Vertex AI".to_string());
         }
         Ok(url)
+    }
+
+    pub(crate) fn client(&self) -> &LazyClient {
+        &self.client
     }
 
     /// Send one request through the unified retry loop.
@@ -228,11 +232,9 @@ impl AnthropicProvider {
         // A new token was asked for after an HTTP 401. That is done once, whatever else a retry is for.
         let mut renewed = false;
         run_with_retry(&retry_cfg, observer, &cancel, async |started| {
+            let client = self.client.get().await?;
             let request = |token: Option<&Token>| {
-                let mut req = self
-                    .client
-                    .post(&url)
-                    .header(CONTENT_TYPE, "application/json");
+                let mut req = client.post(&url).header(CONTENT_TYPE, "application/json");
                 if token.is_none() {
                     // Vertex AI has it in the body.
                     req = req.header("anthropic-version", ANTHROPIC_VERSION);
