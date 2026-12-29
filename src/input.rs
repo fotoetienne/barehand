@@ -12,16 +12,16 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crossterm::event::{self, Event};
 use nu_ansi_term::Style;
 use reedline::{
-    Color, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
-    KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
-    ReedlineMenu, ReedlineRawEvent, Signal, StyledText, default_emacs_keybindings,
-    kitty_protocol_available,
+    Color, Completer, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History,
+    HistoryItem, KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline,
+    ReedlineEvent, ReedlineMenu, ReedlineRawEvent, Signal, StyledText, Suggestion,
+    default_emacs_keybindings, kitty_protocol_available,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::activity::Activity;
 use crate::attach;
 use crate::cli::{Sig, Signals};
 use crate::complete::{self, Completion, CompletionList};
@@ -296,14 +297,20 @@ impl Input {
     /// if there is no editor, if it draws elsewhere because stderr is not the terminal on stdout, or if
     /// this process is in the background, where using the terminal would stop it.
     /// [`Input::end_type_ahead`] comes after it.
-    pub(crate) fn type_ahead(&mut self, printer: &Printer, label: &str) -> Option<TypeAhead> {
+    ///
+    /// The label of the prompt is that of `activity`, which can change it at any time.
+    pub(crate) fn type_ahead(
+        &mut self,
+        printer: &Printer,
+        activity: Arc<Activity>,
+    ) -> Option<TypeAhead> {
         let usable = self.look.terminal && same_terminal() && in_foreground() && !hung_up();
         if usable && matches!(self.source, Source::Editor(_)) {
             // If it fails, so does the editor.
             let _ = self.hold_keys();
         }
         let ahead = match &mut self.source {
-            Source::Editor(e) if usable => e.type_ahead(printer, label).ok(),
+            Source::Editor(e) if usable => e.type_ahead(printer, activity).ok(),
             _ => None,
         };
         if ahead.is_none() {
@@ -785,8 +792,11 @@ pub(crate) struct Control {
     wake: Arc<AtomicBool>,
     /// The thread is to end. Otherwise it only draws the prompt again after a wake-up.
     stopping: AtomicBool,
-    /// Shown at the right end of the line with the prompt for a message.
+    /// Shown at the right end of the line with the prompt for a message, except during a turn.
     label: Mutex<String>,
+    /// Has the label during a turn.
+    activity: Mutex<Option<Arc<Activity>>>,
+    drawn_label: Mutex<DrawnLabel>,
     /// The user searches the history. Waking `reedline` would end that.
     searching: AtomicBool,
     /// The prompt for a message is on the screen, and no message was entered yet.
@@ -872,8 +882,45 @@ impl Control {
         self.waiting.load(Ordering::SeqCst) && stdin_events() & libc::POLLIN == 0
     }
 
-    /// Changes the label, also while the user types. During a history search it shows with the
-    /// next key.
+    /// What the label is now.
+    fn current_label(&self) -> String {
+        if self.in_turn.load(Ordering::SeqCst) {
+            let activity = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(activity) = &*activity {
+                return activity.label();
+            }
+        }
+        let label = self.label.lock();
+        label.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn drawn_label(&self) -> MutexGuard<'_, DrawnLabel> {
+        self.drawn_label
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// During a turn, brings the label on the screen up to date, and touches nothing else there.
+    /// Only for the thread with the editor, while that waits for keys: the terminal has one place to
+    /// save the cursor, which `reedline` uses too.
+    fn redraw_label(&self) {
+        if !self.in_turn.load(Ordering::SeqCst) || self.is_stopping() {
+            return;
+        }
+        // Another process may have stopped this one, and the shell has the terminal now.
+        if !in_foreground() {
+            return;
+        }
+        let update = self
+            .drawn_label()
+            .update(&self.current_label(), terminal_size());
+        if let Some(update) = update {
+            write_stdout(update.as_bytes());
+        }
+    }
+
+    /// Changes the label between turns, also while the user types. During a history search it shows
+    /// with the next key.
     pub(crate) fn set_label(&self, text: &str) {
         let mut label = self.label.lock().unwrap_or_else(PoisonError::into_inner);
         if *label != text {
@@ -882,6 +929,126 @@ impl Control {
                 self.wake.store(true, Ordering::SeqCst);
             }
         }
+    }
+}
+
+/// Where the label is on the screen, for [`Control::redraw_label`].
+#[derive(Default)]
+struct DrawnLabel {
+    /// From the highlighter, which is called before each draw of the draft. The draw that follows
+    /// takes it, so one without the draft, as in a history search, has none.
+    next: Option<DraftShape>,
+    /// `None` if the last draw had no draft, or one for which the row of the label is not certain.
+    draft: Option<DraftShape>,
+    /// The label on the screen. Empty if it was hidden.
+    text: String,
+}
+
+/// How a draft is laid out on the screen.
+struct DraftShape {
+    /// The columns and rows of the terminal.
+    size: (usize, usize),
+    /// How many rows it takes, wrapped ones included.
+    rows: usize,
+    /// How many rows the cursor is below the one with the marker.
+    cursor_row: usize,
+    /// The columns that the marker and the first line take.
+    first_line: usize,
+    /// `reedline` counts fewer rows than the terminal needs, because a wide character is not split at
+    /// the edge. What it draws behind the cursor can then scroll the screen after it has saved where
+    /// the cursor is, which ends up in another row of the draft.
+    may_scroll: bool,
+}
+
+impl DraftShape {
+    fn new(text: &str, cursor: usize, size: (usize, usize)) -> Self {
+        let first_line = text.split('\n').next().unwrap_or_default();
+        let rows = rows_with("", text, size.0);
+        Self {
+            size,
+            rows,
+            may_scroll: cursor < text.len() && rows != editor_rows(text, size.0),
+            cursor_row: rows_with("", &text[..cursor], size.0) - 1,
+            first_line: MARKER.width() + mask_controls(first_line).width(),
+        }
+    }
+
+    /// The column where `label` starts, or `None` if `reedline` hides it next to this draft.
+    fn label_column(&self, label: &str) -> Option<usize> {
+        let column = self.size.0.saturating_sub(label.width());
+        (!label.is_empty() && self.first_line <= column).then_some(column)
+    }
+}
+
+impl DrawnLabel {
+    /// A draft of this shape is about to be drawn. What was known before is over also if a prompt
+    /// without a label follows, as [`Blank`].
+    fn draws(&mut self, draft: DraftShape) {
+        *self = Self {
+            next: Some(draft),
+            ..Self::default()
+        };
+    }
+
+    /// The prompt is drawn with `label`, and with `above` over the line with the marker.
+    fn drawn(&mut self, label: &str, above: &str) {
+        self.draft = self.next.take().filter(|draft| {
+            let columns = draft.size.0;
+            let rows = rows_with(above, "", columns);
+            // If `reedline` counts fewer, such as for the line of a tool call that wraps, it draws
+            // its label in a row above the one with the marker.
+            let counted: usize = sanitize(&format!("{above}{MARKER}"))
+                .split('\n')
+                .map(|line| line.width().div_ceil(columns).max(1))
+                .sum();
+            rows == counted && rows - 1 + draft.rows < draft.size.1 && !draft.may_scroll
+        });
+        self.text.clear();
+        if let Some(draft) = &self.draft
+            && draft.label_column(label).is_some()
+        {
+            self.text.push_str(label);
+        }
+    }
+
+    /// What puts `label` in the place of the one on the screen, and the cursor back to where it is.
+    /// `None` if there is nothing to do, or it is not known where the label is: the next draw of the
+    /// prompt corrects it then.
+    fn update(&mut self, label: &str, size: (usize, usize)) -> Option<String> {
+        let draft = self.draft.as_ref().filter(|draft| draft.size == size)?;
+        // Hidden like in a draw of the prompt, rather than left there with a time that stands still.
+        let label = draft.label_column(label).map_or("", |_| label);
+        if label == self.text {
+            return None;
+        }
+        let width = label.width().max(self.text.width());
+        let up = match draft.cursor_row {
+            0 => String::new(),
+            n => format!("\x1b[{n}A"),
+        };
+        let column = size.0 - width + 1;
+        self.text = label.to_string();
+        // Spaces take the place of what is left of a longer label.
+        let blank = " ".repeat(width - label.width());
+        Some(format!("\x1b7{up}\x1b[{column}G{blank}{label}\x1b8"))
+    }
+}
+
+/// Redraws the label while a turn runs. It is no completer: `reedline` asks one on each pass of its
+/// loop, about every 100 ms, whether matches are on their way, and that is the only thing it calls
+/// there without a price. After a call of `with_idle_callback`, it asks the terminal where the cursor
+/// is before it shows the next key, and a break signal draws the whole prompt again.
+struct LabelTick(Arc<Control>);
+
+impl Completer for LabelTick {
+    /// [`CompletionList`] finds the matches itself.
+    fn complete(&mut self, _: &str, _: usize) -> Vec<Suggestion> {
+        Vec::new()
+    }
+
+    fn has_pending(&mut self) -> bool {
+        self.0.redraw_label();
+        false
     }
 }
 
@@ -998,10 +1165,17 @@ impl Editor {
     }
 
     /// See [`Input::type_ahead`].
-    fn type_ahead(&mut self, printer: &Printer, label: &str) -> std::io::Result<TypeAhead> {
+    fn type_ahead(
+        &mut self,
+        printer: &Printer,
+        activity: Arc<Activity>,
+    ) -> std::io::Result<TypeAhead> {
         let guard = TerminalGuard::new()?;
         let control = self.control.clone();
-        control.set_label(label);
+        *control
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(activity);
         control.reset();
         control.late_interrupt.store(false, Ordering::SeqCst);
         control.start_turn(CancellationToken::new());
@@ -1237,10 +1411,6 @@ impl TypeAhead {
         release_keys();
     }
 
-    pub(crate) fn set_label(&self, text: &str) {
-        self.control.set_label(text);
-    }
-
     /// Puts the text of a message that was not sent back into the prompt, once that is empty and
     /// something is printed.
     pub(crate) fn give_back(&self, text: String) {
@@ -1363,11 +1533,15 @@ fn build_editor(
         .with_edit_mode(Box::new(Keys {
             emacs: Emacs::new(keys),
             separator: separator.clone(),
-            control,
+            control: control.clone(),
             after_tab: false,
         }))
         .with_break_signal(wake)
-        .with_highlighter(Box::new(BoldText { separator }))
+        .with_highlighter(Box::new(BoldText {
+            separator,
+            control: control.clone(),
+        }))
+        .with_completer(Box::new(LabelTick(control)))
         // Without colors, `reedline` removes what the highlighter adds.
         .with_ansi_colors(look.styled)
         // The default background can be as light as the text.
@@ -1463,7 +1637,7 @@ fn read_ahead(
         }
         let signal = editor.read_line(prompt);
         match signal.map_err(|e| failed(e, &editor))? {
-            // The label or the line of a tool call changed. The prompt is drawn over the old one.
+            // The line of a tool call changed. The prompt is drawn over the old one.
             Signal::ExternalBreak(_) if !control.is_stopping() && !above.has_lines() => {}
             Signal::ExternalBreak(_) => {
                 editor = take_down(editor, prompt, control)?;
@@ -1718,10 +1892,14 @@ impl EditMode for Keys {
 /// Makes the text bold, so a submitted message stands out from the output around it.
 struct BoldText {
     separator: Option<Arc<Separator>>,
+    /// Learns how the draft is laid out.
+    control: Arc<Control>,
 }
 
 impl Highlighter for BoldText {
-    fn highlight(&self, text: &str, _cursor: usize) -> StyledText {
+    fn highlight(&self, text: &str, cursor: usize) -> StyledText {
+        let shape = DraftShape::new(text, cursor, terminal_size());
+        self.control.drawn_label().draws(shape);
         // Called before the prompt is drawn.
         if let Some(separator) = &self.separator {
             let fills = fills_screen(text);
@@ -1807,7 +1985,11 @@ impl IndentedPrompt {
 
 /// The rows of a prompt with `above` over the line with the marker.
 fn prompt_rows(above: &str, text: &str) -> usize {
-    let columns = terminal_width();
+    rows_with(above, text, terminal_width())
+}
+
+/// [`prompt_rows`] on a terminal with this many columns.
+fn rows_with(above: &str, text: &str, columns: usize) -> usize {
     let text = mask_controls(text).replace('\n', &format!("\n{INDENT}"));
     sanitize(&format!("{above}{MARKER}{text}"))
         .split('\n')
@@ -1836,10 +2018,14 @@ impl Prompt for IndentedPrompt {
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
-        self.label.as_ref().map_or(Cow::Borrowed(""), |control| {
-            let label = control.label.lock();
-            Cow::Owned(label.unwrap_or_else(PoisonError::into_inner).clone())
-        })
+        let Some(control) = &self.label else {
+            return Cow::Borrowed("");
+        };
+        let label = control.current_label();
+        // What `render_prompt_left`, which is called first, has returned.
+        let above = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        control.drawn_label().drawn(&label, &above);
+        Cow::Owned(label)
     }
 
     /// Next to the marker, not on the line with the separator.
@@ -2396,6 +2582,73 @@ mod tests {
     }
 
     #[test]
+    fn the_label_is_replaced_where_it_is() {
+        let size = (20, 5);
+        let drawn = |text: &str, cursor: usize, label: &str, above: &str| {
+            let mut drawn = DrawnLabel::default();
+            drawn.draws(DraftShape::new(text, cursor, size));
+            drawn.drawn(label, above);
+            drawn
+        };
+        let mut label = drawn("ab", 2, "run 9s", "");
+        assert_eq!(label.update("run 9s", size), None);
+        let longer = Some("\x1b7\x1b[14Grun 10s\x1b8".to_string());
+        assert_eq!(label.update("run 10s", size), longer);
+        let shorter = Some("\x1b7\x1b[14G    end\x1b8".to_string());
+        assert_eq!(label.update("end", size), shorter);
+        // The terminal has another size, or the next draw has no draft.
+        assert_eq!(label.update("run", (30, 5)), None);
+        label.drawn("run", "");
+        assert_eq!(label.update("end", size), None);
+        // The next prompt has no label.
+        let mut label = drawn("ab", 2, "run", "");
+        label.draws(DraftShape::new("", 0, size));
+        assert_eq!(label.update("end", size), None);
+
+        // The cursor is in the second row of a wrapped line below the marker.
+        let text = format!("ab\n{}", "x".repeat(25));
+        let mut label = drawn(&text, text.len(), "one", "");
+        let update = Some("\x1b7\x1b[2A\x1b[18Gtwo\x1b8".to_string());
+        assert_eq!(label.update("two", size), update);
+
+        // One that has no room any more is removed, as in a draw of the prompt, and comes back.
+        let text = "x".repeat(12);
+        let mut label = drawn(&text, 12, "run 9s", "");
+        let gone = Some("\x1b7\x1b[15G      \x1b8".to_string());
+        assert_eq!(label.update("run 10s", size), gone);
+        assert_eq!(label.update("run 11s", size), None);
+        let back = Some("\x1b7\x1b[18Gend\x1b8".to_string());
+        assert_eq!(label.update("end", size), back);
+
+        // `reedline` counts two rows and the terminal needs three, which matters for what is behind
+        // the cursor.
+        let text = format!("a\nx{}x", "日".repeat(18));
+        assert_eq!((rows_with("", &text, 20), editor_rows(&text, 20)), (4, 3));
+        assert_eq!(drawn(&text, 3, "one", "").update("two", size), None);
+        let size = (20, 9);
+        let mut label = DrawnLabel::default();
+        label.draws(DraftShape::new(&text, text.len(), size));
+        label.drawn("one", "");
+        assert!(label.update("two", size).is_some());
+
+        // The same for the line of a tool call above the marker.
+        let wide = format!("x{}x\n---\n", "日".repeat(19));
+        assert_eq!(rows_with(&wide, "", 20), 5);
+        let ascii = format!("{}\n---\n", "x".repeat(40));
+        for (above, known) in [(wide, false), (ascii, true)] {
+            label.draws(DraftShape::new("ab", 2, size));
+            label.drawn("one", &above);
+            assert_eq!(label.update("two", size).is_some(), known, "{above}");
+        }
+
+        // With what is above it, the draft fills the screen.
+        let size = (20, 5);
+        assert!(drawn("a\nb\nc", 5, "one", "").update("two", size).is_some());
+        let mut label = drawn("a\nb\nc", 5, "one", "open\n---\n");
+        assert_eq!(label.update("two", size), None);
+    }
+
+    #[test]
     fn an_echoed_message_has_a_marker_and_an_indent() {
         assert_eq!(PLAIN.message("one\n  two\x1b[2J"), "> one\n    two");
         assert_eq!(
@@ -2416,7 +2669,10 @@ mod tests {
             drawn: Mutex::default(),
             drop_keys: AtomicBool::new(false),
         };
-        let bold = BoldText { separator };
+        let bold = BoldText {
+            separator,
+            control: Arc::default(),
+        };
         assert_eq!(prompt.render_prompt_left(), "");
         prompt.show_separator();
         assert!(prompt.render_prompt_left().ends_with("─\x1b[0m\n\x1b[0m"));

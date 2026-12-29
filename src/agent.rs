@@ -298,6 +298,8 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
+/// See [`AgentBuilder::on_model_call`].
+type ModelCalls = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Says where the edits of `transcript.json` went that were set aside, except those in `told`.
 /// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
@@ -381,6 +383,7 @@ pub struct AgentBuilder {
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
     context_skipped: Option<ContextSkipped>,
+    model_calls: Option<ModelCalls>,
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
     undo_snapshots: bool,
@@ -400,6 +403,7 @@ impl AgentBuilder {
             events: None,
             confirm_events: None,
             context_skipped: None,
+            model_calls: None,
             provider: None,
             prior: None,
             undo_snapshots: false,
@@ -498,6 +502,14 @@ impl AgentBuilder {
         f: impl Fn(&SkippedContext) + Send + Sync + 'static,
     ) -> Self {
         self.context_skipped = Some(Arc::new(f));
+        self
+    }
+
+    /// Called with `true` when a turn starts a model call, retries included, and with `false` when
+    /// that is over. Not an event, because the events are what `--json` and `--rpc` print.
+    #[cfg(feature = "cli")]
+    pub(crate) fn on_model_call(mut self, f: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        self.model_calls = Some(Arc::new(f));
         self
     }
 
@@ -685,6 +697,7 @@ impl AgentBuilder {
             events: self.events,
             confirm_events: self.confirm_events,
             context_skipped: self.context_skipped,
+            model_calls: self.model_calls,
             edits_told: Vec::new(),
             hold_edit_reports: false,
             partial_stream: Arc::new(AtomicBool::new(false)),
@@ -1047,6 +1060,7 @@ pub struct Agent {
     events: Option<EventSink>,
     confirm_events: Option<ConfirmEvents>,
     context_skipped: Option<ContextSkipped>,
+    model_calls: Option<ModelCalls>,
     /// Set-aside edits that were reported, but not confirmed to be delivered.
     edits_told: Vec<PathBuf>,
     /// See [`Agent::hold_edit_reports`].
@@ -2409,7 +2423,16 @@ impl Agent {
                 let sent_item_count = self.store.items.len();
                 let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
                 let started = Instant::now();
-                let retried = self.call_model(false).await?;
+                let model_calls = self.model_calls.clone();
+                let report_call = |starts| {
+                    if let Some(f) = &model_calls {
+                        f(starts);
+                    }
+                };
+                report_call(true);
+                let retried = self.call_model(false).await;
+                report_call(false);
+                let retried = retried?;
                 let times = CallTimes {
                     trace_before,
                     latency_s: started.elapsed().as_secs_f64(),

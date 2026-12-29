@@ -13,12 +13,14 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mock_server::{MockServer, Reply};
+use regex::Regex;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use unicode_width::UnicodeWidthStr;
 
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
@@ -31,10 +33,34 @@ const PASTE_OFF: &str = "\x1b[?2004l";
 const KEYBOARD_ON: &str = "\x1b[>1u";
 const KEYBOARD_OFF: &str = "\x1b[<1u";
 const CURSOR_ON: &str = "\x1b[?25h";
-/// The label of the prompt during a turn.
-const WORKING: &str = "working";
+/// The label of the prompt during a turn: the spinner, the phase, the time, and the queue.
+const TURN_LABEL: &str = "([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?(working|waiting for model|thinking|writing|running|retrying) \
+                     ([0-9]+h [0-9]+m|([0-9]+m )?[0-9]+s)( \\| [0-9]+ queued)?";
 const COLUMNS: u16 = 80;
 const ROWS: u16 = 24;
+
+fn label() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| Regex::new(&format!("{TURN_LABEL}$")).unwrap())
+}
+
+fn has_label(text: &str) -> bool {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    let anywhere = REGEX.get_or_init(|| Regex::new(TURN_LABEL).unwrap());
+    anywhere.is_match(text)
+}
+
+/// `line` as [`working`] gives it if it ends with the label of a turn, up to the last column.
+fn without_time(line: &str, columns: u16) -> String {
+    match label().captures(line) {
+        Some(found) if line.width() == usize::from(columns) => {
+            let queued = found.get(5).map_or("", |m| m.as_str());
+            let text = &line[..found.get(0).unwrap().start()];
+            working_at(text.trim_end(), &format!("{}{queued}", &found[2]), columns)
+        }
+        _ => line.to_string(),
+    }
+}
 
 fn completed(output: Value) -> Reply {
     completed_with(1, output)
@@ -454,7 +480,7 @@ impl Term {
                 .split(PASTE_ON)
                 .skip(1)
                 .filter(|o| o.contains(CURSOR_ON));
-            drawn.filter(|o| !o.contains(WORKING)).count() >= count
+            drawn.filter(|o| !has_label(o)).count() >= count
         })
         .await;
     }
@@ -463,15 +489,16 @@ impl Term {
     async fn turn_prompt_after(&self, text: &str) {
         wait_until("the prompt of the turn", self, || {
             let out = self.output();
-            out.find(text).is_some_and(|at| out[at..].contains(WORKING))
+            out.find(text).is_some_and(|at| has_label(&out[at..]))
         })
         .await;
     }
 
-    /// Waits until the end of the screen, without empty lines, is `lines`.
+    /// Waits until the end of the screen, without empty lines, is `lines`. The label of a turn is
+    /// compared as [`working`] gives it.
     async fn ends_with(&self, lines: &[&str]) {
         wait_until(&format!("{lines:#?} at the end"), self, || {
-            let mut all = self.lines();
+            let mut all = self.lines_without_time();
             while all.last().is_some_and(String::is_empty) {
                 all.pop();
             }
@@ -520,6 +547,29 @@ impl Term {
         screen.set_scrollback(0);
         lines.extend(screen.rows(0, columns));
         lines.iter().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    fn lines_without_time(&self) -> Vec<String> {
+        let columns = self.screen.lock().unwrap().screen().size().1.get();
+        let lines = self.lines();
+        lines.iter().map(|l| without_time(l, columns)).collect()
+    }
+
+    fn cursor(&self) -> (u16, u16) {
+        self.screen.lock().unwrap().screen().cursor_position()
+    }
+
+    /// Waits until the label starts with `phase` after its spinner, and has been there for `seconds`.
+    async fn phase(&self, phase: &str, seconds: u64) {
+        wait_until(&format!("{phase} for {seconds} s"), self, || {
+            self.lines().iter().any(|line| {
+                label().captures(line).is_some_and(|found| {
+                    let s = found[3].strip_suffix('s').unwrap().parse::<u64>();
+                    found[2] == *phase && s.is_ok_and(|s| s >= seconds)
+                })
+            })
+        })
+        .await;
     }
 
     /// The width of each separator, made of `dash`.
@@ -1895,10 +1945,14 @@ fn wait_for(name: &str) -> String {
     format!("while [ ! -e {name} ]; do sleep 0.05; done")
 }
 
-/// The line with the marker during a turn.
+/// The line with the marker during a turn, but `label` has no spinner and no time.
 fn working(text: &str, label: &str) -> String {
-    let room = usize::from(COLUMNS) - label.len();
-    format!("{text:room$}{label}")
+    working_at(text, label, COLUMNS)
+}
+
+fn working_at(text: &str, label: &str, columns: u16) -> String {
+    let room = usize::from(columns) - label.len() - text.width();
+    format!("{text}{}{label}", " ".repeat(room))
 }
 
 /// The texts of all user messages in request `n`.
@@ -1925,11 +1979,11 @@ async fn a_message_typed_during_a_tool_call_is_in_the_next_request() {
     term.keys("run\r");
     let call = "[1] $ while [ ! -e go ]; do sleep 0.05; done";
     let line = "─".repeat(79);
-    term.ends_with(&[call, &line, &working(">", "working")])
+    term.ends_with(&[call, &line, &working(">", "running")])
         .await;
     term.keys("use\nrust\r");
     let queued = ["[queued]", "> use", "  rust", call, &line];
-    let label = working(">", "working | 1 queued");
+    let label = working(">", "running | 1 queued");
     term.ends_with(&[&queued[..], &[label.as_str()]].concat())
         .await;
     // Commands are not sent as text.
@@ -1951,7 +2005,7 @@ async fn a_message_typed_during_a_tool_call_is_in_the_next_request() {
             .iter()
             .any(|l| l.starts_with(&format!("{call}  (exit 0")))
     );
-    assert!(!lines.iter().any(|l| l.contains(WORKING)), "{lines:#?}");
+    assert!(!lines.iter().any(|l| has_label(l)), "{lines:#?}");
     assert_eq!(term.separators('─'), [79, 79]);
     // It can be recalled.
     assert!(env.read("home/history").contains("use<\\n>rust\n"));
@@ -1991,7 +2045,7 @@ async fn ctrl_c_keeps_the_draft_and_the_queued_messages() {
     term.keys("run\r");
     term.turn_prompt_after("$ sleep 60").await;
     term.keys("queued one\r");
-    term.shows("working | 1 queued").await;
+    term.shows("| 1 queued").await;
     term.keys("a dra");
     term.shows("a dra").await;
     term.keys(CTRL_C);
@@ -2038,6 +2092,291 @@ async fn a_failed_turn_saves_the_queued_messages() {
         texts.ends_with(&["two".into(), "three".into()]),
         "{texts:?}"
     );
+}
+
+/// A streamed reply that stops after its first piece.
+fn stuck(kind: &str) -> Reply {
+    let delta = json!({"type": kind, "delta": "hm"});
+    Reply::sse_bytes(format!("event: {kind}\ndata: {delta}\n\ndata: {{}}\n\n").as_bytes())
+        .hang_after_frames(1)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_label_says_what_a_turn_waits_for_and_for_how_long() {
+    let env = Env::new(
+        vec![
+            bash_call(&wait_for("go")).delay(Duration::from_secs(4)),
+            stuck("response.reasoning_summary_text.delta"),
+            stuck("response.output_text.delta"),
+        ],
+        json!({}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("waiting for model", 1).await;
+    // The command prints nothing, and the time goes up.
+    term.phase("running", 0).await;
+    term.phase("running", 2).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.phase("thinking", 1).await;
+    term.keys(CTRL_C);
+    term.prompt(2).await;
+    term.keys("again\r");
+    term.phase("writing", 1).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    assert!(!term.lines().iter().any(|l| has_label(l)));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// Nothing else is drawn when the phase changes, so only the label itself can cover the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shorter_label_leaves_nothing_behind() {
+    let env = Env::new(
+        vec![
+            Reply::status(500, "no")
+                .retry_after("2")
+                .delay(Duration::from_secs(4)),
+            say("done"),
+        ],
+        json!({"stream_max_retries": 1}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("waiting for model", 1).await;
+    term.keys("draft");
+    term.ends_with(&[&working("> draft", "waiting for model")])
+        .await;
+    term.phase("retrying", 0).await;
+    term.ends_with(&[&"─".repeat(79), &working("> draft", "retrying")])
+        .await;
+    term.phase("retrying", 1).await;
+    term.prompt(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_goes_on_while_the_spinner_moves() {
+    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("running", 0).await;
+    // The line of the call was new output, for which the editor asks where the cursor is.
+    term.keys("|");
+    term.ends_with(&[&working("> |", "running")]).await;
+    let before = term.output().len();
+    let text = "The quick brown fox jumps over the lazy dog";
+    for key in text.chars() {
+        term.keys(&key.to_string());
+        // Between the words, the label is redrawn without a key.
+        let pause = if key == ' ' { 300 } else { 40 };
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+    let draft = format!("> |{text}");
+    term.ends_with(&[&working(&draft, "running")]).await;
+    let out = term.output();
+    let new = &out[before..];
+    assert!(!new.contains("\x1b[6n"), "{new:?}");
+    let in_place = Regex::new("\x1b7\x1b\\[[0-9]+G").unwrap();
+    assert!(in_place.find_iter(new).count() > 3, "{new:?}");
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_label_does_not_move_the_cursor_or_the_draft() {
+    let left = "\x1b[D";
+    let wrapped = format!("one\n{}", "word ".repeat(25));
+    let wide = format!("日本語\n{}", "日本語 ".repeat(15));
+    // Needs a row more than the editor counts.
+    let miscounted = format!("one\n{}日本", "日本語 ".repeat(22));
+    // The draft, how far the cursor goes back, whether there is a label, and whether it moves.
+    let cases = [
+        (String::new(), 0, true, true),
+        ("half".to_string(), 0, true, true),
+        ("one\n\ntwo\nthree".to_string(), 0, true, true),
+        ("one\n\ntwo\nthree".to_string(), 7, true, true),
+        (wrapped.clone(), 0, true, true),
+        (wrapped, 60, true, true),
+        // The cursor is at the edge, where a terminal has not wrapped the line yet.
+        (format!("one\n{}", "x".repeat(78)), 0, true, true),
+        (wide, 3, true, true),
+        (miscounted.clone(), 0, true, true),
+        (miscounted, 3, true, false),
+        ("x".repeat(70), 5, false, false),
+        ("long ".repeat(30), 100, false, false),
+        (tall().join("\n"), 0, false, false),
+    ];
+    let mut tests = tokio::task::JoinSet::new();
+    for (n, (draft, back, room, moves)) in cases.into_iter().enumerate() {
+        tests.spawn(async move {
+            let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+            let term = env.spawn();
+            term.prompt(1).await;
+            // Most prompts are at the bottom of the screen, where a row too many would scroll.
+            if n > 1 {
+                term.keys("/help\r");
+                term.prompt(2).await;
+            }
+            term.keys("run\r");
+            term.phase("running", 0).await;
+            term.keys(&draft);
+            term.keys(&left.repeat(back));
+            let shown = || (term.lines_without_time(), term.cursor());
+            // Until all keys are handled.
+            let (mut last, mut same) = (shown(), 0);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while same < 5 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the screen does not settle for {draft:?}: {last:#?}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let now = shown();
+                same = if now == last { same + 1 } else { 0 };
+                last = now;
+            }
+            let (lines, cursor) = last;
+            let before = term.output().len();
+            let labels = lines.iter().filter(|l| l.ends_with(" running")).count();
+            assert_eq!(labels, usize::from(room), "{lines:#?}");
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            assert_eq!(term.lines_without_time(), lines, "{draft:?}");
+            assert_eq!(term.cursor(), cursor, "{draft:?}");
+            // Only the label was drawn meanwhile, if anything.
+            let drawn = term.output()[before..].to_string();
+            assert_eq!(!drawn.is_empty(), moves, "{draft:?}: {drawn:?}");
+            assert!(!drawn.contains("\x1b[J"), "{drawn:?}");
+            // The draft was whole, and the cursor where it was meant to be.
+            term.keys("X\r");
+            term.shows("| 1 queued").await;
+            std::fs::write(env.path("work/go"), "").unwrap();
+            term.prompt(if n > 1 { 3 } else { 2 }).await;
+            let mut sent: Vec<char> = draft.chars().collect();
+            sent.insert(sent.len() - back, 'X');
+            let sent: String = sent.into_iter().collect();
+            // Spaces around a message are not sent.
+            assert_eq!(env.user_text(1), sent.trim());
+        });
+    }
+    while let Some(done) = tests.join_next().await {
+        done.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_label_leaves_a_list_and_a_search_alone() {
+    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    for name in ["aa1", "aa2"] {
+        std::fs::write(env.path("work").join(name), "").unwrap();
+    }
+    let term = env.spawn_as(OWN_HOME);
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("running", 0).await;
+    term.keys("@a\t");
+    let list = [&working("> @aa", "running"), "aa1  aa2"];
+    term.ends_with(&list).await;
+    let before = term.output().len();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    term.ends_with(&list).await;
+    assert!(has_label(&term.output()[before..]));
+    // A search has its own text next to the marker, and nothing is drawn over it.
+    term.keys(&format!("{CTRL_R}ru"));
+    term.shows("(history: ru)").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = term.output();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(term.output(), before);
+    // Esc ends it, and the label goes on.
+    term.keys("\x1b");
+    term.ends_with(&[&working("> @aa", "running")]).await;
+    let before = term.output().len();
+    wait_until("the label", &term, || has_label(&term.output()[before..])).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resize_during_a_turn_leaves_one_label() {
+    let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("running", 0).await;
+    term.keys("draft");
+    term.ends_with(&[&working("> draft", "running")]).await;
+    for columns in [60, 100, 16, COLUMNS] {
+        term.resize(columns);
+        let line = match columns {
+            // It does not fit.
+            16 => "> draft".to_string(),
+            _ => working_at("> draft", "running", columns),
+        };
+        term.ends_with(&[&"─".repeat(usize::from(columns) - 1), &line])
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        term.ends_with(&[&line]).await;
+        let lines = term.lines();
+        let labels = lines.iter().filter(|l| has_label(l)).count();
+        assert_eq!(labels, usize::from(columns != 16), "{lines:#?}");
+    }
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+}
+
+/// The line of the call then needs three rows, and the editor counts two. It draws its label a row
+/// too high, and one next to the marker would be the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_command_that_wraps_after_a_resize_gets_no_second_label() {
+    let command = format!("sh w {}x", "日".repeat(20));
+    let env = Env::new(vec![bash_call(&command), say("done")], json!({})).await;
+    std::fs::write(env.path("work/w"), wait_for("go")).unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("running", 0).await;
+    term.keys("draft");
+    term.ends_with(&[&working("> draft", "running")]).await;
+    let before = term.output().len();
+    term.resize(26);
+    wait_until("the prompt at 26 columns", &term, || {
+        term.output()[before..].contains(&format!("{}\x1b", "─".repeat(25)))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let lines = term.lines();
+    let labels = lines.iter().filter(|l| has_label(l)).count();
+    assert_eq!(labels, 1, "{lines:#?}");
+    // With room for the line, the label moves again.
+    term.resize(COLUMNS);
+    term.ends_with(&[&working("> draft", "running")]).await;
+    let before = term.output().len();
+    wait_until("the label", &term, || has_label(&term.output()[before..])).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_spinner_the_time_still_goes_up() {
+    let env = Env::new(
+        vec![bash_call(&wait_for("go")), say("done")],
+        json!({"spinner": false}),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("running", 2).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+    let out = term.output();
+    assert!(!out.contains(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
 }
 
 /// Output of many shapes above a draft: at the top of the screen, at its bottom, and with lines
@@ -2193,7 +2532,7 @@ async fn output_is_left_alone_when_stderr_is_not_the_terminal() {
     term.prompt_after("done").await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
-    assert!(!env.read("err").contains(WORKING));
+    assert!(!has_label(&env.read("err")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2233,10 +2572,7 @@ async fn output_is_left_alone_when_stderr_is_another_terminal() {
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
     let drawn = String::from_utf8_lossy(&drawn.lock().unwrap()).into_owned();
-    assert!(
-        drawn.contains("> ") && !drawn.contains(WORKING),
-        "{drawn:?}"
-    );
+    assert!(drawn.contains("> ") && !has_label(&drawn), "{drawn:?}");
 }
 
 /// Output would end the search, so it waits.
@@ -2294,7 +2630,7 @@ async fn ended_during_a_turn(end: impl Fn(&Env, &Term)) -> i32 {
     term.keys("run\r");
     term.turn_prompt_after("$ sleep 60").await;
     term.keys("queued one\r");
-    term.shows("working | 1 queued").await;
+    term.shows("| 1 queued").await;
     term.keys("draft");
     term.shows("draft").await;
     end(&env, &term);
@@ -2573,7 +2909,7 @@ async fn a_turn_started_in_the_background_runs_without_the_prompt() {
     let term = env
         .spawn_as(r#"run "$@" -- hello & while [ ! -e go ]; do sleep 0.1; done; fg %1; code=$?"#);
     term.shows("the reply").await;
-    assert!(!term.output().contains(WORKING));
+    assert!(!has_label(&term.output()));
     std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(1).await;
     term.keys(CTRL_D);
@@ -3030,7 +3366,7 @@ async fn images_are_attached_at_the_prompt_and_during_a_turn() {
     term.shows("the message was not sent: cannot read typo.png")
         .await;
     let line = "─".repeat(79);
-    let label = working("> @typo.png two", "working");
+    let label = working("> @typo.png two", "running");
     term.ends_with(&[&line, &label]).await;
     std::fs::write(env.path("work/typo.png"), png("typo")).unwrap();
     term.keys("\r");
@@ -3124,11 +3460,11 @@ async fn the_image_on_the_clipboard_is_attached() {
     let line = "─".repeat(79);
     let none = "barehand: there is no image on the clipboard";
     let call = "[1] $ while [ ! -e go ]; do sleep 0.05; done";
-    term.ends_with(&[none, call, &line, &working("> x", "working")])
+    term.ends_with(&[none, call, &line, &working("> x", "running")])
         .await;
     fake_clipboard(&env, Some(&png("two")));
     term.keys(&format!("{CTRL_V}\r"));
-    term.shows("working | 1 queued").await;
+    term.shows("| 1 queued").await;
     std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(6).await;
     assert_eq!(images(&env, 3), 4);
@@ -3194,12 +3530,12 @@ async fn a_message_during_a_turn_comes_back_if_its_image_cannot_be_stored() {
     term.shows("the message was not sent: cannot attach a.png")
         .await;
     let line = "─".repeat(79);
-    term.ends_with(&[&line, &working("> @a.png look", "working")])
+    term.ends_with(&[&line, &working("> @a.png look", "running")])
         .await;
     std::fs::remove_file(&images_dir).unwrap();
     std::fs::create_dir(&images_dir).unwrap();
     term.keys("\r");
-    term.shows("working | 1 queued").await;
+    term.shows("| 1 queued").await;
     std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(2).await;
     assert_eq!(images(&env, 1), 1);
@@ -3520,7 +3856,7 @@ async fn completion_works_during_a_turn_and_its_list_survives_output() {
     term.keys("run\r");
     term.turn_prompt_after("echo re").await;
     term.keys("@a\t");
-    let prompt = working("> @aa", "working");
+    let prompt = working("> @aa", "running");
     let line = "─".repeat(79);
     term.ends_with(&[&line, &prompt, "aa1  aa2"]).await;
     std::fs::write(env.path("work/go"), "").unwrap();
@@ -3530,7 +3866,7 @@ async fn completion_works_during_a_turn_and_its_list_survives_output() {
     assert!(lines.iter().any(|l| l.contains("ready")), "{lines:#?}");
     assert_eq!(lines.iter().filter(|l| *l == "aa1  aa2").count(), 1);
     term.keys("2\r");
-    term.shows("working | 1 queued").await;
+    term.shows("| 1 queued").await;
     std::fs::write(env.path("work/on"), "").unwrap();
     term.prompt(2).await;
     assert_eq!(env.user_text(2), "@aa2");
