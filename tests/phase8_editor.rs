@@ -36,6 +36,8 @@ const CURSOR_ON: &str = "\x1b[?25h";
 /// The label of the prompt during a turn: the spinner, the phase, the time, and the queue.
 const TURN_LABEL: &str = "([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?(working|waiting for model|thinking|writing|running|retrying) \
                      ([0-9]+h [0-9]+m|([0-9]+m )?[0-9]+s)( \\| [0-9]+ queued)?";
+/// The pipe in the folder of an [`Env`] that stands for the certificates of the system.
+const CERTIFICATES: &str = "certificates";
 const COLUMNS: u16 = 80;
 const ROWS: u16 = 24;
 
@@ -207,6 +209,10 @@ impl Env {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
+        if self.path(CERTIFICATES).exists() {
+            cmd.env("SSL_CERT_FILE", self.path(CERTIFICATES));
+            cmd.env_remove("SSL_CERT_DIR");
+        }
         // SAFETY: signal, setsid, and ioctl are async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
@@ -254,6 +260,24 @@ impl Env {
             out,
             screen,
         }
+    }
+
+    /// From now on, a process that loads the certificates of the system waits until
+    /// [`Env::release_certificates`] is called, once for each time that it loads them.
+    fn hold_certificates(&self) {
+        let path = self.path(CERTIFICATES);
+        let path = std::ffi::CString::new(path.into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    async fn release_certificates(&self) {
+        let path = self.path(CERTIFICATES);
+        // Blocks until a process opens it to read.
+        let write = move || std::fs::write(path, include_bytes!("fixtures/test_root.pem"));
+        let written = tokio::task::spawn_blocking(write);
+        let written = tokio::time::timeout(Duration::from_secs(30), written).await;
+        written.expect("nobody loads them").unwrap().unwrap();
     }
 
     /// Text of the last user message in request `n`.
@@ -4013,4 +4037,86 @@ async fn a_cancelled_turn_does_not_notify() {
     assert_eq!(term.output().matches(BELL).count(), 1);
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
+}
+
+// ----- the certificates of the system -----
+
+/// The second load would wait forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_request_waits_for_the_certificates_and_the_prompt_does_not() {
+    let replies = vec![
+        say("first reply"),
+        say("second reply"),
+        Reply::sse("anthropic_text.sse"),
+    ];
+    let env = Env::new(replies, json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello");
+    term.shows("hello").await;
+    term.keys("\r");
+    term.phase("waiting for model", 0).await;
+    // The turn does not block anything else.
+    term.keys("a draft");
+    term.shows("a draft").await;
+    assert_eq!(env.server.request_count(), 0);
+    env.release_certificates().await;
+    term.shows("first reply").await;
+    assert!(env.user_text(0).ends_with("hello"));
+    term.prompt(2).await;
+    term.keys(CTRL_C);
+
+    term.prompt(3).await;
+    term.keys("/new\r");
+    term.next_session(2).await;
+    term.keys("again\r");
+    term.prompt_after("second reply").await;
+    let switch = "/model anthropic claude-opus-5-6 --api-key-env BH_TEST_API_KEY --api-base";
+    term.keys(&format!("{switch} {}\r", env.server.root()));
+    term.prompt_after("claude-opus-5-6 (anthropic)").await;
+    term.keys("to another provider\r");
+    term.prompt_after("Hello, world.").await;
+    let requests = env.server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].header("anthropic-version").is_some());
+    term.keys("/new\r");
+    term.next_session(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_and_ctrl_d_do_not_wait_for_the_certificates() {
+    let env = Env::new(vec![], json!({})).await;
+    env.hold_certificates();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.phase("waiting for model", 0).await;
+    term.keys(CTRL_C);
+    term.shows("interrupted; the session can be resumed").await;
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 0);
+    // Nothing was sent, so nothing is missing from the cost.
+    let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
+    let dir = sessions.map(|e| e.unwrap().path()).next().unwrap();
+    let meta = std::fs::read(dir.join(".state/meta.json")).unwrap();
+    let meta: Value = serde_json::from_slice(&meta).unwrap();
+    assert_eq!(meta["usage_complete"], true, "{meta}");
+    assert_ne!(meta["usage_pending"], true, "{meta}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_key_is_reported_without_the_certificates() {
+    for args in [r#""$@""#, r#""$@" -p hi"#] {
+        let env = Env::new(vec![], json!({})).await;
+        env.hold_certificates();
+        let term = env.spawn_as(&format!("unset BH_TEST_API_KEY; run {args}; code=$?"));
+        wait_until("the exit code", &term, || env.read("code").ends_with('\n')).await;
+        assert_eq!(env.read("code"), "1\n");
+        assert!(term.output().contains("BH_TEST_API_KEY"));
+    }
 }

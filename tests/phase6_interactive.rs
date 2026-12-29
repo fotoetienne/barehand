@@ -2824,3 +2824,47 @@ async fn output_can_be_dropped_in_a_session_without_tools() {
     p.send("/exit");
     assert_eq!(p.exit_code().await, Some(0));
 }
+
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR` take the place of the certificates of the system, and the
+/// built-in ones are used if there are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_environment_chooses_the_trust_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, empty) = (dir.path().join("root.pem"), dir.path().join("empty.pem"));
+    std::fs::write(&file, include_bytes!("fixtures/test_root.pem")).unwrap();
+    std::fs::write(&empty, "").unwrap();
+    let missing = dir.path().join("missing.pem");
+    let (native, built_in) = ("roots=native", "roots=webpki-roots");
+    for (name, value, expected) in [
+        (
+            "SSL_CERT_FILE",
+            file.as_path(),
+            format!("{native} native_errors=0"),
+        ),
+        (
+            "SSL_CERT_DIR",
+            dir.path(),
+            format!("{native} native_errors=0"),
+        ),
+        (
+            "SSL_CERT_FILE",
+            &empty,
+            format!("{built_in} native_errors=0"),
+        ),
+        (
+            "SSL_CERT_FILE",
+            &missing,
+            format!("{built_in} native_errors=1"),
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_barehand"));
+        // Nothing listens there, and the roots are printed before that shows.
+        cmd.args(["__tls-check", "https://127.0.0.1:1"])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .env(name, value);
+        let out = cmd.output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.lines().next(), Some(expected.as_str()), "{name}");
+    }
+}

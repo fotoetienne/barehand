@@ -21,7 +21,7 @@ use barehand::events::{AgentEvent, JsonlWriter, print_diagnostic};
 use barehand::extensions::mcp;
 use barehand::headers::{parse_header, set_header};
 use barehand::providers::StreamEvent;
-use barehand::providers::client::{RootSource, build_client_with_diagnostics};
+use barehand::providers::client::{RootSource, build_client_with_diagnostics, preload_roots};
 use barehand::resume::ColdPolicy;
 use barehand::{Agent, AgentBuilder, PromptOverride, Session, SessionStatus};
 use clap::{Parser, Subcommand};
@@ -1405,6 +1405,8 @@ fn main() {
         say("--rpc reads commands from another program, but stdin is a terminal");
         std::process::exit(1);
     }
+    // The slowest part of the start on macOS. The first request waits for it, not the prompt.
+    preload_roots();
     if cli.prompt.is_none() && cli.session.is_none() {
         std::process::exit(run_interactive(cli));
     }

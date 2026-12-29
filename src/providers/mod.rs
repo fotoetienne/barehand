@@ -209,6 +209,22 @@ impl AnyProvider {
         }
     }
 
+    /// Waits until a request does not have to wait for the certificates of the system. Returns
+    /// whether that was so before `cancel`.
+    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> bool {
+        let client = match self {
+            Self::Responses(p) => p.client(),
+            Self::Anthropic(p) => p.client(),
+            Self::Chat(p) => p.client(),
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            // The request reports an error.
+            _ = client.get() => true,
+        }
+    }
+
     /// Send one request through the retry loop.
     pub async fn send(&self, ctx: &mut SendContext<'_>) -> retry::Retried<NormalizedResponse> {
         self.send_with(ctx, false).await
