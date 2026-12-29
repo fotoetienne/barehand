@@ -907,6 +907,10 @@ impl Control {
         if !self.in_turn.load(Ordering::SeqCst) || self.is_stopping() {
             return;
         }
+        // Another process may have stopped this one, and the shell has the terminal now.
+        if !in_foreground() {
+            return;
+        }
         let update = self
             .drawn_label()
             .update(&self.current_label(), terminal_size());
@@ -934,7 +938,7 @@ struct DrawnLabel {
     /// From the highlighter, which is called before each draw of the draft. The draw that follows
     /// takes it, so one without the draft, as in a history search, has none.
     next: Option<DraftShape>,
-    /// `None` if the last draw had no draft, or one that fills the screen.
+    /// `None` if the last draw had no draft, or one for which the row of the label is not certain.
     draft: Option<DraftShape>,
     /// The label on the screen. Empty if it was hidden.
     text: String,
@@ -950,14 +954,20 @@ struct DraftShape {
     cursor_row: usize,
     /// The columns that the marker and the first line take.
     first_line: usize,
+    /// `reedline` counts fewer rows than the terminal needs, because a wide character is not split at
+    /// the edge. What it draws behind the cursor can then scroll the screen after it has saved where
+    /// the cursor is, which ends up in another row of the draft.
+    may_scroll: bool,
 }
 
 impl DraftShape {
     fn new(text: &str, cursor: usize, size: (usize, usize)) -> Self {
         let first_line = text.split('\n').next().unwrap_or_default();
+        let rows = rows_with("", text, size.0);
         Self {
             size,
-            rows: rows_with("", text, size.0),
+            rows,
+            may_scroll: cursor < text.len() && rows != editor_rows(text, size.0),
             cursor_row: rows_with("", &text[..cursor], size.0) - 1,
             first_line: MARKER.width() + mask_controls(first_line).width(),
         }
@@ -984,7 +994,7 @@ impl DrawnLabel {
     fn drawn(&mut self, label: &str, above: &str) {
         self.draft = self.next.take().filter(|draft| {
             let above = rows_with(above, "", draft.size.0) - 1;
-            above + draft.rows < draft.size.1
+            above + draft.rows < draft.size.1 && !draft.may_scroll
         });
         self.text.clear();
         if let Some(draft) = &self.draft
@@ -2603,7 +2613,19 @@ mod tests {
         let back = Some("\x1b7\x1b[18Gend\x1b8".to_string());
         assert_eq!(label.update("end", size), back);
 
+        // `reedline` counts two rows and the terminal needs three, which matters for what is behind
+        // the cursor.
+        let text = format!("a\nx{}x", "日".repeat(18));
+        assert_eq!((rows_with("", &text, 20), editor_rows(&text, 20)), (4, 3));
+        assert_eq!(drawn(&text, 3, "one", "").update("two", size), None);
+        let size = (20, 9);
+        let mut label = DrawnLabel::default();
+        label.draws(DraftShape::new(&text, text.len(), size));
+        label.drawn("one", "");
+        assert!(label.update("two", size).is_some());
+
         // With what is above it, the draft fills the screen.
+        let size = (20, 5);
         assert!(drawn("a\nb\nc", 5, "one", "").update("two", size).is_some());
         let mut label = drawn("a\nb\nc", 5, "one", "open\n---\n");
         assert_eq!(label.update("two", size), None);

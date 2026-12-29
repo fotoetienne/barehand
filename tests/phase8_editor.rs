@@ -5,7 +5,6 @@
 #[path = "support/mock_server.rs"]
 mod mock_server;
 
-use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -2106,7 +2105,7 @@ fn stuck(kind: &str) -> Reply {
 async fn the_label_says_what_a_turn_waits_for_and_for_how_long() {
     let env = Env::new(
         vec![
-            bash_call(&wait_for("go")).delay(Duration::from_millis(1500)),
+            bash_call(&wait_for("go")).delay(Duration::from_secs(4)),
             stuck("response.reasoning_summary_text.delta"),
             stuck("response.output_text.delta"),
         ],
@@ -2140,7 +2139,7 @@ async fn a_shorter_label_leaves_nothing_behind() {
         vec![
             Reply::status(500, "no")
                 .retry_after("2")
-                .delay(Duration::from_millis(1500)),
+                .delay(Duration::from_secs(4)),
             say("done"),
         ],
         json!({"stream_max_retries": 1}),
@@ -2174,15 +2173,17 @@ async fn typing_goes_on_while_the_spinner_moves() {
     let text = "The quick brown fox jumps over the lazy dog";
     for key in text.chars() {
         term.keys(&key.to_string());
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Between the words, the label is redrawn without a key.
+        let pause = if key == ' ' { 300 } else { 40 };
+        tokio::time::sleep(Duration::from_millis(pause)).await;
     }
     let draft = format!("> |{text}");
     term.ends_with(&[&working(&draft, "running")]).await;
     let out = term.output();
     let new = &out[before..];
     assert!(!new.contains("\x1b[6n"), "{new:?}");
-    let glyphs: BTreeSet<char> = new.chars().filter(|c| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(*c)).collect();
-    assert!(glyphs.len() > 3, "{glyphs:?}");
+    let in_place = Regex::new("\x1b7\x1b\\[[0-9]+G").unwrap();
+    assert!(in_place.find_iter(new).count() > 3, "{new:?}");
     std::fs::write(env.path("work/go"), "").unwrap();
     term.prompt(2).await;
 }
@@ -2192,44 +2193,62 @@ async fn the_label_does_not_move_the_cursor_or_the_draft() {
     let left = "\x1b[D";
     let wrapped = format!("one\n{}", "word ".repeat(25));
     let wide = format!("日本語\n{}", "日本語 ".repeat(15));
-    // The draft, the keys after it, and whether there is room for the label.
+    // Needs a row more than the editor counts.
+    let miscounted = format!("one\n{}日本", "日本語 ".repeat(22));
+    // The draft, how far the cursor goes back, whether there is a label, and whether it moves.
     let cases = [
-        (String::new(), 0, true),
-        ("half".to_string(), 0, true),
-        ("one\n\ntwo\nthree".to_string(), 0, true),
-        ("one\n\ntwo\nthree".to_string(), 7, true),
-        (wrapped.clone(), 0, true),
-        (wrapped, 60, true),
+        (String::new(), 0, true, true),
+        ("half".to_string(), 0, true, true),
+        ("one\n\ntwo\nthree".to_string(), 0, true, true),
+        ("one\n\ntwo\nthree".to_string(), 7, true, true),
+        (wrapped.clone(), 0, true, true),
+        (wrapped, 60, true, true),
         // The cursor is at the edge, where a terminal has not wrapped the line yet.
-        (format!("one\n{}", "x".repeat(78)), 0, true),
-        (wide, 3, true),
-        ("x".repeat(70), 5, false),
-        ("long ".repeat(30), 100, false),
+        (format!("one\n{}", "x".repeat(78)), 0, true, true),
+        (wide, 3, true, true),
+        (miscounted.clone(), 0, true, true),
+        (miscounted, 3, true, false),
+        ("x".repeat(70), 5, false, false),
+        ("long ".repeat(30), 100, false, false),
+        (tall().join("\n"), 0, false, false),
     ];
     let mut tests = tokio::task::JoinSet::new();
-    for (draft, back, room) in cases {
+    for (n, (draft, back, room, moves)) in cases.into_iter().enumerate() {
         tests.spawn(async move {
             let env = Env::new(vec![bash_call(&wait_for("go")), say("done")], json!({})).await;
             let term = env.spawn();
             term.prompt(1).await;
+            // Most prompts are at the bottom of the screen, where a row too many would scroll.
+            if n > 1 {
+                term.keys("/help\r");
+                term.prompt(2).await;
+            }
             term.keys("run\r");
             term.phase("running", 0).await;
             term.keys(&draft);
             term.keys(&left.repeat(back));
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            let (lines, cursor) = (term.lines_without_time(), term.cursor());
+            let shown = || (term.lines_without_time(), term.cursor());
+            // Until all keys are handled.
+            let (mut last, mut same) = (shown(), 0);
+            while same < 5 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let now = shown();
+                same = if now == last { same + 1 } else { 0 };
+                last = now;
+            }
+            let (lines, cursor) = last;
             let before = term.output().len();
             let labels = lines.iter().filter(|l| l.ends_with(" running")).count();
             assert_eq!(labels, usize::from(room), "{lines:#?}");
             tokio::time::sleep(Duration::from_millis(1300)).await;
             assert_eq!(term.lines_without_time(), lines, "{draft:?}");
             assert_eq!(term.cursor(), cursor, "{draft:?}");
-            // Only the label was drawn meanwhile, and nothing without one.
+            // Only the label was drawn meanwhile, if anything.
             let drawn = term.output()[before..].to_string();
-            assert_eq!(!drawn.is_empty(), room, "{drawn:?}");
+            assert_eq!(!drawn.is_empty(), moves, "{draft:?}: {drawn:?}");
             assert!(!drawn.contains("\x1b[J"), "{drawn:?}");
             std::fs::write(env.path("work/go"), "").unwrap();
-            term.prompt(2).await;
+            term.prompt(if n > 1 { 3 } else { 2 }).await;
         });
     }
     while let Some(done) = tests.join_next().await {
