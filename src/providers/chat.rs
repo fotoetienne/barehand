@@ -11,7 +11,7 @@ use reqwest::Url;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{Map, Value, json};
 
-use super::client::is_loopback_api_base;
+use super::client::{LazyClient, is_loopback_api_base};
 use super::responses::{ContentKind, content_kind, hyphenate_uuid, within};
 use super::retry::{
     Observer, ResponseStarted, Retried, parse_retry_after, retry_after_ms_from_body, run_with_retry,
@@ -49,16 +49,16 @@ const RAW_ARGS: &str = "_raw_arguments";
 const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 
 pub struct ChatProvider {
-    client: reqwest::Client,
+    client: LazyClient,
     api_key: Option<String>,
     /// Set once the endpoint rejected `stream_options`; later requests leave it out.
     no_stream_options: AtomicBool,
 }
 
 impl ChatProvider {
-    pub fn new(client: reqwest::Client, api_key: Option<String>) -> Self {
+    pub fn new(client: impl Into<LazyClient>, api_key: Option<String>) -> Self {
         Self {
-            client,
+            client: client.into(),
             api_key,
             no_stream_options: AtomicBool::new(false),
         }
@@ -66,6 +66,10 @@ impl ChatProvider {
 
     pub(crate) fn rejects_stream_options(&self) -> bool {
         self.no_stream_options.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn client(&self) -> &LazyClient {
+        &self.client
     }
 
     /// Send one request through the unified retry loop.
@@ -185,8 +189,8 @@ impl ChatProvider {
         let cfg = call.cfg;
         let idle = Duration::from_millis(cfg.stream_idle_timeout_ms);
         let first_byte_wait = if call.stream { idle } else { NON_STREAM_WAIT };
-        let mut req = self
-            .client
+        let client = self.client.get().await?;
+        let mut req = client
             .post(&call.url)
             .header(CONTENT_TYPE, "application/json")
             .header(

@@ -29,6 +29,8 @@ const CHUNK: u64 = 64 * 1024;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UserCommand<'a> {
     pub command: &'a str,
+    /// All of what was entered.
+    pub entered: &'a str,
     /// The next message has the command and its output.
     pub attach: bool,
 }
@@ -44,6 +46,7 @@ impl<'a> UserCommand<'a> {
         let attached = rest.strip_prefix('!');
         Some(Self {
             command: attached.unwrap_or(rest).trim(),
+            entered: text,
             attach: attached.is_some(),
         })
     }

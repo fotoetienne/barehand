@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::auth::AuthError;
+use crate::providers::client::LazyClient;
 use crate::providers::retry::{connection_error, parse_retry_after};
 use crate::providers::{ModelError, ModelErrorKind};
 
@@ -116,7 +117,7 @@ struct Cached {
 
 /// Gets access tokens and keeps the current one in memory.
 pub(crate) struct GoogleAuth {
-    client: reqwest::Client,
+    client: LazyClient,
     source: Source,
     cached: Mutex<Option<Cached>>,
     /// Instead of [`TOKEN_URL`].
@@ -127,7 +128,7 @@ pub(crate) struct GoogleAuth {
 impl GoogleAuth {
     /// Finds the credentials and checks that they are of a supported type. Sends nothing.
     /// `client` must not follow redirects.
-    pub(crate) fn new(client: reqwest::Client) -> Result<Self, AuthError> {
+    pub(crate) fn new(client: LazyClient) -> Result<Self, AuthError> {
         Ok(Self {
             client,
             source: checked_source().map_err(AuthError::Google)?,
@@ -139,7 +140,7 @@ impl GoogleAuth {
 
     /// With the credentials in the file `path`, and `token_url` in place of [`TOKEN_URL`].
     #[cfg(test)]
-    pub(crate) fn for_test(client: reqwest::Client, path: PathBuf, token_url: String) -> Self {
+    pub(crate) fn for_test(client: LazyClient, path: PathBuf, token_url: String) -> Self {
         Self {
             client,
             source: Source::Env(path),
@@ -201,8 +202,8 @@ impl GoogleAuth {
         let credentials = self.source.read().map_err(refused)?;
         let asked_at = SystemTime::now();
         let grant = credentials.grant(asked_at).map_err(refused)?;
-        let request = self
-            .client
+        let client = self.client.get().await?;
+        let request = client
             .post(self.token_url())
             .header(ACCEPT, "application/json")
             .form(&grant);
@@ -649,7 +650,7 @@ mod tests {
         std::fs::write(&path, user().to_string()).unwrap();
         // Nothing listens there.
         let base = "http://127.0.0.1:1";
-        let client = crate::providers::client::build_client(base).unwrap();
+        let client = LazyClient::new(base);
         let auth = GoogleAuth::for_test(client, path.clone(), format!("{base}/token"));
         let error = auth.token().await.err().unwrap();
         assert!(error.to_string().contains(TOKEN_HOST), "{error}");

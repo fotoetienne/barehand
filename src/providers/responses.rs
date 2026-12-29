@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{Map, Value, json};
 
-use super::client::is_loopback_api_base;
+use super::client::{LazyClient, is_loopback_api_base};
 use super::retry::{
     Observer, ResponseStarted, Retried, parse_retry_after, retry_after_ms_from_body, run_with_retry,
 };
@@ -30,13 +30,20 @@ const UNANSWERED_CALL_OUTPUT: &str =
     "[harness] tool call was interrupted before it produced a result";
 
 pub struct ResponsesProvider {
-    client: reqwest::Client,
+    client: LazyClient,
     api_key: Option<String>,
 }
 
 impl ResponsesProvider {
-    pub fn new(client: reqwest::Client, api_key: Option<String>) -> Self {
-        Self { client, api_key }
+    pub fn new(client: impl Into<LazyClient>, api_key: Option<String>) -> Self {
+        Self {
+            client: client.into(),
+            api_key,
+        }
+    }
+
+    pub(crate) fn client(&self) -> &LazyClient {
+        &self.client
     }
 
     /// Send one request through the unified retry loop.
@@ -112,8 +119,8 @@ impl ResponsesProvider {
 
         run_with_retry(&retry_cfg, observer, &cancel, async |started| {
             let attempt = async {
-                let mut req = self
-                    .client
+                let client = self.client.get().await?;
+                let mut req = client
                     .post(&url)
                     .header(CONTENT_TYPE, "application/json")
                     .header(

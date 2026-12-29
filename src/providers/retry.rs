@@ -47,6 +47,17 @@ pub struct Retried<T> {
     pub last_attempt_after: Duration,
 }
 
+impl<T> Retried<T> {
+    /// For a request that failed before its first attempt.
+    pub(crate) fn not_sent(err: ModelError) -> Self {
+        Self {
+            result: Err(err),
+            retry_sleep: Duration::ZERO,
+            last_attempt_after: Duration::ZERO,
+        }
+    }
+}
+
 pub fn limits_from_config(cfg: &Config) -> RetryLimits {
     RetryLimits {
         request_max: cfg.request_max_retries,

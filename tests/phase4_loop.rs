@@ -1092,14 +1092,16 @@ async fn a_second_agent_on_the_same_session_is_refused() {
 #[tokio::test]
 async fn cancelling_mid_bash_closes_open_calls_and_marks_interrupted() {
     let env = Env::new(vec![completed(json!([
-        bash_item("c1", "sleep 30", "completed"),
+        bash_item("c1", "touch started; sleep 30", "completed"),
         bash_item("c2", "echo never", "completed"),
     ]))])
     .await;
     let mut agent = env.agent(env.cfg());
-    let token = agent.cancel_token();
+    let (token, started) = (agent.cancel_token(), env.work().join("started"));
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         token.cancel();
     });
     let out = agent.run_turn(false).await.unwrap();
@@ -2903,13 +2905,15 @@ async fn a_signal_during_post_turn_is_an_interruption() {
     let env = Env::new(vec![say("ok")]).await;
     let mut cfg = env.cfg();
     cfg.hooks.post_turn = vec![HookSpec {
-        command: "sleep 30".into(),
+        command: "touch started; sleep 30".into(),
         timeout_s: Some(60),
     }];
     let mut agent = env.agent(cfg);
-    let token = agent.cancel_token();
+    let (token, started) = (agent.cancel_token(), env.work().join("started"));
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         token.cancel();
     });
     let out = agent.run_turn(false).await.unwrap();

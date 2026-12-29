@@ -81,6 +81,14 @@ impl Agent {
         if !self.config().auto_savepoint {
             return Ok(None);
         }
+        // First, because the cache can expire meanwhile.
+        self.wait_until_ready().await;
+        if self.cancel_token().is_cancelled() {
+            return Ok(Some(SavepointAttempt {
+                outcome: SavepointOutcome::Cancelled,
+                cost_usd: None,
+            }));
+        }
         // What the next prompt would find: another process may have worked on the files.
         self.sync_with_disk()?;
         self.sync_transcript("between turns")?;
