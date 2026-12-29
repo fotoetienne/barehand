@@ -1569,7 +1569,13 @@ impl GitRoot {
     pub(crate) fn look_up(workdir: PathBuf) -> Self {
         let root = Self::default();
         let found = root.0.clone();
-        std::thread::spawn(move || found.set(detect_git_root(&workdir)));
+        std::thread::spawn(move || {
+            let mut git = git_root_command(&workdir);
+            // Out of reach of `Ctrl-C`, which stops a turn. The result is kept for the session.
+            #[cfg(unix)]
+            crate::bash::own_group(&mut git);
+            found.set(git_root_from(git))
+        });
         root
     }
 }
@@ -1721,13 +1727,20 @@ pub(crate) fn skipped_context(
 }
 
 fn detect_git_root(workdir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
+    git_root_from(git_root_command(workdir))
+}
+
+fn git_root_command(workdir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .current_dir(workdir)
-        .output()
-        .ok()?;
+        .current_dir(workdir);
+    git
+}
+
+fn git_root_from(mut git: Command) -> Option<PathBuf> {
+    let output = git.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2755,6 +2768,7 @@ disable-model-invocation: false
         write_skill(&home.join("skills"), "own", "");
         write_skill(&repo.join(".agents/skills"), "of-repo", "");
         write_skill(&sub.join(".agents/skills"), "of-sub", "");
+        write_skill(&dir.path().join(".agents/skills"), "of-parent", "");
         let known =
             |root: Option<&Path>| GitRoot(Arc::new(OnceLock::from(root.map(Path::to_path_buf))));
         let names = |trust_root: Option<&Path>, root: &GitRoot| {
@@ -2770,6 +2784,8 @@ disable-model-invocation: false
         assert_eq!(names(Some(&repo), &in_repo), ["of-repo", "own"]);
         assert_eq!(names(Some(&sub), &in_repo), ["of-sub", "own"]);
         assert_eq!(names(Some(&sub), &known(None)), ["of-sub", "own"]);
+        assert_eq!(names(Some(dir.path()), &in_repo), ["of-repo", "own"]);
+        assert_eq!(names(Some(dir.path()), &known(None)), ["of-parent", "own"]);
         assert_eq!(names(Some(&repo), &GitRoot::default()), ["own"]);
         assert_eq!(names(None, &in_repo), ["own"]);
     }

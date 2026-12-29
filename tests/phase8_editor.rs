@@ -4239,10 +4239,16 @@ const OWN_HOME: &str = r#"mkdir -p "$OUT/user"; export HOME="$OUT/user"; run "$@
 async fn completes_in_the_end(term: &Term, typed: &str, text: &str) {
     term.keys(typed);
     let line = format!("> {text}");
+    let is_there = || term.lines().iter().rfind(|l| !l.is_empty()) == Some(&line);
+    let pressed = std::cell::Cell::new(None::<Instant>);
     wait_until(&line, term, || {
-        std::thread::sleep(Duration::from_millis(50));
-        term.keys("\t");
-        term.lines().iter().rfind(|l| !l.is_empty()) == Some(&line)
+        // Longer than a press can take, or they pile up.
+        let is_due = |at: Instant| at.elapsed() > Duration::from_millis(2_500);
+        if !is_there() && pressed.get().is_none_or(is_due) {
+            pressed.set(Some(Instant::now()));
+            term.keys("\t");
+        }
+        is_there()
     })
     .await;
 }
@@ -4257,7 +4263,8 @@ fn write_program(env: &Env, name: &str, script: &str) {
 /// Puts a `git` in front of the real one. It writes its arguments to `git.log`, and then waits
 /// while there is a file `hang`.
 fn log_git(env: &Env) -> String {
-    let script = r#"echo "$*" >> "$OUT/git.log"
+    let script = r#"case "$*" in *core.hooksPath=*) ;; *) echo $$ > "$OUT/git.pid" ;; esac
+echo "$*" >> "$OUT/git.log"
 while [ -e "$OUT/hang" ]; do sleep 0.05; done
 PATH="${PATH#"$OUT/bin:"}"
 exec git "$@""#;
@@ -4315,10 +4322,13 @@ async fn completing_a_command_starts_no_git() {
 async fn completion_does_not_wait_for_the_git_root() {
     let env = Env::new(vec![say("one")], json!({})).await;
     std::fs::create_dir_all(env.path("other")).unwrap();
-    let [work, other] =
-        ["work", "other"].map(|name| std::fs::canonicalize(env.path(name)).unwrap());
+    // The trusted folder has several repositories, and only the skills of the open one count.
+    git_init(&env, "work");
+    git_init(&env, "other");
+    write_skill(env.path(".agents/skills"), "zparent");
+    let trusted = std::fs::canonicalize(env.path("")).unwrap();
     let mut cfg: Value = serde_json::from_str(&env.read("home/config.json")).unwrap();
-    cfg["projects"] = json!({ work.to_string_lossy(): true, other.to_string_lossy(): true });
+    cfg["projects"] = json!({ trusted.to_string_lossy(): true });
     std::fs::write(env.path("home/config.json"), cfg.to_string()).unwrap();
     let term = env.spawn_as(&format!(r#"cd "$OUT/other"; {OWN_HOME}"#));
     term.prompt(1).await;
@@ -4339,6 +4349,14 @@ async fn completion_does_not_wait_for_the_git_root() {
     term.keys(&format!("\x15/resume {session}\r"));
     term.next_session(2).await;
     wait_until("the lookup", &term, || git_calls(&env) > calls).await;
+    // `Ctrl-C` during a turn goes to the whole process group, and must not end the lookup.
+    let group = |file: &str| {
+        let pid = env.read(file).trim().parse().unwrap();
+        // SAFETY: takes no pointers.
+        unsafe { libc::getpgid(pid) }
+    };
+    assert!(group("git.pid") > 0 && group("pid") > 0);
+    assert_ne!(group("git.pid"), group("pid"));
     term.keys("/cont\t");
     term.ends_with(&["> /context"]).await;
     term.keys("\x15/ow\t");
@@ -4351,6 +4369,8 @@ async fn completion_does_not_wait_for_the_git_root() {
     completes_in_the_end(&term, "/zo", "/zother").await;
     term.keys("\x15/zw\tx");
     term.ends_with(&["> /zwx"]).await;
+    term.keys("\x15/zp\tx");
+    term.ends_with(&["> /zpx"]).await;
     term.keys(CTRL_C);
     term.prompt(3).await;
     term.keys(CTRL_D);
@@ -4390,14 +4410,13 @@ async fn paths_are_completed_with_the_git_that_xcrun_finds() {
         completes_in_the_end(&term, "@a", "@aa.txt").await;
         if is_used {
             // It may not have been known yet.
-            wait_until("the real git", &term, || {
-                std::thread::sleep(Duration::from_millis(50));
-                term.keys("\x15@a\t");
-                !env.read("real.log").is_empty()
-            })
-            .await;
-            term.keys("\x15");
-            completes_in_the_end(&term, "@a", "@aa.txt").await;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while env.read("real.log").is_empty() {
+                assert!(Instant::now() < deadline, "the real git is not used");
+                term.keys("\x15");
+                term.ends_with(&[">"]).await;
+                completes_in_the_end(&term, "@a", "@aa.txt").await;
+            }
         }
         assert_eq!(!env.read("real.log").is_empty(), is_used, "{xcrun}");
         assert_eq!(env.read("xcrun.log"), "-f git\n");

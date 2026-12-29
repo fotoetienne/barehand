@@ -504,7 +504,10 @@ fn is_apples_git(path: &OsStr) -> bool {
 }
 
 fn real_git() -> Option<PathBuf> {
-    let output = Command::new("xcrun").args(["-f", "git"]).output().ok()?;
+    let mut xcrun = Command::new("xcrun");
+    // Out of reach of `Ctrl-C`, which stops a turn. There is no second try.
+    crate::bash::own_group(&mut xcrun);
+    let output = xcrun.args(["-f", "git"]).output().ok()?;
     let git = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
     (output.status.success() && git.is_absolute() && git.is_file()).then_some(git)
 }
