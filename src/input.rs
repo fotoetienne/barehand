@@ -30,6 +30,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::activity::{Activity, Label};
+use crate::agent::Agent;
 use crate::attach;
 use crate::cli::{Sig, Signals};
 use crate::complete::{self, Completion, CompletionList};
@@ -277,9 +278,10 @@ impl Input {
         }
     }
 
-    /// Sets what `Tab` completes in the messages read from now on.
-    pub(crate) fn set_completion(&mut self, completion: Completion) {
+    /// Has `Tab` complete what `agent` can use, in the messages read from now on.
+    pub(crate) fn set_completion(&mut self, agent: &Agent) {
         if let Source::Editor(e) = &mut self.source {
+            let completion = Completion::new(agent);
             let current = e.control.completion.completion.lock();
             *current.unwrap_or_else(PoisonError::into_inner) = Some(completion);
         }

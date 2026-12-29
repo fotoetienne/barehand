@@ -6,6 +6,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(feature = "cli")]
+use std::sync::{Arc, OnceLock};
 
 use barehand_core::types::{CacheKey, SessionId};
 use rand::Rng;
@@ -1557,12 +1559,35 @@ pub(crate) struct SkillPlaces {
     pub trust_root: Option<PathBuf>,
 }
 
+/// The Git root of a folder, looked up on another thread. Not set until `git` is done.
+#[cfg(feature = "cli")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GitRoot(Arc<OnceLock<Option<PathBuf>>>);
+
+#[cfg(feature = "cli")]
+impl GitRoot {
+    pub(crate) fn look_up(workdir: PathBuf) -> Self {
+        let root = Self::default();
+        let found = root.0.clone();
+        std::thread::spawn(move || found.set(detect_git_root(&workdir)));
+        root
+    }
+}
+
 #[cfg(feature = "cli")]
 impl SkillPlaces {
     fn skills(&self) -> BTreeMap<String, SkillSummary> {
-        let trust_root = self.trust_root.as_deref();
-        let git_root = trust_root.and_then(|_| detect_git_root(&self.workdir));
-        let project_root = project_root(&self.workdir, trust_root, git_root.as_deref());
+        let trusted = self.trust_root.is_some();
+        let git_root = trusted.then(|| detect_git_root(&self.workdir)).flatten();
+        self.skills_in(self.project_root(git_root.as_deref()))
+    }
+
+    fn project_root(&self, git_root: Option<&Path>) -> Option<PathBuf> {
+        project_root(&self.workdir, self.trust_root.as_deref(), git_root)
+    }
+
+    /// The skills of the user, and those of the project in `project_root`.
+    fn skills_in(&self, project_root: Option<PathBuf>) -> BTreeMap<String, SkillSummary> {
         find_skills(
             self.user_home.as_deref(),
             &self.barehand_home,
@@ -1575,9 +1600,12 @@ impl SkillPlaces {
         self.skills().remove(name).map(|s| s.path)
     }
 
-    /// The names that [`SkillPlaces::find`] finds.
-    pub(crate) fn names(&self) -> Vec<String> {
-        self.skills().into_keys().collect()
+    /// The names that [`SkillPlaces::find`] finds, without starting `git`. Those of the project are
+    /// missing while `git_root` is not known.
+    pub(crate) fn names(&self, git_root: &GitRoot) -> Vec<String> {
+        let known = git_root.0.get();
+        let project_root = known.and_then(|root| self.project_root(root.as_deref()));
+        self.skills_in(project_root).into_keys().collect()
     }
 
     /// The skills `<skills>` is made from, one line for each, with the whole description: those
@@ -2715,6 +2743,35 @@ disable-model-invocation: false
         let path = write_skill(&dirs[3], "same", "disable-model-invocation: true\n");
         assert_eq!(places.find("same"), Some(path));
         assert!(!context().contains("- same ("));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn completion_has_the_skills_of_a_trusted_project_once_its_root_is_known() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let [home, repo] = ["home", "repo"].map(|name| dir.path().join(name));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        write_skill(&home.join("skills"), "own", "");
+        write_skill(&repo.join(".agents/skills"), "of-repo", "");
+        write_skill(&sub.join(".agents/skills"), "of-sub", "");
+        let known =
+            |root: Option<&Path>| GitRoot(Arc::new(OnceLock::from(root.map(Path::to_path_buf))));
+        let names = |trust_root: Option<&Path>, root: &GitRoot| {
+            let places = SkillPlaces {
+                workdir: sub.clone(),
+                user_home: None,
+                barehand_home: home.clone(),
+                trust_root: trust_root.map(Path::to_path_buf),
+            };
+            places.names(root)
+        };
+        let in_repo = known(Some(&repo));
+        assert_eq!(names(Some(&repo), &in_repo), ["of-repo", "own"]);
+        assert_eq!(names(Some(&sub), &in_repo), ["of-sub", "own"]);
+        assert_eq!(names(Some(&sub), &known(None)), ["of-sub", "own"]);
+        assert_eq!(names(Some(&repo), &GitRoot::default()), ["own"]);
+        assert_eq!(names(None, &in_repo), ["own"]);
     }
 
     #[test]

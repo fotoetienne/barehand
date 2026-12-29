@@ -5,11 +5,13 @@
 //! there are several. The next key closes the list and does what it always does.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use reedline::{
@@ -24,7 +26,7 @@ use crate::cli::{builtin_names, is_builtin};
 use crate::input::editor_rows;
 use crate::markdown::{DIM, RESET, sanitize};
 use crate::output::terminal_size;
-use crate::session::SkillPlaces;
+use crate::session::{GitRoot, SkillPlaces};
 
 /// How long the prompt waits for the matches. An editor that is to stop has to do so within 5 s.
 const LIMIT: Duration = Duration::from_secs(2);
@@ -48,8 +50,8 @@ const INCOMPLETE: &str = "(not all files were looked at)";
 /// What can be completed in a session.
 #[derive(Clone)]
 pub(crate) struct Completion {
-    /// `None` if the session cannot use skills.
-    skills: Option<SkillPlaces>,
+    /// `None` if the session cannot use skills. The root is only looked up for a trusted folder.
+    skills: Option<(SkillPlaces, GitRoot)>,
     workdir: PathBuf,
 }
 
@@ -82,9 +84,19 @@ struct Match {
 }
 
 impl Completion {
+    /// Also starts to look up what `Tab` needs from other programs, so that it does not have to
+    /// wait for them.
     pub(crate) fn new(agent: &Agent) -> Self {
+        look_up_real_git();
+        let skills = agent.skill_places().map(|places| {
+            let root = match places.trust_root {
+                Some(_) => agent.git_root(),
+                None => GitRoot::default(),
+            };
+            (places, root)
+        });
         Self {
-            skills: agent.skill_places(),
+            skills,
             workdir: agent.config().workdir.clone(),
         }
     }
@@ -101,7 +113,10 @@ impl Completion {
     fn command(&self, typed: &str, text: &str, cursor: usize) -> Option<Completed> {
         // A set, because several skills can have the same name.
         let mut names: BTreeSet<String> = builtin_names().map(str::to_string).collect();
-        let skills = self.skills.iter().flat_map(SkillPlaces::names);
+        let skills = self
+            .skills
+            .iter()
+            .flat_map(|(places, root)| places.names(root));
         // The command wins, also with a name that is not offered, such as `/quit`.
         names.extend(skills.filter(|name| !is_builtin(name)));
         // Others cannot be entered, see `command` in `cli.rs`.
@@ -404,25 +419,29 @@ fn check_ignore<'a>(
 ) -> Option<BTreeSet<String>> {
     // With `./`, no name is taken for pathspec magic.
     let input: String = names.map(|name| format!("./{name}\0")).collect();
-    let child = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "check-ignore",
-            "-z",
-            "--stdin",
-        ])
-        .args(options)
-        // In a partial clone, git could run a command from the configuration of the repository to
-        // get a missing `.gitignore`.
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .current_dir(folder)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else {
+    let start = |git: &Path| {
+        Command::new(git)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "check-ignore",
+                "-z",
+                "--stdin",
+            ])
+            .args(options)
+            // In a partial clone, git could run a command from the configuration of the repository
+            // to get a missing `.gitignore`.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    // The real one may be gone since, for example after an update of Xcode.
+    let real = REAL_GIT.get().and_then(|git| start(git).ok());
+    let Some(mut child) = real.or_else(|| start(Path::new("git")).ok()) else {
         return Some(BTreeSet::new());
     };
     let mut stdin = child.stdin.take().expect("it is piped");
@@ -448,6 +467,46 @@ fn check_ignore<'a>(
         name.strip_prefix("./").map(str::to_string)
     });
     Some(names.collect())
+}
+
+/// The git that Apple's `/usr/bin/git` runs, once [`look_up_real_git`] has found it.
+static REAL_GIT: OnceLock<PathBuf> = OnceLock::new();
+
+/// On macOS, `/usr/bin/git` looks for the real one each time, which can take longer than the rest.
+/// If it is the `git` in `PATH`, this finds the real one on another thread, once per process.
+fn look_up_real_git() {
+    static ONCE: Once = Once::new();
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            if is_apples_git(&path)
+                && let Some(git) = real_git()
+            {
+                let _ = REAL_GIT.set(git);
+            }
+        });
+    });
+}
+
+/// Whether `git` is `/usr/bin/git` with this `PATH`.
+fn is_apples_git(path: &OsStr) -> bool {
+    let is_program = |file: &Path| {
+        std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let first = std::env::split_paths(path)
+        .map(|dir| dir.join("git"))
+        // What a relative one has depends on the folder git is started in.
+        .find(|git| git.is_relative() || is_program(git));
+    first.is_some_and(|git| git == Path::new("/usr/bin/git"))
+}
+
+fn real_git() -> Option<PathBuf> {
+    let output = Command::new("xcrun").args(["-f", "git"]).output().ok()?;
+    let git = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
+    (output.status.success() && git.is_absolute() && git.is_file()).then_some(git)
 }
 
 // ----- the list below the prompt -----
@@ -725,13 +784,14 @@ mod tests {
             let text = format!("---\nname: {name}\ndescription: d\n---\n");
             std::fs::write(skill.join("SKILL.md"), text).unwrap();
         }
+        let places = SkillPlaces {
+            workdir: dir.path().to_path_buf(),
+            user_home: None,
+            barehand_home: dir.path().to_path_buf(),
+            trust_root: None,
+        };
         let completion = Completion {
-            skills: Some(SkillPlaces {
-                workdir: dir.path().to_path_buf(),
-                user_home: None,
-                barehand_home: dir.path().to_path_buf(),
-                trust_root: None,
-            }),
+            skills: Some((places, GitRoot::default())),
             workdir: dir.path().to_path_buf(),
         };
         let done = |text: &str| completion.complete(text, text.len(), Instant::now());
@@ -907,6 +967,28 @@ mod tests {
         let choices = vec![".git2".to_string(), ".gitignore".to_string()];
         assert_eq!(done("@.g|"), ("@.git|".to_string(), choices));
         assert!(!dir.path().join("ran").exists());
+    }
+
+    #[test]
+    fn apples_git_is_only_replaced_if_it_is_the_one_in_path() {
+        let dir = folder(&["own/git", "data/git", "empty/"]);
+        let own = dir.path().join("own/git");
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let has = |dirs: &[&str]| {
+            let dirs = dirs.iter().map(|d| match d.strip_prefix("tmp/") {
+                Some(name) => dir.path().join(name),
+                None => PathBuf::from(d),
+            });
+            is_apples_git(&std::env::join_paths(dirs).unwrap())
+        };
+        assert!(!has(&["tmp/own", "/usr/bin"]));
+        assert!(!has(&["bin", "/usr/bin"]));
+        assert!(!has(&["", "/usr/bin"]));
+        assert!(!has(&["tmp/empty"]));
+        // There may be none in a Linux container.
+        let there = Path::new("/usr/bin/git").exists();
+        assert_eq!(has(&["/usr/bin", "tmp/own"]), there);
+        assert_eq!(has(&["tmp/empty", "tmp/data", "/usr/bin/"]), there);
     }
 
     /// `git` gets no time here. A match may be missing or ignored then, so nothing is inserted.

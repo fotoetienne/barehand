@@ -29,7 +29,6 @@ use crate::agent::{HANGUP_WINDOW, HangupWindow};
 use crate::attach;
 use crate::cache_entries::{accepted_calls, live_entries};
 use crate::calltrace::{CallTraceError, TraceReader, default_trace_dir};
-use crate::complete::Completion;
 use crate::config::{
     CacheState, Config, GOOGLE_ADC, Meta, Notify, PromptOverride, ProviderKind, SessionStatus,
     min_cache_tokens, redact_url,
@@ -1920,7 +1919,7 @@ impl ExpiryWatch {
         resuming: &Resuming,
         signals: &mut Signals,
     ) -> Read {
-        input.set_completion(Completion::new(agent));
+        input.set_completion(agent);
         let control = input.control();
         let may_resume_fresh = resuming.may_resume_fresh(agent);
         // Before the prompt is drawn for the first time.
@@ -2646,7 +2645,7 @@ async fn run_turns(
     let queue = agent.message_queue();
     let reader = agent.image_reader();
     let look = input.look();
-    input.set_completion(Completion::new(agent));
+    input.set_completion(agent);
     // Since when the user waits.
     let mut since = Instant::now();
     // The queue can also have the message the turn is for, which is the first one then.

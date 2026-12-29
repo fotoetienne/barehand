@@ -4234,6 +4234,180 @@ fn write_skill(dir: PathBuf, name: &str) {
 /// `~` has no skills of the person who runs the tests.
 const OWN_HOME: &str = r#"mkdir -p "$OUT/user"; export HOME="$OUT/user"; run "$@"; code=$?"#;
 
+/// Types `typed` and presses `Tab` until it gives `text`. The skills of a project can only be
+/// completed once its Git root is known, which nothing on the screen tells.
+async fn completes_in_the_end(term: &Term, typed: &str, text: &str) {
+    term.keys(typed);
+    let line = format!("> {text}");
+    wait_until(&line, term, || {
+        std::thread::sleep(Duration::from_millis(50));
+        term.keys("\t");
+        term.lines().iter().rfind(|l| !l.is_empty()) == Some(&line)
+    })
+    .await;
+}
+
+fn write_program(env: &Env, name: &str, script: &str) {
+    let path = env.path(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Puts a `git` in front of the real one. It writes its arguments to `git.log`, and then waits
+/// while there is a file `hang`.
+fn log_git(env: &Env) -> String {
+    let script = r#"echo "$*" >> "$OUT/git.log"
+while [ -e "$OUT/hang" ]; do sleep 0.05; done
+PATH="${PATH#"$OUT/bin:"}"
+exec git "$@""#;
+    write_program(env, "bin/git", script);
+    format!(r#"export PATH="$OUT/bin:$PATH"; {OWN_HOME}"#)
+}
+
+/// How often `git` was started, without the snapshots for undo, which are made in the background.
+fn git_calls(env: &Env) -> usize {
+    let log = env.read("git.log");
+    log.lines()
+        .filter(|l| !l.contains("core.hooksPath="))
+        .count()
+}
+
+fn git_init(env: &Env, folder: &str) {
+    let mut git = Command::new("git");
+    let done = git.args(["init", "-q"]).current_dir(env.path(folder));
+    assert!(done.status().unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completing_a_command_starts_no_git() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    git_init(&env, "work");
+    std::fs::create_dir_all(env.path("work/sub")).unwrap();
+    write_skill(env.path("work/.agents/skills"), "zdeploy");
+    let run = log_git(&env);
+    let term = env.spawn_as(&format!("cd sub; {run}"));
+    term.prompt(1).await;
+    completes_in_the_end(&term, "/zd", "/zdeploy").await;
+    let calls = git_calls(&env);
+    assert!(calls > 0);
+    term.keys("\x15/cont\t");
+    term.ends_with(&["> /context"]).await;
+    // Another one is seen at once.
+    write_skill(env.path("work/.agents/skills"), "zship");
+    term.keys("\x15/zs\t");
+    term.ends_with(&["> /zship"]).await;
+    assert_eq!(git_calls(&env), calls, "{}", env.read("git.log"));
+    // The root is not looked up again for the next prompts, only once for the first message.
+    term.keys("\x15hello\r");
+    term.prompt(2).await;
+    term.keys("/zs\t");
+    term.ends_with(&["> /zship"]).await;
+    assert_eq!(git_calls(&env), calls + 1, "{}", env.read("git.log"));
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// Also after a switch to a session in another folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_does_not_wait_for_the_git_root() {
+    let env = Env::new(vec![say("one")], json!({})).await;
+    std::fs::create_dir_all(env.path("other")).unwrap();
+    let [work, other] =
+        ["work", "other"].map(|name| std::fs::canonicalize(env.path(name)).unwrap());
+    let mut cfg: Value = serde_json::from_str(&env.read("home/config.json")).unwrap();
+    cfg["projects"] = json!({ work.to_string_lossy(): true, other.to_string_lossy(): true });
+    std::fs::write(env.path("home/config.json"), cfg.to_string()).unwrap();
+    let term = env.spawn_as(&format!(r#"cd "$OUT/other"; {OWN_HOME}"#));
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    let session = session_dir(&env);
+    let session = session.file_name().unwrap().to_string_lossy();
+    write_skill(env.path("work/.agents/skills"), "zwork");
+    write_skill(env.path("other/.agents/skills"), "zother");
+    write_skill(env.path("home/skills"), "own");
+    let term = env.spawn_as(&log_git(&env));
+    term.prompt(1).await;
+    completes_in_the_end(&term, "/zw", "/zwork").await;
+    let calls = git_calls(&env);
+    std::fs::write(env.path("hang"), "").unwrap();
+    term.keys(&format!("\x15/resume {session}\r"));
+    term.next_session(2).await;
+    wait_until("the lookup", &term, || git_calls(&env) > calls).await;
+    term.keys("/cont\t");
+    term.ends_with(&["> /context"]).await;
+    term.keys("\x15/ow\t");
+    term.ends_with(&["> /own"]).await;
+    // Not known yet.
+    term.keys("\x15/zo\tx");
+    term.ends_with(&["> /zox"]).await;
+    std::fs::remove_file(env.path("hang")).unwrap();
+    term.keys("\x15");
+    completes_in_the_end(&term, "/zo", "/zother").await;
+    term.keys("\x15/zw\tx");
+    term.ends_with(&["> /zwx"]).await;
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// `/usr/bin/git` of macOS is replaced by what `xcrun` finds, if it finds something.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn paths_are_completed_with_the_git_that_xcrun_finds() {
+    let real = "echo x >> \"$OUT/real.log\"\nexec /usr/bin/git \"$@\"";
+    for (xcrun, is_used) in [
+        (
+            r#"echo "$*" >> "$OUT/xcrun.log"; echo "$OUT/real/git""#,
+            true,
+        ),
+        (
+            r#"echo "$*" >> "$OUT/xcrun.log"; echo "$OUT/real/git"; exit 1"#,
+            false,
+        ),
+        (
+            r#"echo "$*" >> "$OUT/xcrun.log"; echo "$OUT/none/git""#,
+            false,
+        ),
+    ] {
+        let env = Env::new(vec![], json!({})).await;
+        git_init(&env, "work");
+        for (name, text) in [("aa.log", ""), ("aa.txt", ""), (".gitignore", "*.log\n")] {
+            std::fs::write(env.path("work").join(name), text).unwrap();
+        }
+        write_program(&env, "bin/xcrun", xcrun);
+        write_program(&env, "real/git", real);
+        let path = r#"export PATH="$OUT/bin:/usr/bin:/bin""#;
+        let term = env.spawn_as(&format!("{path}; {OWN_HOME}"));
+        term.prompt(1).await;
+        wait_until("xcrun", &term, || env.read("xcrun.log") == "-f git\n").await;
+        completes_in_the_end(&term, "@a", "@aa.txt").await;
+        if is_used {
+            // It may not have been known yet.
+            wait_until("the real git", &term, || {
+                std::thread::sleep(Duration::from_millis(50));
+                term.keys("\x15@a\t");
+                !env.read("real.log").is_empty()
+            })
+            .await;
+            term.keys("\x15");
+            completes_in_the_end(&term, "@a", "@aa.txt").await;
+        }
+        assert_eq!(!env.read("real.log").is_empty(), is_used, "{xcrun}");
+        assert_eq!(env.read("xcrun.log"), "-f git\n");
+        term.keys(CTRL_C);
+        term.prompt(2).await;
+        term.keys(CTRL_D);
+        assert_eq!(env.finish(&term).await, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tab_completes_commands_skills_and_paths() {
     let env = Env::new(vec![say("one"), say("two"), say("three")], json!({})).await;
@@ -4247,8 +4421,9 @@ async fn tab_completes_commands_skills_and_paths() {
     term.keys("/ses\t\r");
     term.shows("cache    ").await;
     term.prompt(2).await;
+    completes_in_the_end(&term, "/dep", "/deploy").await;
     // From the middle of the name, and typing goes on after it.
-    term.keys("/depxy\x1b[D\x1b[D\tnow\r");
+    term.keys("\x15/depxy\x1b[D\x1b[D\tnow\r");
     term.prompt(3).await;
     assert!(env.user_text(0).contains("Use the skill `deploy`"));
     assert!(env.user_text(0).ends_with("Arguments: now"));

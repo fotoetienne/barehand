@@ -704,6 +704,8 @@ impl AgentBuilder {
             cfg,
             home,
             user_home,
+            #[cfg(feature = "cli")]
+            git_root: std::sync::OnceLock::new(),
             provider,
             store,
             system_prompt,
@@ -1147,6 +1149,9 @@ pub struct Agent {
     home: PathBuf,
     /// See [`AgentBuilder::user_home`].
     user_home: Option<PathBuf>,
+    /// See [`Agent::git_root`].
+    #[cfg(feature = "cli")]
+    git_root: std::sync::OnceLock<crate::session::GitRoot>,
     provider: AnyProvider,
     store: TranscriptStore,
     system_prompt: String,
@@ -4104,6 +4109,14 @@ impl Agent {
             barehand_home: self.home.clone(),
             trust_root: trusted_root(&self.cfg),
         })
+    }
+
+    /// The Git root of the working directory. The first call starts the only lookup of the session,
+    /// and does not wait for it.
+    #[cfg(feature = "cli")]
+    pub(crate) fn git_root(&self) -> crate::session::GitRoot {
+        let look_up = || crate::session::GitRoot::look_up(self.cfg.workdir.clone());
+        self.git_root.get_or_init(look_up).clone()
     }
 
     /// `load_transcript_if_edited`: adopts an edit and journals it, or queues a note when the
