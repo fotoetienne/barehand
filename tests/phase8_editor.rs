@@ -3739,8 +3739,17 @@ async fn commands_that_only_read_work_during_a_turn() {
     term.prompt(2).await;
     term.shows_prompt(&["> my draft"]).await;
     for n in 1..3 {
-        let texts = user_texts(&env, n);
-        assert!(texts.iter().any(|text| text == "go"), "{texts:?}");
+        let body = env.server.requests()[n].json();
+        // The first message has the environment in front of its text.
+        let texts: Vec<&str> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "user")
+            .flat_map(|item| item["content"].as_array().unwrap())
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        assert!(texts.contains(&"go"), "{texts:?}");
         assert!(!texts.iter().any(|text| text.starts_with('/')), "{texts:?}");
     }
     term.keys(CTRL_C);
