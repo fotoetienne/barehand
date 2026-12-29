@@ -50,7 +50,7 @@ use crate::resume::{
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{Session, SkillPlaces, write_json_atomic};
 use crate::shell::{Attached, Ran, UserCommand};
-use crate::transcript::parse_items;
+use crate::transcript::{estimate_items_tokens, parse_items};
 
 /// Loads the effective configuration for a new session (`None`) or for the session in a
 /// directory, with command-line overrides applied. Warnings are the loader's business. After
@@ -3318,32 +3318,119 @@ fn session_report(agent: &Agent) -> String {
 
 fn context_report(agent: &Agent) -> String {
     let m = agent.meta();
-    format!(
-        "turn {}  items {}  context {} tokens  cached {}  cache writes {}",
+    if m.last_call_ts <= 0.0 {
+        return NO_CALLS.to_string();
+    }
+    let tokens = if m.transcript_edit_pending && agent.items().is_empty() {
+        // The edit is in the file, which a session that was opened loads with its first prompt.
+        read_transcript(&agent.session().dir)
+            .map_or(m.last_context_tokens, |items| estimate_items_tokens(&items))
+    } else {
+        agent.context_tokens()
+    };
+    context_line(
+        tokens,
+        agent.config().context_window,
+        percent(m.last_cached_tokens, m.last_context_tokens),
+        agent.cache_state(now_ts()),
         m.turn,
-        agent.items().len(),
-        m.last_context_tokens,
-        m.last_cached_tokens,
-        m.last_cache_write_tokens
     )
+}
+
+/// `cached_percent` is about the last call.
+fn context_line(
+    tokens: u64,
+    window: Option<u64>,
+    cached_percent: u64,
+    cache: CacheState,
+    turn: u64,
+) -> String {
+    let size = match window.filter(|&window| window > 0) {
+        Some(window) => format!(
+            "{} of {} tokens ({}%)",
+            format_tokens(tokens),
+            format_tokens(window),
+            percent(tokens, window)
+        ),
+        None => format!("{} tokens", format_tokens(tokens)),
+    };
+    let cache = match cache {
+        CacheState::Warm { secs_left } if secs_left < 60.0 => {
+            format!("{cached_percent}% cached, warm for <1 min")
+        }
+        CacheState::Warm { secs_left } => {
+            format!(
+                "{cached_percent}% cached, warm for {}",
+                format_age(secs_left)
+            )
+        }
+        CacheState::Cold { .. } => "cache cold".to_string(),
+        CacheState::Unknown => format!("{cached_percent}% cached"),
+    };
+    format!("{size} | {cache} | turn {turn}")
 }
 
 fn cost_report(agent: &Agent) -> String {
     let m = agent.meta();
-    let cost = if m.cost_known {
-        format!("${:.4}", m.cost_usd)
-    } else {
-        "unknown (no price for this model)".to_string()
-    };
-    let prior = match (m.prior_cost_known, m.prior_cost_usd) {
-        (true, 0.0) => String::new(),
-        (true, usd) => format!(" (and ${usd:.4} in earlier sessions)"),
-        (false, _) => " (and an unknown amount in earlier sessions)".to_string(),
-    };
-    format!(
-        "cost {cost}{prior}  calls {}  input {}  cached {}  output {}",
-        m.model_calls, m.input_tokens, m.cached_tokens, m.output_tokens
+    cost_line(
+        m.cost_known.then_some(m.cost_usd),
+        m.prior_cost_known.then_some(m.prior_cost_usd),
+        m.model_calls,
+        [m.input_tokens, m.cached_tokens, m.output_tokens],
     )
+}
+
+/// `cost` is that of this session and `earlier` that of the ones it continues, `None` if unknown.
+fn cost_line(
+    cost: Option<f64>,
+    earlier: Option<f64>,
+    calls: u64,
+    [input, cached, output]: [u64; 3],
+) -> String {
+    let cost = cost.map_or_else(
+        || "cost unknown (no price for this model)".to_string(),
+        format_usd,
+    );
+    let earlier = match earlier {
+        Some(0.0) => String::new(),
+        Some(usd) => format!(" (+ {} earlier)", format_usd(usd)),
+        None => " (+ unknown earlier)".to_string(),
+    };
+    let usage = match calls {
+        0 => NO_CALLS.to_string(),
+        _ => format!(
+            "{calls} {} | {} tokens in ({}% cached), {} out",
+            if calls == 1 { "call" } else { "calls" },
+            format_tokens(input),
+            percent(cached, input),
+            format_tokens(output)
+        ),
+    };
+    format!("{cost}{earlier} | {usage}")
+}
+
+const NO_CALLS: &str = "no model calls yet";
+
+fn format_usd(usd: f64) -> String {
+    if usd > 0.0 && usd < 0.01 {
+        "<$0.01".to_string()
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+/// `part` of `whole` in percent, rounded, but 100 only if they are equal. 0 if `whole` is 0.
+fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    let (part, whole) = (u128::from(part), u128::from(whole));
+    let percent = match (part * 100 + whole / 2) / whole {
+        100 if part < whole => 99,
+        100 if part > whole => 101,
+        rounded => rounded,
+    };
+    u64::try_from(percent).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -3378,6 +3465,108 @@ mod tests {
         assert!(report.contains(to), "{report}");
     }
     use super::*;
+
+    #[test]
+    fn the_context_line_has_the_size_then_the_cache_then_the_turn() {
+        let window = Some(200_000);
+        let warm = |secs_left| CacheState::Warm { secs_left };
+        let cold = CacheState::Cold { secs_since: 5.0 };
+        for (window, cache, expected) in [
+            (
+                window,
+                warm(2_550.0),
+                "30k of 200k tokens (15%) | 99% cached, warm for 42 min | turn 11",
+            ),
+            (
+                None,
+                warm(2_550.0),
+                "30k tokens | 99% cached, warm for 42 min | turn 11",
+            ),
+            (
+                Some(0),
+                warm(60.0),
+                "30k tokens | 99% cached, warm for 1 min | turn 11",
+            ),
+            (
+                window,
+                warm(59.9),
+                "30k of 200k tokens (15%) | 99% cached, warm for <1 min | turn 11",
+            ),
+            (
+                window,
+                cold,
+                "30k of 200k tokens (15%) | cache cold | turn 11",
+            ),
+            (
+                window,
+                CacheState::Unknown,
+                "30k of 200k tokens (15%) | 99% cached | turn 11",
+            ),
+        ] {
+            assert_eq!(context_line(30_115, window, 99, cache, 11), expected);
+        }
+    }
+
+    #[test]
+    fn the_cost_line_has_the_cost_then_the_calls_then_the_tokens() {
+        let tokens = [310_000, 285_200, 8_000];
+        let usage = "14 calls | 310k tokens in (92% cached), 8k out";
+        for (cost, earlier, expected) in [
+            (Some(0.42), Some(0.0), "$0.42"),
+            (Some(0.42), Some(1.2), "$0.42 (+ $1.20 earlier)"),
+            (Some(0.42), Some(0.001), "$0.42 (+ <$0.01 earlier)"),
+            (Some(0.42), None, "$0.42 (+ unknown earlier)"),
+            (None, Some(0.0), "cost unknown (no price for this model)"),
+        ] {
+            let line = cost_line(cost, earlier, 14, tokens);
+            assert_eq!(line, format!("{expected} | {usage}"));
+        }
+        assert_eq!(
+            cost_line(Some(0.42), Some(0.0), 1, [0, 0, 0]),
+            "$0.42 | 1 call | 0 tokens in (0% cached), 0 out"
+        );
+        assert_eq!(
+            cost_line(Some(0.0), Some(0.0), 0, [0, 0, 0]),
+            "$0.00 | no model calls yet"
+        );
+        assert_eq!(
+            cost_line(Some(0.0), Some(1.2), 0, [0, 0, 0]),
+            "$0.00 (+ $1.20 earlier) | no model calls yet"
+        );
+    }
+
+    #[test]
+    fn costs_have_cents_and_less_is_not_nothing() {
+        for (usd, text) in [
+            (0.0, "$0.00"),
+            (0.000_1, "<$0.01"),
+            (0.009_9, "<$0.01"),
+            (0.01, "$0.01"),
+            (0.999, "$1.00"),
+            (1_000.0, "$1000.00"),
+        ] {
+            assert_eq!(format_usd(usd), text);
+        }
+    }
+
+    #[test]
+    fn a_hundred_percent_is_exact() {
+        for (part, whole, expected) in [
+            (0, 0, 0),
+            (5, 0, 0),
+            (0, 1_000, 0),
+            (4, 1_000, 0),
+            (5, 1_000, 1),
+            (985, 1_000, 99),
+            (997, 1_000, 99),
+            (1_000, 1_000, 100),
+            (1_001, 1_000, 101),
+            (1_500, 1_000, 150),
+            (u64::MAX, u64::MAX, 100),
+        ] {
+            assert_eq!(percent(part, whole), expected, "{part} of {whole}");
+        }
+    }
 
     #[test]
     fn trust_decision_uses_deepest_registered_folder() {
