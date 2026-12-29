@@ -142,7 +142,10 @@ impl Agent {
     /// off. Call it while no turn runs. [`Agent::cancel_token`] stops it, and then has to be
     /// replaced with [`Agent::rearm`].
     pub async fn compact(&mut self) -> Result<CompactionOutcome, AgentError> {
-        // First, because the history can be edited meanwhile.
+        if self.unsaved_config().is_some() {
+            return Ok(CompactionOutcome::NothingToCompact);
+        }
+        // Before the rest, because the history can be edited meanwhile.
         self.wait_until_ready().await;
         if self.cancel_token().is_cancelled() {
             return Ok(CompactionOutcome::Cancelled);

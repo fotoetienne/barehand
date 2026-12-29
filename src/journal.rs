@@ -59,6 +59,14 @@ impl Journal {
         Self { path, file }
     }
 
+    /// The journal of a session that is not on disk yet. It writes nothing.
+    pub(crate) fn off(session_dir: &Path) -> Self {
+        Self {
+            path: session_dir.join("log").join("journal.jsonl"),
+            file: None,
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

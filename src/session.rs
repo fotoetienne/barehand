@@ -476,6 +476,18 @@ pub fn generate_cache_key() -> CacheKey {
     CacheKey(Uuid::new_v4().simple().to_string())
 }
 
+/// The `transcript.json` of a session without messages.
+const INITIAL_TRANSCRIPT: &[u8] = b"{\n \"items\": []\n}\n";
+
+/// What the files of a new session will have, besides its [`Meta`].
+#[derive(Debug, Clone)]
+pub(crate) struct NewFiles {
+    /// `prompt.md`.
+    pub(crate) prompt: String,
+    /// `config.json`.
+    pub(crate) config: serde_json::Value,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub dir: PathBuf,
@@ -580,22 +592,68 @@ impl Session {
         next_id: impl FnMut() -> SessionId,
     ) -> Result<(Self, SessionLock), SessionError> {
         let (session_id, dir) = create_unique_session_dir(sessions_root, next_id)?;
-        let lock = SessionLock::acquire(&dir)?;
-        // Another process can find the directory before the lock is ours, initialize it,
-        // and release the lock. Never overwrite a session someone else set up.
-        if dir.join(".state").join("meta.json").exists() {
-            return Err(SessionError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "session {} was initialized by another process",
-                    dir.display()
-                ),
-            )));
-        }
-        let cache_key = generate_cache_key();
-        std::fs::create_dir_all(dir.join("log").join("outputs"))?;
-        std::fs::create_dir_all(dir.join(".state").join("images"))?;
+        let lock = lock_new_dir(&dir)?;
+        let (session, files) = Self::prepare(session_id, dir, cfg, interactive, prior)?;
+        session.write_files(&files, prior)?;
+        Ok((session, lock))
+    }
 
+    /// A new session that is not on disk yet, and what its files will have.
+    /// [`Self::save_draft`] writes them. The id is one that no session has now.
+    pub(crate) fn draft(
+        sessions_root: &Path,
+        cfg: &Config,
+        interactive: bool,
+    ) -> Result<(Self, NewFiles), SessionError> {
+        let mut session_id = generate_session_id();
+        for _ in 1..MAX_SESSION_ID_ATTEMPTS {
+            if !sessions_root.join(session_id.as_str()).exists() {
+                break;
+            }
+            session_id = generate_session_id();
+        }
+        let dir = sessions_root.join(session_id.as_str());
+        Self::prepare(session_id, dir, cfg, interactive, None)
+    }
+
+    /// Creates the directory of a [`Self::draft`] and writes `files` to it. If something has taken
+    /// the directory meanwhile, the session gets another id, and `self` and `files` change to it.
+    /// After an error they are unchanged, nothing stays on disk, and this can be called again.
+    pub(crate) fn save_draft(&mut self, files: &mut NewFiles) -> Result<SessionLock, SessionError> {
+        let mut chosen = Some(self.session_id.clone());
+        let (session_id, dir) = create_unique_session_dir(parent_dir(&self.dir), || {
+            chosen.take().unwrap_or_else(generate_session_id)
+        })?;
+        let lock = lock_new_dir(&dir)?;
+        let (mut session, mut new_files) = (self.clone(), files.clone());
+        if session_id != self.session_id {
+            let transcript = dir.join("transcript.json").to_string_lossy().into_owned();
+            new_files.prompt =
+                move_prompt(&mut session.meta, &files.prompt, &self.dir, &transcript);
+            session.meta.prompt_transcript_path = Some(transcript);
+            session.meta.session_id = session_id.as_str().to_string();
+            session.session_id = session_id;
+            session.dir = dir;
+        }
+        if let Err(e) = session.write_files(&new_files, None) {
+            // Ours alone, as long as the lock is held, and nothing of the user is in it.
+            let _ = std::fs::remove_dir_all(&session.dir);
+            return Err(e);
+        }
+        *self = session;
+        *files = new_files;
+        Ok(lock)
+    }
+
+    /// A new session in `dir`, and what its files will have. Writes nothing.
+    fn prepare(
+        session_id: SessionId,
+        dir: PathBuf,
+        cfg: &Config,
+        interactive: bool,
+        prior: Option<&PriorSession>,
+    ) -> Result<(Self, NewFiles), SessionError> {
+        let cache_key = generate_cache_key();
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_millis() as f64 / 1000.0);
@@ -606,9 +664,8 @@ impl Session {
             Some(cfg.auth.clone()),
         );
 
-        let transcript_path = dir.join("transcript.json");
-        let transcript_path_str = transcript_path.to_string_lossy().into_owned();
-        let rendered_prompt = match prior {
+        let transcript_path_str = dir.join("transcript.json").to_string_lossy().into_owned();
+        let prompt = match prior {
             Some(prior) => {
                 let mut old = prior.meta.clone();
                 let prompt = move_prompt(&mut old, &prior.prompt, &prior.dir, &transcript_path_str);
@@ -619,13 +676,13 @@ impl Session {
             }
             None => render_session_prompt(cfg, cfg.provider, &transcript_path_str, interactive),
         };
-        write_bytes_atomic(&dir.join("prompt.md"), rendered_prompt.as_bytes())?;
         meta.prompt_transcript_path = Some(transcript_path_str);
+        meta.transcript_sha = sha256_hex(INITIAL_TRANSCRIPT);
         let mut saved = cfg.clone();
         saved.record_default_model();
-        let mut session_config = saved.to_session_json()?;
+        let mut config = saved.to_session_json()?;
         if let Some(prior) = prior {
-            if let Some(config) = session_config.as_object_mut() {
+            if let Some(config) = config.as_object_mut() {
                 for key in SAVED_SETTINGS {
                     config.shift_remove(*key);
                 }
@@ -636,37 +693,39 @@ impl Session {
             meta.provider_settings = prior.meta.provider_settings.clone();
             meta.prior_cost_usd = prior.meta.chain_cost_usd();
             meta.prior_cost_known = prior.meta.chain_cost_known();
-            write_bytes_atomic(
-                &dir.join(".state").join(PRIOR_SESSION_FILE),
-                prior.section.as_bytes(),
-            )?;
-            update_session_json(&dir, |map| {
+        }
+        let session = Self {
+            dir,
+            session_id,
+            cache_key,
+            meta,
+        };
+        Ok((session, NewFiles { prompt, config }))
+    }
+
+    /// Writes the files of a new session. `meta.json`, which makes it one that can be found, comes
+    /// last. The caller holds the lock of the directory.
+    fn write_files(
+        &self,
+        files: &NewFiles,
+        prior: Option<&PriorSession>,
+    ) -> Result<(), SessionError> {
+        std::fs::create_dir_all(self.dir.join("log").join("outputs"))?;
+        std::fs::create_dir_all(self.images_dir())?;
+        write_bytes_atomic(&self.dir.join("prompt.md"), files.prompt.as_bytes())?;
+        if let Some(prior) = prior {
+            write_bytes_atomic(&self.prior_session_path(), prior.section.as_bytes())?;
+            update_session_json(&self.dir, |map| {
                 map.insert(RESUMED_FROM.into(), dir_name(&prior.dir).into());
                 if let Some(title) = title_of(&prior.dir) {
                     map.insert(TITLE.into(), title.into());
                 }
             })?;
         }
-        write_json_atomic(&dir.join("config.json"), &session_config)?;
-
-        let initial_transcript = b"{\n \"items\": []\n}\n";
-        write_bytes_atomic(&transcript_path, initial_transcript)?;
-        write_bytes_atomic(
-            &dir.join(".state").join("transcript.last_good.json"),
-            initial_transcript,
-        )?;
-        meta.transcript_sha = sha256_hex(initial_transcript);
-        write_meta(&dir.join(".state").join("meta.json"), &meta)?;
-
-        Ok((
-            Self {
-                dir,
-                session_id,
-                cache_key,
-                meta,
-            },
-            lock,
-        ))
+        write_json_atomic(&self.config_path(), &files.config)?;
+        write_bytes_atomic(&self.transcript_path(), INITIAL_TRANSCRIPT)?;
+        write_bytes_atomic(&self.last_good_path(), INITIAL_TRANSCRIPT)?;
+        write_meta(&self.meta_path(), &self.meta)
     }
 
     /// Forks an existing session into a fresh `session_id` directory while inheriting
@@ -1018,6 +1077,23 @@ fn create_unique_session_dir(
             sessions_root.display()
         ),
     )))
+}
+
+/// Locks the session directory `dir`, which this process has just created.
+fn lock_new_dir(dir: &Path) -> Result<SessionLock, SessionError> {
+    let lock = SessionLock::acquire(dir)?;
+    // Another process can find the directory before the lock is ours, initialize it,
+    // and release the lock. Never overwrite a session someone else set up.
+    if dir.join(".state").join("meta.json").exists() {
+        return Err(SessionError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "session {} was initialized by another process",
+                dir.display()
+            ),
+        )));
+    }
+    Ok(lock)
 }
 
 /// The system prompt `prompt` of the session in `parent_dir`, for one whose transcript is
@@ -1878,6 +1954,41 @@ mod tests {
         let flags = unsafe { libc::fcntl(lock._file.file.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(flags, -1);
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn a_draft_that_cannot_be_saved_leaves_nothing_and_can_be_saved_later() {
+        let home = tempfile::TempDir::new().unwrap();
+        let root = home.path().join("sessions");
+        let cfg = Config::defaults(true);
+        let (mut session, mut files) = Session::draft(&root, &cfg, true).unwrap();
+        assert!(!root.exists());
+        let dir = session.dir.clone();
+        failpoint::arm(None, usize::MAX);
+        drop(Session::create(&root, &cfg, true).unwrap());
+        let writes = failpoint::disarm();
+        assert!(writes >= 5, "{writes}");
+        std::fs::remove_dir_all(&root).unwrap();
+        for n in 0..writes {
+            for after in [false, true] {
+                match after {
+                    true => failpoint::arm_after_rename(n, usize::MAX),
+                    false => failpoint::arm(Some(n), usize::MAX),
+                }
+                assert!(session.save_draft(&mut files).is_err(), "write {n}");
+                failpoint::disarm();
+                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "write {n}");
+                assert_eq!(session.dir, dir);
+            }
+        }
+        let lock = session.save_draft(&mut files).unwrap();
+        assert_eq!(session.dir, dir);
+        let busy = SessionLock::acquire(&dir);
+        assert!(matches!(busy, Err(SessionError::SessionBusy)));
+        drop(lock);
+        let meta = std::fs::read(session.meta_path()).unwrap();
+        let meta: Meta = serde_json::from_slice(&meta).unwrap();
+        assert_eq!(meta.session_id, session.session_id.as_str());
     }
 
     #[test]

@@ -594,7 +594,7 @@ async fn slash_commands_work_end_to_end() {
     p.send("/new");
     p.wait_for("barehand: session ", 2).await;
     let dirs = env.session_dirs();
-    assert_eq!(dirs.len(), 2, "{dirs:?}");
+    assert_eq!(dirs, std::slice::from_ref(&first), "nothing needs it yet");
 
     // /resume lists (after the loop has marked the prior session idle), then
     // returns to the first session with its history.
@@ -604,11 +604,11 @@ async fn slash_commands_work_end_to_end() {
     p.send(&format!("/resume {first_id}"));
     p.wait_for("barehand: session ", 3).await;
 
-    // /fork copies the current session into a third directory.
+    // /fork copies the current session into another directory.
     p.send("/fork");
     p.wait_for("barehand: session ", 4).await;
     let dirs = env.session_dirs();
-    assert_eq!(dirs.len(), 3, "{dirs:?}");
+    assert_eq!(dirs.len(), 2, "{dirs:?}");
     let forked = dirs
         .iter()
         .find(|d| **d != first && transcript_text(d).contains("first reply"))
@@ -656,17 +656,23 @@ async fn session_command_and_resume_marker_follow_the_open_session() {
     env.write_home_config(true);
     let mut p = env.spawn(&[]);
     p.wait_for("barehand: session ", 1).await;
-    let first = added(&env, &[]);
-
     p.send("/help");
     p.wait_for("\n/session ", 1).await;
     p.send("/session");
+    p.wait_for("\ncache    ", 1).await;
+    // It is what the session has once it is on disk.
+    p.send("!true");
+    p.wait_for("(exit 0, ", 1).await;
+    let first = added(&env, &[]);
     p.wait_for(&session_report(&first), 1).await;
 
     p.send("/new");
     p.wait_for("barehand: session ", 2).await;
-    let second = added(&env, &[&first]);
     p.send("/session");
+    p.wait_for("\ncache    ", 2).await;
+    p.send("!true");
+    p.wait_for("(exit 0, ", 2).await;
+    let second = added(&env, &[&first]);
     p.wait_for(&session_report(&second), 1).await;
 
     // Only the open session is marked; the other row is indented to match.
@@ -711,7 +717,8 @@ async fn resume_recognizes_the_open_session_with_a_relative_home() {
     let env = Env::new(vec![]).await;
     env.write_home_config(true);
     let mut p = env.spawn_with_home(&env.work(), Path::new("../home"), &[]);
-    p.wait_for("barehand: session ", 1).await;
+    p.send("!true");
+    p.wait_for("(exit 0, ", 1).await;
     let dirs = env.session_dirs();
     assert_eq!(dirs.len(), 1, "{dirs:?}");
     let id = id_of(&dirs[0]);
@@ -754,6 +761,236 @@ async fn continue_and_resume_flags_reopen_sessions() {
     assert_eq!(r.exit_code().await, Some(0));
     assert_eq!(env.session_dirs().len(), 2);
     assert!(!transcript_text(&dir).contains("third"));
+}
+
+// ----- when a new session is saved -----
+
+/// The directory in the `nth` session line.
+fn shown_dir(p: &Interactive, nth: usize) -> PathBuf {
+    let err = p.stderr();
+    let line = err.split("barehand: session ").nth(nth + 1).unwrap();
+    PathBuf::from(line.split(" (").next().unwrap())
+}
+
+/// The files below `dir`, relative to it.
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    let name = |f: &PathBuf| f.strip_prefix(dir).unwrap().display().to_string();
+    let mut names: Vec<String> = files.iter().map(name).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_a_message_is_not_saved() {
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    let ways = [
+        None,
+        Some(libc::SIGINT),
+        Some(libc::SIGTERM),
+        Some(libc::SIGHUP),
+    ];
+    for commands in [false, true] {
+        for way in ways {
+            let mut p = spawn_with(&env, &[("EDITOR", "true")], &[]);
+            p.wait_for("> ", 1).await;
+            if commands {
+                for command in ["/session", "/context", "/cost", "/help", "/model gpt-5.5"] {
+                    p.send(command);
+                }
+                for command in ["/edit", "/compact", "/undo", "/resume", "!", "@none.png"] {
+                    p.send(command);
+                }
+                p.wait_for("the message was not sent", 1).await;
+                for said in [
+                    "\ncache    ",
+                    "no model calls yet",
+                    "model is now gpt-5.5",
+                    "this session has no messages yet",
+                    "nothing to compact",
+                    "there is no earlier turn in this session",
+                    "no sessions yet",
+                ] {
+                    p.wait_for(said, 1).await;
+                }
+            }
+            if let Some(sig) = way {
+                p.signal(sig);
+            }
+            let code = match way {
+                Some(libc::SIGTERM) => 143,
+                Some(libc::SIGHUP) => 129,
+                _ => {
+                    p.close_stdin();
+                    0
+                }
+            };
+            assert_eq!(p.exit_code().await, Some(code), "{}", p.stderr());
+            assert!(!env.sessions().exists(), "{way:?} {commands}");
+            assert!(!env.home().join("trace").exists(), "{way:?} {commands}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_is_on_disk_before_the_first_request() {
+    let env = Env::new(vec![say("one").delay(Duration::from_secs(60))]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["--effort", "high", "--append-system-prompt", "BE-BRIEF"]);
+    p.wait_for("> ", 1).await;
+    // Only for this run.
+    p.send("/model gpt-5.5");
+    p.wait_for("pass --model gpt-5.5 or set it", 1).await;
+    p.send("hello");
+    env.wait_for_request(1).await;
+    let dir = env.session_dirs().remove(0);
+    assert_eq!(dir, shown_dir(&p, 0));
+    let files = files_in(&dir);
+    for file in [
+        ".state/meta.json",
+        ".state/session.lock",
+        ".state/transcript.last_good.json",
+        "config.json",
+        "log/journal.jsonl",
+        "prompt.md",
+        "transcript.json",
+    ] {
+        assert!(files.contains(&file.to_string()), "{file}: {files:?}");
+    }
+    assert!(transcript_text(&dir).contains("hello"));
+    let config = read_json(&dir.join("config.json"));
+    assert_eq!(config["reasoning_effort"], "high");
+    assert_eq!(config["model"], Value::Null);
+    let prompt = std::fs::read_to_string(dir.join("prompt.md")).unwrap();
+    assert!(prompt.ends_with("\n\nBE-BRIEF\n"), "{prompt}");
+    assert_eq!(instructions(&env, 0), prompt);
+    assert_eq!(meta(&dir)["prompt_override"], json!({"append": "BE-BRIEF"}));
+    assert_eq!(meta(&dir)["session_id"], id_of(&dir));
+    assert_eq!(
+        env.server.requests()[0].json()["prompt_cache_key"],
+        meta(&dir)["cache_key"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_command_gets_a_session_that_exists() {
+    for mark in ["!", "!!"] {
+        let env = Env::new(vec![]).await;
+        env.write_home_config(true);
+        let mut p = env.spawn(&[]);
+        p.wait_for("> ", 1).await;
+        p.send(&format!(
+            r#"{mark}cd "$BAREHAND_SESSION" && ls config.json prompt.md transcript.json .state/meta.json"#
+        ));
+        p.wait_for("(exit 0, ", 1).await;
+        assert_eq!(env.session_dirs(), [shown_dir(&p, 0)]);
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_started_at_the_same_time_are_different_ones() {
+    let env = Env::new(vec![say("a reply"), say("a reply")]).await;
+    env.write_home_config(true);
+    let (mut a, mut b) = (env.spawn(&[]), env.spawn(&[]));
+    for (p, text) in [(&mut a, "from a"), (&mut b, "from b")] {
+        p.wait_for("> ", 1).await;
+        p.send(text);
+    }
+    for (p, own, other) in [(&mut a, "from a", "from b"), (&mut b, "from b", "from a")] {
+        p.wait_for("a reply", 1).await;
+        p.close_stdin();
+        assert_eq!(p.exit_code().await, Some(0));
+        let text = transcript_text(&shown_dir(p, 0));
+        assert!(text.contains(own) && !text.contains(other), "{text}");
+    }
+    assert_eq!(env.session_dirs().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_taken_meanwhile_is_left_alone() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    let taken = shown_dir(&p, 0);
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("transcript.json"), "of another").unwrap();
+    p.send("hello");
+    p.wait_for("one", 1).await;
+    // The new one is shown.
+    p.wait_for("barehand: session ", 2).await;
+    let dir = shown_dir(&p, 1);
+    assert_ne!(dir, taken);
+    assert_eq!(files_in(&taken), ["transcript.json"]);
+    assert_eq!(transcript_text(&taken), "of another");
+    assert!(transcript_text(&dir).contains("hello"));
+    assert_eq!(meta(&dir)["session_id"], id_of(&dir));
+    let prompt = std::fs::read_to_string(dir.join("prompt.md")).unwrap();
+    assert!(prompt.contains(&id_of(&dir)) && !prompt.contains(&id_of(&taken)));
+    assert_eq!(instructions(&env, 0), prompt);
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_without_a_message_leaves_no_session() {
+    let env = Env::new(vec![say("one"), say("two"), say("three")]).await;
+    env.write_home_config(true);
+    let mut p = env.spawn(&["--", "hello"]);
+    p.wait_for("one", 1).await;
+    p.send("/new");
+    p.send("/new");
+    p.wait_for("barehand: session ", 3).await;
+    let dir = env.session_dirs().remove(0);
+    let id = id_of(&dir);
+    p.send("/resume");
+    p.wait_for(&format!("  {id}  idle"), 1).await;
+    p.send(&format!("/resume {id}"));
+    p.wait_for("barehand: session ", 4).await;
+    p.send("again");
+    p.wait_for("two", 1).await;
+    p.send("/new");
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
+
+    let mut c = env.spawn(&["-c", "--", "and again"]);
+    c.wait_for("three", 1).await;
+    c.close_stdin();
+    assert_eq!(c.exit_code().await, Some(0));
+    assert_eq!(env.session_dirs(), std::slice::from_ref(&dir));
+    assert!(transcript_text(&dir).contains("and again"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_is_given_back_if_the_session_cannot_be_created() {
+    let env = Env::new(vec![say("one")]).await;
+    env.write_home_config(true);
+    // Not a folder. Unlike permissions, this also stops root.
+    std::fs::write(env.sessions(), "").unwrap();
+    let mut p = env.spawn(&[]);
+    p.wait_for("> ", 1).await;
+    for (i, text) in ["hello", "!echo ran", "hello"].into_iter().enumerate() {
+        p.send(text);
+        let back = format!("not sent, enter it again: {text}");
+        let count = if i == 2 { 2 } else { 1 };
+        p.wait_for(&back, count).await;
+        p.wait_for("I/O error", i + 1).await;
+    }
+    p.send("/fork");
+    p.wait_for("cannot fork: ", 1).await;
+    assert!(!p.stdout().contains("ran"), "{}", p.stdout());
+    assert_eq!(env.server.request_count(), 0);
+
+    std::fs::remove_file(env.sessions()).unwrap();
+    p.send("hello");
+    p.wait_for("one", 1).await;
+    assert_eq!(env.session_dirs(), [shown_dir(&p, 0)]);
+    p.close_stdin();
+    assert_eq!(p.exit_code().await, Some(0));
 }
 
 // ----- headless resume -----

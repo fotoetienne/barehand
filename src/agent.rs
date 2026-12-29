@@ -56,9 +56,9 @@ use crate::providers::{
 use crate::resume::{PriorSession, latest_savepoint};
 use crate::savepoint::{SavepointAttempt, SavepointOutcome};
 use crate::session::{
-    Session, SessionError, SessionLock, SkippedContext, build_context_block_in, generate_cache_key,
-    generate_session_id, record_no_tools, sha256_hex, skipped_context, without_tool_hints,
-    write_bytes_atomic, write_meta,
+    NewFiles, Session, SessionError, SessionLock, SkippedContext, build_context_block_in,
+    generate_cache_key, generate_session_id, record_no_tools, sha256_hex, skipped_context,
+    without_tool_hints, write_bytes_atomic, write_meta,
 };
 use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore, fixed_part};
@@ -390,6 +390,7 @@ pub struct AgentBuilder {
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
     undo_snapshots: bool,
+    save_when_needed: bool,
 }
 
 impl AgentBuilder {
@@ -410,6 +411,7 @@ impl AgentBuilder {
             provider: None,
             prior: None,
             undo_snapshots: false,
+            save_when_needed: false,
         }
     }
 
@@ -529,6 +531,14 @@ impl AgentBuilder {
         self
     }
 
+    /// Has a new session that continues no other written to disk when something first needs it
+    /// there, and not by [`Self::build`]: see [`Agent::save_new_session`].
+    #[cfg(feature = "cli")]
+    pub(crate) fn save_when_needed(mut self) -> Self {
+        self.save_when_needed = true;
+        self
+    }
+
     /// Makes a new session continue `prior`.
     pub(crate) fn continues(mut self, prior: PriorSession) -> Self {
         self.prior = Some(prior);
@@ -598,7 +608,13 @@ impl AgentBuilder {
             Some(p) => p,
             None => build_provider(&cfg, &home)?,
         };
+        let mut unsaved = None;
         let (mut session, lock, mut on_failure) = match open_dir {
+            Err(root) if self.save_when_needed && self.prior.is_none() => {
+                let (session, files) = Session::draft(&root, &cfg, self.interactive)?;
+                unsaved = Some(Box::new(files));
+                (session, None, None)
+            }
             Err(root) => {
                 let (session, lock) = Session::create_locked_continuing(
                     &root,
@@ -606,7 +622,7 @@ impl AgentBuilder {
                     self.interactive,
                     self.prior.as_ref(),
                 )?;
-                (session, lock, None)
+                (session, Some(lock), None)
             }
             Ok(dir) => {
                 let lock = SessionLock::acquire(&dir)?;
@@ -626,7 +642,7 @@ impl AgentBuilder {
                 if cfg.no_tools {
                     record_no_tools(&dir)?;
                 }
-                (session, lock, on_failure)
+                (session, Some(lock), on_failure)
             }
         };
         // After the session saved its configuration, which keeps what the user wrote.
@@ -640,37 +656,25 @@ impl AgentBuilder {
                 "invalid session_id {id:?} in meta.json: it must be a single path component"
             )));
         }
-        let prompt_path = session.dir.join("prompt.md");
-        let current = std::fs::read_to_string(&prompt_path)?;
-        // A session resumed with the other `no_tools` setting needs the other prompt.
-        if let Some(rendered) = prompt_transcript_paths(&session).iter().find_map(|path| {
-            rerender_for_tool_mode(&current, &cfg, &session.meta, path, self.interactive)
-        }) {
-            let meta_path = session.meta_path();
-            let meta = &mut session.meta;
-            let pending = PendingPrompt {
-                change: meta.prompt_override.clone(),
-                sha: sha256_hex(rendered.as_bytes()),
-                no_tools: cfg.no_tools,
-                transcript_path: meta.prompt_transcript_path.clone(),
-                cache_key: meta.cache_key.clone(),
-            };
-            write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
-            write_meta(&meta_path, meta)?;
-        }
-        // After the switch, so the text lands on the prompt for this mode.
-        if let Some(change) = prompt_override {
-            apply_prompt_override(&mut session, &cfg, self.interactive, change)?;
-        }
-        let system_prompt = std::fs::read_to_string(&prompt_path)?;
+        let system_prompt = match &mut unsaved {
+            Some(files) => {
+                if let Some(change) = prompt_override {
+                    override_new_prompt(&mut session, files, &cfg, self.interactive, change);
+                }
+                files.prompt.clone()
+            }
+            None => settle_prompt_file(&mut session, &cfg, self.interactive, prompt_override)?,
+        };
         let tools = if cfg.no_tools {
             Vec::new()
         } else {
             let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
             vec![bash_tool_schema(&user, self.interactive)]
         };
-        let trace = CallTrace::open(default_trace_dir(&home, session.session_id.as_str())).ok();
-        let journal = Journal::open(&session.dir);
+        let (trace, journal) = match unsaved {
+            Some(_) => (None, Journal::off(&session.dir)),
+            None => open_logs(&home, &session),
+        };
         let store = TranscriptStore::new(&session.dir);
         let snapshots = match self.undo_snapshots {
             true => Some(Snapshots::new(&home)?),
@@ -718,6 +722,7 @@ impl AgentBuilder {
             snapshots,
             signal: Arc::new(AtomicI32::new(0)),
             signal_task: std::sync::Mutex::new(None),
+            unsaved,
             _lock: lock,
         })
     }
@@ -858,6 +863,45 @@ fn open_session(dir: &Path, cfg: &Config, interactive: bool) -> Result<Session, 
     })
 }
 
+/// Brings the `prompt.md` of a session in line with how it is opened, and returns it.
+fn settle_prompt_file(
+    session: &mut Session,
+    cfg: &Config,
+    interactive: bool,
+    change: Option<PromptOverride>,
+) -> Result<String, AgentError> {
+    let prompt_path = session.dir.join("prompt.md");
+    let current = std::fs::read_to_string(&prompt_path)?;
+    // A session resumed with the other `no_tools` setting needs the other prompt.
+    if let Some(rendered) = prompt_transcript_paths(session)
+        .iter()
+        .find_map(|path| rerender_for_tool_mode(&current, cfg, &session.meta, path, interactive))
+    {
+        let meta_path = session.meta_path();
+        let meta = &mut session.meta;
+        let pending = PendingPrompt {
+            change: meta.prompt_override.clone(),
+            sha: sha256_hex(rendered.as_bytes()),
+            no_tools: cfg.no_tools,
+            transcript_path: meta.prompt_transcript_path.clone(),
+            cache_key: meta.cache_key.clone(),
+        };
+        write_prompt(&prompt_path, &rendered, meta, &meta_path, pending)?;
+        write_meta(&meta_path, meta)?;
+    }
+    // After the switch, so the text lands on the prompt for this mode.
+    if let Some(change) = change {
+        apply_prompt_override(session, cfg, interactive, change)?;
+    }
+    Ok(std::fs::read_to_string(&prompt_path)?)
+}
+
+/// The call trace and the journal of a session on disk.
+fn open_logs(home: &Path, session: &Session) -> (Option<CallTrace>, Journal) {
+    let trace = CallTrace::open(default_trace_dir(home, session.session_id.as_str())).ok();
+    (trace, Journal::open(&session.dir))
+}
+
 /// The paths of `transcript.json` that a generated `prompt.md` may hold. Sessions older than
 /// `prompt_transcript_path` do not say which spelling it is, so a directory opened through a
 /// symlink has the real one too.
@@ -888,12 +932,16 @@ fn write_prompt(
     Ok(())
 }
 
+/// What [`plan_prompt_override`] found to do.
+enum PromptPlan {
+    /// The prompt says it already, and only the metadata has to.
+    Record(PromptOverride),
+    /// This is the new prompt.
+    Replace(String, PendingPrompt),
+}
+
 /// Applies `change` to `prompt.md` and records it in `meta.json`. Does nothing when the file
 /// already has it, so passing the same flags on every resume keeps the cached prefix.
-///
-/// `prompt_sha` tells a prompt written here from one the caller wrote (a container's own, or a
-/// new one put there since). Text is appended to the caller's prompt as it is; only text
-/// appended here is ever taken out again.
 fn apply_prompt_override(
     session: &mut Session,
     cfg: &Config,
@@ -903,24 +951,74 @@ fn apply_prompt_override(
     let prompt_path = session.dir.join("prompt.md");
     let meta_path = session.meta_path();
     let current = std::fs::read_to_string(&prompt_path)?;
+    let plan = plan_prompt_override(session, current, cfg, interactive, change);
     let meta = &mut session.meta;
+    match plan {
+        None => return Ok(()),
+        Some(PromptPlan::Record(change)) => record_override(meta, change),
+        Some(PromptPlan::Replace(prompt, pending)) => {
+            write_prompt(&prompt_path, &prompt, meta, &meta_path, pending)?;
+        }
+    }
+    write_meta(&meta_path, meta)?;
+    session.cache_key = CacheKey(session.meta.cache_key.clone());
+    Ok(())
+}
+
+/// [`apply_prompt_override`] for a session that is not on disk yet. `files` and the metadata get
+/// what the files would have.
+fn override_new_prompt(
+    session: &mut Session,
+    files: &mut NewFiles,
+    cfg: &Config,
+    interactive: bool,
+    change: PromptOverride,
+) {
+    let plan = plan_prompt_override(session, files.prompt.clone(), cfg, interactive, change);
+    let meta = &mut session.meta;
+    match plan {
+        None => {}
+        Some(PromptPlan::Record(change)) => record_override(meta, change),
+        Some(PromptPlan::Replace(prompt, pending)) => {
+            meta.prompt_pending = Some(pending);
+            meta.settle_prompt(prompt.as_bytes());
+            files.prompt = prompt;
+        }
+    }
+    session.cache_key = CacheKey(session.meta.cache_key.clone());
+}
+
+/// Records `change` for a prompt of the caller that says it already. Without a hash it stays the
+/// caller's.
+fn record_override(meta: &mut Meta, change: PromptOverride) {
+    meta.prompt_override = Some(change);
+    meta.prompt_sha = None;
+}
+
+/// How to apply `change` to the prompt `current` of `session`. `None` if there is nothing to do.
+///
+/// `prompt_sha` tells a prompt written here from one the caller wrote (a container's own, or a
+/// new one put there since). Text is appended to the caller's prompt as it is; only text
+/// appended here is ever taken out again.
+fn plan_prompt_override(
+    session: &Session,
+    current: String,
+    cfg: &Config,
+    interactive: bool,
+    change: PromptOverride,
+) -> Option<PromptPlan> {
+    let meta = &session.meta;
     // Not a comparison with a fresh render: the notes in it depend on how the session is
     // opened, and a plain resume must not renew the cache key.
     let ours = meta.prompt_sha.as_deref() == Some(sha256_hex(current.as_bytes()).as_str());
     let recorded = meta.prompt_override.as_ref();
     if ours && recorded == Some(&change) {
-        return Ok(());
+        return None;
     }
     let mut transcript_path = meta.prompt_transcript_path.clone();
     let prompt = match (&change, recorded) {
         (PromptOverride::Append(text), _) if !ours && strip_appended(&current, text).is_some() => {
-            // The caller's prompt says it already. Without a hash it stays the caller's.
-            if recorded != Some(&change) {
-                meta.prompt_override = Some(change);
-                meta.prompt_sha = None;
-                write_meta(&meta_path, meta)?;
-            }
-            return Ok(());
+            return (recorded != Some(&change)).then_some(PromptPlan::Record(change));
         }
         (PromptOverride::Append(text), Some(PromptOverride::Append(old))) if ours => {
             let kept = strip_appended(&current, old).unwrap_or(&current);
@@ -952,10 +1050,7 @@ fn apply_prompt_override(
         // routes to.
         cache_key: generate_cache_key().as_str().to_string(),
     };
-    write_prompt(&prompt_path, &prompt, meta, &meta_path, pending)?;
-    write_meta(&meta_path, meta)?;
-    session.cache_key = CacheKey(session.meta.cache_key.clone());
-    Ok(())
+    Some(PromptPlan::Replace(prompt, pending))
 }
 
 /// User messages waiting for the loop, shared with whoever adds them while
@@ -1085,9 +1180,13 @@ pub struct Agent {
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
     signal_task: std::sync::Mutex<Option<SignalWatcher>>,
+    /// What to write for a new session that is not on disk yet.
+    unsaved: Option<Box<NewFiles>>,
+    /// `None` only while `unsaved` is set.
+    ///
     /// Last, because fields are dropped in order: whoever gets this lock next must find the lock
     /// of `trace` free, or it runs without a trace.
-    _lock: SessionLock,
+    _lock: Option<SessionLock>,
 }
 
 impl Drop for Agent {
@@ -1110,8 +1209,32 @@ impl Agent {
         AgentBuilder::new(Source::Open { dir: dir.into() })
     }
 
+    /// The session. In the interactive CLI, a new one may not be on disk yet.
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// Writes a new session to disk that is not there yet. Whatever stores something in the
+    /// session, or gives its path to a program, needs this first; [`Agent::start`] does it.
+    /// Everything is there and synced when this returns.
+    ///
+    /// The session gets another id and directory if something else has taken the directory. After an
+    /// error it is still not on disk, and this can be called again.
+    pub(crate) fn save_new_session(&mut self) -> Result<(), AgentError> {
+        let Some(files) = &mut self.unsaved else {
+            return Ok(());
+        };
+        self._lock = Some(self.session.save_draft(files)?);
+        self.system_prompt.clone_from(&files.prompt);
+        self.unsaved = None;
+        self.store = TranscriptStore::new(&self.session.dir);
+        (self.trace, self.journal) = open_logs(&self.home, &self.session);
+        Ok(())
+    }
+
+    /// The `config.json` that a session not yet on disk will have, or `None` if it is there.
+    pub(crate) fn unsaved_config(&self) -> Option<&Value> {
+        self.unsaved.as_ref().map(|files| &files.config)
     }
 
     pub fn meta(&self) -> &Meta {
@@ -1563,12 +1686,19 @@ impl Agent {
     /// never logged as a manual edit. What this agent could not save follows it. Returns whether
     /// anything was reloaded.
     pub fn sync_with_disk(&mut self) -> Result<bool, AgentError> {
+        if self.unsaved.is_some() {
+            return Ok(false);
+        }
         self.start()?;
         self.store.undo_unfinished_switch()?;
         self.report_edits_set_aside();
         let store = &self.store;
         let ours = self.session.meta.clone();
-        let synced = (self.session).sync_unless(&self._lock, |save| store.is_own_save(save));
+        // `start` has saved a new session, so there is a lock.
+        let Some(lock) = &self._lock else {
+            return Ok(false);
+        };
+        let synced = (self.session).sync_unless(lock, |save| store.is_own_save(save));
         // It undoes a switch that another process left behind.
         self.report_edits_set_aside();
         if !synced? {
@@ -1855,6 +1985,7 @@ impl Agent {
         if self.started {
             return Ok(());
         }
+        self.save_new_session()?;
         let meta_path = self.session.meta_path();
         let max_image_bytes = self.cfg.max_image_bytes();
         // `recover_on_start` saves a transcript whose hash matches `meta.json`, so a crash
@@ -2262,6 +2393,10 @@ impl Agent {
 
     /// Records the final status in `meta.json`, the journal, and `log/result.md`.
     fn finish(&mut self, outcome: &TurnOutcome) -> Result<(), AgentError> {
+        if self.unsaved.is_some() {
+            // Nothing has happened in it, and its directory may be another session's.
+            return Ok(());
+        }
         let meta_path = self.session.meta_path();
         let meta = &mut self.session.meta;
         meta.status = outcome.status;
@@ -2290,7 +2425,7 @@ impl Agent {
                 turn: self.session.meta.turn,
                 message: text.clone(),
             });
-            if !matches!(err, AgentError::Usage(_)) {
+            if !matches!(err, AgentError::Usage(_)) && self.unsaved.is_none() {
                 let state = self.session.state_dir();
                 let _ = write_bytes_atomic(&state.join("last_error.txt"), text.as_bytes());
                 self.session.meta.crashes += 1;
@@ -4674,6 +4809,72 @@ pub(crate) static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session saved when it is needed has the same files as one saved at once.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_session_saved_later_has_the_same_files() {
+        let append = |text: &str| Some(PromptOverride::Append(text.into()));
+        let replace = |text: &str| Some(PromptOverride::Replace(text.into()));
+        for change in [None, append("extra"), replace("see {transcript_path}")] {
+            for no_tools in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let root = home.path().join("sessions");
+                let mut cfg = Config::defaults(true);
+                cfg.auth = "none".into();
+                cfg.no_tools = no_tools;
+                let build = |later: bool, move_it: bool| {
+                    let mut builder = Agent::create(&root, cfg.clone())
+                        .barehand_home(home.path())
+                        .interactive(true);
+                    if let Some(change) = change.clone() {
+                        builder = builder.prompt_override(change);
+                    }
+                    if !later {
+                        return builder.build().unwrap();
+                    }
+                    let mut agent = builder.save_when_needed().build().unwrap();
+                    let (dir, key) = (agent.session.dir.clone(), agent.session.cache_key.clone());
+                    assert!(!dir.exists());
+                    assert!(!default_trace_dir(home.path(), &agent.meta().session_id).exists());
+                    if move_it {
+                        std::fs::create_dir_all(&dir).unwrap();
+                    }
+                    agent.save_new_session().unwrap();
+                    assert_eq!(agent.session.dir != dir, move_it);
+                    assert_eq!(agent.session.cache_key.as_str(), key.as_str());
+                    agent
+                };
+                let contents = |agent: &Agent| {
+                    let dir = &agent.session.dir;
+                    let read = |name: &str| {
+                        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+                        text.replace(&*dir.to_string_lossy(), "DIR")
+                    };
+                    let mut meta: Value = serde_json::from_str(&read(".state/meta.json")).unwrap();
+                    assert_eq!(meta["session_id"], agent.session.session_id.as_str());
+                    assert_eq!(meta["cache_key"], agent.session.cache_key.as_str());
+                    if change.is_some() {
+                        let sha = sha256_hex(agent.system_prompt.as_bytes());
+                        assert_eq!(meta["prompt_sha"], sha);
+                    }
+                    for own in ["session_id", "cache_key", "prompt_sha", "t0", "save_id"] {
+                        meta.as_object_mut().unwrap().remove(own);
+                    }
+                    let prompt = std::fs::read_to_string(dir.join("prompt.md")).unwrap();
+                    assert_eq!(prompt, agent.system_prompt);
+                    assert!(agent.trace.is_some() && agent.journal.is_on());
+                    let files = ["prompt.md", "config.json", "transcript.json"].map(read);
+                    let good = read(".state/transcript.last_good.json");
+                    let folders = ["log/outputs", ".state/images"].map(|d| dir.join(d).is_dir());
+                    (meta, files, good, folders)
+                };
+                let at_once = contents(&build(false, false));
+                assert_eq!(contents(&build(true, false)), at_once, "{change:?}");
+                assert_eq!(contents(&build(true, true)), at_once, "{change:?}, moved");
+            }
+        }
+    }
     use crate::providers::ModelErrorKind;
     use crate::session::{ParentSnapshot, failpoint};
     use crate::switch_undo::SwitchUndo;
@@ -6459,7 +6660,7 @@ mod tests {
         let Agent {
             session: s, _lock, ..
         } = &mut agent;
-        assert!(!s.sync(_lock).unwrap());
+        assert!(!s.sync(_lock.as_ref().unwrap()).unwrap());
         assert!(Files::of(&session.dir).undo.is_none());
         agent.store.undo_unfinished_switch().unwrap();
         agent.store.adopt_disk_transcript().unwrap();
