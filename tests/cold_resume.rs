@@ -688,8 +688,9 @@ async fn context_after_a_resume_is_that_of_the_session() {
     p.send("/context");
     p.wait_for(" tokens | cache cold | turn 1").await;
     let text = p.text();
-    assert!(!text.contains("500k tokens"), "{text}");
-    assert!(!text.contains("> 0 tokens"), "{text}");
+    let before = text.split(" tokens |").next().unwrap();
+    let size = before.rsplit(['\n', ' ']).next().unwrap();
+    assert!(!["", "0", "500k"].contains(&size), "{text}");
     p.finish().await;
 
     let mut p = env.spawn(&[]);

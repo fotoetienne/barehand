@@ -3322,7 +3322,8 @@ fn context_report(agent: &Agent) -> String {
         return NO_CALLS.to_string();
     }
     let tokens = if m.transcript_edit_pending && agent.items().is_empty() {
-        // The edit is in the file, which a session that was opened loads with its first prompt.
+        // An earlier process took over the edit. The history itself is only loaded with the first
+        // prompt.
         read_transcript(&agent.session().dir)
             .map_or(m.last_context_tokens, |items| estimate_items_tokens(&items))
     } else {
@@ -3517,6 +3518,11 @@ mod tests {
             (Some(0.42), Some(0.001), "$0.42 (+ <$0.01 earlier)"),
             (Some(0.42), None, "$0.42 (+ unknown earlier)"),
             (None, Some(0.0), "cost unknown (no price for this model)"),
+            (
+                None,
+                Some(1.2),
+                "cost unknown (no price for this model) (+ $1.20 earlier)",
+            ),
         ] {
             let line = cost_line(cost, earlier, 14, tokens);
             assert_eq!(line, format!("{expected} | {usage}"));
@@ -3532,6 +3538,10 @@ mod tests {
         assert_eq!(
             cost_line(Some(0.0), Some(1.2), 0, [0, 0, 0]),
             "$0.00 (+ $1.20 earlier) | no model calls yet"
+        );
+        assert_eq!(
+            cost_line(Some(0.0), None, 0, [0, 0, 0]),
+            "$0.00 (+ unknown earlier) | no model calls yet"
         );
     }
 
