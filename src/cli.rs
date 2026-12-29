@@ -8,13 +8,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 #[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use barehand_core::cache_state::CacheClock;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -213,7 +214,7 @@ Ctrl-J or Shift-Enter starts a new line; Up and Ctrl-R bring back earlier prompt
 on the clipboard, also while a turn runs.
 Ctrl-C interrupts the running turn; the session stays resumable.
 What you send while a turn runs is queued: the model gets it with its next call.
-Of the commands, only /help works then; ! commands do not.";
+Of the commands, /help, /session, /context, /cost, and /output work then; ! commands do not.";
 
 fn help() -> String {
     let mut lines: Vec<&str> = BUILTINS.iter().map(|b| b.help).collect();
@@ -1020,6 +1021,8 @@ struct Ui {
     sessions: Sessions,
     printer: Arc<Printer>,
     activity: Arc<Activity>,
+    /// Of the running turn, which borrows its agent.
+    reports: Arc<Mutex<Reports>>,
 }
 
 fn banner(agent: &Agent) {
@@ -1471,6 +1474,7 @@ async fn run_async(opts: Options) -> i32 {
         },
         printer: Arc::new(Printer::stdout(ending)),
         activity: Arc::new(Activity::new()),
+        reports: Arc::default(),
     };
 
     // The session to start in, found first so trust is asked about the folder it will
@@ -1792,12 +1796,14 @@ impl Ui {
         let printer = Arc::new(SessionPrinter::new(self.printer.clone()));
         let reported = printer.clone();
         let (events, calls) = (self.activity.clone(), self.activity.clone());
+        let reports = self.reports.clone();
         builder
             .on_event(move |ev| {
                 events.event(&ev);
                 printer.event(ev);
             })
             .on_model_call(move |starts| calls.model_call(starts))
+            .on_counted(move |agent| *lock(&reports) = Reports::new(agent))
             .confirm_events(move || reported.delivered())
             .undo_snapshots()
     }
@@ -2538,6 +2544,7 @@ async fn run_turns(
                 ahead.start_turn(agent.cancel_token());
             }
             let mut after_cancel = false;
+            *lock(&ui.reports) = Reports::new(agent);
             let Driven { result, stopped } = drive_turn(agent, signals, async || {
                 let Some(ahead) = &mut ahead else {
                     return std::future::pending().await;
@@ -2693,14 +2700,17 @@ impl Ui {
             return Ok(None);
         }
         if let Some(cmd) = as_command(text, reader) {
-            let name = cmd.split_whitespace().next().unwrap_or("");
+            let mut parts = cmd.split_whitespace();
+            let name = parts.next().unwrap_or("");
+            let args: Vec<&str> = parts.collect();
             match builtin(name) {
                 Some(Builtin::Help) => self.printer.line(&help()),
+                Some(command) if !late && self.command_in_turn(command, &args) => {}
                 _ => {
                     let why = if late {
                         "it came just as the turn ended; enter it again"
                     } else {
-                        "only /help works during a turn; wait for its end, or stop it with Ctrl-C"
+                        "it does not work during a turn; wait for its end, or stop it with Ctrl-C"
                     };
                     self.printer
                         .note(&format!("barehand: /{} was not run: {why}", sanitize(name)));
@@ -2717,6 +2727,25 @@ impl Ui {
         }
         queue.push(message.clone());
         Ok(Some(message))
+    }
+
+    /// Runs a command that only reads, while a turn runs. Returns `false` if it is another one.
+    fn command_in_turn(&self, command: Builtin, args: &[&str]) -> bool {
+        match command {
+            Builtin::Session => self.printer.line(&lock(&self.reports).session),
+            Builtin::Context => {
+                let report = lock(&self.reports).context_in_turn(now_ts());
+                self.printer.line(&report);
+            }
+            Builtin::Cost => {
+                let report = lock(&self.reports).cost_in_turn();
+                self.printer.line(&report);
+            }
+            Builtin::Output if args.len() > 1 => self.printer.note(OUTPUT_USAGE),
+            Builtin::Output => self.printer.show_end(args.first().copied()),
+            _ => return false,
+        }
+        true
     }
 
     /// Saves the messages a turn did not get to, of which the user typed `count` meanwhile. The
@@ -2849,7 +2878,7 @@ async fn command(
         }
         Builtin::Output => {
             if args.len() > 1 {
-                try_eprintln!("barehand: usage: /output [number of a tool call]");
+                try_eprintln!("{OUTPUT_USAGE}");
                 return Command::Continue;
             }
             // It can be long.
@@ -2930,6 +2959,8 @@ async fn command(
         },
     }
 }
+
+const OUTPUT_USAGE: &str = "barehand: usage: /output [number of a tool call]";
 
 /// Tells the model to use the skill `name`, whose `SKILL.md` is at `path`.
 fn skill_prompt(name: &str, path: &Path, args: &str) -> String {
@@ -3322,25 +3353,98 @@ fn session_report(agent: &Agent) -> String {
 }
 
 fn context_report(agent: &Agent) -> String {
-    let m = agent.meta();
-    if m.last_call_ts <= 0.0 {
-        return NO_CALLS.to_string();
+    ContextReport::new(agent).map_or_else(|| NO_CALLS.to_string(), |report| report.line(now_ts()))
+}
+
+/// What `/session`, `/context`, and `/cost` say during a turn: the values after its last model call,
+/// or from before the turn.
+#[derive(Default)]
+struct Reports {
+    session: String,
+    /// `None` before the first model call.
+    context: Option<ContextReport>,
+    cost: String,
+    /// `cost` is about at least one model call.
+    has_calls: bool,
+}
+
+impl Reports {
+    fn new(agent: &Agent) -> Self {
+        Self {
+            session: session_report(agent),
+            context: ContextReport::new(agent),
+            cost: cost_report(agent),
+            has_calls: agent.meta().model_calls > 0,
+        }
     }
-    let tokens = if m.transcript_edit_pending && agent.items().is_empty() {
+
+    fn context_in_turn(&self, now: f64) -> String {
+        match &self.context {
+            Some(report) => format!("{}\n{AS_OF_LAST_CALL}", report.line(now)),
+            None => NO_CALLS.to_string(),
+        }
+    }
+
+    fn cost_in_turn(&self) -> String {
+        match self.has_calls {
+            true => format!("{}\n{AS_OF_LAST_CALL}", self.cost),
+            false => self.cost.clone(),
+        }
+    }
+}
+
+const AS_OF_LAST_CALL: &str = "(as of the last model call; a turn is running)";
+
+fn lock(reports: &Mutex<Reports>) -> MutexGuard<'_, Reports> {
+    reports.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The values of `/context`.
+struct ContextReport {
+    tokens: u64,
+    window: Option<u64>,
+    /// Of the last call.
+    cached_percent: u64,
+    /// Not the state, which changes with the time.
+    cache: CacheClock,
+    turn: u64,
+}
+
+impl ContextReport {
+    /// `None` before the first model call.
+    fn new(agent: &Agent) -> Option<Self> {
+        let m = agent.meta();
+        (m.last_call_ts > 0.0).then(|| Self {
+            tokens: shown_context_tokens(agent),
+            window: agent.config().context_window,
+            cached_percent: percent(m.last_cached_tokens, m.last_context_tokens),
+            cache: agent.cache_clock(),
+            turn: m.turn,
+        })
+    }
+
+    fn line(&self, now: f64) -> String {
+        let cache = self.cache.state(now);
+        context_line(
+            self.tokens,
+            self.window,
+            self.cached_percent,
+            cache,
+            self.turn,
+        )
+    }
+}
+
+fn shown_context_tokens(agent: &Agent) -> u64 {
+    let m = agent.meta();
+    if m.transcript_edit_pending && agent.items().is_empty() {
         // An earlier process took over the edit. The history itself is only loaded with the first
         // prompt.
         read_transcript(&agent.session().dir)
             .map_or(m.last_context_tokens, |items| estimate_items_tokens(&items))
     } else {
         agent.context_tokens()
-    };
-    context_line(
-        tokens,
-        agent.config().context_window,
-        percent(m.last_cached_tokens, m.last_context_tokens),
-        agent.cache_state(now_ts()),
-        m.turn,
-    )
+    }
 }
 
 /// `cached_percent` is about the last call.

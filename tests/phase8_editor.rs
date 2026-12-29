@@ -3583,6 +3583,172 @@ async fn a_shell_command_during_a_turn_is_not_sent() {
     assert_eq!(env.server.request_count(), 1);
 }
 
+/// A reply that calls `command` after a request with `input` tokens.
+fn bash_call_with(input: u64, command: &str) -> Reply {
+    completed_with(
+        input,
+        json!([{"type": "function_call", "status": "completed", "call_id": "c1",
+                      "name": "bash", "arguments": json!({"command": command}).to_string()}]),
+    )
+}
+
+const AS_OF_LAST_CALL: &str = "(as of the last model call; a turn is running)";
+
+/// Opens a session and sends `go`.
+async fn start_turn(env: &Env) -> Term {
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("go\r");
+    term
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_that_only_read_work_during_a_turn() {
+    let first = format!("echo from-first; {}", wait_for("one"));
+    let env = Env::new(
+        vec![
+            bash_call_with(30_000, &first).delay(Duration::from_secs(3)),
+            bash_call_with(50_000, &wait_for("two")),
+            say("done"),
+        ],
+        json!({"context_window": 200_000}),
+    )
+    .await;
+    let term = start_turn(&env).await;
+    // Before the first call has returned, there are no values and no note.
+    wait_until("the request", &term, || env.server.request_count() == 1).await;
+    term.keys("/context\r");
+    term.ends_with(&[
+        "no model calls yet",
+        &"─".repeat(79),
+        &working(">", "waiting for model"),
+    ])
+    .await;
+    term.keys("/cost\r");
+    term.shows("| no model calls yet").await;
+    assert!(!term.output().contains(AS_OF_LAST_CALL));
+
+    term.turn_prompt_after("[1] $ echo from-first").await;
+    term.keys("/session\r");
+    term.shows("cache    ").await;
+    term.keys("/context\r");
+    term.shows("30k of 200k tokens (15%)").await;
+    term.shows(AS_OF_LAST_CALL).await;
+    term.keys("/cost\r");
+    term.shows("1 call | 30k tokens in").await;
+    wait_until("the note of /cost", &term, || {
+        term.output().matches(AS_OF_LAST_CALL).count() >= 2
+    })
+    .await;
+    for keys in ["/output\r", "/output 1\r"] {
+        term.keys(keys);
+    }
+    let running = "tool call 1 is still running";
+    wait_until("both notices", &term, || {
+        term.output().matches(running).count() >= 2
+    })
+    .await;
+    term.keys("/output 7\r");
+    term.shows("no tool call 7; the only one is 1").await;
+
+    std::fs::write(env.path("work/one"), "").unwrap();
+    term.turn_prompt_after("[2] $ while").await;
+    term.keys("/context\r");
+    term.shows("50k of 200k tokens (25%)").await;
+    term.keys("/cost\r");
+    term.shows("2 calls | 80k tokens in").await;
+    // The last finished call, not the one that runs.
+    term.keys("/output\r");
+    wait_until("the output of the first call", &term, || {
+        let lines = term.lines();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("$ echo from-first"));
+        at.is_some_and(|at| lines[at + 1] == "from-first" && lines[at + 2].starts_with("(exit 0"))
+    })
+    .await;
+    // What is typed next, after a command, is a draft that stays.
+    term.keys("/session\rmy draft");
+    wait_until("the draft", &term, || {
+        let lines = term.lines_without_time();
+        lines.contains(&working("> my draft", "running"))
+    })
+    .await;
+    assert_eq!(env.server.request_count(), 2);
+    std::fs::write(env.path("work/two"), "").unwrap();
+    term.shows("done").await;
+    term.prompt(2).await;
+    term.shows_prompt(&["> my draft"]).await;
+    for n in 1..3 {
+        assert_eq!(user_texts(&env, n).last().unwrap(), "go");
+        let body = env.server.requests()[n].json().to_string();
+        assert!(!body.contains("/context") && !body.contains("/output"));
+    }
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_output_is_cut_during_a_turn_and_ctrl_c_still_stops_the_turn() {
+    let env = Env::new(
+        vec![
+            bash_call("seq 1000 | sed s/^/row-/"),
+            bash_call("head -c 300000 /dev/zero | tr '\\0' z"),
+            sleep_call(),
+        ],
+        json!({}),
+    )
+    .await;
+    let term = start_turn(&env).await;
+    term.turn_prompt_after("[3] $ sleep 60").await;
+    term.keys("/output 1\r");
+    term.shows("/output 1 shows it after the turn").await;
+    let cut = term.output();
+    assert!(cut.contains("row-801\r\n") && cut.contains("row-1000\r\n"));
+    assert!(!cut.contains("row-800\r\n"));
+    let joined = term.lines().concat();
+    assert!(joined.contains("t001_c1.txt, and /output 1"), "{joined}");
+    let before = term.output().len();
+    term.keys("/output 2\r");
+    term.shows("/output 2 shows it after the turn").await;
+    let shown = term.output()[before..].matches('z').count();
+    assert!((30_000..34_000).contains(&shown), "{shown}");
+    term.keys("/output 1\r");
+    term.keys(CTRL_C);
+    term.shows("interrupted; the session can be resumed").await;
+    term.prompt(2).await;
+    // Between turns, everything is shown.
+    term.keys("/output 1\r");
+    term.shows("row-800\r\n").await;
+    term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_commands_are_refused_during_a_turn() {
+    let env = Env::new(vec![sleep_call()], json!({})).await;
+    let term = start_turn(&env).await;
+    term.turn_prompt_after("sleep 60").await;
+    for name in ["model", "undo", "nonsense"] {
+        term.keys(&format!("/{name}\r"));
+        term.shows(&format!(
+            "/{name} was not run: it does not work during a turn; wait"
+        ))
+        .await;
+    }
+    term.keys("/output 1 2\r");
+    term.shows("usage: /output [number of a tool call]").await;
+    term.keys(CTRL_C);
+    term.prompt(2).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 1);
+}
+
 /// What the editor leaves behind, and what is printed then.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_terminal_works_after_an_editor() {

@@ -61,6 +61,8 @@ use crate::session::{
 };
 use crate::switch_undo::{EditKind, mark_edits_reported, recorded_format, unreported_edits};
 use crate::transcript::{CHARS_PER_TOKEN, EditOutcome, StartRecovery, TranscriptStore, fixed_part};
+#[cfg(feature = "cli")]
+use barehand_core::cache_state::CacheClock;
 use barehand_core::cache_state::CacheState;
 use barehand_core::types::{CacheKey, SessionId};
 
@@ -300,6 +302,8 @@ type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
 type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
 /// See [`AgentBuilder::on_model_call`].
 type ModelCalls = Arc<dyn Fn(bool) + Send + Sync>;
+/// See [`AgentBuilder::on_counted`].
+type Counted = Arc<dyn Fn(&Agent) + Send + Sync>;
 
 /// Says where the edits of `transcript.json` went that were set aside, except those in `told`.
 /// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
@@ -384,6 +388,7 @@ pub struct AgentBuilder {
     confirm_events: Option<ConfirmEvents>,
     context_skipped: Option<ContextSkipped>,
     model_calls: Option<ModelCalls>,
+    counted: Option<Counted>,
     provider: Option<AnyProvider>,
     prior: Option<PriorSession>,
     undo_snapshots: bool,
@@ -404,6 +409,7 @@ impl AgentBuilder {
             confirm_events: None,
             context_skipped: None,
             model_calls: None,
+            counted: None,
             provider: None,
             prior: None,
             undo_snapshots: false,
@@ -510,6 +516,14 @@ impl AgentBuilder {
     #[cfg(feature = "cli")]
     pub(crate) fn on_model_call(mut self, f: impl Fn(bool) + Send + Sync + 'static) -> Self {
         self.model_calls = Some(Arc::new(f));
+        self
+    }
+
+    /// Called when a model call has been added to the counters, and when a compaction has changed the
+    /// size of the context. For who wants to know them while [`Agent::run_turn`] borrows the agent.
+    #[cfg(feature = "cli")]
+    pub(crate) fn on_counted(mut self, f: impl Fn(&Agent) + Send + Sync + 'static) -> Self {
+        self.counted = Some(Arc::new(f));
         self
     }
 
@@ -698,6 +712,7 @@ impl AgentBuilder {
             confirm_events: self.confirm_events,
             context_skipped: self.context_skipped,
             model_calls: self.model_calls,
+            counted: self.counted,
             edits_told: Vec::new(),
             hold_edit_reports: false,
             partial_stream: Arc::new(AtomicBool::new(false)),
@@ -1061,6 +1076,7 @@ pub struct Agent {
     confirm_events: Option<ConfirmEvents>,
     context_skipped: Option<ContextSkipped>,
     model_calls: Option<ModelCalls>,
+    counted: Option<Counted>,
     /// Set-aside edits that were reported, but not confirmed to be delivered.
     edits_told: Vec<PathBuf>,
     /// See [`Agent::hold_edit_reports`].
@@ -1126,6 +1142,21 @@ impl Agent {
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// What [`Self::cache_state`] goes by.
+    #[cfg(feature = "cli")]
+    pub(crate) fn cache_clock(&self) -> CacheClock {
+        self.session
+            .meta
+            .cache_clock(&self.cfg, &self.system_prompt)
+    }
+
+    /// Calls what [`AgentBuilder::on_counted`] set.
+    pub(crate) fn report_counted(&self) {
+        if let Some(f) = &self.counted {
+            f(self);
+        }
     }
 
     /// The state of the prompt cache for a request sent at `now` (Unix seconds).
@@ -3064,9 +3095,13 @@ impl Agent {
         let fixed = self.fixed_tokens();
         let meta_path = self.session.meta_path();
         let meta = &mut self.session.meta;
-        Ok(self
+        let tokens = self
             .store
-            .compact(meta, &meta_path, items, tokens_before, fixed)?)
+            .compact(meta, &meta_path, items, tokens_before, fixed)?;
+        if tokens.is_some() {
+            self.report_counted();
+        }
+        Ok(tokens)
     }
 
     /// Makes an adopted edit ready to be sent, and saves it.
@@ -3592,6 +3627,7 @@ impl Agent {
         cost_usd: Option<f64>,
         latency_s: f64,
     ) {
+        self.report_counted();
         self.event(AgentEvent::Usage {
             turn: self.session.meta.turn,
             model: model.to_string(),
