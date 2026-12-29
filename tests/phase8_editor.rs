@@ -2317,6 +2317,38 @@ async fn a_resize_during_a_turn_leaves_one_label() {
     term.prompt(2).await;
 }
 
+/// The line of the call then needs three rows, and the editor counts two. It draws its label a row
+/// too high, and one next to the marker would be the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_command_that_wraps_after_a_resize_gets_no_second_label() {
+    let command = format!("sh w {}x", "日".repeat(20));
+    let env = Env::new(vec![bash_call(&command), say("done")], json!({})).await;
+    std::fs::write(env.path("work/w"), wait_for("go")).unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("run\r");
+    term.phase("running", 0).await;
+    term.keys("draft");
+    term.ends_with(&[&working("> draft", "running")]).await;
+    let before = term.output().len();
+    term.resize(26);
+    wait_until("the prompt at 26 columns", &term, || {
+        term.output()[before..].contains(&format!("{}\x1b", "─".repeat(25)))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let lines = term.lines();
+    let labels = lines.iter().filter(|l| has_label(l)).count();
+    assert_eq!(labels, 1, "{lines:#?}");
+    // With room for the line, the label moves again.
+    term.resize(COLUMNS);
+    term.ends_with(&[&working("> draft", "running")]).await;
+    let before = term.output().len();
+    wait_until("the label", &term, || has_label(&term.output()[before..])).await;
+    std::fs::write(env.path("work/go"), "").unwrap();
+    term.prompt(2).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_spinner_the_time_still_goes_up() {
     let env = Env::new(

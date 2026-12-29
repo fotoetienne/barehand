@@ -919,8 +919,8 @@ impl Control {
         }
     }
 
-    /// Changes the label between turns, also while the user types. During a history search it shows with the
-    /// next key.
+    /// Changes the label between turns, also while the user types. During a history search it shows
+    /// with the next key.
     pub(crate) fn set_label(&self, text: &str) {
         let mut label = self.label.lock().unwrap_or_else(PoisonError::into_inner);
         if *label != text {
@@ -993,8 +993,15 @@ impl DrawnLabel {
     /// The prompt is drawn with `label`, and with `above` over the line with the marker.
     fn drawn(&mut self, label: &str, above: &str) {
         self.draft = self.next.take().filter(|draft| {
-            let above = rows_with(above, "", draft.size.0) - 1;
-            above + draft.rows < draft.size.1 && !draft.may_scroll
+            let columns = draft.size.0;
+            let rows = rows_with(above, "", columns);
+            // If `reedline` counts fewer, such as for the line of a tool call that wraps, it draws
+            // its label in a row above the one with the marker.
+            let counted: usize = sanitize(&format!("{above}{MARKER}"))
+                .split('\n')
+                .map(|line| line.width().div_ceil(columns).max(1))
+                .sum();
+            rows == counted && rows - 1 + draft.rows < draft.size.1 && !draft.may_scroll
         });
         self.text.clear();
         if let Some(draft) = &self.draft
@@ -2623,6 +2630,16 @@ mod tests {
         label.draws(DraftShape::new(&text, text.len(), size));
         label.drawn("one", "");
         assert!(label.update("two", size).is_some());
+
+        // The same for the line of a tool call above the marker.
+        let wide = format!("x{}x\n---\n", "日".repeat(19));
+        assert_eq!(rows_with(&wide, "", 20), 5);
+        let ascii = format!("{}\n---\n", "x".repeat(40));
+        for (above, known) in [(wide, false), (ascii, true)] {
+            label.draws(DraftShape::new("ab", 2, size));
+            label.drawn("one", &above);
+            assert_eq!(label.update("two", size).is_some(), known, "{above}");
+        }
 
         // With what is above it, the draft fills the screen.
         let size = (20, 5);

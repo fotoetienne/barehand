@@ -297,10 +297,9 @@ pub fn cascade_step(err: &ModelError, facts: &CascadeFacts) -> CascadeStep {
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type ConfirmEvents = Arc<dyn Fn() -> bool + Send + Sync>;
+type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
 /// See [`AgentBuilder::on_model_call`].
 type ModelCalls = Arc<dyn Fn(bool) + Send + Sync>;
-
-type ContextSkipped = Arc<dyn Fn(&SkippedContext) + Send + Sync>;
 
 /// Says where the edits of `transcript.json` went that were set aside, except those in `told`.
 /// See [`Agent::report_edits_set_aside`]. The caller holds the lock of the session.
