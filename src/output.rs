@@ -657,7 +657,10 @@ fn end_of(mut body: impl Read + Seek, len: u64) -> std::io::Result<(String, bool
     let mut raw = Vec::new();
     (&mut body).take(lead).read_to_end(&mut raw)?;
     // Only for what it holds back: the start of a character or control sequence.
-    parts.push(&raw, true);
+    // In chunks, since `Parts` gives up a sequence once it has [`MAX_HELD`] bytes to handle.
+    for chunk in raw.chunks(SHOW_CHUNK) {
+        parts.push(chunk, true);
+    }
     raw.clear();
     // A background process may still write to it, so only what was there.
     body.take(len - start).read_to_end(&mut raw)?;
@@ -1163,6 +1166,19 @@ mod tests {
                 assert!(end.trim_end().chars().all(|c| c == 'x'), "at {inside}");
             }
         }
+    }
+
+    /// Such bytes become three times as long, and more than [`MAX_HELD`] together.
+    #[test]
+    fn bytes_that_are_not_text_do_not_hide_a_cut_control_sequence() {
+        let mut text = vec![0xff; 400_000];
+        text.extend(b"\x1b[31m");
+        // The cut is after `ESC[`.
+        text.extend("x".repeat(END_BYTES - "31m".len()).bytes());
+        let len = text.len() as u64;
+        let (end, cut) = end_of(std::io::Cursor::new(text), len).unwrap();
+        assert!(cut);
+        assert_eq!(end, format!("…{}\n", "x".repeat(END_BYTES - 3)));
     }
 
     #[test]
