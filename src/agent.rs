@@ -2377,6 +2377,14 @@ impl Agent {
             // After the save, which would overwrite an edit that an event handler makes.
             self.report_lost_images(lost);
             saved?;
+            // The history can be edited and messages can come in during the wait, so this starts
+            // anew after it.
+            if !self.is_ready() {
+                self.report_model_call(true);
+                self.wait_until_ready().await;
+                self.report_model_call(false);
+                continue;
+            }
 
             // Step 3: one increment per outer turn, never on a retry.
             self.session.meta.turn += 1;
@@ -2416,21 +2424,16 @@ impl Agent {
                 );
                 let sent_item_count = self.store.items.len();
                 let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
-                let model_calls = self.model_calls.clone();
-                let report_call = |starts| {
-                    if let Some(f) = &model_calls {
-                        f(starts);
-                    }
-                };
-                report_call(true);
-                // Not a part of the call: it neither counts as latency nor makes the usage unknown.
+                self.report_model_call(true);
+                // Not a part of the call. There is nothing to wait for any more, but the client may
+                // not be built yet, which can fail.
                 let ready = self.provider.ready(&self.cancel).await;
                 let started = Instant::now();
                 let retried = match ready {
                     Ok(()) => self.call_model(false).await,
                     Err(e) => Ok(Retried::not_sent(e)),
                 };
-                report_call(false);
+                self.report_model_call(false);
                 let retried = retried?;
                 let times = CallTimes {
                     trace_before,
@@ -3406,6 +3409,25 @@ impl Agent {
     }
 
     // ----- helpers -----
+
+    /// Whether a request would not wait for the certificates of the system.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.provider.is_ready()
+    }
+
+    /// Waits until [`Agent::is_ready`], or until the turn is cancelled. Whatever depends on the
+    /// time, the history, or the queue is to be looked at after this.
+    pub(crate) async fn wait_until_ready(&self) {
+        // The request reports an error.
+        let _ = self.provider.ready(&self.cancel).await;
+    }
+
+    /// See [`AgentBuilder::on_model_call`].
+    fn report_model_call(&self, starts: bool) {
+        if let Some(f) = &self.model_calls {
+            f(starts);
+        }
+    }
 
     pub(crate) fn event(&self, event: AgentEvent) {
         if let Some(sink) = &self.events {

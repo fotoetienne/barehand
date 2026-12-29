@@ -985,6 +985,14 @@ impl Resuming {
         self.policy != ColdPolicy::Reopen && self.whole_since != Some(agent.meta().last_call_ts)
     }
 
+    /// Whether the cache of `agent` can expire during a wait for the certificates of the system, and
+    /// then change what [`Resuming::route`] decides. If so, the wait comes first.
+    pub fn waits_first(&self, agent: &Agent) -> bool {
+        self.may_resume_fresh(agent)
+            && !agent.is_ready()
+            && matches!(agent.cache_state(now_ts()), CacheState::Warm { .. })
+    }
+
     /// Called before a prompt is given to `agent`. Returns the fresh session it belongs in
     /// instead, if any.
     pub fn route(
@@ -1647,6 +1655,23 @@ async fn run_async(opts: Options) -> i32 {
         }
         if let Some(note) = attached(&message) {
             try_eprintln!("{note}");
+        }
+        if resuming.waits_first(&agent) {
+            let cancel = agent.cancel_token();
+            try_eprintln!("barehand: loading the certificates of the system; Ctrl-C stops it");
+            let wait = agent.wait_until_ready();
+            let ((), stopped) = stoppable(wait, &cancel, &input, &mut signals).await;
+            if let Some(sig) = stopped {
+                if sig.ends_session() {
+                    save_left_over(&mut agent);
+                    return terminate(&mut agent, sig);
+                }
+                // A cancelled token stays cancelled.
+                agent.rearm();
+                try_eprintln!("barehand: stopped; the message was not sent");
+                input.give_back(line);
+                continue;
+            }
         }
         match agent.sync_with_disk() {
             Ok(true) => try_eprintln!("barehand: {RELOADED}"),

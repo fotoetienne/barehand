@@ -142,6 +142,11 @@ pub async fn roots_loaded() {
     ROOTS.ready().await;
 }
 
+/// Loads the certificates of the system if that is not done yet, and blocks until they are there.
+pub fn load_roots() {
+    ROOTS.get();
+}
+
 /// A client that is built for its first request, so that nothing before that waits for the
 /// certificates of the system. Clones share it.
 #[derive(Clone)]
@@ -159,6 +164,11 @@ impl LazyClient {
             api_base: api_base.into(),
             client: OnceLock::new(),
         }))
+    }
+
+    /// Whether [`LazyClient::get`] has nothing to wait for.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.0.client.get().is_some() || ROOTS.value.get().is_some()
     }
 
     /// The client, after a wait for the certificates if they are not loaded yet. Cancel-safe.

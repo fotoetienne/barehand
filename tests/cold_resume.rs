@@ -1173,3 +1173,60 @@ async fn fresh_goes_before_a_pending_edit() {
     assert!(!env.last_request().contains("edited prompt"));
     env.other_session(&[&old]);
 }
+
+/// The cache expires while a process waits for the certificates of the system, which stand for
+/// anything that takes long after the session was opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_that_expires_during_the_wait_for_the_certificates_is_cold() {
+    let refused = "over the limit";
+    let submit = json!({"type": "submit", "id": 1, "text": "new prompt"}).to_string();
+    let cases = [
+        (vec!["-p", "new prompt", "--on-cold", "fail"], None, refused),
+        (vec!["--rpc", "--on-cold", "fail"], Some(submit), refused),
+        (
+            vec![],
+            Some("new prompt".to_string()),
+            "continued in a fresh session",
+        ),
+    ];
+    let runs = cases.map(|(args, input, expected)| async move {
+        let env = Env::new(vec![say("one"), say("two")]).await;
+        let old = env.cold_session().await;
+        // On a machine so slow that it is cold before the session is opened, nothing changes.
+        let expiry = now() + 8.0;
+        let mut meta = meta(&old);
+        meta["last_call_ts"] = json!(expiry - 86_400.0);
+        std::fs::write(old.join(".state/meta.json"), meta.to_string()).unwrap();
+
+        let pipe = env.root.path().join("certificates");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut cmd = env.command(&[&["-c"], &args[..]].concat());
+        cmd.env("SSL_CERT_FILE", &pipe).env_remove("SSL_CERT_DIR");
+        let mut p = env.spawn_command(cmd);
+        if let Some(input) = input {
+            p.send(&input);
+        }
+        while now() < expiry + 1.0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Blocks until the process opens it to read, so not on a thread the runtime waits for.
+        let pem = include_bytes!("fixtures/test_root.pem");
+        std::thread::spawn(move || std::fs::write(pipe, pem));
+        p.wait_for(expected).await;
+        if expected == refused {
+            assert_eq!(env.server.request_count(), 1, "{}", p.text());
+            assert_eq!(env.sessions(), [old]);
+        } else {
+            p.wait_for("two").await;
+            assert!(!transcript(&old).contains("new prompt"));
+        }
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+fn now() -> f64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_secs_f64()
+}
