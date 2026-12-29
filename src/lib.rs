@@ -1,5 +1,7 @@
 //! Core runtime library for `barehand`.
 
+#[cfg(feature = "cli")]
+mod activity;
 pub mod agent;
 #[cfg(feature = "cli")]
 mod attach;

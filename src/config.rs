@@ -93,6 +93,7 @@ pub const USER_LEVEL_ONLY_KEYS: &[&str] = &[
     "notify",
     "notify_min_s",
     "undo_snapshots",
+    "spinner",
     "presets",
 ];
 
@@ -1068,6 +1069,10 @@ pub struct Config {
     /// it. They are kept in `$BAREHAND_HOME/snapshots`.
     #[serde(default = "default_true")]
     pub undo_snapshots: bool,
+    /// In interactive mode, show a spinner next to the prompt while a turn runs. Without it, the
+    /// prompt still says what the turn is waiting for.
+    #[serde(default = "default_true")]
+    pub spinner: bool,
     /// Presets by name, as written: one is only checked when it is used, so that a broken one
     /// does not get in the way of other sessions. See [`Config::preset`].
     #[serde(default)]
@@ -1141,6 +1146,7 @@ impl Config {
             notify: Notify::Off,
             notify_min_s: default_notify_min(),
             undo_snapshots: true,
+            spinner: true,
             presets: BTreeMap::new(),
         }
     }

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::Activity;
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
     default_user_home, trust_decision, trust_root, trust_root_by, trusted_root,
@@ -1018,6 +1019,7 @@ struct Undo {
 struct Ui {
     sessions: Sessions,
     printer: Arc<Printer>,
+    activity: Arc<Activity>,
 }
 
 fn banner(agent: &Agent) {
@@ -1468,6 +1470,7 @@ async fn run_async(opts: Options) -> i32 {
             first_provider: std::sync::OnceLock::new(),
         },
         printer: Arc::new(Printer::stdout(ending)),
+        activity: Arc::new(Activity::new()),
     };
 
     // The session to start in, found first so trust is asked about the folder it will
@@ -1788,8 +1791,13 @@ impl Ui {
     fn observe(&self, builder: AgentBuilder) -> AgentBuilder {
         let printer = Arc::new(SessionPrinter::new(self.printer.clone()));
         let reported = printer.clone();
+        let (events, calls) = (self.activity.clone(), self.activity.clone());
         builder
-            .on_event(move |ev| printer.event(ev))
+            .on_event(move |ev| {
+                events.event(&ev);
+                printer.event(ev);
+            })
+            .on_model_call(move |starts| calls.model_call(starts))
             .confirm_events(move || reported.delivered())
             .undo_snapshots()
     }
@@ -2483,13 +2491,6 @@ pub(crate) fn answers_queued(
 /// How often the number of queued messages next to the prompt is brought up to date.
 const QUEUE_TICK: Duration = Duration::from_millis(200);
 
-fn turn_label(queued: usize) -> String {
-    match queued {
-        0 => "working".to_string(),
-        n => format!("working | {n} queued"),
-    }
-}
-
 /// Runs a turn and prints how it ended, and more while queued messages wait for an answer. On a
 /// terminal, the user can type meanwhile. Messages queued that way are added to `sent`.
 async fn run_turns(
@@ -2522,13 +2523,17 @@ async fn run_turns(
         Ok::<_, (String, String)>(queued && after)
     };
     loop {
-        let mut ahead = input.type_ahead(&ui.printer, &turn_label(waiting()));
+        // Before the prompt is drawn for the first time.
+        ui.activity.set_queued(waiting());
+        ui.activity.start_turn(agent.config().spinner);
+        let mut ahead = input.type_ahead(&ui.printer, ui.activity.clone());
         let has_editor = ahead.is_some();
         if has_editor {
             // They go to stderr, where the prompt is.
             agent.hold_edit_reports(true);
         }
         let (mut stopped, status, mut after_cancel) = loop {
+            ui.activity.start_turn(agent.config().spinner);
             if let Some(ahead) = &ahead {
                 ahead.start_turn(agent.cancel_token());
             }
@@ -2538,7 +2543,7 @@ async fn run_turns(
                     return std::future::pending().await;
                 };
                 loop {
-                    ahead.set_label(&turn_label(waiting()));
+                    ui.activity.set_queued(waiting());
                     let typed = tokio::select! {
                         typed = ahead.next() => typed,
                         () = tokio::time::sleep(QUEUE_TICK) => continue,
