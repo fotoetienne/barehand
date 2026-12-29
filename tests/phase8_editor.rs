@@ -846,14 +846,8 @@ async fn killed_at_the_prompt(sig: i32, config: Value) -> i32 {
     term.shows("draft").await;
     env.kill(sig);
     let code = env.finish(&term).await;
-    // Without a trust decision there is no session yet. `SIGQUIT` ends the process at once.
-    if sig != libc::SIGQUIT && !env.read("home/config.json").contains(r#""projects":{}"#) {
-        let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
-        let dirs: Vec<PathBuf> = sessions.map(|e| e.unwrap().path()).collect();
-        assert_eq!(dirs.len(), 1);
-        let result = std::fs::read_to_string(dirs[0].join("log/result.md")).unwrap();
-        assert!(result.starts_with("# interrupted"), "{result}");
-    }
+    // Nothing was sent.
+    assert!(!env.path("home/sessions").exists());
     code
 }
 
@@ -879,6 +873,13 @@ async fn closed_terminal(run: &str, during_turn: bool) -> Duration {
     if during_turn {
         term.keys("hello\r");
         wait_until("the turn", &term, || env.server.request_count() == 1).await;
+    } else {
+        // So that there is a session.
+        term.keys("!true\r");
+        term.shows("(exit 0, ").await;
+        if !run.contains("dumb") {
+            term.prompt(2).await;
+        }
     }
     let sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
     let dirs: Vec<PathBuf> = sessions.map(|e| e.unwrap().path()).collect();
@@ -1046,6 +1047,14 @@ async fn ctrl_d_on_dev_tty_is_no_hangup() {
     let env = Env::new(vec![], json!({})).await;
     let term = env.spawn_as(r#"run "$@" < /dev/tty; code=$?"#);
     term.shows("> ").await;
+    // So that there is a session.
+    term.keys("!true\r");
+    wait_until("the next prompt", &term, || {
+        let out = term.output();
+        out.find("(exit 0, ")
+            .is_some_and(|at| out[at..].contains("> "))
+    })
+    .await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
     let mut sessions = std::fs::read_dir(env.path("home/sessions")).unwrap();
@@ -3020,7 +3029,7 @@ async fn the_list_of_sessions_is_filtered_and_left() {
     term.prompt(1).await;
     term.keys("/resume\r");
     on_screen(&term, "Resume a session:").await;
-    on_screen(&term, "4/4").await;
+    on_screen(&term, "3/3").await;
     let screen = screen_text(&term);
     let line = |text: &str| {
         let line = screen.lines().find(|l| l.contains(text));
@@ -3032,14 +3041,14 @@ async fn the_list_of_sessions_is_filtered_and_left() {
         assert!(first.contains(part), "{first}");
     }
     assert!(line("please update the docs").contains("3d"));
-    // The new session has no message either.
+    // The open session is not on disk yet, so it is not in the list.
     let unknown = |l: &&str| l.contains("?  ") && l.contains("(no message)");
     assert_eq!(screen.lines().filter(unknown).count(), 1, "{screen}");
     assert!(!screen.contains("s-bad"));
 
     // Enter does nothing when no session matches.
     term.keys("parsr");
-    on_screen(&term, "1/4").await;
+    on_screen(&term, "1/3").await;
     term.keys("qq\r");
     on_screen(&term, "no session matches").await;
     let before = term.output().matches(PASTE_ON).count();
@@ -3053,7 +3062,7 @@ async fn the_list_of_sessions_is_filtered_and_left() {
         term.output().matches(OTHER_SCREEN).count() == 2
     })
     .await;
-    on_screen(&term, "4/4").await;
+    on_screen(&term, "3/3").await;
     term.keys(CTRL_C);
     wait_until("the end of the list", &term, || {
         term.output().matches(FIRST_SCREEN).count() == 2
@@ -3177,7 +3186,7 @@ async fn ctrl_d_typed_after_the_list_has_closed_is_not_lost() {
     term.keys("/new\r");
     term.next_session(2).await;
     term.keys("/resume\r");
-    on_screen(&term, "2/2").await;
+    on_screen(&term, "1/1").await;
     let held_up = HeldUp::new(&env);
     term.keys("\r");
     held_up.during(&term, || term.keys(CTRL_D)).await;
@@ -3285,6 +3294,9 @@ async fn a_signal_in_the_list_gives_the_terminal_back() {
         let env = Env::with_keyboard(vec![], json!({})).await;
         let term = env.spawn();
         term.prompt(1).await;
+        // So that there is a session.
+        term.keys("!true\r");
+        term.prompt(2).await;
         term.keys("/resume\r");
         on_screen(&term, "1/1").await;
         env.kill(sig);
@@ -3298,6 +3310,9 @@ async fn closing_the_terminal_in_the_list_ends_the_session() {
     let env = Env::new(vec![], json!({})).await;
     let term = env.spawn();
     term.prompt(1).await;
+    // So that there is a session.
+    term.keys("!true\r");
+    term.prompt(2).await;
     term.keys("/resume\r");
     on_screen(&term, "1/1").await;
     let pid: i32 = env.read("pid").trim().parse().unwrap();
@@ -3317,9 +3332,9 @@ async fn the_list_can_be_suspended() {
     let term = env.spawn_as(r#"run "$@"; stty -a > "$OUT/stopped"; echo STOPPED; fg %1; code=$?"#);
     term.prompt(1).await;
     term.keys("/resume\r");
-    on_screen(&term, "3/3").await;
+    on_screen(&term, "2/2").await;
     term.keys("docs");
-    on_screen(&term, "1/3").await;
+    on_screen(&term, "1/2").await;
     term.keys("\x1a");
     term.shows("STOPPED").await;
     assert_eq!(env.read("stopped"), env.read("before"));
@@ -3330,7 +3345,7 @@ async fn the_list_can_be_suspended() {
         term.output().matches(OTHER_SCREEN).count() == 2
     })
     .await;
-    on_screen(&term, "Resume a session: docs  1/3").await;
+    on_screen(&term, "Resume a session: docs  1/2").await;
     term.keys(CTRL_C);
     wait_until("the end of the list", &term, || {
         let out = term.output();
@@ -3539,6 +3554,23 @@ async fn a_rejected_message_is_printed_without_the_editor() {
     term.keys("/exit\r");
     assert_eq!(env.finish(&term).await, 0);
     assert_eq!(env.server.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_back_in_the_prompt_if_the_session_cannot_be_created() {
+    let env = Env::new(vec![say("ok")], json!({})).await;
+    std::fs::write(env.path("home/sessions"), "").unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    term.ends_with(&["> hello"]).await;
+    std::fs::remove_file(env.path("home/sessions")).unwrap();
+    term.keys("\r");
+    term.prompt(3).await;
+    assert!(env.user_text(0).ends_with("hello"));
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
 }
 
 /// An image whose copy cannot be stored is refused before its message is queued.

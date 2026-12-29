@@ -2196,6 +2196,9 @@ impl Agent {
         if let Some(why) = self.no_snapshots() {
             return Ok(UndoOutcome::Unavailable(why));
         }
+        if self.unsaved_config().is_some() {
+            return Ok(UndoOutcome::Unavailable(NO_EARLIER_TURN.to_string()));
+        }
         let session = self.session_path();
         let request = Request {
             earlier: earlier_sessions(&session),

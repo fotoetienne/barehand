@@ -1506,21 +1506,32 @@ async fn run_async(opts: Options) -> i32 {
     let mut watch = ExpiryWatch::default();
     // What `!!` ran since the last message.
     let mut outputs: Vec<Attached> = Vec::new();
+    // The first message, until it is sent. If it is given back and entered again as it was, it is
+    // still a message, also if it looks like a command.
+    let mut unsent_initial: Option<String> = None;
     loop {
-        let is_initial = initial.is_some();
+        let mut is_initial = initial.is_some();
         let line = match initial.take().or_else(|| pending.take()) {
             Some(line) => {
                 input.remember(&line).await;
                 input.echo(&line, is_initial);
+                unsent_initial = is_initial.then(|| line.clone());
                 line
             }
             None => match watch
                 .message(&mut input, &mut agent, &resuming, &mut signals)
                 .await
             {
-                Read::Text(line) => line,
+                Read::Text(line) => {
+                    unsent_initial = unsent_initial.filter(|i| i.trim_end() == line.trim_end());
+                    is_initial = unsent_initial.is_some();
+                    unsent_initial.clone().unwrap_or(line)
+                }
                 // Ctrl-C at an idle prompt only abandons what was being typed.
-                Read::Interrupted => continue,
+                Read::Interrupted => {
+                    unsent_initial = None;
+                    continue;
+                }
                 Read::Terminate(sig) => {
                     save_left_over(&mut agent);
                     return terminate(&mut agent, sig);
@@ -1545,7 +1556,16 @@ async fn run_async(opts: Options) -> i32 {
                 continue;
             }
             input.release_keys();
-            if let Some(sig) = shell_command(&ui, &agent, &user, &mut outputs, &mut signals).await {
+            if let Some(sig) = shell_command(
+                &ui,
+                &mut agent,
+                &user,
+                &mut outputs,
+                &mut input,
+                &mut signals,
+            )
+            .await
+            {
                 save_left_over(&mut agent);
                 return terminate(&mut agent, sig);
             }
@@ -1567,6 +1587,7 @@ async fn run_async(opts: Options) -> i32 {
             );
             match command.await {
                 Command::Continue => {}
+                Command::GiveBack => input.give_back(line),
                 Command::Terminate(sig) => {
                     save_left_over(&mut agent);
                     return terminate(&mut agent, sig);
@@ -1673,6 +1694,12 @@ async fn run_async(opts: Options) -> i32 {
                 continue;
             }
         }
+        // After the wait, which can be stopped: nothing is sent then.
+        if let Err(e) = save_new_session(&mut agent) {
+            try_eprintln!("barehand: {}", sanitize(&e.to_string()));
+            input.give_back(line);
+            continue;
+        }
         match agent.sync_with_disk() {
             Ok(true) => try_eprintln!("barehand: {RELOADED}"),
             Ok(false) => {}
@@ -1704,6 +1731,7 @@ async fn run_async(opts: Options) -> i32 {
             input.give_back(line);
             continue;
         }
+        unsent_initial = None;
         outputs.drain(..).for_each(Attached::sent);
         // They hold their images, so they are only kept while `/reopen` is possible.
         let mut sent = undo
@@ -1717,6 +1745,23 @@ async fn run_async(opts: Options) -> i32 {
             TurnEnd::Finished => watch.turn_ended(&agent),
             TurnEnd::Terminated(sig) => return sig.exit_code(),
         }
+    }
+}
+
+/// Writes a new session to disk if it is not there yet. Shows its line again if it had to take
+/// another directory than the one shown.
+fn save_new_session(agent: &mut Agent) -> Result<(), AgentError> {
+    let shown = agent.session().dir.clone();
+    agent.save_new_session()?;
+    show_if_moved(agent, &shown);
+    Ok(())
+}
+
+/// Shows the line about the session again if it is no longer in the directory `shown`.
+fn show_if_moved(agent: &Agent, shown: &Path) {
+    if agent.session().dir != shown {
+        try_eprintln!("barehand: {} was taken meanwhile", shown.display());
+        banner(agent);
     }
 }
 
@@ -1762,9 +1807,10 @@ fn as_command<'a>(entered: &'a str, reader: &ImageReader) -> Option<&'a str> {
 /// the signal that ends the session, if one came.
 async fn shell_command(
     ui: &Ui,
-    agent: &Agent,
+    agent: &mut Agent,
     user: &UserCommand<'_>,
     outputs: &mut Vec<Attached>,
+    input: &mut Input,
     signals: &mut Signals,
 ) -> Option<Sig> {
     if user.command.is_empty() && user.attach && !outputs.is_empty() {
@@ -1778,6 +1824,12 @@ async fn shell_command(
     }
     if user.command.is_empty() {
         try_eprintln!("barehand: usage: !<command>, or !!<command> to show the model too");
+        return None;
+    }
+    // It gets the path of the session.
+    if let Err(e) = save_new_session(agent) {
+        try_eprintln!("barehand: {}", sanitize(&e.to_string()));
+        input.give_back(user.entered);
         return None;
     }
     match crate::shell::run(user, agent, &ui.printer, signals).await {
@@ -2401,7 +2453,9 @@ async fn switch(
         Trust::Interrupted => (None, true),
         Trust::Terminate(sig) => return Switch::Terminate(sig),
     };
-    match ui.sessions.open(target, override_prompt, |b| ui.observe(b)) {
+    match ui.sessions.open(target, override_prompt, |b| {
+        ui.observe(b).save_when_needed()
+    }) {
         Ok(mut agent) => {
             banner(&agent);
             // Opening it may have undone a switch. The user may leave without sending a message.
@@ -2775,6 +2829,10 @@ impl Ui {
 
 /// `SIGTERM` or `SIGHUP` at the prompt: `interrupted()`, final record, and the exit code.
 pub(crate) fn terminate(agent: &mut Agent, sig: Sig) -> i32 {
+    if agent.unsaved_config().is_some() {
+        // Nothing has happened in it.
+        return sig.exit_code();
+    }
     match agent.interrupted() {
         Ok(outcome) => {
             let _ = agent.write_final(&outcome);
@@ -2788,6 +2846,8 @@ pub(crate) fn terminate(agent: &mut Agent, sig: Sig) -> i32 {
 
 enum Command {
     Continue,
+    /// The session it needs could not be created. The user may want to try it again.
+    GiveBack,
     Exit,
     /// `SIGTERM` or `SIGHUP` arrived.
     Terminate(Sig),
@@ -2803,9 +2863,9 @@ enum Command {
 
 /// Whether the session in `dir` is the one `agent` has open. Compares directory names: the listed path
 /// is relative when `BAREHAND_HOME` is, and a copied directory keeps the original's
-/// `session_id`.
+/// `session_id`. A session that is not on disk yet is none of those there.
 fn is_open(agent: &Agent, dir: &Path) -> bool {
-    agent.session().dir.file_name() == dir.file_name()
+    agent.unsaved_config().is_none() && agent.session().dir.file_name() == dir.file_name()
 }
 
 /// Switches to the session in `dir`, which the user chose. `exact` is [`Start::Resume`]'s.
@@ -2856,10 +2916,7 @@ async fn command(
             ui.printer.line(&help());
             Command::Continue
         }
-        Builtin::Model => {
-            model_command(&ui.printer, &ui.sessions.home, agent, &args);
-            Command::Continue
-        }
+        Builtin::Model => model_command(&ui.printer, &ui.sessions.home, agent, &args),
         Builtin::Session => {
             ui.printer.line(&session_report(agent));
             Command::Continue
@@ -2903,10 +2960,17 @@ async fn command(
             }
         },
         Builtin::New => Command::Switch(Target::New),
-        Builtin::Fork => Command::Switch(Target::Fork {
-            dir: agent.session().dir.clone(),
-            running: Some(agent.config().provider),
-        }),
+        Builtin::Fork => {
+            // The copy is made from its files.
+            if let Err(e) = save_new_session(agent) {
+                try_eprintln!("barehand: cannot fork: {}", sanitize(&e.to_string()));
+                return Command::GiveBack;
+            }
+            Command::Switch(Target::Fork {
+                dir: agent.session().dir.clone(),
+                running: Some(agent.config().provider),
+            })
+        }
         Builtin::Reopen => Command::Reopen,
         Builtin::Paste => Command::Paste(cmd.trim_start()[name.len()..].trim().to_string()),
         Builtin::Resume => match args.first() {
@@ -3214,7 +3278,7 @@ fn parse_model_args(args: &[&str], cfg: &Config) -> Result<(ModelSwitch, Option<
     Ok((to, preset))
 }
 
-fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str]) {
+fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str]) -> Command {
     if args.is_empty() {
         let cfg = agent.config();
         printer.line(&format!(
@@ -3222,25 +3286,32 @@ fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str
             cfg.effective_model(),
             cfg.provider.name()
         ));
-        return;
+        return Command::Continue;
     }
     let (to, preset) = match parse_model_args(args, agent.config()) {
         Ok(parsed) => parsed,
         Err(e) => {
             try_eprintln!("barehand: {e}");
-            return;
+            return Command::Continue;
         }
     };
     let old = agent.config().clone();
     let known: Vec<_> = agent.meta().provider_settings.keys().copied().collect();
     // Only a preset names one.
     let effort = to.effort.clone();
-    match agent.switch(to) {
+    let shown = agent.session().dir.clone();
+    let switched = agent.switch(to);
+    // Another provider is recorded in the session, which saves a new one.
+    show_if_moved(agent, &shown);
+    match switched {
         Ok(()) => {
             // What the session has when it is opened again without flags.
-            let saved = Config::load(home, Some(&agent.session().dir), true)
-                .map(|loaded| loaded.config.reasoning_effort)
-                .ok();
+            let saved = match agent.unsaved_config() {
+                Some(config) => config["reasoning_effort"].as_str().map(str::to_string),
+                None => Config::load(home, Some(&agent.session().dir), true)
+                    .map(|loaded| loaded.config.reasoning_effort)
+                    .ok(),
+            };
             printer.line(&switched_report(
                 &old,
                 agent.config(),
@@ -3255,8 +3326,15 @@ fn model_command(printer: &Printer, home: &Path, agent: &mut Agent, args: &[&str
         Err(e @ AgentError::HeadersNotConfirmed { .. }) => {
             try_eprintln!("barehand: {e}. Add --send-headers to the command to allow it");
         }
-        Err(e) => try_eprintln!("barehand: {e}"),
+        Err(e) => {
+            try_eprintln!("barehand: {e}");
+            // Not after an error in the command itself, which is found before the session is saved.
+            if matches!(e, AgentError::Session(_)) && agent.unsaved_config().is_some() {
+                return Command::GiveBack;
+            }
+        }
     }
+    Command::Continue
 }
 
 /// What `/model` changed. Nothing was sent to a new provider yet, so the user can still go back.
