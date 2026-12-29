@@ -48,6 +48,7 @@ use crate::journal::{Journal, now_ts, status_name, write_result};
 use crate::message::{ImageReader, UserMessage};
 use crate::meter;
 use crate::providers::client::LazyClient;
+use crate::providers::retry::Retried;
 use crate::providers::{
     AnthropicProvider, AnyProvider, ChatProvider, ModelError, NormalizedResponse, ResponseStatus,
     ResponsesProvider, SendContext, StreamEvent, Usage, first_tool_item, vertex,
@@ -82,6 +83,8 @@ pub enum AgentError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Auth(#[from] AuthError),
+    /// For callers that use [`crate::providers::client::build_client`]. [`Agent`] does not return
+    /// it: its client is built for the first request, and an error is one of that turn.
     #[error("cannot build the HTTP client: {0}")]
     Client(#[from] reqwest::Error),
     #[error("I/O error: {0}")]
@@ -2421,12 +2424,12 @@ impl Agent {
                 };
                 report_call(true);
                 // Not a part of the call: it neither counts as latency nor makes the usage unknown.
-                if !self.provider.ready(&self.cancel).await {
-                    report_call(false);
-                    return self.interrupted();
-                }
+                let ready = self.provider.ready(&self.cancel).await;
                 let started = Instant::now();
-                let retried = self.call_model(false).await;
+                let retried = match ready {
+                    Ok(()) => self.call_model(false).await,
+                    Err(e) => Ok(Retried::not_sent(e)),
+                };
                 report_call(false);
                 let retried = retried?;
                 let times = CallTimes {
@@ -2871,11 +2874,12 @@ impl Agent {
         cost_usd: &mut Option<f64>,
     ) -> Result<Result<(Vec<Value>, String), SavepointOutcome>, AgentError> {
         let trace_before = self.trace.as_ref().map_or(0, CallTrace::len);
-        if !self.provider.ready(&self.cancel).await {
-            return Ok(Err(SavepointOutcome::Cancelled));
-        }
+        let ready = self.provider.ready(&self.cancel).await;
         let started = Instant::now();
-        let retried = self.call_model(true).await?;
+        let retried = match ready {
+            Ok(()) => self.call_model(true).await?,
+            Err(e) => Retried::not_sent(e),
+        };
         let times = CallTimes {
             trace_before,
             latency_s: started.elapsed().as_secs_f64(),
@@ -2918,8 +2922,8 @@ impl Agent {
         text: &str,
         limit: Option<Duration>,
     ) -> Result<Result<Aside, ModelError>, AgentError> {
-        if !self.provider.ready(&self.cancel).await {
-            return Ok(Err(ModelError::cancelled()));
+        if let Err(e) = self.provider.ready(&self.cancel).await {
+            return Ok(Err(e));
         }
         let meta_path = self.session.meta_path();
         // As in `call_model`: its usage is never silently missing.
@@ -3442,7 +3446,7 @@ impl Agent {
     async fn call_model(
         &mut self,
         single_request: bool,
-    ) -> Result<crate::providers::retry::Retried<NormalizedResponse>, AgentError> {
+    ) -> Result<Retried<NormalizedResponse>, AgentError> {
         // Still pending: the previous call was dropped before it returned.
         self.session.meta.settle_usage(false);
         self.session.meta.usage_pending = true;

@@ -209,9 +209,9 @@ impl AnyProvider {
         }
     }
 
-    /// Waits until a request does not have to wait for the certificates of the system. Returns
-    /// whether that was so before `cancel`.
-    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> bool {
+    /// Waits until a request does not have to wait for the certificates of the system. Fails if
+    /// `cancel` comes first, or if the client cannot be built: then no request can be sent.
+    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> Result<(), ModelError> {
         let client = match self {
             Self::Responses(p) => p.client(),
             Self::Anthropic(p) => p.client(),
@@ -219,9 +219,8 @@ impl AnyProvider {
         };
         tokio::select! {
             biased;
-            () = cancel.cancelled() => false,
-            // The request reports an error.
-            _ = client.get() => true,
+            () = cancel.cancelled() => Err(ModelError::cancelled()),
+            client = client.get() => client.map(drop),
         }
     }
 
