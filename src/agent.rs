@@ -519,8 +519,9 @@ impl AgentBuilder {
         self
     }
 
-    /// Called when a model call has been added to the counters, and when a compaction has changed the
-    /// size of the context. For who wants to know them while [`Agent::run_turn`] borrows the agent.
+    /// Called when a model call has been added to the counters, and when a compaction, or taking one
+    /// back, has changed the size of the context. For who wants to know them while
+    /// [`Agent::run_turn`] borrows the agent.
     #[cfg(feature = "cli")]
     pub(crate) fn on_counted(mut self, f: impl Fn(&Agent) + Send + Sync + 'static) -> Self {
         self.counted = Some(Arc::new(f));
@@ -3201,6 +3202,9 @@ impl Agent {
                     facts.last_good_exists = false;
                     step = cascade_step(err, &facts);
                 }
+            }
+            if undid_compaction {
+                self.report_counted();
             }
         }
         match step {

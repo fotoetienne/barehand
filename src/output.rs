@@ -37,9 +37,9 @@ const MAX_HELD: usize = 1024 * 1024;
 const END_LINES: usize = 200;
 const END_BYTES: usize = 32 * 1024;
 
-/// How far before that end it looks for the start of a control sequence that reaches into it. Bytes
-/// that are not UTF-8 become up to three times as long, which must stay below [`MAX_HELD`].
-const END_LEAD: usize = MAX_HELD / 4;
+/// How far before that end it looks for the start of a control sequence that reaches into it: as long
+/// as one can be that is recognized.
+const END_LEAD: usize = MAX_HELD - 1;
 
 /// How long a stopped `/output`, or a session that ends, waits for a write that is still going on.
 const STOP_WAIT: Duration = Duration::from_millis(200);
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn the_end_of_an_output_has_no_rest_of_a_control_sequence() {
         let link = "\x1b]8;;file:///home/u/src/main.rs\x1b\\";
-        let long = format!("\x1b]0;{}\x07", "t".repeat(2 * END_BYTES));
+        let long = format!("\x1b]0;{}\x07", "t".repeat(20 * END_BYTES));
         for sequence in ["\x1b[1;31m", link, &long] {
             // The cut is at each byte of the sequence.
             for inside in (0..=sequence.len()).step_by(sequence.len().div_ceil(50)) {

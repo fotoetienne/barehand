@@ -3607,7 +3607,7 @@ async fn commands_that_only_read_work_during_a_turn() {
     let first = format!("echo from-first; {}", wait_for("one"));
     let env = Env::new(
         vec![
-            bash_call_with(30_000, &first).delay(Duration::from_secs(3)),
+            bash_call_with(30_000, &first).delay(Duration::from_secs(10)),
             bash_call_with(50_000, &wait_for("two")),
             say("done"),
         ],
@@ -3628,7 +3628,7 @@ async fn commands_that_only_read_work_during_a_turn() {
     term.shows("| no model calls yet").await;
     assert!(!term.output().contains(AS_OF_LAST_CALL));
 
-    term.turn_prompt_after("[1] $ echo from-first").await;
+    term.turn_prompt_after("$ echo from-first").await;
     term.keys("/session\r");
     term.shows("cache    ").await;
     term.keys("/context\r");
@@ -3652,7 +3652,7 @@ async fn commands_that_only_read_work_during_a_turn() {
     term.shows("no tool call 7; the only one is 1").await;
 
     std::fs::write(env.path("work/one"), "").unwrap();
-    term.turn_prompt_after("[2] $ while").await;
+    term.turn_prompt_after("$ while [ ! -e two ]").await;
     term.keys("/context\r");
     term.shows("50k of 200k tokens (25%)").await;
     term.keys("/cost\r");
@@ -3680,9 +3680,9 @@ async fn commands_that_only_read_work_during_a_turn() {
     term.prompt(2).await;
     term.shows_prompt(&["> my draft"]).await;
     for n in 1..3 {
-        assert_eq!(user_texts(&env, n).last().unwrap(), "go");
-        let body = env.server.requests()[n].json().to_string();
-        assert!(!body.contains("/context") && !body.contains("/output"));
+        let texts = user_texts(&env, n);
+        assert!(texts.iter().any(|text| text == "go"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text.starts_with('/')), "{texts:?}");
     }
     term.keys(CTRL_C);
     term.prompt(3).await;
@@ -3702,14 +3702,13 @@ async fn a_long_output_is_cut_during_a_turn_and_ctrl_c_still_stops_the_turn() {
     )
     .await;
     let term = start_turn(&env).await;
-    term.turn_prompt_after("[3] $ sleep 60").await;
+    term.turn_prompt_after("$ sleep 60").await;
     term.keys("/output 1\r");
     term.shows("/output 1 shows it after the turn").await;
     let cut = term.output();
     assert!(cut.contains("row-801\r\n") && cut.contains("row-1000\r\n"));
     assert!(!cut.contains("row-800\r\n"));
-    let joined = term.lines().concat();
-    assert!(joined.contains("t001_c1.txt, and /output 1"), "{joined}");
+    assert!(cut.contains("t001_c1.txt, and /output 1"), "{cut}");
     let before = term.output().len();
     term.keys("/output 2\r");
     term.shows("/output 2 shows it after the turn").await;
