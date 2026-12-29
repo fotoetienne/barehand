@@ -135,6 +135,16 @@ required-features = ["cli"]
 name = "version"
 required-features = ["cli"]
 
+# Fast to build, and to build again after an edit, which then compiles only the parts of barehand
+# that it changed. With link-time optimization, every build optimized the whole binary again: 185
+# CPU-seconds against 10 after a one-line edit.
 [profile.release]
-lto = "thin"
+incremental = true
 strip = true
+
+# The static binaries that CI builds, which link-time optimization makes a little smaller and
+# faster.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+incremental = false

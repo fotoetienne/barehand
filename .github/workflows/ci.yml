@@ -178,14 +178,14 @@ jobs:
           # setup-zig points these at `.zig-cache` in the checkout, which marks the version `-dirty`.
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-cache
           ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-cache
-        run: cargo zigbuild --release --locked --target "$TARGET"
+        run: cargo zigbuild --profile dist --locked --target "$TARGET"
       - name: Verify static binary
         env:
           TARGET: ${{ matrix.target }}
           EXPECTED_ARCH: ${{ matrix.expected_arch }}
         run: |
           set -euo pipefail
-          BIN="target/${TARGET}/release/barehand"
+          BIN="target/${TARGET}/dist/barehand"
           if [ ! -f "$BIN" ]; then
             echo "::error::Expected binary not found at $BIN" >&2
             exit 1
@@ -207,19 +207,19 @@ jobs:
         run: |
           set -euo pipefail
           EXPECTED="($(git log -1 --format='%h %cs'))"
-          if ! grep -aFq -- "$EXPECTED" "target/${TARGET}/release/barehand"; then
+          if ! grep -aFq -- "$EXPECTED" "target/${TARGET}/dist/barehand"; then
             echo "::error::The binary does not have '${EXPECTED}' in its version. Changes in the checkout:" >&2
             git status --porcelain --untracked-files=normal >&2
             exit 1
           fi
           echo "The version has ${EXPECTED}"
       # The Python suites skip the tests that need the binary when it is missing. They run here to
-      # use the release binary that this job has already built.
+      # use the optimized binary that this job has already built.
       - name: Run the bench and Harbor adapter tests
         if: matrix.target == 'x86_64-unknown-linux-musl'
         timeout-minutes: 10
         env:
-          BAREHAND_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/barehand
+          BAREHAND_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/dist/barehand
         run: |
           test -x "$BAREHAND_BIN"
           python3 bench/test_bench.py -v
@@ -234,7 +234,7 @@ jobs:
         with:
           retention-days: 1
           name: barehand-x86_64-unknown-linux-musl
-          path: target/x86_64-unknown-linux-musl/release/barehand
+          path: target/x86_64-unknown-linux-musl/dist/barehand
           if-no-files-found: error
 
   # Not a required check: it needs network access to an external host.
