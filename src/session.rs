@@ -1570,13 +1570,27 @@ impl GitRoot {
         let root = Self::default();
         let found = root.0.clone();
         std::thread::spawn(move || {
-            let mut git = git_root_command(&workdir);
-            // Out of reach of `Ctrl-C`, which stops a turn. The result is kept for the session.
-            #[cfg(unix)]
-            crate::bash::own_group(&mut git);
-            found.set(git_root_from(git))
+            found.set(Self::keep_trying(|| {
+                let mut git = git_root_command(&workdir);
+                // Out of reach of `Ctrl-C`, which stops a turn.
+                #[cfg(unix)]
+                crate::bash::own_group(&mut git);
+                git
+            }))
         });
         root
+    }
+
+    /// The result is kept for the session, so a `git` that could not be started, for example on a
+    /// busy machine, or was killed does not count as "no repository" at once.
+    fn keep_trying(git: impl Fn() -> Command) -> Option<PathBuf> {
+        for _ in 1..5 {
+            if let Ok(root) = git_root_from(git()) {
+                return root;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        git_root_from(git()).ok().flatten()
     }
 }
 
@@ -1727,7 +1741,7 @@ pub(crate) fn skipped_context(
 }
 
 fn detect_git_root(workdir: &Path) -> Option<PathBuf> {
-    git_root_from(git_root_command(workdir))
+    git_root_from(git_root_command(workdir)).ok().flatten()
 }
 
 fn git_root_command(workdir: &Path) -> Command {
@@ -1739,18 +1753,22 @@ fn git_root_command(workdir: &Path) -> Command {
     git
 }
 
-fn git_root_from(mut git: Command) -> Option<PathBuf> {
-    let output = git.output().ok()?;
+/// The root that `git` prints, or `None` if there is none. An error if it did not get to an answer.
+fn git_root_from(mut git: Command) -> std::io::Result<Option<PathBuf>> {
+    let output = match git.output() {
+        // Trying again would not help: there is no `git`, or no such folder.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        output => output?,
+    };
+    if output.status.code().is_none() {
+        return Err(std::io::Error::other("git was killed"));
+    }
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let s = String::from_utf8(output.stdout).ok()?;
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
-    }
+    let root = String::from_utf8(output.stdout).unwrap_or_default();
+    let root = root.trim();
+    Ok((!root.is_empty()).then(|| PathBuf::from(root)))
 }
 
 fn project_walk_dirs(workdir: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
@@ -2756,6 +2774,32 @@ disable-model-invocation: false
         let path = write_skill(&dirs[3], "same", "disable-model-invocation: true\n");
         assert_eq!(places.find("same"), Some(path));
         assert!(!context().contains("- same ("));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_lookup_of_the_git_root_goes_on_after_a_git_that_was_killed() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let runs = |script: &str| {
+            let log = dir.path().join("log");
+            let _ = std::fs::remove_file(&log);
+            let root = GitRoot::keep_trying(|| {
+                let mut git = Command::new("sh");
+                git.args(["-c", &format!("echo run >> log; {script}")])
+                    .current_dir(dir.path());
+                git
+            });
+            let log = std::fs::read_to_string(log).expect("log");
+            (root, log.lines().count())
+        };
+        let root = Some(PathBuf::from("/repo"));
+        let killed_once = "[ $(wc -l < log) -gt 1 ] || kill -9 $$; echo /repo";
+        assert_eq!(runs(killed_once), (root.clone(), 2));
+        assert_eq!(runs("echo /repo"), (root, 1));
+        // These are answers.
+        assert_eq!(runs("exit 128"), (None, 1));
+        let missing = || Command::new(dir.path().join("none"));
+        assert_eq!(git_root_from(missing()).expect("an answer"), None);
     }
 
     #[cfg(feature = "cli")]

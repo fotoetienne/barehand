@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -507,7 +507,10 @@ fn real_git() -> Option<PathBuf> {
     let mut xcrun = Command::new("xcrun");
     // Out of reach of `Ctrl-C`, which stops a turn. There is no second try.
     crate::bash::own_group(&mut xcrun);
-    let output = xcrun.args(["-f", "git"]).output().ok()?;
+    found_by_xcrun(&xcrun.args(["-f", "git"]).output().ok()?)
+}
+
+fn found_by_xcrun(output: &Output) -> Option<PathBuf> {
     let git = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
     (output.status.success() && git.is_absolute() && git.is_file()).then_some(git)
 }
@@ -992,6 +995,26 @@ mod tests {
         let there = Path::new("/usr/bin/git").exists();
         assert_eq!(has(&["/usr/bin", "tmp/own"]), there);
         assert_eq!(has(&["tmp/empty", "tmp/data", "/usr/bin/"]), there);
+    }
+
+    #[test]
+    fn only_a_git_that_xcrun_really_found_is_used() {
+        let dir = folder(&["git"]);
+        let git = dir.path().join("git");
+        let found = |code: i32, path: &Path| {
+            found_by_xcrun(&Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(code << 8),
+                stdout: format!("{}\n", path.display()).into_bytes(),
+                stderr: Vec::new(),
+            })
+        };
+        assert_eq!(found(0, &git), Some(git.clone()));
+        assert_eq!(found(1, &git), None);
+        assert_eq!(found(0, &dir.path().join("none")), None);
+        assert_eq!(found(0, dir.path()), None);
+        // There is such a file in the folder the tests run in.
+        assert_eq!(found(0, Path::new("Cargo.toml")), None);
+        assert_eq!(found(0, Path::new("")), None);
     }
 
     /// `git` gets no time here. A match may be missing or ignored then, so nothing is inserted.
