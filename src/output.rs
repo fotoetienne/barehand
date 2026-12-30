@@ -662,6 +662,7 @@ fn end_of(mut body: impl Read + Seek, len: u64) -> std::io::Result<(String, bool
         parts.push(chunk, true);
     }
     raw.clear();
+    let mut whole_line = start == 0 || parts.line_ended;
     // A background process may still write to it, so only what was there.
     body.take(len - start).read_to_end(&mut raw)?;
     let mut text = parts.push(&raw, false);
@@ -669,9 +670,12 @@ fn end_of(mut body: impl Read + Seek, len: u64) -> std::io::Result<(String, bool
     let from = (over..text.len())
         .find(|&at| text.is_char_boundary(at))
         .unwrap_or(over);
-    text.drain(..from);
+    if from > 0 {
+        whole_line = text[..from].ends_with('\n');
+        text.drain(..from);
+    }
     let mut cut = start > 0 || from > 0;
-    if cut {
+    if !whole_line {
         text.insert(0, '…');
     }
     if !text.ends_with('\n') {
@@ -1165,6 +1169,25 @@ mod tests {
                 let end = end.trim_start_matches(['…', 'a']);
                 assert!(end.trim_end().chars().all(|c| c == 'x'), "at {inside}");
             }
+        }
+    }
+
+    #[test]
+    fn only_a_cut_line_is_marked_as_one() {
+        let end = |text: &str| end_of(std::io::Cursor::new(text), text.len() as u64).unwrap();
+        let line = format!("{}\n", "x".repeat(END_BYTES / 4 - 1));
+        assert_eq!(end(&line.repeat(5)), (line.repeat(4), true));
+        let (text, cut) = end(&format!("{}y\n", line.repeat(5)));
+        assert!(cut && text.starts_with("…x"));
+        // Bytes that are not text become longer, so that something has to go after decoding.
+        for (before, mark) in [("aa\n", ""), ("aaa", "…")] {
+            let line = "b".repeat(END_BYTES - 3_001);
+            let raw = [before.as_bytes(), line.as_bytes(), &[0xff; 1000], b"\n"].concat();
+            assert!(raw.len() < END_BYTES);
+            let len = raw.len() as u64;
+            let expected = format!("{mark}{line}{}\n", "\u{fffd}".repeat(1000));
+            let end = end_of(std::io::Cursor::new(raw), len).unwrap();
+            assert_eq!(end, (expected, true));
         }
     }
 

@@ -3461,7 +3461,8 @@ fn context_report(agent: &Agent) -> String {
 }
 
 /// What `/session`, `/context`, and `/cost` say during a turn: the values after its last model call,
-/// or from before the turn. After a compaction, the size of the context is an estimate of what is left.
+/// or from before the turn. After a compaction or a rollback, the size of the context can be an
+/// estimate.
 #[derive(Default)]
 struct Reports {
     session: String,

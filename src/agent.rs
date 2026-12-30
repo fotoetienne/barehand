@@ -524,8 +524,8 @@ impl AgentBuilder {
         self
     }
 
-    /// Called when a model call has been added to the counters, and when a compaction, or taking one
-    /// back, has changed the size of the context. For who wants to know them while
+    /// Called when a model call has been added to the counters, and when a compaction or a
+    /// rollback has changed the size of the context. For who wants to know them while
     /// [`Agent::run_turn`] borrows the agent.
     #[cfg(feature = "cli")]
     pub(crate) fn on_counted(mut self, f: impl Fn(&Agent) + Send + Sync + 'static) -> Self {
@@ -3341,16 +3341,17 @@ impl Agent {
                 false => self.store.rollback_pending(&mut self.session.meta),
             };
             match rolled_back {
-                Ok(kept) => kept_tail = kept,
+                Ok(kept) => {
+                    kept_tail = kept;
+                    // The size of the context is another one now.
+                    self.report_counted();
+                }
                 Err(_) => {
                     // An unreadable `last_good` is no rollback target, as if it were missing.
                     // The failed rollback changed nothing.
                     facts.last_good_exists = false;
                     step = cascade_step(err, &facts);
                 }
-            }
-            if undid_compaction {
-                self.report_counted();
             }
         }
         match step {
@@ -5485,38 +5486,51 @@ mod tests {
     #[cfg(feature = "cli")]
     #[test]
     fn a_compaction_and_its_rollback_report_the_new_size_of_the_context() {
-        let root = tempfile::TempDir::new().unwrap();
-        let mut cfg = Config::defaults(false);
-        cfg.auth = "none".into();
-        cfg.workdir = root.path().to_path_buf();
-        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = sizes.clone();
-        let mut agent = Agent::create(root.path().join("sessions"), cfg)
-            .barehand_home(root.path())
-            .on_counted(move |agent| sink.lock().unwrap().push(agent.context_tokens()))
-            .build()
-            .unwrap();
-        agent.start().unwrap();
-        for text in ["task", &"old ".repeat(1000)] {
-            agent.push_item(agent.provider.user_message(&[text]));
+        // After an edit, the compaction cannot be undone, and `last_good` is restored.
+        for edited in [false, true] {
+            let root = tempfile::TempDir::new().unwrap();
+            let mut cfg = Config::defaults(false);
+            cfg.auth = "none".into();
+            cfg.workdir = root.path().to_path_buf();
+            let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = sizes.clone();
+            let mut agent = Agent::create(root.path().join("sessions"), cfg)
+                .barehand_home(root.path())
+                .on_counted(move |agent| sink.lock().unwrap().push(agent.context_tokens()))
+                .build()
+                .unwrap();
+            agent.start().unwrap();
+            for text in ["task", &"old ".repeat(20_000)] {
+                agent.push_item(agent.provider.user_message(&[text]));
+            }
+            agent.commit(true).unwrap();
+            agent.session.meta.last_context_tokens = 20_000;
+            assert_eq!(agent.context_tokens(), 20_000);
+
+            let compacted = ["task", "s"].map(|text| agent.provider.user_message(&[text]));
+            let after = agent.replace_history(compacted.into(), 20_000).unwrap();
+            let after = after.unwrap();
+            assert!(after < 10_000, "{after}");
+            assert_eq!(*sizes.lock().unwrap(), [after]);
+
+            if edited {
+                let mut items = agent.items().to_vec();
+                items.push(agent.provider.user_message(&["edit"]));
+                let transcript = agent.session.dir.join("transcript.json");
+                std::fs::write(&transcript, json!({"items": items}).to_string()).unwrap();
+                assert!(agent.sync_transcript("before the call").unwrap());
+                assert!(agent.context_tokens() < 10_000);
+            }
+            let err = ModelError::new(ModelErrorKind::HttpStatus {
+                status: 400,
+                body: "Invalid 'input[1].content'".into(),
+                retry_after: None,
+            });
+            assert_eq!(agent.recover_model_error(&err).unwrap(), Recovery::Retry);
+            let sizes = sizes.lock().unwrap();
+            assert_eq!(sizes.len(), 2, "edited: {edited}");
+            assert!(sizes[1] >= 20_000, "edited: {edited}, {sizes:?}");
         }
-        agent.commit(true).unwrap();
-        agent.session.meta.last_context_tokens = 5_000;
-        assert_eq!(agent.context_tokens(), 5_000);
-
-        let compacted = ["task", "s"].map(|text| agent.provider.user_message(&[text]));
-        let after = agent.replace_history(compacted.into(), 5_000).unwrap();
-        let after = after.unwrap();
-        assert!(after < 5_000, "{after}");
-        assert_eq!(*sizes.lock().unwrap(), [after]);
-
-        let err = ModelError::new(ModelErrorKind::HttpStatus {
-            status: 400,
-            body: "Invalid 'input[1].content'".into(),
-            retry_after: None,
-        });
-        assert_eq!(agent.recover_model_error(&err).unwrap(), Recovery::Retry);
-        assert_eq!(*sizes.lock().unwrap(), [after, 5_000]);
     }
 
     #[test]
