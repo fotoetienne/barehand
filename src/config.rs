@@ -618,6 +618,11 @@ impl Meta {
     /// Whether the prompt cache of the last accepted call is still alive at `now`, if the
     /// session goes on with `cfg` and the system prompt `prompt` (the text of `prompt.md`).
     pub fn cache_state(&self, cfg: &Config, prompt: &str, now: f64) -> CacheState {
+        self.cache_clock(cfg, prompt).state(now)
+    }
+
+    /// What [`Self::cache_state`] goes by.
+    pub(crate) fn cache_clock(&self, cfg: &Config, prompt: &str) -> CacheClock {
         let ttl_s = self.cache_ttl_s(cfg);
         CacheClock {
             last_call_ts: self.last_call_ts,
@@ -630,7 +635,6 @@ impl Meta {
                 .as_ref()
                 .map(|last| *last == CachedRequest::new(cfg, prompt)),
         }
-        .state(now)
     }
 
     /// What this session and the ones it continues have cost.

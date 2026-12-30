@@ -19,6 +19,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use futures_util::stream::{self, StreamExt};
+use tokio::sync::Notify;
 
 pub fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,6 +50,8 @@ pub struct Reply {
     end: End,
     /// Sleep before sending anything.
     delay: Duration,
+    /// Wait for this before sending anything.
+    gate: Option<Arc<Notify>>,
 }
 
 impl Reply {
@@ -61,6 +64,7 @@ impl Reply {
             frames: None,
             end: End::Clean,
             delay: Duration::ZERO,
+            gate: None,
         }
     }
 
@@ -115,6 +119,12 @@ impl Reply {
 
     pub fn delay(mut self, d: Duration) -> Self {
         self.delay = d;
+        self
+    }
+
+    /// Send nothing until the test calls `gate.notify_one()`.
+    pub fn hold(mut self, gate: &Arc<Notify>) -> Self {
+        self.gate = Some(gate.clone());
         self
     }
 }
@@ -211,6 +221,9 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
     };
     if !reply.delay.is_zero() {
         tokio::time::sleep(reply.delay).await;
+    }
+    if let Some(gate) = &reply.gate {
+        gate.notified().await;
     }
     let mut body = reply.body.clone();
     if let Some(n) = reply.frames {

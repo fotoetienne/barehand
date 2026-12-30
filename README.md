@@ -64,7 +64,7 @@ In interactive mode, use these slash commands:
 - `/model <preset>`: switch to a provider, model, and effort you gave a name. See [Presets](#presets).
 - `/session`: show the current session's ID, directory, and cache key.
 - `/context` and `/cost`: show context usage and session cost.
-- `/output [n]`: show the full output of tool call `n`, or of the last one.
+- `/output [n]`: show the full output of tool call `n`, or of the last one. While a turn runs, it shows at most the last 200 lines (and 32 KB).
 - `/new` and `/fork`: start a session, or go on in a copy of this one.
 - `/resume`: choose a session from a list. Type to filter it by title, directory, or ID (letters may be left out), `Enter` opens the selected one, and `Esc` or `Ctrl-C` goes back. Without a terminal, it prints the latest sessions.
 - `/resume <prefix>`: open the session whose ID starts with `prefix`.
@@ -85,7 +85,7 @@ To show the model an image (PNG, JPEG, GIF, or WEBP), name it in the prompt as `
 
 While a turn runs, the right end of the prompt line shows what it waits for and for how long, such as `⠹ waiting for model 6s` or `⠹ running 1m 12s`. The time starts again with each step. Not every model says when it thinks; then `waiting for model` stays until it answers. To leave out the spinner, set `"spinner": false` in `$BAREHAND_HOME/config.json`.
 
-You can also type while a turn runs. What you send then is queued, and the model gets it with its next call; if the turn ends before that, it is answered in a turn of its own. Of the slash commands, only `/help` works during a turn, and `!` commands do not. `Ctrl-C` stops the turn: your draft stays, and queued messages are saved, but not answered until you send the next one.
+You can also type while a turn runs. What you send then is queued, and the model gets it with its next call; if the turn ends before that, it is answered in a turn of its own. Of the slash commands, `/help`, `/session`, `/context`, `/cost`, and `/output` work during a turn; `/context` and `/cost` then show the values after the last model call. The others and `!` commands do not. `Ctrl-C` stops the turn: your draft stays, and queued messages are saved, but not answered until you send the next one.
 
 For `/undo`, `barehand` takes a snapshot of the folder before and after each turn of an interactive session, in `$BAREHAND_HOME/snapshots`, and tells the model with your next message which files you restored. It works in any folder but your home folder, needs `git`, and leaves the index, refs, and objects of the project's own repository as they are. What an undo replaces is saved first, and its report has a command that writes it to a folder. Not covered are what `.gitignore` names, `node_modules/`, `.venv/`, and `__pycache__/` folders, files over 1 MB, other git repositories inside the folder, and everything outside it, including git commits. What you change yourself while a turn runs counts as part of the turn, unless the turn runs no command (or `post_turn` hook). The last 20 turns per folder are kept, for at most 7 days. In a very large folder, the first snapshot can take several sessions: each stops after 30 seconds, and the next one goes on from there. To turn this off, set `"undo_snapshots": false` in `$BAREHAND_HOME/config.json`; you can delete the `snapshots` folder at any time.
 
