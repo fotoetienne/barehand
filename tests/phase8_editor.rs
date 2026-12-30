@@ -4239,7 +4239,7 @@ const OWN_HOME: &str = r#"mkdir -p "$OUT/user"; export HOME="$OUT/user"; run "$@
 async fn completes_in_the_end(term: &Term, typed: &str, text: &str) {
     term.keys(typed);
     let line = format!("> {text}");
-    let is_there = || term.lines().iter().rfind(|l| !l.is_empty()) == Some(&line);
+    let is_there = || term.lines_without_time().iter().rfind(|l| !l.is_empty()) == Some(&line);
     let pressed = std::cell::Cell::new(None::<Instant>);
     wait_until(&line, term, || {
         // Longer than a press can take, or they pile up.
