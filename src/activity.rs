@@ -1,10 +1,35 @@
-//! What a turn is waiting for, and for how long: the label of the prompt while it runs. Compiled
-//! only with the `cli` feature.
+//! The label of the prompt, and what it says while a turn runs: what that is waiting for, and for
+//! how long. Compiled only with the `cli` feature.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::events::AgentEvent;
+
+/// What the prompt says at its right end: parts with ` | ` between them. Next to a long draft, the
+/// last ones are left out first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Label(Vec<String>);
+
+impl Label {
+    pub(crate) fn new(parts: impl IntoIterator<Item = String>) -> Self {
+        Self(parts.into_iter().collect())
+    }
+
+    /// As much of it as fits into this many columns. Empty if not even the first part does.
+    pub(crate) fn fit(&self, columns: usize) -> String {
+        (1..=self.0.len())
+            .rev()
+            .map(|parts| self.0[..parts].join(" | "))
+            .find(|text| text.width() <= columns)
+            .unwrap_or_default()
+    }
+}
+
+/// From how many percent on the label of a turn says how full the context is.
+const NEARLY_FULL: u64 = 80;
 
 /// How long each frame of the spinner stays.
 const FRAME: Duration = Duration::from_millis(200);
@@ -48,6 +73,8 @@ struct State {
     since: Instant,
     /// Messages that wait for the next model call.
     queued: usize,
+    /// How full the context is, in percent. `None` if that is not known.
+    context_percent: Option<u64>,
     spinner: bool,
     /// What the frames of the spinner are counted from, so that it does not jump with the phase.
     first_frame: Instant,
@@ -60,6 +87,7 @@ impl Activity {
             phase: Phase::Working,
             since: now,
             queued: 0,
+            context_percent: None,
             spinner: true,
             first_frame: now,
         }))
@@ -78,6 +106,10 @@ impl Activity {
 
     pub(crate) fn set_queued(&self, queued: usize) {
         self.state().queued = queued;
+    }
+
+    pub(crate) fn set_context(&self, percent: Option<u64>) {
+        self.state().context_percent = percent;
     }
 
     /// A model call of the turn starts, or is over.
@@ -103,7 +135,7 @@ impl Activity {
     }
 
     /// The label as it is now.
-    pub(crate) fn label(&self) -> String {
+    pub(crate) fn label(&self) -> Label {
         self.state().label(Instant::now())
     }
 }
@@ -121,7 +153,7 @@ impl State {
         }
     }
 
-    fn label(&self, now: Instant) -> String {
+    fn label(&self, now: Instant) -> Label {
         let mut label = String::new();
         if self.spinner {
             let frame = now.duration_since(self.first_frame).as_millis() / FRAME.as_millis();
@@ -134,7 +166,11 @@ impl State {
         if self.queued > 0 {
             label.push_str(&format!(" | {} queued", self.queued));
         }
-        label
+        let context = self
+            .context_percent
+            .filter(|&percent| percent >= NEARLY_FULL)
+            .map(|percent| format!("context {percent}%"));
+        Label::new([label].into_iter().chain(context))
     }
 }
 
@@ -151,7 +187,48 @@ fn format_time(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unicode_width::UnicodeWidthStr;
+
+    impl Activity {
+        fn text(&self) -> String {
+            self.label().fit(usize::MAX)
+        }
+    }
+
+    #[test]
+    fn the_last_parts_of_a_label_are_left_out_first() {
+        let label = Label::new(["⠹ run".into(), "61k".into(), "$0.43".into()]);
+        for (columns, expected) in [
+            (19, "⠹ run | 61k | $0.43"),
+            (18, "⠹ run | 61k"),
+            (11, "⠹ run | 61k"),
+            (10, "⠹ run"),
+            (5, "⠹ run"),
+            (4, ""),
+        ] {
+            assert_eq!(label.fit(columns), expected, "{columns}");
+        }
+        assert_eq!(Label::default().fit(80), "");
+    }
+
+    #[test]
+    fn a_turn_shows_the_context_when_it_is_nearly_full() {
+        let activity = Activity::new();
+        activity.start_turn(false);
+        activity.set_queued(1);
+        for (percent, expected) in [
+            (None, "working 0s | 1 queued"),
+            (Some(79), "working 0s | 1 queued"),
+            (Some(80), "working 0s | 1 queued | context 80%"),
+            (Some(103), "working 0s | 1 queued | context 103%"),
+            (Some(20), "working 0s | 1 queued"),
+        ] {
+            activity.set_context(percent);
+            assert_eq!(activity.text(), expected);
+        }
+        // The queue stays with the phase.
+        activity.set_context(Some(82));
+        assert_eq!(activity.label().fit(30), "working 0s | 1 queued");
+    }
 
     #[test]
     fn times_are_short() {
@@ -181,9 +258,9 @@ mod tests {
     fn each_event_leads_to_its_phase() {
         let activity = Activity::new();
         activity.start_turn(false);
-        assert_eq!(activity.label(), "working 0s");
+        assert_eq!(activity.text(), "working 0s");
         activity.model_call(true);
-        assert_eq!(activity.label(), "waiting for model 0s");
+        assert_eq!(activity.text(), "waiting for model 0s");
         let retry = AgentEvent::Retry {
             turn: 1,
             error: String::new(),
@@ -199,11 +276,11 @@ mod tests {
             (delta(false), "writing 0s"),
         ] {
             activity.event(&event);
-            assert_eq!(activity.label(), expected, "{event:?}");
+            assert_eq!(activity.text(), expected, "{event:?}");
         }
         activity.model_call(false);
         activity.set_queued(2);
-        assert_eq!(activity.label(), "working 0s | 2 queued");
+        assert_eq!(activity.text(), "working 0s | 2 queued");
     }
 
     #[test]
@@ -213,21 +290,24 @@ mod tests {
         activity.event(&delta(true));
         activity.state().since = earlier;
         activity.event(&delta(true));
-        assert!(activity.label().ends_with("thinking 20s"));
+        assert!(activity.text().ends_with("thinking 20s"));
         activity.event(&delta(false));
-        assert!(activity.label().ends_with("writing 0s"));
+        assert!(activity.text().ends_with("writing 0s"));
         // Another call is another wait.
         activity.model_call(true);
         activity.state().since = earlier;
         activity.model_call(true);
-        assert!(activity.label().ends_with("waiting for model 0s"));
+        assert!(activity.text().ends_with("waiting for model 0s"));
     }
 
     #[test]
     fn the_spinner_moves_every_200_ms_and_has_one_column() {
         let activity = Activity::new();
         let state = activity.state();
-        let at = |ms| state.label(state.first_frame + Duration::from_millis(ms));
+        let at = |ms| {
+            let now = state.first_frame + Duration::from_millis(ms);
+            state.label(now).fit(usize::MAX)
+        };
         assert_eq!(at(0), "⠋ working 0s");
         assert_eq!(at(199), at(0));
         assert_eq!(at(200), "⠙ working 0s");

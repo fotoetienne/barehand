@@ -19,7 +19,7 @@ use barehand_core::cache_state::CacheClock;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::activity::Activity;
+use crate::activity::{Activity, Label};
 use crate::agent::{
     Agent, AgentBuilder, AgentError, EditSeen, MessageQueue, ModelSwitch, TurnOutcome,
     default_user_home, trust_decision, trust_root, trust_root_by, trusted_root,
@@ -1874,14 +1874,14 @@ impl Ui {
         let printer = Arc::new(SessionPrinter::new(self.printer.clone()));
         let reported = printer.clone();
         let (events, calls) = (self.activity.clone(), self.activity.clone());
-        let reports = self.reports.clone();
+        let (activity, reports) = (self.activity.clone(), self.reports.clone());
         builder
             .on_event(move |ev| {
                 events.event(&ev);
                 printer.event(ev);
             })
             .on_model_call(move |starts| calls.model_call(starts))
-            .on_counted(move |agent| *lock(&reports) = Reports::new(agent))
+            .on_counted(move |agent| take_report(agent, &reports, &activity))
             .confirm_events(move || reported.delivered())
             .undo_snapshots()
     }
@@ -1924,7 +1924,8 @@ impl ExpiryWatch {
         let control = input.control();
         let may_resume_fresh = resuming.may_resume_fresh(agent);
         // Before the prompt is drawn for the first time.
-        set_label(control.as_deref(), &cache_label(agent, resume_limit(agent)));
+        let size = ContextSize::new(agent);
+        set_label(control.as_deref(), idle_label(agent, &size));
         let cancel = agent.cancel_token();
         let idle = Idle::default();
         let mut reports = Vec::new();
@@ -1933,6 +1934,7 @@ impl ExpiryWatch {
             let away = self.while_away(
                 agent,
                 control.as_deref(),
+                size,
                 may_resume_fresh,
                 &idle,
                 &mut reports,
@@ -1992,11 +1994,11 @@ impl ExpiryWatch {
         &mut self,
         agent: &mut Agent,
         control: Option<&Control>,
+        mut size: ContextSize,
         may_resume_fresh: bool,
         idle: &Idle,
         reports: &mut Vec<String>,
     ) {
-        let mut limit = resume_limit(agent);
         let mut was_warm = false;
         let mut was_waiting = false;
         // Wall-clock time, checked often: timers stand still while the computer sleeps.
@@ -2004,7 +2006,7 @@ impl ExpiryWatch {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            set_label(control, &cache_label(agent, limit));
+            set_label(control, idle_label(agent, &size));
             // What was typed before the prompt was there goes first. The editor needs a moment to
             // read it, so nothing is sent until the prompt was idle at two looks in a row.
             let waiting = control.is_none_or(Control::is_waiting);
@@ -2018,13 +2020,15 @@ impl ExpiryWatch {
                         Err(_) => continue,
                     }
                     let ask = agent.write_title();
-                    idle.ask("title", ask, || set_label(control, "writing a title"))
-                        .await;
+                    idle.ask("title", ask, || {
+                        set_label(control, Label::new(["writing a title".to_string()]));
+                    })
+                    .await;
                     if idle.over.get() {
                         return;
                     }
                     idle.asking.set(None);
-                    limit = resume_limit(agent);
+                    size = ContextSize::new(agent);
                 }
                 continue;
             }
@@ -2048,7 +2052,7 @@ impl ExpiryWatch {
             // An error comes up again in the check, which reports it.
             if matches!(agent.sync_with_disk(), Ok(true)) {
                 reports.push(RELOADED.to_string());
-                limit = resume_limit(agent);
+                size = ContextSize::new(agent);
                 if agent.meta().last_call_ts != last_call {
                     // The other process has used the cache, so it expires later.
                     continue;
@@ -2058,9 +2062,14 @@ impl ExpiryWatch {
             let context = format_tokens(agent.context_tokens());
             let result = {
                 let check = agent.check_savepoint(may_resume_fresh);
-                let label = format!("writing a savepoint | context {context}");
-                idle.ask("savepoint", check, || set_label(control, &label))
-                    .await
+                idle.ask("savepoint", check, || {
+                    let context = format!("context {context}");
+                    set_label(
+                        control,
+                        Label::new(["writing a savepoint".to_string(), context]),
+                    );
+                })
+                .await
             };
             match result {
                 Ok(Some(attempt)) => reports.push(savepoint_report(&attempt)),
@@ -2074,8 +2083,8 @@ impl ExpiryWatch {
                 return;
             }
             idle.asking.set(None);
-            limit = resume_limit(agent);
-            set_label(control, &cache_label(agent, limit));
+            size = ContextSize::new(agent);
+            set_label(control, idle_label(agent, &size));
         }
     }
 }
@@ -2139,7 +2148,7 @@ fn savepoint_report(attempt: &SavepointAttempt) -> String {
     }
 }
 
-fn set_label(control: Option<&Control>, label: &str) {
+fn set_label(control: Option<&Control>, label: Label) {
     if let Some(control) = control {
         control.set_label(label);
     }
@@ -2162,21 +2171,68 @@ fn resume_limit(agent: &Agent) -> u64 {
     }
 }
 
-/// What the prompt says about the cache of a session with a context over `limit`. Empty for a
-/// smaller one, and when the state of the cache is not known.
-fn cache_label(agent: &Agent, limit: u64) -> String {
-    let tokens = agent.context_tokens();
-    if tokens <= limit {
-        return String::new();
+/// What [`idle_label`] says about the size of the context. Looking it up can read the transcript, so
+/// that is not done on every tick.
+struct ContextSize {
+    /// `None` before the first model call.
+    tokens: Option<u64>,
+    /// See [`resume_limit`].
+    limit: u64,
+}
+
+impl ContextSize {
+    fn new(agent: &Agent) -> Self {
+        Self {
+            tokens: (agent.meta().last_call_ts > 0.0).then(|| shown_context_tokens(agent)),
+            limit: resume_limit(agent),
+        }
     }
-    let cache = match agent.cache_state(now_ts()) {
-        // Not in seconds, which would draw the prompt anew all the time.
-        CacheState::Warm { secs_left } if secs_left < 60.0 => "warm <1 min".to_string(),
-        CacheState::Warm { secs_left } => format!("warm {}", format_age(secs_left)),
-        CacheState::Cold { .. } => "cold".to_string(),
-        CacheState::Unknown => return String::new(),
+}
+
+/// What the prompt says between turns: the size of the context and the cost of the session, and
+/// first the state of the cache if a context of this size would be continued in a fresh session.
+/// Empty before the first model call.
+fn idle_label(agent: &Agent, size: &ContextSize) -> Label {
+    let Some(tokens) = size.tokens else {
+        return Label::default();
     };
-    format!("cache {cache} | context {}", format_tokens(tokens))
+    let m = agent.meta();
+    idle_parts(
+        (tokens > size.limit).then(|| agent.cache_state(now_ts())),
+        tokens,
+        agent.config().context_window,
+        m.cost_known.then_some(m.cost_usd),
+    )
+}
+
+fn idle_parts(
+    cache: Option<CacheState>,
+    tokens: u64,
+    window: Option<u64>,
+    cost: Option<f64>,
+) -> Label {
+    let context = match window_percent(tokens, window) {
+        Some(percent) => format!("{} ({percent}%)", format_tokens(tokens)),
+        None => format_tokens(tokens),
+    };
+    let cache = cache.and_then(cache_part);
+    Label::new(
+        cache
+            .into_iter()
+            .chain([context])
+            .chain(cost.map(format_usd)),
+    )
+}
+
+/// `None` if the state is not known.
+fn cache_part(cache: CacheState) -> Option<String> {
+    match cache {
+        // Not in seconds, which would draw the prompt anew all the time.
+        CacheState::Warm { secs_left } if secs_left < 60.0 => Some("cache warm <1 min".into()),
+        CacheState::Warm { secs_left } => Some(format!("cache warm {}", format_age(secs_left))),
+        CacheState::Cold { .. } => Some("cache cold".into()),
+        CacheState::Unknown => None,
+    }
 }
 
 /// The items of the session in `dir`, without a lock or a repair.
@@ -2612,6 +2668,7 @@ async fn run_turns(
         // Before the prompt is drawn for the first time.
         ui.activity.set_queued(waiting());
         ui.activity.start_turn(agent.config().spinner);
+        take_report(agent, &ui.reports, &ui.activity);
         let mut ahead = input.type_ahead(&ui.printer, ui.activity.clone());
         let has_editor = ahead.is_some();
         if has_editor {
@@ -2624,7 +2681,7 @@ async fn run_turns(
                 ahead.start_turn(agent.cancel_token());
             }
             let mut after_cancel = false;
-            *lock(&ui.reports) = Reports::new(agent);
+            take_report(agent, &ui.reports, &ui.activity);
             let Driven { result, stopped } = drive_turn(agent, signals, async || {
                 let Some(ahead) = &mut ahead else {
                     return std::future::pending().await;
@@ -3504,6 +3561,14 @@ fn lock(reports: &Mutex<Reports>) -> MutexGuard<'_, Reports> {
     reports.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Keeps what a turn of `agent` cannot be asked for while it runs.
+fn take_report(agent: &Agent, reports: &Mutex<Reports>, activity: &Activity) {
+    let new = Reports::new(agent);
+    let context = new.context.as_ref();
+    activity.set_context(context.and_then(|c| window_percent(c.tokens, c.window)));
+    *lock(reports) = new;
+}
+
 /// The values of `/context`.
 struct ContextReport {
     tokens: u64,
@@ -3550,6 +3615,12 @@ fn shown_context_tokens(agent: &Agent) -> u64 {
     } else {
         agent.context_tokens()
     }
+}
+
+/// How full the context is. `None` if its limit is not known.
+fn window_percent(tokens: u64, window: Option<u64>) -> Option<u64> {
+    let window = window.filter(|&window| window > 0)?;
+    Some(percent(tokens, window))
 }
 
 /// `cached_percent` is about the last call.
@@ -3650,6 +3721,39 @@ fn percent(part: u64, whole: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_label_between_turns_has_what_is_known() {
+        let known = (Some(200_000), Some(1.1));
+        let warm = Some(CacheState::Warm { secs_left: 2_530.0 });
+        for (cache, tokens, (window, cost), expected) in [
+            (
+                None,
+                61_000,
+                (Some(200_000), Some(0.43)),
+                "61k (31%) | $0.43",
+            ),
+            (
+                warm,
+                120_000,
+                known,
+                "cache warm 42 min | 120k (60%) | $1.10",
+            ),
+            (warm, 120_000, (None, None), "cache warm 42 min | 120k"),
+            (
+                Some(CacheState::Unknown),
+                120_000,
+                known,
+                "120k (60%) | $1.10",
+            ),
+            (None, 61_000, (None, Some(0.001)), "61k | <$0.01"),
+            (None, 61_000, (Some(200_000), None), "61k (31%)"),
+            (None, 61_000, (Some(0), None), "61k"),
+        ] {
+            let label = idle_parts(cache, tokens, window, cost).fit(usize::MAX);
+            assert_eq!(label, expected);
+        }
+    }
 
     #[test]
     fn the_switch_report_names_only_settings_the_new_provider_lacks() {

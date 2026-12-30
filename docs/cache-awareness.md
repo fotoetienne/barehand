@@ -109,7 +109,7 @@ How far a request read is only known in tokens. An entry counts as refreshed if 
 ## Supporting changes
 
 - **1h TTL by default in interactive mode.** Headless stays at `"5m"` for FreeHand parity. This removes the 5-minute to 1-hour group of misses and widens the window for decision 1.
-- **Idle countdown in the interactive prompt** for sessions over their fresh-resume limit, such as `cache warm 12 min | context 310k`. UI only, no model call.
+- **Idle countdown in the interactive prompt** for sessions over their fresh-resume limit, such as `cache warm 12 min | 310k (31%) | $1.10`. UI only, no model call.
 - **Journal events.** `cache_expired` (`gap_s`, `ttl_s`, `rewrite_tokens`, `rewrite_usd`), `savepoint_check` (which condition stopped it, or that it ran), and `resume_decision` (both estimates, the choice, and whether `/reopen` overrode it). Together they let the thresholds be tuned from real use.
 - **`barehand sessions [--json]`** lists each session's status, context size, `cache_state`, and both estimates, reading only `meta.json`, `session.json`, and what `cache_state` compares with the last call: the configuration and `prompt.md`.
 
