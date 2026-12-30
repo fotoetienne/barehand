@@ -36,6 +36,8 @@ const CURSOR_ON: &str = "\x1b[?25h";
 /// The label of the prompt during a turn: the spinner, the phase, the time, and the queue.
 const TURN_LABEL: &str = "([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?(working|waiting for model|thinking|writing|running|retrying) \
                      ([0-9]+h [0-9]+m|([0-9]+m )?[0-9]+s)( \\| [0-9]+ queued)?";
+/// The label between turns when every call had one input token, as in most tests.
+const SMALL_LABEL: &str = "1 | <$0.01";
 /// The pipe in the folder of an [`Env`] that stands for the certificates of the system.
 const CERTIFICATES: &str = "certificates";
 const COLUMNS: u16 = 80;
@@ -61,6 +63,14 @@ fn without_time(line: &str, columns: u16) -> String {
             working_at(text.trim_end(), &format!("{}{queued}", &found[2]), columns)
         }
         _ => line.to_string(),
+    }
+}
+
+/// `line` without [`SMALL_LABEL`] at its end.
+fn without_small_label(line: &str) -> &str {
+    match line.strip_suffix(SMALL_LABEL) {
+        Some(text) if text.ends_with(' ') => text.trim_end(),
+        _ => line,
     }
 }
 
@@ -522,7 +532,7 @@ impl Term {
     }
 
     /// Waits until the end of the screen, without empty lines, is `lines`. The label of a turn is
-    /// compared as [`working`] gives it.
+    /// compared as [`working`] gives it, and [`SMALL_LABEL`] is left out.
     async fn ends_with(&self, lines: &[&str]) {
         wait_until(&format!("{lines:#?} at the end"), self, || {
             let mut all = self.lines_without_time();
@@ -534,12 +544,39 @@ impl Term {
         .await;
     }
 
-    /// Waits until the last line that is not empty ends with `text`.
+    /// What the first group of `label`, a regular expression, matches if this is the label of an
+    /// empty prompt at the end of the screen.
+    fn label(&self, label: &str) -> Option<String> {
+        let regex = Regex::new(&format!("^> +{label}$")).unwrap();
+        let lines = self.lines();
+        let found = regex.captures(lines.iter().rfind(|l| !l.is_empty())?)?;
+        Some(found.get(1).map_or("", |m| m.as_str()).to_string())
+    }
+
+    /// Waits for [`Term::label`].
+    async fn shows_label(&self, label: &str) -> String {
+        wait_until(label, self, || self.label(label).is_some()).await;
+        self.label(label).unwrap()
+    }
+
+    /// Waits until the last line that is not empty is `line`, which may have a label.
+    async fn shows_prompt_end(&self, line: &str) {
+        wait_until(&format!("{line:?} at the end"), self, || {
+            let lines = self.lines();
+            lines
+                .iter()
+                .rfind(|l| !l.is_empty())
+                .is_some_and(|l| l == line)
+        })
+        .await;
+    }
+
+    /// Waits until the last line that is not empty ends with `text`, or has [`SMALL_LABEL`] after it.
     async fn shows_end(&self, text: &str) {
         wait_until(&format!("{text} at the end"), self, || {
             let lines = self.lines();
             let last = lines.iter().rfind(|l| !l.is_empty());
-            last.is_some_and(|l| l.ends_with(text))
+            last.is_some_and(|l| without_small_label(l).ends_with(text))
         })
         .await;
     }
@@ -579,7 +616,8 @@ impl Term {
     fn lines_without_time(&self) -> Vec<String> {
         let columns = self.screen.lock().unwrap().screen().size().1.get();
         let lines = self.lines();
-        lines.iter().map(|l| without_time(l, columns)).collect()
+        let lines = lines.iter().map(|l| without_small_label(l));
+        lines.map(|l| without_time(l, columns)).collect()
     }
 
     fn cursor(&self) -> (u16, u16) {
@@ -608,13 +646,17 @@ impl Term {
             .collect()
     }
 
-    /// Waits until these lines follow each other, with a separator in front of them.
+    /// Waits until these lines follow each other, with a separator in front of them. [`SMALL_LABEL`]
+    /// is left out.
     async fn shows_prompt(&self, prompt: &[&str]) {
         wait_until(&format!("{prompt:?} below a separator"), self, || {
             self.lines().windows(prompt.len() + 1).any(|lines| {
                 lines[0].chars().count() == usize::from(COLUMNS) - 1
                     && lines[0].chars().all(|c| c == '─')
-                    && lines[1..] == *prompt
+                    && lines[1..]
+                        .iter()
+                        .map(|l| without_small_label(l))
+                        .eq(prompt.iter().copied())
             })
         })
         .await;
@@ -1362,7 +1404,7 @@ async fn a_draft_survives_the_savepoint_and_the_countdown() {
     term.shows("writing a savepoint | context 1").await;
     term.keys("a dra");
     // Drawn anew when the savepoint is there.
-    term.shows("cache warm 23h | context 1").await;
+    term.shows("cache warm 23h | 10 | <$0.01").await;
     wait_until("the savepoint", &term, || {
         let out = term.output();
         out.rfind("cache warm") > out.rfind("writing a savepoint")
@@ -1693,7 +1735,9 @@ two"; code=$?"#
         let line = "-".repeat(79);
         let start = [&line, "> one", "  two", "ok", &line, ">"];
         wait_until("the second separator", &term, || {
-            term.lines().windows(start.len()).any(|l| l == start)
+            let lines = term.lines();
+            let lines: Vec<_> = lines.iter().map(|l| without_small_label(l)).collect();
+            lines.windows(start.len()).any(|l| l == start)
         })
         .await;
         term.keys("hello\r");
@@ -1861,7 +1905,7 @@ fn savepoint_after(seconds: u64) -> Value {
     })
 }
 
-const LABEL: &str = "cache warm 23h | context 10";
+const LABEL: &str = "cache warm 23h | 10 | <$0.01";
 
 /// The line with the marker of a message and the label, which ends in the last column.
 fn labelled(text: &str, columns: u16) -> String {
@@ -1880,9 +1924,11 @@ async fn the_label_is_next_to_the_marker_and_not_on_the_separator() {
     term.shows_prompt(&[&labelled(">", COLUMNS)]).await;
     term.keys("draft");
     term.shows_prompt(&[&labelled("> draft", COLUMNS)]).await;
-    // The label does not fit next to the input at 20 columns, and comes back with the width.
+    // Not all of the label fits next to the input at 25 columns, and nothing at 20. It comes back
+    // with the width.
     for (columns, line) in [
         (40, labelled("> draft", 40)),
+        (25, "> draft    cache warm 23h".to_string()),
         (20, "> draft".to_string()),
         (COLUMNS, labelled("> draft", COLUMNS)),
     ] {
@@ -1897,6 +1943,189 @@ async fn the_label_is_next_to_the_marker_and_not_on_the_separator() {
     }
     term.keys(CTRL_C);
     term.prompt(3).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+/// `text` with `label`, if that is not empty, in the last columns.
+fn with_label(text: &str, label: &str) -> String {
+    if label.is_empty() {
+        return text.to_string();
+    }
+    format!(
+        "{text:room$}{label}",
+        room = usize::from(COLUMNS) - label.len()
+    )
+}
+
+/// For calls that cost a cent per 1,000 input tokens.
+fn a_cent_per_1k(window: Option<u64>) -> Value {
+    let mut config = json!({
+        "pricing_per_token": {"*": {"input": 0.00001, "cached_input": 0.00001, "output": 0.0}},
+    });
+    if let Some(window) = window {
+        config["context_window"] = json!(window);
+    }
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prompt_shows_the_context_and_the_cost_between_turns() {
+    let env = Env::new(
+        vec![say_with(61_000, "first"), say_with(30_000, "second")],
+        a_cent_per_1k(Some(200_000)),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    // No call yet, so there is nothing to show.
+    term.shows_prompt_end(">").await;
+    term.keys("hello\r");
+    let label = "61k (31%) | $0.61";
+    term.shows_prompt(&[&with_label(">", label)]).await;
+
+    // The cost goes first, then the context, and both come back.
+    let fits = |label: &str| format!("> {}", "x".repeat(usize::from(COLUMNS) - 2 - label.len()));
+    let mut typed = 0;
+    for (draft, label) in [
+        (fits(label), label),
+        (fits(label) + "x", "61k (31%)"),
+        (fits("61k (31%)"), "61k (31%)"),
+        (fits("61k (31%)") + "x", ""),
+        (fits("61k (31%)"), "61k (31%)"),
+        (fits(label), label),
+    ] {
+        let want = draft.len() - 2;
+        match want.checked_sub(typed) {
+            Some(more) => term.keys(&"x".repeat(more)),
+            None => term.keys(&"\x7f".repeat(typed - want)),
+        }
+        typed = want;
+        term.shows_prompt(&[&with_label(&draft, label)]).await;
+    }
+    term.keys(CTRL_C);
+    term.prompt(3).await;
+
+    // `/new` starts from nothing, and the next turn counts for the new session only.
+    term.keys("/new\r");
+    term.session_line(2).await;
+    term.prompt_after("barehand: session /").await;
+    term.shows_prompt_end(">").await;
+    term.keys("again\r");
+    term.shows_prompt(&[&with_label(">", "30k (15%) | $0.30")])
+        .await;
+    // `context_window` does not come along to another provider.
+    let to = format!("--api-base {} --no-key", env.server.api_base());
+    term.keys(&format!("/model openai-chat other {to}\r"));
+    term.shows_label(r"[0-9]+k? \| \$0\.30").await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    // Nothing of it is in the request.
+    assert!(!env.server.requests()[1].json().to_string().contains("$0."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_label_follows_compact_edit_and_a_resume() {
+    let mut config = a_cent_per_1k(None);
+    config["compaction"] = json!({"keep_recent_tokens": 100});
+    let long = "word ".repeat(400);
+    let env = Env::new(
+        vec![
+            say_with(61_000, &"old ".repeat(4_000)),
+            say_with(62_000, &long),
+            say_with(63_000, "a summary"),
+        ],
+        config,
+    )
+    .await;
+    let editor = "sed 's/word //g' \"$1\" > \"$OUT/new\" && cat \"$OUT/new\" > \"$1\"";
+    std::fs::write(env.path("editor.sh"), editor).unwrap();
+    let term =
+        env.spawn_as(r#"unset VISUAL; export EDITOR="/bin/sh $OUT/editor.sh"; run "$@"; code=$?"#);
+    term.prompt(1).await;
+    term.keys("one\r");
+    term.shows_label(r"61k \| \$0\.61").await;
+    term.keys("two\r");
+    term.shows_label(r"62k \| \$1\.23").await;
+    term.keys("/compact\r");
+    let compacted = term.shows_label(r"([0-9]+k?) \| \$1\.86").await;
+    assert_ne!(compacted, "62k");
+    term.keys("/edit\r");
+    term.shows("the transcript was edited").await;
+    wait_until("the size after the edit", &term, || {
+        term.label(r"([0-9]+k?) \| \$1\.86")
+            .is_some_and(|size| size != compacted)
+    })
+    .await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    // The size of the last call is not that of the edited history, which is estimated then.
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    let size = term.shows_label(r"([0-9]+) \| \$1\.86").await;
+    assert!(size.parse::<u64>().unwrap() < 1_000);
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    assert_eq!(env.server.request_count(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_session_shows_its_size_before_the_first_message() {
+    let env = Env::new(vec![say_with(61_000, "first")], a_cent_per_1k(None)).await;
+    let line = with_label(">", "61k | $0.61");
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.shows_prompt(&[&line]).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+
+    let term = env.spawn_as(r#"run "$@" -c; code=$?"#);
+    term.shows_prompt_end(&line).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nearly_full_context_shows_during_a_turn() {
+    let mut config = a_cent_per_1k(Some(200_000));
+    config["resume_fresh_tokens"] = json!(1_000_000);
+    let env = Env::new(
+        vec![
+            bash_call_with(158_000, &wait_for("one")),
+            bash_call_with(164_000, &wait_for("two")),
+            say_with(166_000, "done"),
+        ],
+        config,
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("go\r");
+    term.phase("running", 0).await;
+    assert!(!term.output().contains("context 7"));
+    std::fs::write(env.path("work/one"), "").unwrap();
+    term.shows(" | context 82%").await;
+    // The cost shows only after the turn.
+    assert!(!term.output().contains("$1."));
+    let line = |draft: &str| {
+        let lines = term.lines();
+        lines.iter().rfind(|l| l.starts_with(draft)).cloned()
+    };
+    // The phase stays when the context has no room.
+    term.keys(&"x".repeat(56));
+    wait_until("the phase alone", &term, || {
+        line("> xx").is_some_and(|l| l.contains("running") && !l.contains("context"))
+    })
+    .await;
+    term.keys(&"\x7f".repeat(56));
+    wait_until("the context", &term, || {
+        line("> ").is_some_and(|l| l.contains("running") && l.ends_with(" | context 82%"))
+    })
+    .await;
+    std::fs::write(env.path("work/two"), "").unwrap();
+    term.shows_prompt(&[&with_label(">", "166k (83%) | $4.88")])
+        .await;
     term.keys(CTRL_D);
     assert_eq!(env.finish(&term).await, 0);
 }
@@ -3739,7 +3968,8 @@ async fn commands_that_only_read_work_during_a_turn() {
     std::fs::write(env.path("work/two"), "").unwrap();
     term.shows("done").await;
     term.prompt(2).await;
-    term.shows_prompt(&["> my draft"]).await;
+    term.shows_prompt(&[&with_label("> my draft", "1 (0%) | $0.20")])
+        .await;
     for n in 1..3 {
         let body = env.server.requests()[n].json();
         // The first message has the environment in front of its text.
