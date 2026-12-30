@@ -2088,6 +2088,40 @@ async fn a_reopened_session_shows_its_size_before_the_first_message() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_label_does_not_stay_next_to_a_sent_message() {
+    let env = Env::new(
+        vec![say_with(61_000, "first"), say_with(62_000, "second")],
+        a_cent_per_1k(None),
+    )
+    .await;
+    let term = env.spawn();
+    term.prompt(1).await;
+    term.keys("one\r");
+    term.shows_label(r"61k \| \$0\.61").await;
+    // `Enter` only takes the match of a history search, and the label is still there.
+    term.keys(&format!("{CTRL_R}on"));
+    term.shows("(history: on)").await;
+    term.keys("\r");
+    term.shows_prompt(&[&with_label("> one", "61k | $0.61")])
+        .await;
+    term.keys("\x15");
+    term.keys("two\nlines\r");
+    term.shows_label(r"62k \| \$1\.23").await;
+    term.keys("/context\r");
+    term.shows("62k tokens").await;
+    term.prompt(4).await;
+    term.shows_label(r"62k \| \$1\.23").await;
+    let lines = term.lines();
+    for sent in ["> one", "> two", "  lines", "> /context"] {
+        assert!(lines.iter().any(|l| l == sent), "{sent}: {lines:#?}");
+    }
+    assert_eq!(lines.iter().filter(|l| l.contains('$')).count(), 1);
+    assert_eq!(env.user_text(1), "two\nlines");
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_nearly_full_context_shows_during_a_turn() {
     let mut config = a_cent_per_1k(Some(200_000));
     config["resume_fresh_tokens"] = json!(1_000_000);

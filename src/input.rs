@@ -21,7 +21,7 @@ use reedline::{
     Color, Completer, EditCommand, EditMode, Emacs, FileBackedHistory, Highlighter, History,
     HistoryItem, KeyCode, KeyModifiers, Prompt, PromptEditMode, PromptHistorySearch, Reedline,
     ReedlineEvent, ReedlineMenu, ReedlineRawEvent, Signal, StyledText, Suggestion,
-    default_emacs_keybindings, kitty_protocol_available,
+    ValidationResult, Validator, default_emacs_keybindings, kitty_protocol_available,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -797,6 +797,8 @@ pub(crate) struct Control {
     /// Has the label during a turn.
     activity: Mutex<Option<Arc<Activity>>>,
     drawn_label: Mutex<DrawnLabel>,
+    /// The next draw of the prompt is the last one of a message, which stays on the screen.
+    entered: AtomicBool,
     /// The user searches the history. Waking `reedline` would end that.
     searching: AtomicBool,
     /// The prompt for a message is on the screen, and no message was entered yet.
@@ -840,6 +842,7 @@ impl Control {
         self.searching.store(false, Ordering::SeqCst);
         self.waiting.store(false, Ordering::SeqCst);
         self.in_turn.store(false, Ordering::SeqCst);
+        self.entered.store(false, Ordering::SeqCst);
         self.wake_later.store(false, Ordering::SeqCst);
         self.wake.store(false, Ordering::SeqCst);
         self.close_list();
@@ -1055,6 +1058,18 @@ impl Completer for LabelTick {
     fn has_pending(&mut self) -> bool {
         self.0.redraw_label();
         false
+    }
+}
+
+/// Notes that a message was entered. `reedline` asks its validator right before it draws a message
+/// for the last time, and not when `Enter` only takes a match of a history search. A transient prompt would do too,
+/// but `reedline` would also use it in place of [`Blank`].
+struct NotesEnter(Arc<Control>);
+
+impl Validator for NotesEnter {
+    fn validate(&self, _: &str) -> ValidationResult {
+        self.0.entered.store(true, Ordering::SeqCst);
+        ValidationResult::Complete
     }
 }
 
@@ -1547,6 +1562,7 @@ fn build_editor(
             separator,
             control: control.clone(),
         }))
+        .with_validator(Box::new(NotesEnter(control.clone())))
         .with_completer(Box::new(LabelTick(control)))
         // Without colors, `reedline` removes what the highlighter adds.
         .with_ansi_colors(look.styled)
@@ -2027,7 +2043,12 @@ impl Prompt for IndentedPrompt {
         let Some(control) = &self.label else {
             return Cow::Borrowed("");
         };
-        let label = control.current_label();
+        // It would stay next to the message, and could be taken for the cost of that.
+        let label = if control.entered.swap(false, Ordering::SeqCst) {
+            Label::default()
+        } else {
+            control.current_label()
+        };
         // What `render_prompt_left`, which is called first, has returned.
         let above = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
         Cow::Owned(control.drawn_label().drawn(&label, &above))
