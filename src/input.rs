@@ -973,9 +973,10 @@ impl DraftShape {
         }
     }
 
-    /// What `label` says next to this draft. `reedline` would hide all of it if a part had no room.
+    /// What `label` says next to this draft, with a column between them: `sleep 5` and `61k` must not
+    /// become `sleep 561k`. `reedline` would hide all of it if a part had no room.
     fn fit(&self, label: &Label) -> String {
-        label.fit(self.size.0.saturating_sub(self.first_line))
+        label.fit(self.size.0.saturating_sub(self.first_line + 1))
     }
 }
 
@@ -2617,8 +2618,8 @@ mod tests {
         assert_eq!(label.update(&one("two"), size), update);
 
         // One that has no room any more is removed, as in a draw of the prompt, and comes back.
-        let text = "x".repeat(12);
-        let mut label = drawn(&text, 12, "run 9s", "");
+        let text = "x".repeat(11);
+        let mut label = drawn(&text, 11, "run 9s", "");
         let gone = Some("\x1b7\x1b[15G      \x1b8".to_string());
         assert_eq!(label.update(&one("run 10s"), size), gone);
         assert_eq!(label.update(&one("run 11s"), size), None);
@@ -2661,9 +2662,9 @@ mod tests {
         let mut label = DrawnLabel::default();
         for (text, expected) in [
             ("", "9s | context 82%"),
-            ("ab", "9s | context 82%"),
-            ("abc", "9s"),
-            ("ab", "9s | context 82%"),
+            ("a", "9s | context 82%"),
+            ("ab", "9s"),
+            ("a", "9s | context 82%"),
         ] {
             label.draws(DraftShape::new(text, text.len(), size));
             assert_eq!(label.drawn(&parts("9s"), ""), expected, "{text:?}");

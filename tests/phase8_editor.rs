@@ -1985,7 +1985,8 @@ async fn the_prompt_shows_the_context_and_the_cost_between_turns() {
     term.shows_prompt(&[&with_label(">", label)]).await;
 
     // The cost goes first, then the context, and both come back.
-    let fits = |label: &str| format!("> {}", "x".repeat(usize::from(COLUMNS) - 2 - label.len()));
+    // One column stays free.
+    let fits = |label: &str| format!("> {}", "x".repeat(usize::from(COLUMNS) - 3 - label.len()));
     let mut typed = 0;
     for (draft, label) in [
         (fits(label), label),
