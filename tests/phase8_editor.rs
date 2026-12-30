@@ -4377,6 +4377,65 @@ async fn completion_does_not_wait_for_the_git_root() {
     assert_eq!(env.finish(&term).await, 0);
 }
 
+/// Waits until the process whose id is in `file` is gone.
+async fn is_gone(env: &Env, term: &Term, file: &str) {
+    let pid: i32 = env.read(file).trim().parse().unwrap();
+    // SAFETY: signal 0 only asks whether there is such a process.
+    wait_until(file, term, || unsafe { libc::kill(pid, 0) } != 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_that_hangs_ends_with_the_session() {
+    let env = Env::new(vec![say("one"), say("two")], json!({})).await;
+    let run = log_git(&env);
+    let term = env.spawn_as(&run);
+    term.prompt(1).await;
+    term.keys("hello\r");
+    term.prompt(2).await;
+    let session = session_dir(&env);
+    let session = session.file_name().unwrap().to_string_lossy();
+    term.keys("/new\r");
+    term.next_session(2).await;
+    // Both sessions have to be on disk.
+    term.keys("hello\r");
+    term.prompt(4).await;
+    let calls = git_calls(&env);
+    std::fs::write(env.path("hang"), "").unwrap();
+    term.keys(&format!("/resume {session}\r"));
+    term.next_session(3).await;
+    wait_until("the lookup", &term, || git_calls(&env) > calls).await;
+    std::fs::rename(env.path("git.pid"), env.path("first.pid")).unwrap();
+    // Back to the other one, which has a lookup of its own.
+    let dirs = std::fs::read_dir(env.path("home/sessions")).unwrap();
+    let names = dirs.map(|d| d.unwrap().file_name().to_string_lossy().into_owned());
+    let other = { names }.find(|name| *name != session).unwrap();
+    term.keys(&format!("/resume {other}\r"));
+    term.next_session(4).await;
+    is_gone(&env, &term, "first.pid").await;
+    wait_until("the second lookup", &term, || env.path("git.pid").exists()).await;
+    wait_until("its log", &term, || git_calls(&env) > calls + 1).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    is_gone(&env, &term, "git.pid").await;
+    assert!(env.path("hang").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_xcrun_that_hangs_ends_with_barehand() {
+    let env = Env::new(vec![], json!({})).await;
+    let script = r#"echo $$ > "$OUT/xcrun.tmp"; mv "$OUT/xcrun.tmp" "$OUT/xcrun.pid"
+while [ -e "$OUT/work" ]; do sleep 0.05; done"#;
+    write_program(&env, "bin/xcrun", script);
+    let path = r#"export PATH="$OUT/bin:/usr/bin:/bin""#;
+    let term = env.spawn_as(&format!("{path}; {OWN_HOME}"));
+    term.prompt(1).await;
+    wait_until("xcrun", &term, || env.path("xcrun.pid").exists()).await;
+    term.keys(CTRL_D);
+    assert_eq!(env.finish(&term).await, 0);
+    is_gone(&env, &term, "xcrun.pid").await;
+}
+
 /// `/usr/bin/git` of macOS is replaced by what `xcrun` finds, if it finds something.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
@@ -4417,6 +4476,11 @@ async fn paths_are_completed_with_the_git_that_xcrun_finds() {
                 term.ends_with(&[">"]).await;
                 completes_in_the_end(&term, "@a", "@aa.txt").await;
             }
+            // Gone, as after an update of Xcode: the one in `PATH` still leaves out `aa.log`.
+            std::fs::remove_file(env.path("real/git")).unwrap();
+            term.keys("\x15");
+            term.ends_with(&[">"]).await;
+            completes_in_the_end(&term, "@a", "@aa.txt").await;
         }
         assert_eq!(!env.read("real.log").is_empty(), is_used, "{xcrun}");
         assert_eq!(env.read("xcrun.log"), "-f git\n");

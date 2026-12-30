@@ -35,6 +35,7 @@ use crate::attach;
 use crate::cli::{Sig, Signals};
 use crate::complete::{self, Completion, CompletionList};
 use crate::events::{try_eprint, try_eprintln};
+use crate::lookup;
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{Above, Printer, styled_stdout, terminal_size, terminal_width};
 use crate::picker::{Picker, Row, Step};
@@ -650,6 +651,8 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
+        // They are only for the editor.
+        lookup::stop_all();
         self.release_keys();
     }
 }
@@ -2228,6 +2231,7 @@ pub(crate) fn exit_now(code: i32) -> ! {
     if RAW.load(Ordering::SeqCst) || HOLDING.load(Ordering::SeqCst) {
         restore_terminal();
     }
+    lookup::stop_all();
     std::process::exit(code);
 }
 

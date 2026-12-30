@@ -25,6 +25,8 @@ pub mod images;
 mod input;
 pub mod journal;
 #[cfg(feature = "cli")]
+mod lookup;
+#[cfg(feature = "cli")]
 mod markdown;
 pub mod message;
 pub mod meter;

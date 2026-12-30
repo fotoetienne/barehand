@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 #[cfg(feature = "cli")]
 use std::sync::{Arc, OnceLock};
 
@@ -21,6 +21,8 @@ use crate::config::{
     append_to_prompt, parse_config_slice, render_session_prompt, retarget_replacement,
     strip_appended, strip_user_level_keys,
 };
+#[cfg(feature = "cli")]
+use crate::lookup::Lookup;
 use crate::resume::{
     PriorSession, RESUMED_FROM, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json,
 };
@@ -1559,38 +1561,50 @@ pub(crate) struct SkillPlaces {
     pub trust_root: Option<PathBuf>,
 }
 
-/// The Git root of a folder, looked up on another thread. Not set until `git` is done.
+/// The Git root of a folder, looked up on another thread.
 #[cfg(feature = "cli")]
 #[derive(Clone, Debug, Default)]
-pub(crate) struct GitRoot(Arc<OnceLock<Option<PathBuf>>>);
+pub(crate) struct GitRoot {
+    /// Not set until `git` is done.
+    found: Arc<OnceLock<Option<PathBuf>>>,
+    /// `None` if nothing is looked up.
+    lookup: Option<Lookup>,
+}
 
 #[cfg(feature = "cli")]
 impl GitRoot {
     pub(crate) fn look_up(workdir: PathBuf) -> Self {
-        let root = Self::default();
-        let found = root.0.clone();
+        let lookup = Lookup::new();
+        let root = Self {
+            found: Arc::default(),
+            lookup: Some(lookup.clone()),
+        };
+        let found = root.found.clone();
         std::thread::spawn(move || {
-            found.set(Self::keep_trying(|| {
-                let mut git = git_root_command(&workdir);
-                // Out of reach of `Ctrl-C`, which stops a turn.
-                #[cfg(unix)]
-                crate::bash::own_group(&mut git);
-                git
-            }))
+            found.set(Self::keep_trying(&lookup, || git_root_command(&workdir)))
         });
         root
     }
 
+    /// Ends the lookup, for the end of the session.
+    pub(crate) fn stop(&self) {
+        if let Some(lookup) = &self.lookup {
+            lookup.stop();
+        }
+    }
+
     /// The result is kept for the session, so a `git` that could not be started, for example on a
     /// busy machine, or was killed does not count as "no repository" at once.
-    fn keep_trying(git: impl Fn() -> Command) -> Option<PathBuf> {
+    fn keep_trying(lookup: &Lookup, git: impl Fn() -> Command) -> Option<PathBuf> {
+        let look = || git_root_from(lookup.output(&mut git()));
         for _ in 1..5 {
-            if let Ok(root) = git_root_from(git()) {
-                return root;
+            match look() {
+                Ok(root) => return root,
+                Err(_) if lookup.is_stopped() => return None,
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        git_root_from(git()).ok().flatten()
+        look().ok().flatten()
     }
 }
 
@@ -1623,7 +1637,7 @@ impl SkillPlaces {
     /// The names that [`SkillPlaces::find`] finds, without starting `git`. Those of the project are
     /// missing while `git_root` is not known.
     pub(crate) fn names(&self, git_root: &GitRoot) -> Vec<String> {
-        let known = git_root.0.get();
+        let known = git_root.found.get();
         let project_root = known.and_then(|root| self.project_root(root.as_deref()));
         self.skills_in(project_root).into_keys().collect()
     }
@@ -1741,7 +1755,9 @@ pub(crate) fn skipped_context(
 }
 
 fn detect_git_root(workdir: &Path) -> Option<PathBuf> {
-    git_root_from(git_root_command(workdir)).ok().flatten()
+    git_root_from(git_root_command(workdir).output())
+        .ok()
+        .flatten()
 }
 
 fn git_root_command(workdir: &Path) -> Command {
@@ -1753,9 +1769,9 @@ fn git_root_command(workdir: &Path) -> Command {
     git
 }
 
-/// The root that `git` prints, or `None` if there is none. An error if it did not get to an answer.
-fn git_root_from(mut git: Command) -> std::io::Result<Option<PathBuf>> {
-    let output = match git.output() {
+/// The root that `git` printed, or `None` if there is none. An error if it did not get to an answer.
+fn git_root_from(output: std::io::Result<Output>) -> std::io::Result<Option<PathBuf>> {
+    let output = match output {
         // Trying again would not help: there is no `git`, or no such folder.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         output => output?,
@@ -2783,7 +2799,7 @@ disable-model-invocation: false
         let runs = |script: &str| {
             let log = dir.path().join("log");
             let _ = std::fs::remove_file(&log);
-            let root = GitRoot::keep_trying(|| {
+            let root = GitRoot::keep_trying(&Lookup::new(), || {
                 let mut git = Command::new("sh");
                 git.args(["-c", &format!("echo run >> log; {script}")])
                     .current_dir(dir.path());
@@ -2798,8 +2814,8 @@ disable-model-invocation: false
         assert_eq!(runs("echo /repo"), (root, 1));
         // These are answers.
         assert_eq!(runs("exit 128"), (None, 1));
-        let missing = || Command::new(dir.path().join("none"));
-        assert_eq!(git_root_from(missing()).expect("an answer"), None);
+        let missing = Command::new(dir.path().join("none")).output();
+        assert_eq!(git_root_from(missing).expect("an answer"), None);
     }
 
     #[cfg(feature = "cli")]
@@ -2813,8 +2829,10 @@ disable-model-invocation: false
         write_skill(&repo.join(".agents/skills"), "of-repo", "");
         write_skill(&sub.join(".agents/skills"), "of-sub", "");
         write_skill(&dir.path().join(".agents/skills"), "of-parent", "");
-        let known =
-            |root: Option<&Path>| GitRoot(Arc::new(OnceLock::from(root.map(Path::to_path_buf))));
+        let known = |root: Option<&Path>| GitRoot {
+            found: Arc::new(OnceLock::from(root.map(Path::to_path_buf))),
+            lookup: None,
+        };
         let names = |trust_root: Option<&Path>, root: &GitRoot| {
             let places = SkillPlaces {
                 workdir: sub.clone(),

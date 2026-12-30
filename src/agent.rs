@@ -1213,6 +1213,10 @@ pub struct Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        #[cfg(feature = "cli")]
+        if let Some(root) = self.git_root.get() {
+            root.stop();
+        }
         self.stop_handling_signals();
     }
 }

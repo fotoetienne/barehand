@@ -24,6 +24,7 @@ use crate::agent::Agent;
 use crate::attach::{CLOSING, OPENING, escape, expand, read_quoted, read_word};
 use crate::cli::{builtin_names, is_builtin};
 use crate::input::editor_rows;
+use crate::lookup::Lookup;
 use crate::markdown::{DIM, RESET, sanitize};
 use crate::output::terminal_size;
 use crate::session::{GitRoot, SkillPlaces};
@@ -505,9 +506,8 @@ fn is_apples_git(path: &OsStr) -> bool {
 
 fn real_git() -> Option<PathBuf> {
     let mut xcrun = Command::new("xcrun");
-    // Out of reach of `Ctrl-C`, which stops a turn. There is no second try.
-    crate::bash::own_group(&mut xcrun);
-    found_by_xcrun(&xcrun.args(["-f", "git"]).output().ok()?)
+    let output = Lookup::new().output(xcrun.args(["-f", "git"]));
+    found_by_xcrun(&output.ok()?)
 }
 
 fn found_by_xcrun(output: &Output) -> Option<PathBuf> {
