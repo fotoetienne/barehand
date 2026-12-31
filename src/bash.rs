@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, HooksConfig};
 use crate::hooks::HookRunner;
-use crate::login_shell::{LoginShell, Startup, use_script};
+use crate::login_shell::{BASH_ENV, LoginShell, Startup};
 use crate::shellenv::{filter_env_os, keep_home};
 
 const MAX_READ_BODY_BYTES: u64 = 4_000_000;
@@ -252,10 +252,10 @@ pub(crate) fn shell_command(
 ) -> Command {
     let mut env = shell_env(cfg, session_dir);
     let (shell, shell_path, mut shell_flag) = detect_shell_resolved();
-    if let Startup::Script(path) = startup
+    if let Startup::Script(script) = startup
         && shell == "bash"
-        && use_script(&mut env, path)
     {
+        env.insert(BASH_ENV.into(), script.into());
         shell_flag = "-c";
     }
     let mut cmd = Command::new(&shell_path);

@@ -22,8 +22,11 @@ use crate::bash::{ProcessGroupGuard, detect_shell_resolved, shell_env, shell_wor
 use crate::config::Config;
 use crate::shellenv::filter_env_os;
 
-/// How long the dotfiles can take. Commands wait at most until then.
-const LIMIT: Duration = Duration::from_secs(10);
+/// How long after the start of the login shell commands still wait for it.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// How long the dotfiles can take. Commands that come after [`WAIT`] run without them meanwhile.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// How often the end of the login shell is looked for.
 const TICK: Duration = Duration::from_millis(10);
@@ -31,7 +34,7 @@ const TICK: Duration = Duration::from_millis(10);
 /// In `.state/`.
 const FILE: &str = "shell_snapshot.sh";
 
-const BASH_ENV: &str = "BASH_ENV";
+pub(crate) const BASH_ENV: &str = "BASH_ENV";
 
 /// The exit code of a shell that has read the whole script.
 const VERIFIED: i32 = 42;
@@ -41,8 +44,8 @@ const VERIFIED: i32 = 42;
 pub(crate) enum Startup {
     /// With the dotfiles (`bash -lc`).
     Login,
-    /// With this script, by a plain `bash -c`.
-    Script(PathBuf),
+    /// By a plain `bash -c` that has this as `BASH_ENV`, which names the script.
+    Script(String),
 }
 
 /// What came of the login shell.
@@ -58,14 +61,27 @@ pub(crate) struct LoginShell(Arc<Shared>);
 
 struct Shared {
     started: Once,
+    wait: Duration,
+    limit: Duration,
+    /// Until when commands wait, and the script for those that do not have the dotfiles.
+    without: OnceLock<(Instant, Vec<u8>)>,
     outcome: OnceLock<Outcome>,
     /// Cancelled when the thread is done, also without an outcome.
     ended: CancellationToken,
     running: Mutex<Running>,
-    /// Of this process: an older file may be a snapshot of older dotfiles.
-    written: Mutex<Option<PathBuf>>,
+    written: Mutex<Written>,
     /// The problem to report, until that is done.
     unreported: Mutex<Option<String>>,
+}
+
+/// What this process has written. An older file may be a snapshot of older dotfiles.
+#[derive(Default)]
+struct Written {
+    file: Option<PathBuf>,
+    /// It has [`Outcome::script`], and not only what stands in for it until that is there.
+    is_final: bool,
+    /// It could not be written, which was reported.
+    failed: bool,
 }
 
 /// The shell that runs now, if any.
@@ -90,8 +106,15 @@ impl Drop for LoginShell {
 
 impl LoginShell {
     pub fn new() -> Self {
+        Self::with_limits(WAIT, LIMIT)
+    }
+
+    fn with_limits(wait: Duration, limit: Duration) -> Self {
         Self(Arc::new(Shared {
             started: Once::new(),
+            wait,
+            limit,
+            without: OnceLock::new(),
             outcome: OnceLock::new(),
             ended: CancellationToken::new(),
             running: Mutex::default(),
@@ -102,10 +125,6 @@ impl LoginShell {
 
     /// Starts to take the snapshot, on a thread of its own, unless that was done before.
     pub fn start(&self, cfg: &Config, session_dir: &Path) {
-        self.start_within(cfg, session_dir, LIMIT);
-    }
-
-    fn start_within(&self, cfg: &Config, session_dir: &Path, limit: Duration) {
         self.0.started.call_once(|| {
             // Also dropped if the thread panics or cannot be started.
             let ended = self.0.ended.clone().drop_guard();
@@ -121,11 +140,11 @@ impl LoginShell {
                     true => cfg.workdir.clone(),
                     false => PathBuf::from("/"),
                 },
-                limit,
-                deadline: Instant::now() + limit,
                 shared: self.0.clone(),
             };
-            let _ = std::thread::Builder::new()
+            let until = Instant::now() + self.0.wait;
+            let _ = self.0.without.set((until, build.restore_bash_env()));
+            let spawned = std::thread::Builder::new()
                 .name("login shell".into())
                 .spawn(move || {
                     let _ended = ended;
@@ -133,24 +152,34 @@ impl LoginShell {
                     lock(&build.shared.unreported).clone_from(&outcome.problem);
                     let _ = build.shared.outcome.set(outcome);
                 });
+            if let Err(e) = spawned {
+                self.report(format!("cannot take a snapshot of the login shell: {e}"));
+            }
         });
     }
 
     /// How to start a command in the session. Waits for the snapshot. `session_dir` is on disk.
     pub async fn startup(&self, cfg: &Config, session_dir: &Path) -> Startup {
         self.start(cfg, session_dir);
-        self.0.ended.cancelled().await;
-        let outcome = self.0.outcome.get();
-        let Some(script) = outcome.and_then(|o| o.script.as_ref()) else {
+        let Some((until, without)) = self.0.without.get() else {
             return Startup::Login;
         };
-        match self.write(script, &session_dir.join(".state")) {
-            Ok(path) => Startup::Script(path),
-            Err(e) => {
-                *lock(&self.0.unreported) = Some(format!("cannot save the shell snapshot: {e}"));
-                Startup::Login
-            }
-        }
+        let wait = self.0.ended.cancelled();
+        let has_ended = tokio::time::timeout_at((*until).into(), wait).await.is_ok();
+        let script = match self.0.outcome.get() {
+            _ if !has_ended => Some(without),
+            Some(outcome) => outcome.script.as_ref(),
+            None => None,
+        };
+        let Some(script) = script else {
+            return Startup::Login;
+        };
+        self.write(script, has_ended, &session_dir.join(".state"))
+            .map_or(Startup::Login, Startup::Script)
+    }
+
+    fn report(&self, problem: String) {
+        *lock(&self.0.unreported) = Some(problem);
     }
 
     /// Why commands do not run with a snapshot, once.
@@ -158,18 +187,45 @@ impl LoginShell {
         lock(&self.0.unreported).take()
     }
 
-    /// Writes the script to `dir`, if this process did not do that yet or it is gone.
-    fn write(&self, script: &[u8], dir: &Path) -> std::io::Result<PathBuf> {
+    /// Writes the script to `dir`, if this process did not do that yet or it is gone, and returns the
+    /// `BASH_ENV` for it. `None` if that fails.
+    fn write(&self, script: &[u8], is_final: bool, dir: &Path) -> Option<String> {
         let path = dir.join(FILE);
         let mut written = lock(&self.0.written);
-        if written.as_ref() != Some(&path) || !path.is_file() {
+        let is_there =
+            written.is_final == is_final && written.file.as_ref() == Some(&path) && path.is_file();
+        let save = || {
             // Not synced: the next process writes it again.
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
             file.write_all(script)?;
-            file.persist(&path)?;
-            *written = Some(path.clone());
+            file.persist(&path).map(drop).map_err(|e| e.error)
+        };
+        let problem = match bash_env(&path) {
+            None => "its path is not UTF-8".to_string(),
+            Some(value) if is_there => return Some(value),
+            Some(value) => match save() {
+                Ok(()) => {
+                    if !is_final && written.file.is_none() {
+                        self.report(format!(
+                            "the dotfiles of bash take more than {} seconds; commands run without \
+                             them until they are done",
+                            self.0.wait.as_secs()
+                        ));
+                    }
+                    written.file = Some(path);
+                    written.is_final = is_final;
+                    return Some(value);
+                }
+                Err(e) => e.to_string(),
+            },
+        };
+        if !written.failed {
+            written.failed = true;
+            self.report(format!(
+                "cannot save the shell snapshot: {problem}; each command starts a login shell"
+            ));
         }
-        Ok(path)
+        None
     }
 }
 
@@ -194,21 +250,11 @@ fn bash_env(path: &Path) -> Option<String> {
     Some(value)
 }
 
-/// Has the plain `bash -c` that `env` is for read the script `path`. `false` if that cannot be done.
-pub(crate) fn use_script(env: &mut BTreeMap<OsString, OsString>, path: &Path) -> bool {
-    let value = bash_env(path);
-    let is_some = value.is_some();
-    env.extend(value.map(|value| (BASH_ENV.into(), value.into())));
-    is_some
-}
-
 struct Build {
     bash: PathBuf,
     env: BTreeMap<OsString, OsString>,
     keeps_path: bool,
     dir: PathBuf,
-    limit: Duration,
-    deadline: Instant,
     shared: Arc<Shared>,
 }
 
@@ -238,9 +284,10 @@ impl Build {
             return login("the path of the temporary folder is not UTF-8".to_string());
         };
         // The dotfiles can print, set `noclobber`, and define functions with these names. The first
-        // byte says that they are done. No subshell: bash would turn some options off there.
+        // byte says that they are done. A `DEBUG` trap could print into the file. No subshell: bash
+        // would turn some options off there.
         let command = format!(
-            "{{ builtin printf '\\0'; \
+            "builtin trap - DEBUG; {{ builtin printf '\\0'; \
              builtin declare -f; builtin printf '\\0'; \
              builtin alias -p; builtin printf '\\0'; \
              builtin shopt -p; builtin printf '\\0'; \
@@ -264,7 +311,7 @@ impl Build {
                 }
                 Ended::Killed => format!(
                     "the dotfiles of bash take more than {} seconds",
-                    self.limit.as_secs()
+                    self.shared.limit.as_secs()
                 ),
             });
         }
@@ -272,11 +319,14 @@ impl Build {
             return login("the snapshot of the login shell is not complete".to_string());
         };
         match self.verify(&script) {
-            Ok(true) => Outcome {
+            Ok(Ended::Itself(status)) if status.code() == Some(VERIFIED) => Outcome {
                 script: Some(script),
                 problem: None,
             },
-            Ok(false) => login("bash cannot read the snapshot of the login shell".to_string()),
+            Ok(Ended::Killed) => {
+                login("bash takes too long to read the snapshot of the login shell".to_string())
+            }
+            Ok(_) => login("bash cannot read the snapshot of the login shell".to_string()),
             Err(e) => login(format!("cannot check the shell snapshot: {e}")),
         }
     }
@@ -293,7 +343,10 @@ impl Build {
         script.extend(functions);
         script.extend(b"\n{\n");
         script.extend(aliases);
-        script.extend(lines_but(shopts, |line| {
+        for name in asking_aliases(aliases) {
+            script.extend(format!("builtin unalias {name}\n").bytes());
+        }
+        script.extend(builtins_but(shopts, |line| {
             // The first two cannot be changed. Without the third, a line below could be read with an
             // alias in it. Turning off the others would set a variable.
             [" login_shell", " restricted_shell", " expand_aliases"]
@@ -301,17 +354,17 @@ impl Build {
                 .any(|name| line.ends_with(name))
                 || line.starts_with("shopt -u compat")
         }));
-        script.extend(umask);
+        script.extend(builtins_but(umask, |_| false));
         // With `xtrace`, what follows would be printed if it were not in this block. Turning off
         // `posix` resets other options.
-        script.extend(lines_but(options, |line| line == "set +o posix"));
+        script.extend(builtins_but(options, |line| line == "set +o posix"));
         if self.keeps_path && !path.is_empty() {
-            script.extend(b"export PATH=");
+            script.extend(b"builtin export PATH=");
             script.extend(quoted(path));
             script.push(b'\n');
         }
         // Off in shells that are not interactive.
-        script.extend(b"shopt -s expand_aliases\n");
+        script.extend(b"builtin shopt -s expand_aliases\n");
         script.extend(self.restore_bash_env());
         script.extend(b"} 2>/dev/null\n");
         Some(script)
@@ -322,30 +375,29 @@ impl Build {
     fn restore_bash_env(&self) -> Vec<u8> {
         match self.env.get(OsStr::new(BASH_ENV)) {
             Some(value) => {
-                let mut line = b"export BASH_ENV=".to_vec();
+                let mut line = b"builtin export BASH_ENV=".to_vec();
                 line.extend(quoted(value.as_encoded_bytes()));
                 line.push(b'\n');
                 line
             }
-            None => b"unset BASH_ENV\n".to_vec(),
+            None => b"builtin unset BASH_ENV\n".to_vec(),
         }
     }
 
-    /// Whether a plain shell reads `script` to its end, where `BASH_ENV` changes.
-    fn verify(&self, script: &[u8]) -> std::io::Result<bool> {
+    /// Has a plain shell read `script`. It ends with [`VERIFIED`] if it got to the end of that, where
+    /// `BASH_ENV` changes.
+    fn verify(&self, script: &[u8]) -> std::io::Result<Ended> {
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(script)?;
+        let value = bash_env(file.path())
+            .ok_or_else(|| std::io::Error::other("the path of its file is not UTF-8"))?;
+        let own = shell_word(&value);
         let mut env = self.env.clone();
-        if !use_script(&mut env, file.path()) {
-            return Ok(false);
-        }
-        let own = env[OsStr::new(BASH_ENV)].to_string_lossy();
+        env.insert(BASH_ENV.into(), value.into());
         let command = format!(
-            "if builtin test \"${{BASH_ENV-}}\" != {}; then builtin exit {VERIFIED}; fi; builtin exit 1",
-            shell_word(&own)
+            "if builtin test \"${{BASH_ENV-}}\" != {own}; then builtin exit {VERIFIED}; fi; builtin exit 1"
         );
-        let ended = self.shell(&["-c", &command], &env)?;
-        Ok(matches!(ended, Ended::Itself(status) if status.code() == Some(VERIFIED)))
+        self.shell(&["-c", &command], &env)
     }
 
     /// Runs bash until it ends or the time is over. Like the commands of the user, it has no
@@ -361,6 +413,7 @@ impl Build {
             .stderr(Stdio::null());
         #[cfg(unix)]
         crate::bash::own_session(&mut cmd);
+        let deadline = Instant::now() + self.shared.limit;
         let mut child = {
             let mut running = lock(&self.shared.running);
             if running.dropped {
@@ -385,7 +438,7 @@ impl Build {
                         false => Ended::Itself(status),
                     });
                 }
-                if Instant::now() >= self.deadline {
+                if Instant::now() >= deadline {
                     // Kills it.
                     running.group = None;
                     let _ = child.kill();
@@ -398,12 +451,33 @@ impl Build {
     }
 }
 
-/// The lines of `text` that `skip` does not return `true` for.
-fn lines_but(text: &[u8], skip: impl Fn(&str) -> bool) -> Vec<u8> {
+/// The commands in `text`, one per line, that `skip` does not return `true` for. They work also if
+/// the user has functions with their names.
+fn builtins_but(text: &[u8], skip: impl Fn(&str) -> bool) -> Vec<u8> {
     text.split_inclusive(|b| *b == b'\n')
         .filter(|line| !skip(String::from_utf8_lossy(line).trim_end()))
-        .flatten()
-        .copied()
+        .flat_map(|line| [b"builtin ", line].concat())
+        .collect()
+}
+
+/// Which of `aliases` have a command ask before it replaces or deletes a file, such as
+/// `alias rm='rm -i'`. Commands have no input, so it would do nothing, and `rm` even succeed.
+fn asking_aliases(aliases: &[u8]) -> Vec<&'static str> {
+    let aliases = String::from_utf8_lossy(aliases);
+    let asks = |word: &str| {
+        let word = word.trim_matches('\'');
+        word.starts_with("--interactive")
+            || (word.starts_with('-') && !word.starts_with("--") && word.contains(['i', 'I']))
+    };
+    ["cp", "ln", "mv", "rm"]
+        .into_iter()
+        .filter(|name| {
+            let start = format!("alias {name}=");
+            aliases
+                .lines()
+                .filter_map(|line| line.strip_prefix(&start))
+                .any(|value| value.split_whitespace().any(asks))
+        })
         .collect()
 }
 
@@ -488,6 +562,8 @@ mod tests {
         }
     }
 
+    const HANGS: &str = "sleep 100";
+
     const COUNT: &str = "echo >> \"$HOME/count\"\n";
 
     #[tokio::test]
@@ -501,6 +577,9 @@ E
             }
             shopt -u extglob
             shopt -s nullglob
+            alias rm='rm -i' mv='mv -v'
+            shopt() { echo not the builtin; }
+            trap 'echo debug' DEBUG
             alias hi='echo "it'\''s me"' kind2=kind
             hi2() { echo not the alias; }
             alias hi2='echo the alias'
@@ -513,15 +592,21 @@ E
         assert!(env.has_snapshot().await);
         // Without the option, the function can be read, but the pattern does not match.
         assert_eq!(env.run("kind ab").await, "other ab\n");
-        assert_eq!(env.run("shopt -s extglob; kind ab").await, "ab\n");
+        assert_eq!(env.run("builtin shopt -s extglob; kind ab").await, "ab\n");
         assert_eq!(
             env.run("hi; kind2 a; hi2").await,
             "it's me\nother a\nthe alias\n"
         );
         assert_eq!(env.run("printf x; echo none*").await, "mine\n\n");
         assert_eq!(env.run("false | true; echo $?; umask").await, "1\n0027\n");
-        assert_eq!(env.run("shopt extglob").await, "extglob        \toff\n");
+        assert_eq!(
+            env.run("builtin shopt extglob").await,
+            "extglob        \toff\n"
+        );
         assert!(env.run("echo \"$PATH\"").await.ends_with(":/it's/added\n"));
+        // `rm -i` would delete nothing, because nobody answers.
+        let files = "touch f; mv f g; rm g; ls g 2>/dev/null; echo end";
+        assert_eq!(env.run(files).await, "f -> g\nend\n");
         assert_eq!(env.runs(), 1);
         // Errors name the same line as in a login shell.
         let bad = "true\nno-such-command";
@@ -574,14 +659,16 @@ E
         let wait = Duration::from_secs(1);
         for (profile, problem) in [
             ("exit 3", Some("end the login shell")),
-            ("sleep 60", Some("take more than 1 seconds")),
+            (HANGS, Some("take more than 1 seconds")),
             ("echo noise; no-such-command; return 1", None),
             ("if", None),
         ] {
-            let env = Env::new(&format!("{COUNT}{profile}"));
+            let mut env = Env::new(&format!("{COUNT}{profile}"));
             // Others may need long only because the machine is busy.
-            let limit = if profile == "sleep 60" { wait } else { LIMIT };
-            env.shell.start_within(&env.cfg, &env.session(), limit);
+            let hangs = profile == HANGS;
+            if hangs {
+                env.shell = LoginShell::with_limits(wait, LIMIT);
+            }
             for _ in 0..2 {
                 assert_eq!(env.run("echo ran").await, "ran\n", "{profile}");
             }
@@ -590,8 +677,35 @@ E
             assert_eq!(told.is_some(), problem.is_some(), "{profile}: {told:?}");
             assert!(told.unwrap_or_default().contains(problem.unwrap_or("")));
             assert_eq!(env.shell.take_problem(), None, "it is told once");
-            assert_eq!(env.runs(), 1, "{profile}");
+            // On a busy machine, bash may not have got there yet.
+            assert!(env.runs() == 1 || hangs, "{profile}");
         }
+    }
+
+    #[tokio::test]
+    async fn late_dotfiles_count_once_they_are_done() {
+        let mut env = Env::new("while [ ! -e ~/go ]; do sleep 0.02; done; f() { echo f; }");
+        env.shell = LoginShell::with_limits(Duration::from_millis(300), LIMIT);
+        let command = "declare -F f || echo without";
+        assert_eq!(env.run(command).await, "without\n");
+        let told = env.shell.take_problem().unwrap();
+        assert!(told.ends_with("until they are done"), "{told}");
+        std::fs::write(env.root.path().join("go"), "").unwrap();
+        env.shell.0.ended.cancelled().await;
+        assert_eq!(env.run(command).await, "f\n");
+        assert_eq!(env.shell.take_problem(), None);
+    }
+
+    #[tokio::test]
+    async fn dotfiles_that_never_end_are_given_up() {
+        let mut env = Env::new(HANGS);
+        env.shell = LoginShell::with_limits(LIMIT, Duration::from_secs(1));
+        assert_eq!(env.run("echo ran").await, "ran\n");
+        let told = env.shell.take_problem().unwrap();
+        assert!(
+            told.ends_with("more than 1 seconds; commands run without them"),
+            "{told}"
+        );
     }
 
     #[tokio::test]
@@ -609,6 +723,8 @@ E
         assert_eq!(env.run("f").await, "f\n");
         let told = env.shell.take_problem().unwrap();
         assert!(told.contains("cannot save the shell snapshot"), "{told}");
+        assert_eq!(env.run("f").await, "f\n");
+        assert_eq!(env.shell.take_problem(), None, "it is told once");
     }
 
     #[tokio::test]
@@ -652,7 +768,7 @@ E
         let Env { shell, root, .. } = env;
         let ended = shell.0.ended.clone();
         drop(shell);
-        tokio::time::timeout(LIMIT / 2, ended.cancelled())
+        tokio::time::timeout(WAIT, ended.cancelled())
             .await
             .expect("it was not killed at once");
         // SAFETY: signal 0 only looks whether the process is there.
