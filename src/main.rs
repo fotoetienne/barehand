@@ -1046,6 +1046,8 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
         Ok(built) => built,
         Err(e) => return fail_headless(events, None, &e),
     };
+    // Commands come after the first model call, so they rarely have to wait for it.
+    agent.preload_shell();
     say(&format!("session {}", agent.session().dir.display()));
     if let Some(report) = switched {
         let _ = writeln!(std::io::stderr(), "{report}");

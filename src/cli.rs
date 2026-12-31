@@ -930,6 +930,7 @@ impl Sessions {
             e.to_string()
         })?;
         self.first_provider.get_or_init(|| agent.config().provider);
+        agent.preload_shell();
         Ok(agent)
     }
 }
@@ -1837,7 +1838,11 @@ async fn shell_command(
         input.give_back(user.entered);
         return None;
     }
-    match crate::shell::run(user, agent, &ui.printer, signals).await {
+    let ran = crate::shell::run(user, agent, &ui.printer, signals).await;
+    if let Some(problem) = agent.report_shell_problem() {
+        try_eprintln!("barehand: {}", sanitize(&problem));
+    }
+    match ran {
         Ok(Ran::Finished(None)) => {}
         Ok(Ran::Finished(Some(output))) => {
             outputs.push(output);
@@ -2481,6 +2486,7 @@ fn reopen(ui: &Ui, fresh: &mut Agent, undo: Option<&Undo>) -> Result<Agent, Stri
     old.take_back(fresh, &undo.decision)
         .map_err(|e| e.to_string())?;
     banner(&old);
+    old.preload_shell();
     old.report_edits_set_aside();
     Ok(old)
 }

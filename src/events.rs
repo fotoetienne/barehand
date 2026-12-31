@@ -34,6 +34,8 @@ pub(crate) const COMPACTION_FAILED: &str = "compact_failed";
 
 /// The `action` of the [`AgentEvent::Recovery`] about a snapshot for `/undo` that could not be taken.
 pub(crate) const SNAPSHOT_FAILED: &str = "snapshot_failed";
+/// The action of the event for a login shell that commands cannot have a snapshot of.
+pub(crate) const SHELL_SNAPSHOT_FAILED: &str = "shell_snapshot_failed";
 
 /// Like [`UNDO_SWITCH`], for an edit in the format of the provider used before a switch.
 pub(crate) const STALE_EDIT: &str = "stale_edit";

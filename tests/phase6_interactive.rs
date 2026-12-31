@@ -2919,6 +2919,66 @@ async fn a_shell_command_prints_its_output_and_stays_out_of_the_transcript() {
     assert_eq!(p.exit_code().await, Some(0));
 }
 
+/// Writes the dotfile of the login shell. It counts its runs in `~/count`.
+fn write_profile(env: &Env, profile: &str) -> PathBuf {
+    let user = env.root.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let profile = format!("echo >> ~/count\n{profile}\n");
+    std::fs::write(user.join(".bash_profile"), profile).unwrap();
+    user
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prompt_does_not_wait_for_the_login_shell_but_commands_do() {
+    let env = Env::new(vec![call("c1", "greet model"), say("done")]).await;
+    env.write_home_config(true);
+    let user = write_profile(
+        &env,
+        "while [ ! -e ~/go ]; do sleep 0.02; done\ngreet() { echo \"hello $1\"; }",
+    );
+    let mut p = spawn_with(&env, &[], &[]);
+    p.wait_for("> ", 1).await;
+    p.send("!greet user");
+    // Ctrl-C ends the wait, and only that.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!p.stdout().contains("hello user"), "{}", p.stdout());
+    p.signal(libc::SIGINT);
+    p.wait_for("barehand: stopped", 1).await;
+    p.send("!greet user");
+    std::fs::write(user.join("go"), "").unwrap();
+    p.wait_for("hello user\n(exit 0, ", 1).await;
+    // The model has the same shell.
+    p.send("go on");
+    p.wait_for("done", 1).await;
+    let dir = env.session_dirs().remove(0);
+    assert!(transcript_text(&dir).contains("hello model"));
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    let runs = std::fs::read_to_string(user.join("count")).unwrap();
+    assert_eq!(runs.lines().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_run_without_dotfiles_that_end_the_shell() {
+    let env = Env::new(vec![]).await;
+    env.write_home_config(true);
+    write_profile(&env, "exit 1");
+    let mut p = spawn_with(&env, &[], &[]);
+    p.wait_for("> ", 1).await;
+    for n in 1..3 {
+        p.send("!echo ran");
+        p.wait_for("ran\n(exit 0, ", n).await;
+    }
+    let told = "the dotfiles of bash end the login shell";
+    p.wait_for(told, 1).await;
+    p.send("/exit");
+    assert_eq!(p.exit_code().await, Some(0));
+    assert_eq!(p.stderr().matches(told).count(), 1, "{}", p.stderr());
+    let dir = env.session_dirs().remove(0);
+    let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+    assert_eq!(journal.matches("shell_snapshot_failed").count(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_marks_add_the_output_to_the_next_message_only() {
     let env = Env::new((0..3).map(|i| say(&format!("reply {i}"))).collect()).await;

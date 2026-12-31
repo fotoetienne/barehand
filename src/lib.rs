@@ -24,6 +24,7 @@ pub mod images;
 #[cfg(feature = "cli")]
 mod input;
 pub mod journal;
+mod login_shell;
 #[cfg(feature = "cli")]
 mod markdown;
 pub mod message;
