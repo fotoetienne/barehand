@@ -64,7 +64,7 @@ struct Shared {
     wait: Duration,
     limit: Duration,
     /// Until when commands wait, and the script for those that do not have the dotfiles.
-    without: OnceLock<(Instant, Vec<u8>)>,
+    without: OnceLock<(tokio::time::Instant, Vec<u8>)>,
     outcome: OnceLock<Outcome>,
     /// Cancelled when the thread is done, also without an outcome.
     ended: CancellationToken,
@@ -142,7 +142,7 @@ impl LoginShell {
                 },
                 shared: self.0.clone(),
             };
-            let until = Instant::now() + self.0.wait;
+            let until = tokio::time::Instant::now() + self.0.wait;
             let _ = self.0.without.set((until, build.restore_bash_env()));
             let spawned = std::thread::Builder::new()
                 .name("login shell".into())
@@ -165,7 +165,7 @@ impl LoginShell {
             return Startup::Login;
         };
         let wait = self.0.ended.cancelled();
-        let has_ended = tokio::time::timeout_at((*until).into(), wait).await.is_ok();
+        let has_ended = tokio::time::timeout_at(*until, wait).await.is_ok();
         let script = match self.0.outcome.get() {
             _ if !has_ended => Some(without),
             Some(outcome) => outcome.script.as_ref(),
