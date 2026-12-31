@@ -1,8 +1,8 @@
 //! A snapshot of the login shell, so that not every command has to run the user's dotfiles, which
 //! can take seconds.
 //!
-//! `bash -l` runs once per session, in the background. Its functions, aliases, options, umask, and
-//! `PATH` go into a script that the plain `bash -c` of each command reads first. No other variable
+//! `bash -l` runs once per session, in the background. Its functions, aliases, options, umask,
+//! resource limits, and `PATH` go into a script that the plain `bash -c` of each command reads first. No other variable
 //! does: `shell_environment_policy` may have removed it.
 //!
 //! The script is passed in `BASH_ENV`, so the command itself is not changed, and the line numbers in
@@ -35,6 +35,9 @@ const TICK: Duration = Duration::from_millis(10);
 const FILE: &str = "shell_snapshot.sh";
 
 pub(crate) const BASH_ENV: &str = "BASH_ENV";
+
+/// The options of `ulimit` for the limits that commands take over. Not every system has all of them.
+const LIMITS: &str = "cdflnstuv";
 
 /// The exit code of a shell that has read the whole script.
 const VERIFIED: i32 = 42;
@@ -82,6 +85,17 @@ struct Written {
     is_final: bool,
     /// It could not be written, which was reported.
     failed: bool,
+}
+
+impl Shared {
+    /// Adds to a problem that nobody has asked for yet: a command may have run with that one.
+    fn report(&self, problem: &str) {
+        let mut unreported = lock(&self.unreported);
+        *unreported = Some(match unreported.take() {
+            Some(earlier) => format!("{earlier}; {problem}"),
+            None => problem.to_string(),
+        });
+    }
 }
 
 /// The shell that runs now, if any.
@@ -149,11 +163,14 @@ impl LoginShell {
                 .spawn(move || {
                     let _ended = ended;
                     let outcome = build.run();
-                    lock(&build.shared.unreported).clone_from(&outcome.problem);
+                    if let Some(problem) = &outcome.problem {
+                        build.shared.report(problem);
+                    }
                     let _ = build.shared.outcome.set(outcome);
                 });
             if let Err(e) = spawned {
-                self.report(format!("cannot take a snapshot of the login shell: {e}"));
+                self.0
+                    .report(&format!("cannot take a snapshot of the login shell: {e}"));
             }
         });
     }
@@ -176,10 +193,6 @@ impl LoginShell {
         };
         self.write(script, has_ended, &session_dir.join(".state"))
             .map_or(Startup::Login, Startup::Script)
-    }
-
-    fn report(&self, problem: String) {
-        *lock(&self.0.unreported) = Some(problem);
     }
 
     /// Why commands do not run with a snapshot, once.
@@ -206,7 +219,7 @@ impl LoginShell {
             Some(value) => match save() {
                 Ok(()) => {
                     if !is_final && written.file.is_none() {
-                        self.report(format!(
+                        self.0.report(&format!(
                             "the dotfiles of bash take more than {} seconds; commands run without \
                              them until they are done",
                             self.0.wait.as_secs()
@@ -221,7 +234,7 @@ impl LoginShell {
         };
         if !written.failed {
             written.failed = true;
-            self.report(format!(
+            self.0.report(&format!(
                 "cannot save the shell snapshot: {problem}; each command starts a login shell"
             ));
         }
@@ -283,6 +296,17 @@ impl Build {
         let Some(dump_path) = dump.to_str() else {
             return login("the path of the temporary folder is not UTF-8".to_string());
         };
+        // An option that this system does not have leaves a line without a value.
+        let limits: String = LIMITS
+            .chars()
+            .flat_map(|limit| ["S", "H"].map(|kind| format!("-{kind} -{limit}")))
+            .map(|limit| {
+                format!(
+                    "builtin printf '%s ' 'ulimit {limit}'; \
+                     builtin ulimit {limit} || builtin printf '\\n'; "
+                )
+            })
+            .collect();
         // The dotfiles can print, set `noclobber`, and define functions with these names. The first
         // byte says that they are done. A `DEBUG` trap could print into the file. No subshell: bash
         // would turn some options off there.
@@ -292,6 +316,7 @@ impl Build {
              builtin alias -p; builtin printf '\\0'; \
              builtin shopt -p; builtin printf '\\0'; \
              builtin umask -p; builtin printf '\\0'; \
+             {limits} builtin printf '\\0'; \
              builtin set +o; builtin printf '\\0'; \
              builtin printf '%s\\0' \"${{PATH-}}\"; }} >| {}",
             shell_word(dump_path)
@@ -334,7 +359,18 @@ impl Build {
     /// The script made of what the login shell printed. `None` if a part is missing.
     fn script(&self, dumped: &[u8]) -> Option<Vec<u8>> {
         let parts: Vec<&[u8]> = dumped.split(|b| *b == 0).collect();
-        let [_, functions, aliases, shopts, umask, options, path, _] = parts[..] else {
+        let [
+            _,
+            functions,
+            aliases,
+            shopts,
+            umask,
+            limits,
+            options,
+            path,
+            _,
+        ] = parts[..]
+        else {
             return None;
         };
         let mut script = Vec::new();
@@ -355,6 +391,10 @@ impl Build {
                 || line.starts_with("shopt -u compat")
         }));
         script.extend(builtins_but(umask, |_| false));
+        let limits = builtins_but(limits, |line| line.split_whitespace().count() < 4);
+        script.extend(&limits);
+        // As root, a soft limit can be over the hard one of `barehand`, which was only raised now.
+        script.extend(&limits);
         // With `xtrace`, what follows would be printed if it were not in this block. Turning off
         // `posix` resets other options.
         script.extend(builtins_but(options, |line| line == "set +o posix"));
@@ -577,7 +617,7 @@ E
             }
             shopt -u extglob
             shopt -s nullglob
-            alias rm='rm -i' mv='mv -v'
+            alias rm='rm -i' mv='echo moving; mv'
             shopt() { echo not the builtin; }
             trap 'echo debug' DEBUG
             alias hi='echo "it'\''s me"' kind2=kind
@@ -586,6 +626,7 @@ E
             printf() { echo mine; }
             set -o pipefail -o noclobber
             umask 027
+            ulimit -n 99; ulimit -S -n 77
             export PATH="$PATH:/it's/added"
         "#;
         let env = Env::new(&format!("{COUNT}{profile}"));
@@ -599,14 +640,15 @@ E
         );
         assert_eq!(env.run("printf x; echo none*").await, "mine\n\n");
         assert_eq!(env.run("false | true; echo $?; umask").await, "1\n0027\n");
+        assert_eq!(env.run("ulimit -S -n; ulimit -H -n").await, "77\n99\n");
         assert_eq!(
-            env.run("builtin shopt extglob").await,
-            "extglob        \toff\n"
+            env.run("builtin shopt -p extglob").await,
+            "shopt -u extglob\n"
         );
         assert!(env.run("echo \"$PATH\"").await.ends_with(":/it's/added\n"));
         // `rm -i` would delete nothing, because nobody answers.
         let files = "touch f; mv f g; rm g; ls g 2>/dev/null; echo end";
-        assert_eq!(env.run(files).await, "f -> g\nend\n");
+        assert_eq!(env.run(files).await, "moving\nend\n");
         assert_eq!(env.runs(), 1);
         // Errors name the same line as in a login shell.
         let bad = "true\nno-such-command";
@@ -694,6 +736,21 @@ E
         env.shell.0.ended.cancelled().await;
         assert_eq!(env.run(command).await, "f\n");
         assert_eq!(env.shell.take_problem(), None);
+    }
+
+    #[tokio::test]
+    async fn it_is_told_that_a_command_missed_the_dotfiles_also_if_they_are_done_before_it() {
+        for (end, also) in [("", None), ("exit 3", Some("end the login shell"))] {
+            let profile = format!("while [ ! -e ~/go ]; do sleep 0.02; done; {end}");
+            let mut env = Env::new(&profile);
+            env.shell = LoginShell::with_limits(Duration::from_millis(300), LIMIT);
+            env.run("echo > ~/go").await;
+            env.shell.0.ended.cancelled().await;
+            let told = env.shell.take_problem().unwrap();
+            assert!(told.contains("until they are done"), "{told}");
+            assert_eq!(told.contains("; the dotfiles"), also.is_some(), "{told}");
+            assert!(told.contains(also.unwrap_or_default()), "{told}");
+        }
     }
 
     #[tokio::test]
