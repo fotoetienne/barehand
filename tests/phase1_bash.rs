@@ -60,6 +60,22 @@ async fn timeout_kills_shell_and_grandchild() {
     }
 }
 
+/// Programs that use the library can make one without `BashExecutor::new`.
+#[tokio::test]
+async fn an_executor_can_be_made_of_its_fields() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::defaults(false);
+    cfg.workdir = dir.path().join("work");
+    let exec = BashExecutor {
+        session_dir: &dir.path().join("session"),
+        cfg: &cfg,
+        hooks: &cfg.hooks,
+    };
+    let args = json!({"command": "echo ran"});
+    let out = exec.run(&args, 1, 1, &CancellationToken::new()).await;
+    assert!(out.unwrap().text.contains("ran\n[exit 0, "));
+}
+
 #[tokio::test]
 async fn dropping_future_kills_process_group_via_guard() {
     let dir = TempDir::new().expect("tempdir");

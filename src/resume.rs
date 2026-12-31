@@ -447,7 +447,6 @@ impl Agent {
             .interactive(self.is_interactive())
             .continues(self.as_prior_session()?);
         let mut fresh = customize(builder).build()?;
-        fresh.preload_shell();
         for note in last_undo_notes(self.items()) {
             fresh.queue_note(note.to_string());
         }

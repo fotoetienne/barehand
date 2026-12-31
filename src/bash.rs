@@ -252,11 +252,11 @@ pub(crate) fn shell_command(
 ) -> Command {
     let mut env = shell_env(cfg, session_dir);
     let (shell, shell_path, mut shell_flag) = detect_shell_resolved();
-    if let Startup::Script(script) = startup
-        && shell == "bash"
-    {
-        env.insert(BASH_ENV.into(), script.into());
+    if shell == "bash" && *startup != Startup::Login {
         shell_flag = "-c";
+    }
+    if let Startup::Script(script) = startup {
+        env.insert(BASH_ENV.into(), script.into());
     }
     let mut cmd = Command::new(&shell_path);
     cmd.arg(shell_flag)
@@ -413,7 +413,6 @@ pub struct BashExecutor<'a> {
     pub session_dir: &'a Path,
     pub cfg: &'a Config,
     pub hooks: &'a HooksConfig,
-    login_shell: Option<&'a LoginShell>,
 }
 
 impl<'a> BashExecutor<'a> {
@@ -422,20 +421,26 @@ impl<'a> BashExecutor<'a> {
             session_dir,
             cfg,
             hooks: &cfg.hooks,
-            login_shell: None,
         }
-    }
-
-    /// Runs the command with the snapshot of `shell`, and not with a login shell of its own.
-    pub(crate) fn login_shell(mut self, shell: &'a LoginShell) -> Self {
-        self.login_shell = Some(shell);
-        self
     }
 
     /// Executes one `bash` tool call (turn `turn`, call index `call_idx`). `Cancelled` means
     /// the command did not finish; a cancellation during `post_bash` still returns its output.
     pub async fn run(
         &self,
+        args: &Value,
+        turn: u64,
+        call_idx: usize,
+        cancel: &CancellationToken,
+    ) -> Result<BashOutput, BashError> {
+        self.run_with(None, args, turn, call_idx, cancel).await
+    }
+
+    /// [`Self::run`] with the snapshot of `login_shell`. Without one, the command starts a login
+    /// shell of its own.
+    pub(crate) async fn run_with(
+        &self,
+        login_shell: Option<&LoginShell>,
         args: &Value,
         turn: u64,
         call_idx: usize,
@@ -498,7 +503,7 @@ impl<'a> BashExecutor<'a> {
         }
 
         // Not a part of the time that the command has.
-        let startup = match self.login_shell {
+        let startup = match login_shell {
             Some(shell) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(BashError::Cancelled),

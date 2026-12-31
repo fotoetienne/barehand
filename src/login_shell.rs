@@ -6,13 +6,15 @@
 //! does: `shell_environment_policy` may have removed it.
 //!
 //! The script is passed in `BASH_ENV`, so the command itself is not changed, and the line numbers in
-//! its error messages are right. The script gives `BASH_ENV` back the value it had.
+//! its error messages are right. The script gives `BASH_ENV` back the value it had, and reads that file, as a
+//! login shell does after the dotfiles.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -47,16 +49,26 @@ const VERIFIED: i32 = 42;
 pub(crate) enum Startup {
     /// With the dotfiles (`bash -lc`).
     Login,
+    /// By a plain `bash -c`, without the dotfiles.
+    Plain,
     /// By a plain `bash -c` that has this as `BASH_ENV`, which names the script.
     Script(String),
 }
 
 /// What came of the login shell.
 struct Outcome {
-    /// `None` if commands have to use `bash -lc`.
-    script: Option<Vec<u8>>,
+    kind: Kind,
     /// Why this is not a snapshot of the login shell.
     problem: Option<String>,
+}
+
+enum Kind {
+    /// The script.
+    Snapshot(Vec<u8>),
+    /// Commands have to use `bash -lc`.
+    Login,
+    /// `bash -lc` would not get to a command.
+    Plain,
 }
 
 /// The login shell of one session. Dropping it kills the shell if it still runs.
@@ -66,8 +78,10 @@ struct Shared {
     started: Once,
     wait: Duration,
     limit: Duration,
-    /// Until when commands wait, and the script for those that do not have the dotfiles.
-    without: OnceLock<(tokio::time::Instant, Vec<u8>)>,
+    /// Until when commands wait.
+    until: OnceLock<tokio::time::Instant>,
+    /// It was reported that commands do not wait any longer.
+    told_late: AtomicBool,
     outcome: OnceLock<Outcome>,
     /// Cancelled when the thread is done, also without an outcome.
     ended: CancellationToken,
@@ -81,8 +95,6 @@ struct Shared {
 #[derive(Default)]
 struct Written {
     file: Option<PathBuf>,
-    /// It has [`Outcome::script`], and not only what stands in for it until that is there.
-    is_final: bool,
     /// It could not be written, which was reported.
     failed: bool,
 }
@@ -128,7 +140,8 @@ impl LoginShell {
             started: Once::new(),
             wait,
             limit,
-            without: OnceLock::new(),
+            until: OnceLock::new(),
+            told_late: AtomicBool::new(false),
             outcome: OnceLock::new(),
             ended: CancellationToken::new(),
             running: Mutex::default(),
@@ -137,8 +150,13 @@ impl LoginShell {
         }))
     }
 
-    /// Starts to take the snapshot, on a thread of its own, unless that was done before.
+    /// Starts to take the snapshot, on a thread of its own, unless that was done before. The dotfiles
+    /// can depend on the working directory. If that is not there yet, this does nothing: it is not
+    /// created for a session that is only opened, but the first command creates it.
     pub fn start(&self, cfg: &Config, session_dir: &Path) {
+        if !cfg.workdir.is_dir() {
+            return;
+        }
         self.0.started.call_once(|| {
             // Also dropped if the thread panics or cannot be started.
             let ended = self.0.ended.clone().drop_guard();
@@ -149,15 +167,11 @@ impl LoginShell {
                 bash,
                 env: shell_env(cfg, session_dir),
                 keeps_path: allows_path(cfg),
-                // Not created for this: a session that is only opened leaves nothing behind.
-                dir: match cfg.workdir.is_dir() {
-                    true => cfg.workdir.clone(),
-                    false => PathBuf::from("/"),
-                },
+                dir: cfg.workdir.clone(),
                 shared: self.0.clone(),
             };
             let until = tokio::time::Instant::now() + self.0.wait;
-            let _ = self.0.without.set((until, build.restore_bash_env()));
+            let _ = self.0.until.set(until);
             let spawned = std::thread::Builder::new()
                 .name("login shell".into())
                 .spawn(move || {
@@ -178,21 +192,28 @@ impl LoginShell {
     /// How to start a command in the session. Waits for the snapshot. `session_dir` is on disk.
     pub async fn startup(&self, cfg: &Config, session_dir: &Path) -> Startup {
         self.start(cfg, session_dir);
-        let Some((until, without)) = self.0.without.get() else {
+        let Some(until) = self.0.until.get() else {
             return Startup::Login;
         };
         let wait = self.0.ended.cancelled();
-        let has_ended = tokio::time::timeout_at(*until, wait).await.is_ok();
-        let script = match self.0.outcome.get() {
-            _ if !has_ended => Some(without),
-            Some(outcome) => outcome.script.as_ref(),
-            None => None,
-        };
-        let Some(script) = script else {
-            return Startup::Login;
-        };
-        self.write(script, has_ended, &session_dir.join(".state"))
-            .map_or(Startup::Login, Startup::Script)
+        if tokio::time::timeout_at(*until, wait).await.is_err() {
+            if !self.0.told_late.swap(true, Ordering::Relaxed) {
+                self.0.report(&format!(
+                    "the dotfiles of bash take more than {} seconds; commands run without them \
+                     until they are done",
+                    self.0.wait.as_secs()
+                ));
+            }
+            // `bash -lc` could hang as well.
+            return Startup::Plain;
+        }
+        match self.0.outcome.get().map(|outcome| &outcome.kind) {
+            Some(Kind::Snapshot(script)) => self
+                .write(script, &session_dir.join(".state"))
+                .map_or(Startup::Login, Startup::Script),
+            Some(Kind::Plain) => Startup::Plain,
+            Some(Kind::Login) | None => Startup::Login,
+        }
     }
 
     /// Why commands do not run with a snapshot, once.
@@ -202,11 +223,10 @@ impl LoginShell {
 
     /// Writes the script to `dir`, if this process did not do that yet or it is gone, and returns the
     /// `BASH_ENV` for it. `None` if that fails.
-    fn write(&self, script: &[u8], is_final: bool, dir: &Path) -> Option<String> {
+    fn write(&self, script: &[u8], dir: &Path) -> Option<String> {
         let path = dir.join(FILE);
         let mut written = lock(&self.0.written);
-        let is_there =
-            written.is_final == is_final && written.file.as_ref() == Some(&path) && path.is_file();
+        let is_there = written.file.as_ref() == Some(&path) && path.is_file();
         let save = || {
             // Not synced: the next process writes it again.
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -218,15 +238,7 @@ impl LoginShell {
             Some(value) if is_there => return Some(value),
             Some(value) => match save() {
                 Ok(()) => {
-                    if !is_final && written.file.is_none() {
-                        self.0.report(&format!(
-                            "the dotfiles of bash take more than {} seconds; commands run without \
-                             them until they are done",
-                            self.0.wait.as_secs()
-                        ));
-                    }
                     written.file = Some(path);
-                    written.is_final = is_final;
                     return Some(value);
                 }
                 Err(e) => e.to_string(),
@@ -281,12 +293,12 @@ enum Ended {
 impl Build {
     fn run(&self) -> Outcome {
         let login = |problem: String| Outcome {
-            script: None,
+            kind: Kind::Login,
             problem: Some(format!("{problem}; each command starts a login shell")),
         };
         // `bash -lc` would not get to the command either.
         let without_dotfiles = |problem: String| Outcome {
-            script: Some(self.restore_bash_env()),
+            kind: Kind::Plain,
             problem: Some(format!("{problem}; commands run without them")),
         };
         let dump = match tempfile::NamedTempFile::new() {
@@ -318,10 +330,13 @@ impl Build {
              builtin umask -p; builtin printf '\\0'; \
              {limits} builtin printf '\\0'; \
              builtin set +o; builtin printf '\\0'; \
-             builtin printf '%s\\0' \"${{PATH-}}\"; }} >| {}",
+             builtin printf '%s\\0' \"${{PATH+=$PATH}}\"; }} >| {}",
             shell_word(dump_path)
         );
-        let ended = match self.shell(&["-l", "-c", &command], &self.env) {
+        // Each command reads that file itself.
+        let mut env = self.env.clone();
+        env.remove(OsStr::new(BASH_ENV));
+        let ended = match self.shell(&["-l", "-c", &command], &env) {
             Ok(ended) => ended,
             Err(e) => return login(format!("cannot start a login shell: {e}")),
         };
@@ -345,7 +360,7 @@ impl Build {
         };
         match self.verify(&script) {
             Ok(Ended::Itself(status)) if status.code() == Some(VERIFIED) => Outcome {
-                script: Some(script),
+                kind: Kind::Snapshot(script),
                 problem: None,
             },
             Ok(Ended::Killed) => {
@@ -373,15 +388,18 @@ impl Build {
         else {
             return None;
         };
-        let mut script = Vec::new();
-        // Some functions can only be read with it. An option that is off comes later.
-        script.extend(b"builtin shopt -s extglob\n");
-        script.extend(functions);
-        script.extend(b"\n{\n");
+        // Before the functions, because one can be called `alias`. The value of an alias can have
+        // several lines, so `builtin` cannot be put before each.
+        let mut script = b"{\nbuiltin shopt -u expand_aliases\nbuiltin unset -f alias\n".to_vec();
         script.extend(aliases);
         for name in asking_aliases(aliases) {
             script.extend(format!("builtin unalias {name}\n").bytes());
         }
+        script.extend(b"} 2>/dev/null\n");
+        // Some functions can only be read with it. An option that is off comes later.
+        script.extend(b"builtin shopt -s extglob\n");
+        script.extend(functions);
+        script.extend(b"\n{\n");
         script.extend(builtins_but(shopts, |line| {
             // The first two cannot be changed. Without the third, a line below could be read with an
             // alias in it. Turning off the others would set a variable.
@@ -398,30 +416,43 @@ impl Build {
         // With `xtrace`, what follows would be printed if it were not in this block. Turning off
         // `posix` resets other options.
         script.extend(builtins_but(options, |line| line == "set +o posix"));
-        if self.keeps_path && !path.is_empty() {
-            script.extend(b"builtin export PATH=");
-            script.extend(quoted(path));
+        if self.keeps_path {
+            match path.strip_prefix(b"=") {
+                Some(path) => {
+                    script.extend(b"builtin export PATH=");
+                    script.extend(quoted(path));
+                }
+                None => script.extend(b"builtin unset PATH"),
+            }
             script.push(b'\n');
         }
-        // Off in shells that are not interactive.
-        script.extend(b"builtin shopt -s expand_aliases\n");
-        script.extend(self.restore_bash_env());
-        script.extend(b"} 2>/dev/null\n");
-        Some(script)
-    }
-
-    /// Gives `BASH_ENV` the value that the policy leaves it. A login shell does not read that file,
-    /// but the scripts that a command starts do.
-    fn restore_bash_env(&self) -> Vec<u8> {
-        match self.env.get(OsStr::new(BASH_ENV)) {
+        // The value that the policy leaves it.
+        let bash_env = self.env.get(OsStr::new(BASH_ENV));
+        match bash_env {
             Some(value) => {
-                let mut line = b"builtin export BASH_ENV=".to_vec();
-                line.extend(quoted(value.as_encoded_bytes()));
-                line.push(b'\n');
-                line
+                script.extend(b"builtin export BASH_ENV=");
+                script.extend(quoted(value.as_encoded_bytes()));
             }
-            None => b"builtin unset BASH_ENV\n".to_vec(),
+            None => script.extend(b"builtin unset BASH_ENV"),
         }
+        script.extend(b"\n} 2>/dev/null\n");
+        if let Some(value) = bash_env {
+            // As bash does it: after the dotfiles, with the value expanded as in double quotes, and
+            // without an error if there is no such file.
+            let value = value.as_encoded_bytes();
+            for part in [
+                &b"if builtin test -r \""[..],
+                value,
+                b"\"; then builtin . \"",
+                value,
+            ] {
+                script.extend(part);
+            }
+            script.extend(b"\"; fi\n");
+        }
+        // Off in shells that are not interactive.
+        script.extend(b"{ builtin shopt -s expand_aliases; } 2>/dev/null\n");
+        Some(script)
     }
 
     /// Has a plain shell read `script`. It ends with [`VERIFIED`] if it got to the end of that, where
@@ -751,6 +782,75 @@ E
             assert_eq!(told.contains("; the dotfiles"), also.is_some(), "{told}");
             assert!(told.contains(also.unwrap_or_default()), "{told}");
         }
+    }
+
+    #[tokio::test]
+    async fn functions_named_like_builtins_and_an_empty_path_are_taken_over() {
+        let profile = "builtin alias hi='echo hi\nthere'; alias() { echo mine; }; export PATH=''";
+        let env = Env::new(profile);
+        assert!(env.has_snapshot().await);
+        let shown = env.run("echo \"[$PATH]\"; alias").await;
+        assert_eq!(shown, "[]\nmine\n");
+        assert!(
+            env.run("builtin alias hi")
+                .await
+                .starts_with("alias hi='echo hi\nthere'")
+        );
+        let env = Env::new("unset PATH");
+        assert!(env.has_snapshot().await);
+        assert_eq!(env.run("echo \"${PATH-unset}\"").await, "unset\n");
+    }
+
+    #[tokio::test]
+    async fn each_command_reads_bash_env_after_the_dotfiles() {
+        let env = Env::with_policy("export FROM=profile; f() { echo f; }", json!({}));
+        let hook = env.root.path().join("hook");
+        std::fs::write(
+            &hook,
+            "echo hook; export HOOKED=\"$(f)\"; f() { echo hooked; }",
+        )
+        .unwrap();
+        let mut env = env;
+        let policy = env.cfg.shell_environment_policy.as_mut().unwrap();
+        // Bash expands the value.
+        policy.set.insert(BASH_ENV.into(), "$HOME/hook".into());
+        assert!(env.has_snapshot().await);
+        for _ in 0..2 {
+            let shown = env.run("echo \"$HOOKED\"; f; echo \"$BASH_ENV\"").await;
+            assert_eq!(shown, "hook\nf\nhooked\n$HOME/hook\n");
+        }
+        std::fs::remove_file(hook).unwrap();
+        assert_eq!(env.run("f").await, "f\n");
+    }
+
+    #[tokio::test]
+    async fn a_command_without_the_dotfiles_has_the_bash_env_of_the_policy() {
+        // Bash does not read that file then, so nothing could put the value back.
+        for (set, expected) in [
+            (json!({"POSIXLY_CORRECT": "1"}), "none\n"),
+            (json!({"POSIXLY_CORRECT": "1", "BASH_ENV": "/x"}), "/x\n"),
+        ] {
+            // Such a shell does not read `.bash_profile`.
+            let mut env = Env::with_policy("", json!({"set": set}));
+            env.shell = LoginShell::with_limits(Duration::ZERO, LIMIT);
+            assert_eq!(env.startup().await, Startup::Plain);
+            assert_eq!(env.run("echo ${BASH_ENV-none}").await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dotfiles_run_in_the_working_directory_once_it_is_there() {
+        let mut env = Env::new("export PATH=\"$PWD/bin:$PATH\"");
+        env.cfg.workdir = env.root.path().canonicalize().unwrap().join("work");
+        env.shell.start(&env.cfg, &env.session());
+        // As a command does it.
+        std::fs::create_dir(&env.cfg.workdir).unwrap();
+        assert!(env.has_snapshot().await);
+        let path = env.run("echo \"$PATH\"").await;
+        assert!(
+            path.starts_with(&format!("{}/bin:", env.cfg.workdir.display())),
+            "{path}"
+        );
     }
 
     #[tokio::test]

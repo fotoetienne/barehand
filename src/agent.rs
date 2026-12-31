@@ -36,7 +36,7 @@ use crate::config::{
 };
 use crate::events::{
     AgentEvent, IMAGE_NOT_STORED, REPLACED_EDIT, SHELL_SNAPSHOT_FAILED, STALE_EDIT,
-    SetAsidePrinter, UNDO_SWITCH, UsageTotals, summarize_output,
+    SetAsidePrinter, UNDO_SWITCH, UsageTotals, print_diagnostic, summarize_output,
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary, result_ids};
 use crate::extensions::progress::{REMINDER, Silence};
@@ -496,14 +496,25 @@ impl AgentBuilder {
         self
     }
 
-    /// Prints a warning on stderr when an edit of `transcript.json` was set aside, and no other
-    /// event. If it cannot be printed, the next process reports the edit again. Replaces
+    /// Prints a warning on stderr when an edit of `transcript.json` was set aside, or when commands
+    /// do not run with a snapshot of the login shell, and no other event. If the first one cannot be
+    /// printed, the next process reports the edit again. Replaces
     /// [`Self::on_event`] and [`Self::confirm_events`].
     pub fn print_edits_set_aside(self) -> Self {
         let printer = Arc::new(SetAsidePrinter::stderr());
         let events = printer.clone();
-        self.on_event(move |e| events.event(&e))
-            .confirm_events(move || printer.delivered())
+        self.on_event(move |e| {
+            events.event(&e);
+            if let AgentEvent::Recovery {
+                action: SHELL_SNAPSHOT_FAILED,
+                message,
+                ..
+            } = &e
+            {
+                print_diagnostic(message);
+            }
+        })
+        .confirm_events(move || printer.delivered())
     }
 
     /// Called by [`Agent::run_headless`] when it writes the first message of a session without
@@ -2841,8 +2852,13 @@ impl Agent {
                             self.session.meta.bash_calls += 1;
                             let dir = self.session.dir.clone();
                             let run = BashExecutor::new(&dir, &self.cfg)
-                                .login_shell(&self.login_shell)
-                                .run(&args, turn, idx + 1, &self.cancel)
+                                .run_with(
+                                    Some(&self.login_shell),
+                                    &args,
+                                    turn,
+                                    idx + 1,
+                                    &self.cancel,
+                                )
                                 .await;
                             if let Some(message) = self.report_shell_problem() {
                                 self.event(AgentEvent::Recovery {

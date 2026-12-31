@@ -1015,6 +1015,9 @@ impl Resuming {
         };
         let routed = agent.continue_if_cold(policy, customize)?;
         self.policy = self.policy_after_first();
+        if let Some((fresh, _)) = &routed {
+            fresh.preload_shell();
+        }
         Ok(routed)
     }
 }

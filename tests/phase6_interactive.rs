@@ -2980,6 +2980,26 @@ async fn commands_run_without_dotfiles_that_end_the_shell() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_headless_run_says_once_that_commands_run_without_the_dotfiles() {
+    let env = Env::new(vec![
+        call("c1", "echo a"),
+        call("c2", "echo b"),
+        say("done"),
+    ])
+    .await;
+    env.write_home_config(true);
+    write_profile(&env, "exit 1");
+    let mut command = env.command(&env.work(), &env.home(), &["-p", "go"]);
+    let out = tokio::task::spawn_blocking(move || command.stdin(Stdio::null()).output().unwrap());
+    let out = out.await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let told = "barehand: the dotfiles of bash end the login shell";
+    assert_eq!(err.matches(told).count(), 1, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_marks_add_the_output_to_the_next_message_only() {
     let env = Env::new((0..3).map(|i| say(&format!("reply {i}"))).collect()).await;
     env.write_home_config(true);
