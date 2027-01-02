@@ -137,6 +137,8 @@ impl Drop for LoginShell {
     fn drop(&mut self) {
         let mut running = lock(&self.0.running);
         running.dropped = true;
+        // On Linux, this blocks for about 10 ms if the shell still runs: it stays a zombie until the
+        // thread waits for it, which needs the lock. Without the lock, its id could be reused.
         running.kill();
     }
 }
@@ -795,7 +797,7 @@ mod running {
 }
 
 /// Kills the login shells of all sessions, with the programs they wait for, and lets no other start.
-/// Call it right before the process ends: it takes some milliseconds at most. Does not reach jobs
+/// Call it right before the process ends: it takes about 10 ms at most. Does not reach jobs
 /// that got a process group of their own, because the dotfiles turned on job control (`set -m`).
 /// Async-signal-safe.
 #[cfg(unix)]

@@ -2533,8 +2533,10 @@ fn restore_terminal() {
 }
 
 extern "C" fn restore_and_die(sig: libc::c_int) {
-    restore_terminal();
+    // First, because it can take about 10 ms, and other threads go on meanwhile: after the terminal
+    // is restored, the editor could change it again.
     login_shell::stop_all();
+    restore_terminal();
     // SAFETY: `signal` and `raise` are async-signal-safe.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
