@@ -30,10 +30,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::activity::{Activity, Label};
+use crate::agent::Agent;
 use crate::attach;
 use crate::cli::{Sig, Signals};
 use crate::complete::{self, Completion, CompletionList};
 use crate::events::{try_eprint, try_eprintln};
+use crate::lookup;
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{Above, Printer, styled_stdout, terminal_size, terminal_width};
 use crate::picker::{Picker, Row, Step};
@@ -277,9 +279,10 @@ impl Input {
         }
     }
 
-    /// Sets what `Tab` completes in the messages read from now on.
-    pub(crate) fn set_completion(&mut self, completion: Completion) {
+    /// Has `Tab` complete what `agent` can use, in the messages read from now on.
+    pub(crate) fn set_completion(&mut self, agent: &Agent) {
         if let Source::Editor(e) = &mut self.source {
+            let completion = Completion::new(agent);
             let current = e.control.completion.completion.lock();
             *current.unwrap_or_else(PoisonError::into_inner) = Some(completion);
         }
@@ -648,6 +651,8 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
+        // They are only for the editor.
+        lookup::stop_all();
         self.release_keys();
     }
 }
@@ -2226,6 +2231,7 @@ pub(crate) fn exit_now(code: i32) -> ! {
     if RAW.load(Ordering::SeqCst) || HOLDING.load(Ordering::SeqCst) {
         restore_terminal();
     }
+    lookup::stop_all();
     std::process::exit(code);
 }
 

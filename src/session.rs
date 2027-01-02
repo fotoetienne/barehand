@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+#[cfg(feature = "cli")]
+use std::sync::{Arc, OnceLock};
 
 use barehand_core::types::{CacheKey, SessionId};
 use rand::Rng;
@@ -19,6 +21,8 @@ use crate::config::{
     append_to_prompt, parse_config_slice, render_session_prompt, retarget_replacement,
     strip_appended, strip_user_level_keys,
 };
+#[cfg(feature = "cli")]
+use crate::lookup::Lookup;
 use crate::resume::{
     PriorSession, RESUMED_FROM, SAVED_SETTINGS, TITLE, dir_name, title_of, update_session_json,
 };
@@ -1557,12 +1561,67 @@ pub(crate) struct SkillPlaces {
     pub trust_root: Option<PathBuf>,
 }
 
+/// The Git root of a folder, looked up on another thread.
+#[cfg(feature = "cli")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GitRoot {
+    /// Not set until `git` is done.
+    found: Arc<OnceLock<Option<PathBuf>>>,
+    /// `None` if nothing is looked up.
+    lookup: Option<Lookup>,
+}
+
+#[cfg(feature = "cli")]
+impl GitRoot {
+    pub(crate) fn look_up(workdir: PathBuf) -> Self {
+        let lookup = Lookup::new();
+        let root = Self {
+            found: Arc::default(),
+            lookup: Some(lookup.clone()),
+        };
+        let found = root.found.clone();
+        std::thread::spawn(move || {
+            found.set(Self::keep_trying(&lookup, || git_root_command(&workdir)))
+        });
+        root
+    }
+
+    /// Ends the lookup, for the end of the session.
+    pub(crate) fn stop(&self) {
+        if let Some(lookup) = &self.lookup {
+            lookup.stop();
+        }
+    }
+
+    /// The result is kept for the session, so a `git` that could not be started, for example on a
+    /// busy machine, or was killed does not count as "no repository" at once.
+    fn keep_trying(lookup: &Lookup, git: impl Fn() -> Command) -> Option<PathBuf> {
+        let look = || git_root_from(lookup.output(&mut git()));
+        for _ in 1..5 {
+            match look() {
+                Ok(root) => return root,
+                Err(_) if lookup.is_stopped() => return None,
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+            }
+        }
+        look().ok().flatten()
+    }
+}
+
 #[cfg(feature = "cli")]
 impl SkillPlaces {
     fn skills(&self) -> BTreeMap<String, SkillSummary> {
-        let trust_root = self.trust_root.as_deref();
-        let git_root = trust_root.and_then(|_| detect_git_root(&self.workdir));
-        let project_root = project_root(&self.workdir, trust_root, git_root.as_deref());
+        let trusted = self.trust_root.is_some();
+        let git_root = trusted.then(|| detect_git_root(&self.workdir)).flatten();
+        self.skills_in(self.project_root(git_root.as_deref()))
+    }
+
+    fn project_root(&self, git_root: Option<&Path>) -> Option<PathBuf> {
+        project_root(&self.workdir, self.trust_root.as_deref(), git_root)
+    }
+
+    /// The skills of the user, and those of the project in `project_root`.
+    fn skills_in(&self, project_root: Option<PathBuf>) -> BTreeMap<String, SkillSummary> {
         find_skills(
             self.user_home.as_deref(),
             &self.barehand_home,
@@ -1575,9 +1634,12 @@ impl SkillPlaces {
         self.skills().remove(name).map(|s| s.path)
     }
 
-    /// The names that [`SkillPlaces::find`] finds.
-    pub(crate) fn names(&self) -> Vec<String> {
-        self.skills().into_keys().collect()
+    /// The names that [`SkillPlaces::find`] finds, without starting `git`. Those of the project are
+    /// missing while `git_root` is not known.
+    pub(crate) fn names(&self, git_root: &GitRoot) -> Vec<String> {
+        let known = git_root.found.get();
+        let project_root = known.and_then(|root| self.project_root(root.as_deref()));
+        self.skills_in(project_root).into_keys().collect()
     }
 
     /// The skills `<skills>` is made from, one line for each, with the whole description: those
@@ -1693,23 +1755,36 @@ pub(crate) fn skipped_context(
 }
 
 fn detect_git_root(workdir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
+    git_root_from(git_root_command(workdir).output())
+        .ok()
+        .flatten()
+}
+
+fn git_root_command(workdir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .current_dir(workdir)
-        .output()
-        .ok()?;
+        .current_dir(workdir);
+    git
+}
+
+/// The root that `git` printed, or `None` if there is none. An error if it did not get to an answer.
+fn git_root_from(output: std::io::Result<Output>) -> std::io::Result<Option<PathBuf>> {
+    let output = match output {
+        // Trying again would not help: there is no `git`, or no such folder.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        output => output?,
+    };
+    if output.status.code().is_none() {
+        return Err(std::io::Error::other("git was killed"));
+    }
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let s = String::from_utf8(output.stdout).ok()?;
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
-    }
+    let root = String::from_utf8(output.stdout).unwrap_or_default();
+    let root = root.trim();
+    Ok((!root.is_empty()).then(|| PathBuf::from(root)))
 }
 
 fn project_walk_dirs(workdir: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
@@ -2715,6 +2790,66 @@ disable-model-invocation: false
         let path = write_skill(&dirs[3], "same", "disable-model-invocation: true\n");
         assert_eq!(places.find("same"), Some(path));
         assert!(!context().contains("- same ("));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_lookup_of_the_git_root_goes_on_after_a_git_that_was_killed() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let runs = |script: &str| {
+            let log = dir.path().join("log");
+            let _ = std::fs::remove_file(&log);
+            let root = GitRoot::keep_trying(&Lookup::new(), || {
+                let mut git = Command::new("sh");
+                git.args(["-c", &format!("echo run >> log; {script}")])
+                    .current_dir(dir.path());
+                git
+            });
+            let log = std::fs::read_to_string(log).expect("log");
+            (root, log.lines().count())
+        };
+        let root = Some(PathBuf::from("/repo"));
+        let killed_once = "[ $(wc -l < log) -gt 1 ] || kill -9 $$; echo /repo";
+        assert_eq!(runs(killed_once), (root.clone(), 2));
+        assert_eq!(runs("echo /repo"), (root, 1));
+        // These are answers.
+        assert_eq!(runs("exit 128"), (None, 1));
+        let missing = Command::new(dir.path().join("none")).output();
+        assert_eq!(git_root_from(missing).expect("an answer"), None);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn completion_has_the_skills_of_a_trusted_project_once_its_root_is_known() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let [home, repo] = ["home", "repo"].map(|name| dir.path().join(name));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        write_skill(&home.join("skills"), "own", "");
+        write_skill(&repo.join(".agents/skills"), "of-repo", "");
+        write_skill(&sub.join(".agents/skills"), "of-sub", "");
+        write_skill(&dir.path().join(".agents/skills"), "of-parent", "");
+        let known = |root: Option<&Path>| GitRoot {
+            found: Arc::new(OnceLock::from(root.map(Path::to_path_buf))),
+            lookup: None,
+        };
+        let names = |trust_root: Option<&Path>, root: &GitRoot| {
+            let places = SkillPlaces {
+                workdir: sub.clone(),
+                user_home: None,
+                barehand_home: home.clone(),
+                trust_root: trust_root.map(Path::to_path_buf),
+            };
+            places.names(root)
+        };
+        let in_repo = known(Some(&repo));
+        assert_eq!(names(Some(&repo), &in_repo), ["of-repo", "own"]);
+        assert_eq!(names(Some(&sub), &in_repo), ["of-sub", "own"]);
+        assert_eq!(names(Some(&sub), &known(None)), ["of-sub", "own"]);
+        assert_eq!(names(Some(dir.path()), &in_repo), ["of-repo", "own"]);
+        assert_eq!(names(Some(dir.path()), &known(None)), ["of-parent", "own"]);
+        assert_eq!(names(Some(&repo), &GitRoot::default()), ["own"]);
+        assert_eq!(names(None, &in_repo), ["own"]);
     }
 
     #[test]
