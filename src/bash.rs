@@ -173,38 +173,50 @@ fn started_commands() -> Option<std::os::fd::RawFd> {
 #[cfg(unix)]
 fn continue_stopped(mut started: std::io::PipeReader) {
     use std::os::fd::AsRawFd as _;
-    const TICK_MS: libc::c_int = 10;
-    // About two seconds, much longer than a signal is on its way. They are counted, so that the
-    // time in which `barehand` is stopped does not count.
-    const TICKS: u32 = 200;
+    const TICK: Duration = Duration::from_millis(10);
+    // Much longer than a signal is on its way. It starts before `exec`, whose end this thread does
+    // not see: if `exec` takes longer than this, a stop that takes effect after it is missed.
+    const WATCHED: Duration = Duration::from_secs(2);
     // When macOS also gets a `SIGCONT` for a child that does not count as stopped. A stop during
     // `exec` can leave it suspended even after it was continued, and only another one ends that.
     // They are few, because a command can have a handler for it.
-    const AGAIN: [u32; 5] = [5, 20, 50, 100, 200];
-    let mut children: Vec<(libc::pid_t, u32)> = Vec::new();
+    const AGAIN: [Duration; 5] = [
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        WATCHED,
+    ];
+    let mut children: Vec<(libc::pid_t, Duration)> = Vec::new();
+    let mut last = Instant::now();
     loop {
         let mut ready = libc::pollfd {
             fd: started.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        let wait = if children.is_empty() { -1 } else { TICK_MS };
+        let wait = match children.is_empty() {
+            true => -1,
+            false => TICK.as_millis() as libc::c_int,
+        };
         // SAFETY: `ready` is one valid `pollfd`.
         let is_ready = unsafe { libc::poll(&raw mut ready, 1, wait) } > 0;
+        // At most one tick, so that the time in which `barehand` is stopped does not count.
+        let passed = last.elapsed().min(TICK);
+        last = Instant::now();
+        children.retain_mut(|(pid, age)| {
+            let before = *age;
+            *age += passed;
+            let is_due = AGAIN.iter().any(|at| before < *at && *at <= *age);
+            continue_child(*pid, cfg!(target_os = "macos") && is_due) && *age < WATCHED
+        });
         if is_ready {
             let mut pid = [0; size_of::<libc::pid_t>()];
             if started.read_exact(&mut pid).is_err() {
                 return;
             }
-            children.push((libc::pid_t::from_ne_bytes(pid), 0));
+            children.push((libc::pid_t::from_ne_bytes(pid), Duration::ZERO));
         }
-        children.retain_mut(|(pid, ticks)| {
-            if !is_ready {
-                *ticks += 1;
-            }
-            let again = cfg!(target_os = "macos") && !is_ready && AGAIN.contains(ticks);
-            continue_child(*pid, again) && *ticks < TICKS
-        });
     }
 }
 
@@ -843,6 +855,36 @@ mod tests {
         }
         // Nobody sends this one because of the terminal.
         assert_eq!(status_after(libc::SIGSTOP, Duration::from_secs(1)), None);
+    }
+
+    /// Other commands that start all the time do not delay the `SIGCONT` for a child that does not
+    /// count as stopped.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_burst_of_starts_does_not_delay_the_extra_signals() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "trap 'exit 7' CONT; while :; do sleep 0.01; done"]);
+        own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let started = started_commands().unwrap();
+        // The last of them comes after two seconds.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            // No child has this pid, so it is dropped at once.
+            let pid: libc::pid_t = 0;
+            // SAFETY: `started` stays open, and `pid` is as long as it says.
+            unsafe { libc::write(started, (&raw const pid).cast(), size_of_val(&pid)) };
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(status.and_then(|s| s.code()), Some(7));
     }
 
     /// Starts commands in a process of its own, whose group is stopped and continued again and
