@@ -1083,6 +1083,17 @@ fn monotonic_ns() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+/// Whether this is the process `pid`, and not a child that it has just forked. Async-signal-safe.
+///
+/// `getpid` alone does not tell on macOS. It returns a cached value there, which the child only drops
+/// after the system call that forked it, and a signal to the process group can arrive before that.
+/// `getppid` is never cached.
+#[cfg(unix)]
+fn is_process(pid: libc::pid_t) -> bool {
+    // SAFETY: no preconditions.
+    unsafe { libc::getpid() == pid && libc::getppid() != pid }
+}
+
 /// Every `SIGINT` and `SIGTERM` in the order they arrived. Tokio only tells that at least one came
 /// since it was last asked, so a second `Ctrl-C` would be lost while the main loop is blocked, for
 /// example by a slow disk at the end of a turn. Those within [`HANGUP_WINDOW`] after a `SIGHUP` are
@@ -1128,7 +1139,7 @@ impl Requests {
             let id = unsafe {
                 signal_hook_registry::register(sig, move || {
                     // A forked child has this handler and the socket until it calls exec.
-                    if libc::getpid() != pid {
+                    if !is_process(pid) {
                         return;
                     }
                     let now = monotonic_ns();
@@ -1337,6 +1348,65 @@ mod signal_tests {
         }
         let next = tokio::time::timeout(Duration::from_millis(50), signals.next()).await;
         assert!(next.is_err(), "{next:?}");
+    }
+
+    /// `Ctrl-C` goes to the whole process group, so also to a command that is just being started. If
+    /// that counted too, a single one would end the process without saving. Runs in a process of its
+    /// own, for a group of its own.
+    #[test]
+    fn a_signal_that_a_forked_child_gets_too_counts_once() {
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "BH_TEST_SIGNAL_DURING_FORK";
+        const SIGNALS: usize = 50;
+        if std::env::var_os(CHILD).is_none() {
+            let name = "cli::signal_tests::a_signal_that_a_forked_child_gets_too_counts_once";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .process_group(0)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut signals = Signals::new().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = done.clone();
+            let forks = std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    // SAFETY: the child only calls `_exit`, and the parent waits for it.
+                    unsafe {
+                        match libc::fork() {
+                            0 => libc::_exit(0),
+                            -1 => panic!("{}", std::io::Error::last_os_error()),
+                            child => while libc::waitpid(child, std::ptr::null_mut(), 0) < 0 {},
+                        }
+                    }
+                }
+            });
+            for _ in 0..SIGNALS {
+                for raw in [libc::SIGINT, libc::SIGTERM] {
+                    // SAFETY: the handlers are installed, and the group has only this process and
+                    // its children.
+                    unsafe { libc::kill(0, raw) };
+                    std::thread::sleep(SAME_REQUEST * 3 / 5);
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            forks.join().unwrap();
+            let mut count = 0;
+            let limit = Duration::from_millis(200);
+            while tokio::time::timeout(limit, signals.next()).await.is_ok() {
+                count += 1;
+            }
+            // On a busy machine, two can arrive so close together that they count as one.
+            assert!((1..=2 * SIGNALS).contains(&count), "{count}");
+        });
     }
 
     #[test]
