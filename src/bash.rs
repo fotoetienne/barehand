@@ -64,6 +64,12 @@ impl ProcessGroupGuard {
         }
     }
 
+    /// The leader of the group, which is also its id.
+    #[cfg(unix)]
+    pub(crate) fn leader(&self) -> Option<libc::pid_t> {
+        self.pid.and_then(|pid| pid.try_into().ok())
+    }
+
     pub fn disarm(&mut self) {
         self.pid = None;
     }

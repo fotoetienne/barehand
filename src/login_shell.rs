@@ -126,6 +126,10 @@ impl Drop for LoginShell {
     fn drop(&mut self) {
         let mut running = lock(&self.0.running);
         running.dropped = true;
+        #[cfg(unix)]
+        if let Some(group) = running.group.as_ref().and_then(ProcessGroupGuard::leader) {
+            running::kill_groups(&[group]);
+        }
         running.group = None;
     }
 }
@@ -632,6 +636,9 @@ mod running {
         }
     }
 
+    /// The same as in [`Shared`], for when that is not there (yet).
+    static ENDING: AtomicBool = AtomicBool::new(false);
+
     /// Call it before a login shell can start: [`stop_all`] cannot do this.
     pub(super) fn prepare() {
         SHARED.get_or_init(map);
@@ -643,22 +650,41 @@ mod running {
 
     /// See [`super::stop_all`].
     pub(super) fn stop_all() {
+        ENDING.store(true, Ordering::SeqCst);
         let Some(shared) = shared() else {
             return;
         };
         shared.ending.store(true, Ordering::SeqCst);
-        for group in &shared.groups {
-            let group = group.load(Ordering::SeqCst);
-            if group > 1 {
+        kill_groups(&shared.groups.each_ref().map(|g| g.load(Ordering::SeqCst)));
+    }
+
+    /// How often, and how many milliseconds apart, [`kill_groups`] tries.
+    const TRIES: usize = 10;
+    const PAUSE_MS: libc::c_int = 1;
+
+    /// Kills the process groups in `groups` that are more than 1. macOS signals the processes of a
+    /// group one after the other, so it can miss one that the shell is just starting. So this tries
+    /// again until nothing in them is alive, for some milliseconds at most. Async-signal-safe.
+    pub(super) fn kill_groups(groups: &[libc::pid_t]) {
+        for attempt in 0..TRIES {
+            if attempt > 0 {
+                // SAFETY: without descriptors, it only waits.
+                unsafe { libc::poll(std::ptr::null_mut(), 0, PAUSE_MS) };
+            }
+            let mut alive = false;
+            for group in groups.iter().filter(|group| **group > 1) {
                 // SAFETY: a plain call. The group is that of a child that is not reaped yet, or was
                 // only just, so its id is not in use again.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
+                alive |= unsafe { libc::kill(-group, libc::SIGKILL) } == 0;
+            }
+            if !alive {
+                return;
             }
         }
     }
 
     pub(super) fn is_ending() -> bool {
-        shared().is_some_and(|shared| shared.ending.load(Ordering::SeqCst))
+        ENDING.load(Ordering::SeqCst)
     }
 
     /// The place of one shell. Drop it once the shell was waited for.
@@ -704,7 +730,8 @@ mod running {
 }
 
 /// Kills the login shells of all sessions, with the programs they wait for, and lets no other start.
-/// Only for the end of the process, which may be at once: it does not wait. Async-signal-safe.
+/// Only for the end of the process, which may be at once: it takes some milliseconds at most.
+/// Async-signal-safe.
 #[cfg(unix)]
 pub(crate) fn stop_all() {
     running::stop_all();
@@ -1119,6 +1146,8 @@ E
     fn the_end_of_the_process_also_stops_shells_that_are_just_starting() {
         const CHILD: &str = "BH_TEST_END_WITH_LOGIN_SHELLS";
         const SHELLS: usize = 20;
+        /// After this delay, it also waits until all of them run the dotfiles.
+        const ALL_RUN: u64 = 100;
         if let Some(delay) = std::env::var_os(CHILD) {
             let delay = delay.to_str().unwrap().parse().unwrap();
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -1127,6 +1156,13 @@ E
             let shells: Vec<_> = (0..SHELLS).map(|_| LoginShell::new()).collect();
             shells.iter().for_each(|shell| shell.start(&cfg, &home));
             std::thread::sleep(Duration::from_millis(delay));
+            let all_run = || {
+                let pids = std::fs::read_to_string(home.join("pids")).unwrap_or_default();
+                pids.lines().count() == SHELLS
+            };
+            while delay == ALL_RUN && !all_run() {
+                std::thread::sleep(TICK);
+            }
             stop_all();
             let late = LoginShell::new();
             late.start(&cfg, &home);
@@ -1135,7 +1171,7 @@ E
         }
         let name =
             "login_shell::tests::the_end_of_the_process_also_stops_shells_that_are_just_starting";
-        let homes: Vec<_> = [0, 1, 3, 10, 30, 1000]
+        let homes: Vec<_> = [0, 1, 3, 10, 30, ALL_RUN]
             .map(|delay| {
                 let home = tempfile::TempDir::new().unwrap();
                 let profile = "echo $$ >> ~/pids; sleep 60";
@@ -1156,9 +1192,11 @@ E
         for home in homes {
             let pids = std::fs::read_to_string(home.path().join("pids")).unwrap_or_default();
             for pid in pids.lines() {
-                // SAFETY: signal 0 only looks whether the process is there.
-                let runs = unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0;
-                assert!(!runs, "{pid} still runs");
+                // Also what it was just starting, which is in its process group.
+                let group: libc::pid_t = pid.parse().unwrap();
+                // SAFETY: signal 0 only looks whether a process is there.
+                let runs = unsafe { libc::kill(-group, 0) } == 0;
+                assert!(!runs, "something in the group {pid} still runs");
             }
         }
     }

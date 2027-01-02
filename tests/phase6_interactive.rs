@@ -3085,16 +3085,17 @@ async fn a_second_signal_kills_the_login_shell() {
     tokio::join!(round(&["--", "go"]), round(&["-p", "go"]));
 }
 
-/// The process ends in the signal handler then, which drops nothing.
+/// The signal handler that is there then drops nothing, so the shell is killed before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_while_the_last_output_waits_kills_the_login_shell() {
+    let gate = Arc::new(tokio::sync::Notify::new());
     // More than a pipe holds.
-    let env = Env::new(vec![say(&"x".repeat(1 << 20))]).await;
+    let env = Env::new(vec![say(&"x".repeat(1 << 20)).hold(&gate)]).await;
     env.write_home_config(true);
     let user = write_profile(&env, HANGS);
     let mut p = env.spawn_unread(&env.work(), &["-p", "go", "--json"]);
     let shell = Hanging::started(&user).await;
-    // The run is over.
+    gate.notify_one();
     p.wait_for("barehand: done", 1).await;
     assert!(p.is_running(), "nobody has read its output");
     p.signal(libc::SIGTERM);
