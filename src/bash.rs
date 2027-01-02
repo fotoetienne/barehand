@@ -165,7 +165,9 @@ fn started_commands() -> Option<std::os::fd::RawFd> {
 }
 
 /// Continues each child whose pid comes from `started` when one of [`STOPS`] stops it while it
-/// starts. Such a signal was for the group that it has left, so nobody else would continue it.
+/// starts. Such a signal is most likely for the group that it has left, and then nobody else would
+/// continue it. If it is for the child itself, which uses the terminal from the background, the
+/// child only stops a bit later.
 ///
 /// If `barehand` is stopped too, so is this thread, and the child goes on when `barehand` does.
 #[cfg(unix)]
@@ -175,6 +177,10 @@ fn continue_stopped(mut started: std::io::PipeReader) {
     // About two seconds, much longer than a signal is on its way. They are counted, so that the
     // time in which `barehand` is stopped does not count.
     const TICKS: u32 = 200;
+    // When macOS also gets a `SIGCONT` for a child that does not count as stopped. A stop during
+    // `exec` can leave it suspended even after it was continued, and only another one ends that.
+    // They are few, because a command can have a handler for it.
+    const AGAIN: [u32; 5] = [5, 20, 50, 100, 200];
     let mut children: Vec<(libc::pid_t, u32)> = Vec::new();
     loop {
         let mut ready = libc::pollfd {
@@ -190,21 +196,24 @@ fn continue_stopped(mut started: std::io::PipeReader) {
             if started.read_exact(&mut pid).is_err() {
                 return;
             }
-            children.push((libc::pid_t::from_ne_bytes(pid), TICKS));
+            children.push((libc::pid_t::from_ne_bytes(pid), 0));
         }
         children.retain_mut(|(pid, ticks)| {
             if !is_ready {
-                *ticks -= 1;
+                *ticks += 1;
             }
-            continue_if_stopped(*pid) && *ticks > 0
+            let again = cfg!(target_os = "macos") && !is_ready && AGAIN.contains(ticks);
+            continue_child(*pid, again) && *ticks < TICKS
         });
     }
 }
 
-/// Continues the child `pid` if one of [`STOPS`] has stopped it. Returns whether it is still a child
-/// of this process, so the pid of one that was waited for is never signalled.
+/// Continues the child `pid` if one of [`STOPS`] has stopped it, and with `always` also if it does
+/// not count as stopped, but never after a `SIGSTOP`. Returns whether it is still a child
+/// of this process. If another thread waits for it just before the signal, its pid is free, but a
+/// `SIGCONT` does nothing to a process that is not stopped.
 #[cfg(unix)]
-fn continue_if_stopped(pid: libc::pid_t) -> bool {
+fn continue_child(pid: libc::pid_t, always: bool) -> bool {
     let Ok(id) = libc::id_t::try_from(pid) else {
         return false;
     };
@@ -216,7 +225,11 @@ fn continue_if_stopped(pid: libc::pid_t) -> bool {
         if libc::waitid(libc::P_PID, id, &raw mut info, flags) != 0 {
             return false;
         }
-        if info.si_pid() == pid && STOPS.contains(&info.si_status()) {
+        let go_on = match info.si_pid() == pid {
+            true => STOPS.contains(&info.si_status()),
+            false => always,
+        };
+        if go_on {
             libc::kill(pid, libc::SIGCONT);
         }
     }
@@ -804,36 +817,30 @@ mod tests {
     /// Like a stop of the group of `barehand` that arrives when the command already runs.
     #[test]
     fn a_stop_that_arrives_after_the_start_does_not_last() {
-        for stop in ["TSTP", "TTIN", "TTOU"] {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", &format!("kill -{stop} $$; exit 7")]);
+        let status_after = |stop, limit| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("0.2");
             own_group(&mut cmd);
-            let status = status_within(&mut cmd, Duration::from_secs(30));
-            assert_eq!(status.and_then(|s| s.code()), Some(7), "SIG{stop}");
+            let mut child = cmd.spawn().unwrap();
+            // SAFETY: our own child, which was not waited for yet.
+            unsafe { libc::kill(child.id() as libc::pid_t, stop) };
+            let deadline = Instant::now() + limit;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            None
+        };
+        for stop in STOPS {
+            let status = status_after(stop, Duration::from_secs(30));
+            assert!(status.is_some_and(|s| s.success()), "signal {stop}");
         }
         // Nobody sends this one because of the terminal.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "kill -STOP $$"]);
-        own_group(&mut cmd);
-        assert_eq!(status_within(&mut cmd, Duration::from_millis(500)), None);
-    }
-
-    /// The status of `cmd`, or `None` if it was killed because it had not ended after `limit`.
-    fn status_within(
-        cmd: &mut std::process::Command,
-        limit: Duration,
-    ) -> Option<std::process::ExitStatus> {
-        let mut child = cmd.spawn().unwrap();
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait().unwrap() {
-                return Some(status);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-        None
+        assert_eq!(status_after(libc::SIGSTOP, Duration::from_secs(1)), None);
     }
 
     /// Starts commands in a process of its own, whose group is stopped and continued again and
