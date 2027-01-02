@@ -438,17 +438,22 @@ impl Build {
         script.extend(b"\n} 2>/dev/null\n");
         if let Some(value) = bash_env {
             // As bash does it: after the dotfiles, with the value expanded as in double quotes, and
-            // without an error if there is no such file.
+            // without an error if there is no such file. `.` would look for a name without a
+            // slash in `PATH`.
             let value = value.as_encoded_bytes();
             for part in [
                 &b"if builtin test -r \""[..],
                 value,
-                b"\"; then builtin . \"",
+                b"\"; then case \"",
                 value,
+                b"\" in */*) builtin . \"",
+                value,
+                b"\" ;; *) builtin . \"./",
+                value,
+                b"\" ;; esac; fi\n",
             ] {
                 script.extend(part);
             }
-            script.extend(b"\"; fi\n");
         }
         // Off in shells that are not interactive.
         script.extend(b"{ builtin shopt -s expand_aliases; } 2>/dev/null\n");
@@ -821,6 +826,22 @@ E
         }
         std::fs::remove_file(hook).unwrap();
         assert_eq!(env.run("f").await, "f\n");
+    }
+
+    #[tokio::test]
+    async fn a_bash_env_without_a_slash_is_not_looked_up_in_path() {
+        // `PATH` has a program with that name.
+        for value in ["env", "$NAME"] {
+            let set = json!({"BASH_ENV": value, "NAME": "env"});
+            let env = Env::with_policy("", json!({"set": set}));
+            std::fs::write(env.root.path().join("env"), "echo hook").unwrap();
+            let login =
+                crate::bash::shell_command("echo ran", &env.cfg, &env.session(), &Startup::Login);
+            let login = { login }.output().await.unwrap();
+            assert_eq!(login.stdout, b"hook\nran\n", "{value}");
+            assert!(env.has_snapshot().await);
+            assert_eq!(env.run("echo ran").await, "hook\nran\n", "{value}");
+        }
     }
 
     #[tokio::test]
