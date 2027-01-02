@@ -1069,6 +1069,9 @@ fn run_headless(cli: &Cli, events: &Events) -> i32 {
             return fail_headless(events, Some(&agent), &e.to_string());
         }
     };
+    // Commands come after the first model call, so they rarely have to wait for it. Not before the
+    // handlers are there: a signal would end this process, but not the shell.
+    agent.preload_shell();
     if let Some(w) = events {
         w.write(&AgentEvent::session_start(&agent));
     }

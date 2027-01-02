@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, HooksConfig};
 use crate::hooks::HookRunner;
+use crate::login_shell::{BASH_ENV, LoginShell, Startup};
 use crate::shellenv::{filter_env_os, keep_home};
 
 const MAX_READ_BODY_BYTES: u64 = 4_000_000;
@@ -90,7 +91,7 @@ pub(crate) fn join_group(cmd: &mut std::process::Command, group: libc::pid_t) {
 
 /// Has `cmd` run in a session of its own, so also in a process group of its own, and without the
 /// terminal.
-#[cfg(all(unix, feature = "cli"))]
+#[cfg(unix)]
 pub(crate) fn own_session(cmd: &mut std::process::Command) {
     // SAFETY: `setsid` is async-signal-safe.
     leave_group(cmd, || unsafe { libc::setsid() });
@@ -187,7 +188,7 @@ fn find_in_parent_path(bin: &str) -> Option<PathBuf> {
 
 /// The environment of commands: what `shell_environment_policy` allows, and what `barehand` needs to
 /// find this session and its settings.
-fn shell_env(cfg: &Config, session_dir: &Path) -> BTreeMap<OsString, OsString> {
+pub(crate) fn shell_env(cfg: &Config, session_dir: &Path) -> BTreeMap<OsString, OsString> {
     let policy = cfg.shell_environment_policy.as_ref();
     let mut env = filter_env_os(std::env::vars_os(), policy, session_dir);
     let home = crate::agent::default_home();
@@ -243,9 +244,20 @@ pub(crate) fn shell_word(text: &str) -> String {
 
 /// `command` for the shell, in the working directory, with the environment that
 /// `shell_environment_policy` allows and no input.
-pub(crate) fn shell_command(command: &str, cfg: &Config, session_dir: &Path) -> Command {
-    let env = shell_env(cfg, session_dir);
-    let (_, shell_path, shell_flag) = detect_shell_resolved();
+pub(crate) fn shell_command(
+    command: &str,
+    cfg: &Config,
+    session_dir: &Path,
+    startup: &Startup,
+) -> Command {
+    let mut env = shell_env(cfg, session_dir);
+    let (shell, shell_path, mut shell_flag) = detect_shell_resolved();
+    if shell == "bash" && *startup != Startup::Login {
+        shell_flag = "-c";
+    }
+    if let Startup::Script(script) = startup {
+        env.insert(BASH_ENV.into(), script.into());
+    }
     let mut cmd = Command::new(&shell_path);
     cmd.arg(shell_flag)
         .arg(command)
@@ -421,6 +433,19 @@ impl<'a> BashExecutor<'a> {
         call_idx: usize,
         cancel: &CancellationToken,
     ) -> Result<BashOutput, BashError> {
+        self.run_with(None, args, turn, call_idx, cancel).await
+    }
+
+    /// [`Self::run`] with the snapshot of `login_shell`. Without one, the command starts a login
+    /// shell of its own.
+    pub(crate) async fn run_with(
+        &self,
+        login_shell: Option<&LoginShell>,
+        args: &Value,
+        turn: u64,
+        call_idx: usize,
+        cancel: &CancellationToken,
+    ) -> Result<BashOutput, BashError> {
         if cancel.is_cancelled() {
             return Err(BashError::Cancelled);
         }
@@ -477,6 +502,16 @@ impl<'a> BashExecutor<'a> {
             return Err(BashError::Cancelled);
         }
 
+        // Not a part of the time that the command has.
+        let startup = match login_shell {
+            Some(shell) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(BashError::Cancelled),
+                startup = shell.startup(self.cfg, self.session_dir) => startup,
+            },
+            None => Startup::Login,
+        };
+
         let header = format!("$ {}\n", parsed.command);
         let mut outfile = create_private_output_file(&outfile_path)?;
         outfile.write_all(header.as_bytes())?;
@@ -485,7 +520,7 @@ impl<'a> BashExecutor<'a> {
         let err_fd = outfile.try_clone()?;
         drop(outfile);
 
-        let mut cmd = shell_command(&parsed.command, self.cfg, self.session_dir);
+        let mut cmd = shell_command(&parsed.command, self.cfg, self.session_dir, &startup);
         cmd.stdout(Stdio::from(out_fd)).stderr(Stdio::from(err_fd));
         #[cfg(unix)]
         own_group(cmd.as_std_mut());

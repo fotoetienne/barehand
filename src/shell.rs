@@ -85,6 +85,11 @@ pub(crate) async fn run(
 ) -> std::io::Result<Ran> {
     let (cfg, session_dir) = (agent.config(), &agent.session().dir);
     std::fs::create_dir_all(&cfg.workdir)?;
+    let startup = tokio::select! {
+        biased;
+        sig = signals.next() => return Ok(Ran::Stopped(sig)),
+        startup = agent.login_shell().startup(cfg, session_dir) => startup,
+    };
     let header = format!("$ {}\n", user.command);
     // The model may read all of an output it got a part of. It does not learn of any other.
     let (mut out, output) = if user.attach {
@@ -95,7 +100,7 @@ pub(crate) async fn run(
         (file.reopen()?, file.into_temp_path())
     };
     out.write_all(header.as_bytes())?;
-    let mut command = shell_command(user.command, cfg, session_dir);
+    let mut command = shell_command(user.command, cfg, session_dir, &startup);
     command
         .stdout(Stdio::from(out.try_clone()?))
         .stderr(Stdio::from(out));

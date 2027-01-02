@@ -35,8 +35,8 @@ use crate::config::{
     render_overridden_prompt, rerender_for_tool_mode, strip_appended,
 };
 use crate::events::{
-    AgentEvent, IMAGE_NOT_STORED, REPLACED_EDIT, STALE_EDIT, SetAsidePrinter, UNDO_SWITCH,
-    UsageTotals, summarize_output,
+    AgentEvent, IMAGE_NOT_STORED, REPLACED_EDIT, SHELL_SNAPSHOT_FAILED, STALE_EDIT,
+    SetAsidePrinter, UNDO_SWITCH, UsageTotals, print_diagnostic, summarize_output,
 };
 use crate::extensions::compaction::{CompactionOutcome, Trigger, is_summary, result_ids};
 use crate::extensions::progress::{REMINDER, Silence};
@@ -45,6 +45,7 @@ use crate::headers::custom_headers;
 use crate::hooks::HookRunner;
 use crate::images::{attachment_block, max_side};
 use crate::journal::{Journal, now_ts, status_name, write_result};
+use crate::login_shell::LoginShell;
 use crate::message::{ImageReader, UserMessage};
 use crate::meter;
 use crate::providers::client::LazyClient;
@@ -495,14 +496,25 @@ impl AgentBuilder {
         self
     }
 
-    /// Prints a warning on stderr when an edit of `transcript.json` was set aside, and no other
-    /// event. If it cannot be printed, the next process reports the edit again. Replaces
+    /// Prints a warning on stderr when an edit of `transcript.json` was set aside, or when commands
+    /// do not run with a snapshot of the login shell, and no other event. If the first one cannot be
+    /// printed, the next process reports the edit again. Replaces
     /// [`Self::on_event`] and [`Self::confirm_events`].
     pub fn print_edits_set_aside(self) -> Self {
         let printer = Arc::new(SetAsidePrinter::stderr());
         let events = printer.clone();
-        self.on_event(move |e| events.event(&e))
-            .confirm_events(move || printer.delivered())
+        self.on_event(move |e| {
+            events.event(&e);
+            if let AgentEvent::Recovery {
+                action: SHELL_SNAPSHOT_FAILED,
+                message,
+                ..
+            } = &e
+            {
+                print_diagnostic(message);
+            }
+        })
+        .confirm_events(move || printer.delivered())
     }
 
     /// Called by [`Agent::run_headless`] when it writes the first message of a session without
@@ -738,6 +750,7 @@ impl AgentBuilder {
             stripped_images: false,
             stripped_reasoning: false,
             snapshots,
+            login_shell: LoginShell::new(),
             signal: Arc::new(AtomicI32::new(0)),
             signal_task: std::sync::Mutex::new(None),
             unsaved,
@@ -1198,6 +1211,7 @@ pub struct Agent {
     stripped_reasoning: bool,
     /// See [`AgentBuilder::undo_snapshots`].
     pub(crate) snapshots: Option<Snapshots>,
+    login_shell: LoginShell,
     /// The signal [`Agent::handle_signals`] caught (`0` for none).
     signal: Arc<AtomicI32>,
     /// The task [`Agent::handle_signals`] started; it ends with the agent at the latest.
@@ -1256,6 +1270,26 @@ impl Agent {
         self.store = TranscriptStore::new(&self.session.dir);
         (self.trace, self.journal) = open_logs(&self.home, &self.session);
         Ok(())
+    }
+
+    /// Starts to take the snapshot of the login shell that commands run with, in the background.
+    /// Otherwise the first command does that, and waits for it.
+    pub fn preload_shell(&self) {
+        if !self.cfg.no_tools {
+            self.login_shell.start(&self.cfg, &self.session.dir);
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn login_shell(&self) -> &LoginShell {
+        &self.login_shell
+    }
+
+    /// Logs why commands do not run with a snapshot of the login shell, and returns it, once.
+    pub(crate) fn report_shell_problem(&mut self) -> Option<String> {
+        let problem = self.login_shell.take_problem()?;
+        self.journal("shell_snapshot_failed", json!({"error": problem}));
+        Some(problem)
     }
 
     /// The `config.json` that a session not yet on disk will have, or `None` if it is there.
@@ -2827,8 +2861,21 @@ impl Agent {
                             self.session.meta.bash_calls += 1;
                             let dir = self.session.dir.clone();
                             let run = BashExecutor::new(&dir, &self.cfg)
-                                .run(&args, turn, idx + 1, &self.cancel)
+                                .run_with(
+                                    Some(&self.login_shell),
+                                    &args,
+                                    turn,
+                                    idx + 1,
+                                    &self.cancel,
+                                )
                                 .await;
+                            if let Some(message) = self.report_shell_problem() {
+                                self.event(AgentEvent::Recovery {
+                                    turn,
+                                    action: SHELL_SNAPSHOT_FAILED,
+                                    message,
+                                });
+                            }
                             match run {
                                 Ok(out) => {
                                     self.journal.emit(
