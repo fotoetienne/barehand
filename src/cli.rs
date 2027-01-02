@@ -1410,7 +1410,7 @@ mod signal_tests {
                 count += 1;
             }
             // On a busy machine, two can arrive so close together that they count as one.
-            assert!((1..=2 * SIGNALS).contains(&count), "{count}");
+            assert!((SIGNALS..=2 * SIGNALS).contains(&count), "{count}");
         });
     }
 
