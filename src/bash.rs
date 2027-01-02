@@ -209,9 +209,11 @@ fn continue_stopped(mut started: std::io::PipeReader) {
 }
 
 /// Continues the child `pid` if one of [`STOPS`] has stopped it, and with `always` also if it does
-/// not count as stopped, but never after a `SIGSTOP`. Returns whether it is still a child
-/// of this process. If another thread waits for it just before the signal, its pid is free, but a
-/// `SIGCONT` does nothing to a process that is not stopped.
+/// not count as stopped, but not if `SIGSTOP` has stopped it. Returns whether it is still a child of
+/// this process.
+///
+/// Just before the signal, another thread can wait for the child, which frees its pid, or a
+/// `SIGSTOP` can arrive. That is very unlikely, and a stray `SIGCONT` does little harm.
 #[cfg(unix)]
 fn continue_child(pid: libc::pid_t, always: bool) -> bool {
     let Ok(id) = libc::id_t::try_from(pid) else {
