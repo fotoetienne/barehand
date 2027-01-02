@@ -467,8 +467,8 @@ impl Build {
     }
 
     /// Has a plain shell read `script`, which does not read the file in `BASH_ENV`: what that does is
-    /// only for commands. It ends with [`VERIFIED`] if it got to the end of that, where
-    /// `BASH_ENV` changes.
+    /// only for commands. It ends with [`VERIFIED`] if it got to the end of that: `BASH_ENV` has
+    /// changed, and the last line, which a syntax error in the one before would skip, has run.
     fn verify(&self, script: &[u8]) -> std::io::Result<Ended> {
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(script)?;
@@ -478,7 +478,7 @@ impl Build {
         let mut env = self.env.clone();
         env.insert(BASH_ENV.into(), value.into());
         let command = format!(
-            "if builtin test \"${{BASH_ENV-}}\" != {own}; then builtin exit {VERIFIED}; fi; builtin exit 1"
+            "if builtin test \"${{BASH_ENV-}}\" != {own} && builtin shopt -q expand_aliases; then builtin exit {VERIFIED}; fi; builtin exit 1"
         );
         self.shell(&["-c", &command], &env)
     }
