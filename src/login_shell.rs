@@ -136,6 +136,8 @@ impl LoginShell {
     }
 
     fn with_limits(wait: Duration, limit: Duration) -> Self {
+        #[cfg(unix)]
+        running::prepare();
         Self(Arc::new(Shared {
             started: Once::new(),
             wait,
@@ -496,13 +498,22 @@ impl Build {
             .stderr(Stdio::null());
         #[cfg(unix)]
         crate::bash::own_session(&mut cmd);
+        #[cfg(unix)]
+        let _slot = running::Slot::take(&mut cmd);
+        #[cfg(unix)]
+        let is_ending = running::is_ending;
+        #[cfg(not(unix))]
+        let is_ending = || false;
         let deadline = Instant::now() + self.shared.limit;
         let mut child = {
             let mut running = lock(&self.shared.running);
-            if running.dropped {
+            if running.dropped || is_ending() {
                 return Ok(Ended::Killed);
             }
-            let child = cmd.spawn()?;
+            let child = match cmd.spawn() {
+                Err(_) if is_ending() => return Ok(Ended::Killed),
+                spawned => spawned?,
+            };
             running.group = Some(ProcessGroupGuard::new(Some(child.id())));
             child
         };
@@ -516,7 +527,7 @@ impl Build {
                         group.disarm();
                     }
                     running.group = None;
-                    return Ok(match running.dropped {
+                    return Ok(match running.dropped || is_ending() {
                         true => Ended::Killed,
                         false => Ended::Itself(status),
                     });
@@ -575,6 +586,128 @@ fn quoted(value: &[u8]) -> Vec<u8> {
     }
     word.push(b'\'');
     word
+}
+
+/// What the end of the process needs to kill the login shells of all sessions. [`Drop`] of
+/// [`LoginShell`] does not run if a signal ends the process at once.
+///
+/// It is in memory that a login shell shares until it becomes `bash`: the child itself notes its
+/// group there, and only then looks whether the process is ending. So either the child sees that,
+/// or [`stop_all`] sees the group, and nobody has to wait for a `spawn` that is under way.
+#[cfg(unix)]
+mod running {
+    use std::process::Command;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    /// More than one only while sessions are switched, or if a library has several.
+    const SLOTS: usize = 256;
+
+    /// In a slot that is taken, but has no group yet.
+    const TAKEN: i32 = -1;
+
+    /// Valid if all bytes are 0.
+    struct Shared {
+        ending: AtomicBool,
+        /// The process groups of the shells that run; 0 in a free slot.
+        groups: [AtomicI32; SLOTS],
+    }
+
+    /// `None` if there is no memory for it.
+    static SHARED: OnceLock<Option<&'static Shared>> = OnceLock::new();
+
+    fn map() -> Option<&'static Shared> {
+        // SAFETY: a new mapping, which is never unmapped. It is zeroed, aligned to a page, and large
+        // enough, and all its fields are atomics, so other processes may change them.
+        unsafe {
+            let memory = libc::mmap(
+                std::ptr::null_mut(),
+                size_of::<Shared>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            (memory != libc::MAP_FAILED).then(|| &*memory.cast::<Shared>())
+        }
+    }
+
+    /// Call it before a login shell can start: [`stop_all`] cannot do this.
+    pub(super) fn prepare() {
+        SHARED.get_or_init(map);
+    }
+
+    fn shared() -> Option<&'static Shared> {
+        SHARED.get().copied().flatten()
+    }
+
+    /// See [`super::stop_all`].
+    pub(super) fn stop_all() {
+        let Some(shared) = shared() else {
+            return;
+        };
+        shared.ending.store(true, Ordering::SeqCst);
+        for group in &shared.groups {
+            let group = group.load(Ordering::SeqCst);
+            if group > 1 {
+                // SAFETY: a plain call. The group is that of a child that is not reaped yet, or was
+                // only just, so its id is not in use again.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+        }
+    }
+
+    pub(super) fn is_ending() -> bool {
+        shared().is_some_and(|shared| shared.ending.load(Ordering::SeqCst))
+    }
+
+    /// The place of one shell. Drop it once the shell was waited for.
+    pub(super) struct Slot(Option<&'static AtomicI32>);
+
+    impl Slot {
+        /// Has `cmd`, which leaves its process group before, note its group here. It does not start
+        /// if the process is ending.
+        pub(super) fn take(cmd: &mut Command) -> Self {
+            use std::os::unix::process::CommandExt as _;
+            let take = |slot: &&AtomicI32| {
+                slot.compare_exchange(0, TAKEN, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            };
+            let Some(shared) = shared() else {
+                return Self(None);
+            };
+            // Without a free one, the shell still runs, and is killed when the session is dropped.
+            let Some(slot) = shared.groups.iter().find(take) else {
+                return Self(None);
+            };
+            let note = move || {
+                // SAFETY: `getpid` is async-signal-safe.
+                slot.store(unsafe { libc::getpid() }, Ordering::SeqCst);
+                match shared.ending.load(Ordering::SeqCst) {
+                    true => Err(std::io::Error::from_raw_os_error(libc::ECANCELED)),
+                    false => Ok(()),
+                }
+            };
+            // SAFETY: it only makes an async-signal-safe call, and does not allocate.
+            unsafe { cmd.pre_exec(note) };
+            Self(Some(slot))
+        }
+    }
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            if let Some(slot) = self.0 {
+                slot.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Kills the login shells of all sessions, with the programs they wait for, and lets no other start.
+/// Only for the end of the process, which may be at once: it does not wait. Async-signal-safe.
+#[cfg(unix)]
+pub(crate) fn stop_all() {
+    running::stop_all();
 }
 
 #[cfg(all(test, unix))]
@@ -979,5 +1112,54 @@ E
         // SAFETY: signal 0 only looks whether the process is there.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         drop(root);
+    }
+
+    /// Ends in a process of its own, because no login shell can start there any more.
+    #[test]
+    fn the_end_of_the_process_also_stops_shells_that_are_just_starting() {
+        const CHILD: &str = "BH_TEST_END_WITH_LOGIN_SHELLS";
+        const SHELLS: usize = 20;
+        if let Some(delay) = std::env::var_os(CHILD) {
+            let delay = delay.to_str().unwrap().parse().unwrap();
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let mut cfg = Config::defaults(false);
+            cfg.workdir = home.clone();
+            let shells: Vec<_> = (0..SHELLS).map(|_| LoginShell::new()).collect();
+            shells.iter().for_each(|shell| shell.start(&cfg, &home));
+            std::thread::sleep(Duration::from_millis(delay));
+            stop_all();
+            let late = LoginShell::new();
+            late.start(&cfg, &home);
+            // Nothing is dropped.
+            std::process::exit(7);
+        }
+        let name =
+            "login_shell::tests::the_end_of_the_process_also_stops_shells_that_are_just_starting";
+        let homes: Vec<_> = [0, 1, 3, 10, 30, 1000]
+            .map(|delay| {
+                let home = tempfile::TempDir::new().unwrap();
+                let profile = "echo $$ >> ~/pids; sleep 60";
+                std::fs::write(home.path().join(".bash_profile"), profile).unwrap();
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(CHILD, delay.to_string())
+                    .env("HOME", home.path())
+                    .stdout(Stdio::null())
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(7));
+                home
+            })
+            .into();
+        // Time for one that was missed to get to the dotfiles.
+        std::thread::sleep(Duration::from_secs(1));
+        for home in homes {
+            let pids = std::fs::read_to_string(home.path().join("pids")).unwrap_or_default();
+            for pid in pids.lines() {
+                // SAFETY: signal 0 only looks whether the process is there.
+                let runs = unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0;
+                assert!(!runs, "{pid} still runs");
+            }
+        }
     }
 }

@@ -4827,6 +4827,7 @@ fn watch_signals(
                 // Only an earlier signal counts: the host may have cancelled the token itself.
                 if signal.swap(got, Ordering::SeqCst) != 0 {
                     // A second signal: the cancellation path is taking too long.
+                    crate::login_shell::stop_all();
                     std::process::exit(128 + got);
                 }
                 true

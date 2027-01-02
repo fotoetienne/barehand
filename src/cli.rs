@@ -255,6 +255,8 @@ pub(crate) fn exit_on(signals: &[libc::c_int]) {
         // SAFETY: `_exit` is async-signal-safe.
         unsafe { libc::_exit(128 + sig) }
     }
+    // Nothing is dropped once a signal arrives, and no command comes any more.
+    crate::login_shell::stop_all();
     for &sig in signals {
         if sig == libc::SIGHUP && crate::agent::signal_ignored(sig) {
             continue;
@@ -374,6 +376,8 @@ impl LateSignals {
     /// `128 + signal` if a late `SIGINT` or `SIGTERM` has arrived, and from now on at once when
     /// one does. A repeated `SIGHUP` has no effect.
     pub(crate) fn exit_on_late(&self) {
+        // As in `exit_on`.
+        crate::login_shell::stop_all();
         self.0.saved.store(true, Ordering::SeqCst);
         self.0.exit_if_late();
     }

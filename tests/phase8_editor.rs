@@ -2952,6 +2952,37 @@ async fn signals_during_a_turn_restore_the_terminal() {
     assert_eq!(codes, (143, 128 + libc::SIGHUP, 128 + libc::SIGQUIT));
 }
 
+/// Nothing is dropped then: the signal handler itself ends the process.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigquit_kills_a_login_shell_that_hangs() {
+    let env = Env::new(vec![], json!({})).await;
+    std::fs::create_dir_all(env.path("user")).unwrap();
+    let profile = "sleep 600 & echo $$ $! > ~/pids.tmp; mv ~/pids.tmp ~/pids; wait\n";
+    std::fs::write(env.path("user/.bash_profile"), profile).unwrap();
+    let term = env.spawn();
+    term.prompt(1).await;
+    wait_until("the login shell", &term, || env.path("user/pids").exists()).await;
+    let pids = env.read("user/pids");
+    let pids: Vec<i32> = pids
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    // SAFETY: signal 0 only looks whether the process is there.
+    let running = || pids.iter().any(|pid| unsafe { libc::kill(*pid, 0) } == 0);
+    assert!(running());
+    env.kill(libc::SIGQUIT);
+    assert_eq!(env.finish(&term).await, 128 + libc::SIGQUIT);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running() {
+        if Instant::now() > deadline {
+            // SAFETY: the login shell leads this group, and something in it still runs.
+            unsafe { libc::kill(-pids[0], libc::SIGKILL) };
+            panic!("the login shell still runs");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Leaves its process group, so it outlives a cancellation, and the turn waits for it until there
 /// is a file `end`.
 const STUBBORN: &str = r#"exec perl -e '$SIG{INT} = "IGNORE"; setpgrp(0, getpgrp(getppid())); open(F, ">on"); select(undef, undef, undef, 0.05) until -e "end"'"#;
