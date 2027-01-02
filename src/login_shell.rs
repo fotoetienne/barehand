@@ -355,10 +355,11 @@ impl Build {
                 ),
             });
         }
-        let Some(script) = self.script(&dumped) else {
+        let scripts = [true, false].map(|reads_bash_env| self.script(&dumped, reads_bash_env));
+        let [Some(script), Some(checked)] = scripts else {
             return login("the snapshot of the login shell is not complete".to_string());
         };
-        match self.verify(&script) {
+        match self.verify(&checked) {
             Ok(Ended::Itself(status)) if status.code() == Some(VERIFIED) => Outcome {
                 kind: Kind::Snapshot(script),
                 problem: None,
@@ -371,8 +372,9 @@ impl Build {
         }
     }
 
-    /// The script made of what the login shell printed. `None` if a part is missing.
-    fn script(&self, dumped: &[u8]) -> Option<Vec<u8>> {
+    /// The script made of what the login shell printed. `None` if a part is missing. Without
+    /// `reads_bash_env`, bash only parses the part that reads the file in `BASH_ENV`.
+    fn script(&self, dumped: &[u8], reads_bash_env: bool) -> Option<Vec<u8>> {
         let parts: Vec<&[u8]> = dumped.split(|b| *b == 0).collect();
         let [
             _,
@@ -389,7 +391,8 @@ impl Build {
             return None;
         };
         // Before the functions, because one can be called `alias`. The value of an alias can have
-        // several lines, so `builtin` cannot be put before each.
+        // several lines, so `builtin` cannot be put before each. Bash
+        // 3.2 prints one called `-` in a way that it cannot read, so that one is left out.
         let mut script = b"{\nbuiltin shopt -u expand_aliases\nbuiltin unset -f alias\n".to_vec();
         script.extend(aliases);
         for name in asking_aliases(aliases) {
@@ -442,7 +445,10 @@ impl Build {
             // slash in `PATH`.
             let value = value.as_encoded_bytes();
             for part in [
-                &b"if builtin test -r \""[..],
+                match reads_bash_env {
+                    true => &b"if builtin test -r \""[..],
+                    false => b"if builtin false && builtin test -r \"",
+                },
                 value,
                 b"\"; then case \"",
                 value,
@@ -460,7 +466,8 @@ impl Build {
         Some(script)
     }
 
-    /// Has a plain shell read `script`. It ends with [`VERIFIED`] if it got to the end of that, where
+    /// Has a plain shell read `script`, which does not read the file in `BASH_ENV`: what that does is
+    /// only for commands. It ends with [`VERIFIED`] if it got to the end of that, where
     /// `BASH_ENV` changes.
     fn verify(&self, script: &[u8]) -> std::io::Result<Ended> {
         let mut file = tempfile::NamedTempFile::new()?;
@@ -660,6 +667,8 @@ E
             hi2() { echo not the alias; }
             alias hi2='echo the alias'
             printf() { echo mine; }
+            exported() { echo in a child; }
+            export -f exported
             set -o pipefail -o noclobber
             umask 027
             ulimit -n 99; ulimit -S -n 77
@@ -685,6 +694,7 @@ E
         // `rm -i` would delete nothing, because nobody answers.
         let files = "touch f; mv f g; rm g; ls g 2>/dev/null; echo end";
         assert_eq!(env.run(files).await, "moving\nend\n");
+        assert_eq!(env.run("bash -c exported").await, "in a child\n");
         assert_eq!(env.runs(), 1);
         // Errors name the same line as in a login shell.
         let bad = "true\nno-such-command";
@@ -826,6 +836,23 @@ E
         }
         std::fs::remove_file(hook).unwrap();
         assert_eq!(env.run("f").await, "f\n");
+    }
+
+    #[tokio::test]
+    async fn bash_env_is_only_read_for_a_command() {
+        let set = json!({"BASH_ENV": "$HOME/hook"});
+        let env = Env::with_policy("", json!({"set": set}));
+        std::fs::write(env.root.path().join("hook"), COUNT).unwrap();
+        assert!(env.has_snapshot().await);
+        assert_eq!(env.runs(), 0);
+        for runs in 1..3 {
+            env.run("true").await;
+            assert_eq!(env.runs(), runs);
+        }
+        // The check still finds a value that the script cannot have.
+        let set = json!({"BASH_ENV": "\""});
+        let env = Env::with_policy("", json!({"set": set}));
+        assert_eq!(env.startup().await, Startup::Login);
     }
 
     #[tokio::test]
