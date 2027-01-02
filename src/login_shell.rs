@@ -147,7 +147,6 @@ impl LoginShell {
     }
 
     fn with_limits(wait: Duration, limit: Duration) -> Self {
-        #[cfg(unix)]
         running::prepare();
         Self(Arc::new(Shared {
             started: Once::new(),
@@ -509,22 +508,14 @@ impl Build {
             .stderr(Stdio::null());
         #[cfg(unix)]
         crate::bash::own_session(&mut cmd);
-        #[cfg(unix)]
-        let _slot = running::Slot::take(&mut cmd);
-        #[cfg(unix)]
-        let is_ending = running::is_ending;
-        #[cfg(not(unix))]
-        let is_ending = || false;
+        let mut slot = running::Slot::take(&mut cmd)?;
         let deadline = Instant::now() + self.shared.limit;
         let mut child = {
             let mut running = lock(&self.shared.running);
-            if running.dropped || is_ending() {
+            if running.dropped || running::is_ending() {
                 return Ok(Ended::Killed);
             }
-            let child = match cmd.spawn() {
-                Err(_) if is_ending() => return Ok(Ended::Killed),
-                spawned => spawned?,
-            };
+            let child = cmd.spawn()?;
             running.group = Some(ProcessGroupGuard::new(Some(child.id())));
             child
         };
@@ -532,21 +523,27 @@ impl Build {
             {
                 // Under the lock, so that nobody kills a group whose id is free again.
                 let mut running = lock(&self.shared.running);
-                if let Some(status) = child.try_wait()? {
+                if running::has_ended(&mut child)? {
                     // What the dotfiles left in the background goes on.
                     if let Some(group) = &mut running.group {
                         group.disarm();
                     }
                     running.group = None;
-                    return Ok(match running.dropped || is_ending() {
+                    if !slot.release() {
+                        return Ok(Ended::Killed);
+                    }
+                    let status = child.wait()?;
+                    return Ok(match running.dropped {
                         true => Ended::Killed,
                         false => Ended::Itself(status),
                     });
                 }
                 if Instant::now() >= deadline {
                     running.kill();
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if slot.release() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Ok(Ended::Killed);
                 }
             }
@@ -604,9 +601,14 @@ fn quoted(value: &[u8]) -> Vec<u8> {
 /// It is in memory that a login shell shares until it becomes `bash`: the child itself notes its
 /// group there, and only then looks whether the process is ending. So either the child sees that,
 /// or [`stop_all`] sees the group, and nobody has to wait for a `spawn` that is under way.
+///
+/// A group that [`stop_all`] has seen must not get its id reused while it is still being killed. So
+/// a shell is only waited for, which frees its id, after its slot was released and if the process
+/// was not ending then: whoever reads the slots later does not see the group any more.
 #[cfg(unix)]
 mod running {
-    use std::process::Command;
+    use std::io::{Error, Result};
+    use std::process::{Child, Command};
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -681,8 +683,8 @@ mod running {
             }
             let mut alive = false;
             for group in groups.iter().filter(|group| **group > 1) {
-                // SAFETY: a plain call. The group is that of a child that is not reaped yet, or was
-                // only just, so its id is not in use again.
+                // SAFETY: a plain call. The group is that of a child that nobody waits for
+                // meanwhile, so its id is not in use again.
                 alive |= unsafe { libc::kill(-group, libc::SIGKILL) } == 0;
             }
             if !alive {
@@ -695,55 +697,115 @@ mod running {
         ENDING.load(Ordering::SeqCst)
     }
 
-    /// The place of one shell. Drop it once the shell was waited for.
+    /// Whether `child` has ended. It still has to be waited for.
+    pub(super) fn has_ended(child: &mut Child) -> Result<bool> {
+        // SAFETY: `waitid` fills a zeroed `siginfo_t`. It leaves it that way if the child runs.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            match libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, options) {
+                0 => Ok(info.si_signo != 0),
+                _ => Err(Error::last_os_error()),
+            }
+        }
+    }
+
+    /// The place of one shell, until [`Slot::release`].
     pub(super) struct Slot(Option<&'static AtomicI32>);
 
     impl Slot {
-        /// Has `cmd`, which leaves its process group before, note its group here. It does not start
-        /// if the process is ending.
-        pub(super) fn take(cmd: &mut Command) -> Self {
+        /// Has `cmd`, which leaves its process group before, note its group here. If the process is
+        /// ending, the child ends before it becomes `cmd`. Fails if there is no place: [`stop_all`]
+        /// could not kill the shell.
+        pub(super) fn take(cmd: &mut Command) -> Result<Self> {
             use std::os::unix::process::CommandExt as _;
             let take = |slot: &&AtomicI32| {
                 slot.compare_exchange(0, TAKEN, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             };
-            let Some(shared) = shared() else {
-                return Self(None);
-            };
-            // Without a free one, the shell still runs, and is killed when the session is dropped.
-            let Some(slot) = shared.groups.iter().find(take) else {
-                return Self(None);
-            };
+            let shared = shared().ok_or_else(|| Error::other("no shared memory"))?;
+            let slot = shared.groups.iter().find(take);
+            let slot = slot.ok_or_else(|| Error::other("too many of them run"))?;
             let note = move || {
                 // SAFETY: `getpid` is async-signal-safe.
                 slot.store(unsafe { libc::getpid() }, Ordering::SeqCst);
-                match shared.ending.load(Ordering::SeqCst) {
-                    true => Err(std::io::Error::from_raw_os_error(libc::ECANCELED)),
-                    false => Ok(()),
+                if shared.ending.load(Ordering::SeqCst) {
+                    // Not an error, after which `spawn` would wait for the child.
+                    // SAFETY: `_exit` is async-signal-safe.
+                    unsafe { libc::_exit(1) };
                 }
+                Ok(())
             };
-            // SAFETY: it only makes an async-signal-safe call, and does not allocate.
+            // SAFETY: it only makes async-signal-safe calls, and does not allocate.
             unsafe { cmd.pre_exec(note) };
-            Self(Some(slot))
+            Ok(Self(Some(slot)))
+        }
+
+        /// Call it before the shell is waited for. Returns whether that is allowed: not if the
+        /// process is ending, because its group may be being killed.
+        pub(super) fn release(&mut self) -> bool {
+            if let Some(slot) = self.0.take() {
+                slot.store(0, Ordering::SeqCst);
+            }
+            // After that, as [`stop_all`] does the two in the other order.
+            !is_ending()
         }
     }
 
     impl Drop for Slot {
         fn drop(&mut self) {
-            if let Some(slot) = self.0 {
-                slot.store(0, Ordering::SeqCst);
-            }
+            self.release();
+        }
+    }
+
+    /// As if there were no memory. Only for a process that has no login shell yet.
+    #[cfg(test)]
+    pub(super) fn prepare_without_memory() {
+        assert!(SHARED.set(None).is_ok());
+    }
+}
+
+/// Without signals, the sessions are always dropped.
+#[cfg(not(unix))]
+mod running {
+    use std::io::Result;
+    use std::process::{Child, Command};
+
+    pub(super) fn prepare() {}
+
+    pub(super) fn is_ending() -> bool {
+        false
+    }
+
+    pub(super) fn has_ended(child: &mut Child) -> Result<bool> {
+        child.try_wait().map(|status| status.is_some())
+    }
+
+    pub(super) struct Slot;
+
+    impl Slot {
+        pub(super) fn take(_: &mut Command) -> Result<Self> {
+            Ok(Self)
+        }
+
+        pub(super) fn release(&mut self) -> bool {
+            true
         }
     }
 }
 
 /// Kills the login shells of all sessions, with the programs they wait for, and lets no other start.
-/// Only for the end of the process, which may be at once: it takes some milliseconds at most.
+/// Call it right before the process ends: it takes some milliseconds at most. Does not reach jobs
+/// that got a process group of their own, because the dotfiles turned on job control (`set -m`).
 /// Async-signal-safe.
 #[cfg(unix)]
 pub(crate) fn stop_all() {
     running::stop_all();
 }
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/processes.rs"]
+mod processes;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -1168,10 +1230,26 @@ E
                 let pids = std::fs::read_to_string(home.join("pids")).unwrap_or_default();
                 pids.lines().count() == SHELLS
             };
+            let deadline = Instant::now() + LIMIT / 2;
             while delay == ALL_RUN && !all_run() {
+                assert!(Instant::now() < deadline, "not all login shells started");
                 std::thread::sleep(TICK);
             }
             stop_all();
+            if delay == ALL_RUN {
+                // Nobody waits for them, so that `stop_all` cannot hit another process.
+                std::thread::sleep(10 * TICK);
+                let pids = std::fs::read_to_string(home.join("pids")).unwrap();
+                for pid in pids.lines().map(|pid| pid.parse().unwrap()) {
+                    // SAFETY: `waitid` fills a zeroed `siginfo_t`, and leaves the child as it is.
+                    let found = unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        let options = libc::WEXITED | libc::WNOWAIT;
+                        libc::waitid(libc::P_PID, pid, &mut info, options)
+                    };
+                    assert_eq!(found, 0, "the id of {pid} is free");
+                }
+            }
             let late = LoginShell::new();
             late.start(&cfg, &home);
             // Its thread got to where it would start the shell.
@@ -1208,13 +1286,57 @@ E
         std::thread::sleep(Duration::from_secs(1));
         for home in homes {
             let pids = std::fs::read_to_string(home.path().join("pids")).unwrap_or_default();
-            for pid in pids.lines() {
-                // Also what it was just starting, which is in its process group.
-                let group: libc::pid_t = pid.parse().unwrap();
-                // SAFETY: signal 0 only looks whether a process is there.
-                let runs = unsafe { libc::kill(-group, 0) } == 0;
-                assert!(!runs, "something in the group {pid} still runs");
-            }
+            // Also what they were just starting, which is in their process groups.
+            let groups: Vec<i32> = pids.lines().map(|pid| pid.parse().unwrap()).collect();
+            assert!(!processes::any_in_groups(&groups), "one still runs");
         }
+    }
+
+    /// Runs `body` in a process of its own, as the test `name` of this module.
+    async fn in_own_process(name: &str, body: impl AsyncFnOnce()) {
+        const CHILD: &str = "BH_TEST_LOGIN_SHELL_PROCESS";
+        if std::env::var_os(CHILD).is_some() {
+            body().await;
+            std::process::exit(7);
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("login_shell::tests::{name}")])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn no_login_shell_starts_that_the_end_of_the_process_could_not_kill() {
+        let name = "no_login_shell_starts_that_the_end_of_the_process_could_not_kill";
+        in_own_process(name, async || {
+            running::prepare_without_memory();
+            let env = Env::new(COUNT);
+            assert_eq!(env.startup().await, Startup::Login);
+            let told = env.shell.take_problem().unwrap();
+            assert!(told.contains("no shared memory"), "{told}");
+            assert_eq!(env.runs(), 0);
+        })
+        .await;
+    }
+
+    /// A library can go on after `rpc::run` has returned.
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn login_shells_go_on_until_a_signal_really_ends_the_process() {
+        let name = "login_shells_go_on_until_a_signal_really_ends_the_process";
+        in_own_process(name, async || {
+            let before = Env::new("while [ ! -e ~/go ]; do sleep 0.02; done; f() { echo f; }");
+            before.shell.start(&before.cfg, &before.session());
+            crate::cli::exit_on_signals();
+            std::fs::write(before.root.path().join("go"), "").unwrap();
+            let after = Env::new("f() { echo f; }");
+            for env in [before, after] {
+                assert!(env.has_snapshot().await);
+                assert_eq!(env.run("f").await, "f\n");
+            }
+        })
+        .await;
     }
 }

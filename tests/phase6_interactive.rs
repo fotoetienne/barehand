@@ -5,6 +5,8 @@
 
 #[path = "support/mock_server.rs"]
 mod mock_server;
+#[path = "support/processes.rs"]
+mod processes;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -3025,9 +3027,7 @@ impl Hanging {
     }
 
     fn running(&self) -> usize {
-        // SAFETY: signal 0 only looks whether the process is there.
-        let runs = |pid: &&i32| unsafe { libc::kill(**pid, 0) } == 0;
-        self.0.iter().filter(runs).count()
+        processes::count_alive(&self.0)
     }
 
     /// Soon, because whoever inherits them has to notice that they are dead.
@@ -3085,7 +3085,7 @@ async fn a_second_signal_kills_the_login_shell() {
     tokio::join!(round(&["--", "go"]), round(&["-p", "go"]));
 }
 
-/// The signal handler that is there then drops nothing, so the shell is killed before.
+/// The signal handler that is there then ends the process, and drops nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_while_the_last_output_waits_kills_the_login_shell() {
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -3098,6 +3098,7 @@ async fn a_signal_while_the_last_output_waits_kills_the_login_shell() {
     gate.notify_one();
     p.wait_for("barehand: done", 1).await;
     assert!(p.is_running(), "nobody has read its output");
+    assert_eq!(shell.running(), 2);
     p.signal(libc::SIGTERM);
     assert_eq!(p.exit_code().await, Some(143));
     shell.are_gone("the last output").await;

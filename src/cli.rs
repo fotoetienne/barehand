@@ -244,8 +244,7 @@ pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
 /// result may block on a reader that stopped draining stdout. An ignored `SIGHUP` (`nohup`)
 /// stays ignored.
 ///
-/// Also kills the login shells of all sessions, and no session of this process can take a snapshot
-/// of one afterwards. So a library must not call this while it still uses a session.
+/// Such a signal also kills the login shells of all sessions.
 #[cfg(unix)]
 pub fn exit_on_signals() {
     exit_on(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
@@ -255,16 +254,16 @@ pub fn exit_on_signals() {
 #[cfg(unix)]
 pub(crate) fn exit_on(signals: &[libc::c_int]) {
     extern "C" fn exit_now(sig: libc::c_int) {
-        // SAFETY: `_exit` is async-signal-safe.
+        // Nothing is dropped.
+        crate::login_shell::stop_all();
+        // SAFETY: `_exit` is async-signal-safe, as `stop_all` is.
         unsafe { libc::_exit(128 + sig) }
     }
-    // Nothing is dropped once a signal arrives, and no command comes any more.
-    crate::login_shell::stop_all();
     for &sig in signals {
         if sig == libc::SIGHUP && crate::agent::signal_ignored(sig) {
             continue;
         }
-        // SAFETY: the handler only calls `_exit`.
+        // SAFETY: the handler only makes async-signal-safe calls.
         unsafe { libc::signal(sig, exit_now as *const () as libc::sighandler_t) };
     }
 }
@@ -305,7 +304,7 @@ impl Late {
         self.start.elapsed().as_nanos() as u64 + 1
     }
 
-    /// Runs in the signal handler: it may only use atomics, the clock, and `_exit`.
+    /// Runs in the signal handler: it may only make async-signal-safe calls.
     fn arrived(&self, sig: libc::c_int) {
         if sig == libc::SIGHUP {
             self.hangup.store(self.now(), Ordering::SeqCst);
@@ -328,6 +327,8 @@ impl Late {
     fn exit_if_late(&self) {
         let sig = self.late.load(Ordering::SeqCst);
         if sig != 0 {
+            // Nothing is dropped.
+            crate::login_shell::stop_all();
             // SAFETY: `_exit` is async-signal-safe.
             unsafe { libc::_exit(128 + sig) }
         }
@@ -379,15 +380,12 @@ impl LateSignals {
     /// `128 + signal` if a late `SIGINT` or `SIGTERM` has arrived, and from now on at once when
     /// one does. A repeated `SIGHUP` has no effect.
     pub(crate) fn exit_on_late(&self) {
-        // As in `exit_on`.
-        crate::login_shell::stop_all();
         self.0.saved.store(true, Ordering::SeqCst);
         self.0.exit_if_late();
     }
 
     /// Like that, but a `SIGHUP` ends the process too after a moment. Until then it can be the
-    /// second one of a closed terminal, which must not cut off the last output. What
-    /// [`exit_on_signals`] says about login shells holds here too.
+    /// second one of a closed terminal, which must not cut off the last output.
     pub fn exit_on_signals_after_hangup(&self) {
         self.exit_on_late();
         let later = std::thread::Builder::new().spawn(|| {

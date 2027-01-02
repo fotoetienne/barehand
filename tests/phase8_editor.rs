@@ -4,6 +4,8 @@
 
 #[path = "support/mock_server.rs"]
 mod mock_server;
+#[path = "support/processes.rs"]
+mod processes;
 
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
@@ -2967,8 +2969,7 @@ async fn sigquit_kills_a_login_shell_that_hangs() {
         .split_whitespace()
         .map(|p| p.parse().unwrap())
         .collect();
-    // SAFETY: signal 0 only looks whether the process is there.
-    let running = || pids.iter().any(|pid| unsafe { libc::kill(*pid, 0) } == 0);
+    let running = || processes::count_alive(&pids) > 0;
     assert!(running());
     env.kill(libc::SIGQUIT);
     assert_eq!(env.finish(&term).await, 128 + libc::SIGQUIT);
