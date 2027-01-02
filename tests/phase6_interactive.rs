@@ -5,6 +5,8 @@
 
 #[path = "support/mock_server.rs"]
 mod mock_server;
+#[path = "support/processes.rs"]
+mod processes;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -2997,6 +2999,109 @@ async fn a_headless_run_says_once_that_commands_run_without_the_dotfiles() {
     let err = String::from_utf8_lossy(&out.stderr);
     let told = "barehand: the dotfiles of bash end the login shell";
     assert_eq!(err.matches(told).count(), 1, "{err}");
+}
+
+/// Dotfiles that hang, waiting for a program.
+const HANGS: &str = "sleep 600 & echo $$ $! > ~/pids.tmp; mv ~/pids.tmp ~/pids; wait";
+
+/// The login shell that runs [`HANGS`], and the program it waits for.
+struct Hanging(Vec<i32>);
+
+impl Hanging {
+    async fn started(user: &Path) -> Self {
+        let file = user.join("pids");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "the login shell did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pids = std::fs::read_to_string(file).unwrap();
+        let pids: Vec<i32> = pids
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        let this = Self(pids);
+        assert_eq!(this.running(), 2);
+        this
+    }
+
+    fn running(&self) -> usize {
+        processes::count_alive(&self.0)
+    }
+
+    /// Soon, because whoever inherits them has to notice that they are dead.
+    async fn are_gone(&self, when: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.running() > 0 {
+            assert!(Instant::now() < deadline, "{when}: it still runs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl Drop for Hanging {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.running() > 0 {
+            // SAFETY: the login shell leads this group, and something in it still runs.
+            unsafe { libc::kill(-self.0[0], libc::SIGKILL) };
+        }
+    }
+}
+
+/// The turn waits for this hook, which leaves its process group, also once it is cancelled.
+const SLOW_HOOK: &str = r#"exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, ">started"); for (1..600) { last if -e "go"; select(undef, undef, undef, 0.05) } open(F, ">ended")'"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_kills_the_login_shell() {
+    async fn round(args: &[&str]) {
+        let env = Env::new(vec![call("c1", "true")]).await;
+        env.write_home_config(true);
+        let mut cfg = read_json(&env.home().join("config.json"));
+        cfg["hooks"] = json!({"pre_bash": [{"command": SLOW_HOOK, "timeout_s": 60}]});
+        std::fs::write(env.home().join("config.json"), cfg.to_string()).unwrap();
+        let user = write_profile(&env, HANGS);
+        let wait_for = async |name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while !env.work().join(name).exists() {
+                assert!(Instant::now() < deadline, "the hook has not {name}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let mut p = spawn_with(&env, &[], args);
+        let shell = Hanging::started(&user).await;
+        wait_for("started").await;
+        p.signal(libc::SIGINT);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(p.is_running(), "{args:?}: the turn has to be slow to end");
+        assert_eq!(shell.running(), 2);
+        p.signal(libc::SIGTERM);
+        assert_eq!(p.exit_code().await, Some(143), "{args:?}");
+        std::fs::write(env.work().join("go"), "").unwrap();
+        shell.are_gone(&format!("{args:?}")).await;
+        // Nobody else ends it, and it needs the directory.
+        wait_for("ended").await;
+    }
+    tokio::join!(round(&["--", "go"]), round(&["-p", "go"]));
+}
+
+/// The signal handler that is there then ends the process, and drops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_while_the_last_output_waits_kills_the_login_shell() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    // More than a pipe holds.
+    let env = Env::new(vec![say(&"x".repeat(1 << 20)).hold(&gate)]).await;
+    env.write_home_config(true);
+    let user = write_profile(&env, HANGS);
+    let mut p = env.spawn_unread(&env.work(), &["-p", "go", "--json"]);
+    let shell = Hanging::started(&user).await;
+    gate.notify_one();
+    p.wait_for("barehand: done", 1).await;
+    assert!(p.is_running(), "nobody has read its output");
+    assert_eq!(shell.running(), 2);
+    p.signal(libc::SIGTERM);
+    assert_eq!(p.exit_code().await, Some(143));
+    shell.are_gone("the last output").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

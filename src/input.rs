@@ -35,6 +35,7 @@ use crate::attach;
 use crate::cli::{Sig, Signals};
 use crate::complete::{self, Completion, CompletionList};
 use crate::events::{try_eprint, try_eprintln};
+use crate::login_shell;
 use crate::lookup;
 use crate::markdown::{BOLD, DIM, RESET, sanitize};
 use crate::output::{Above, Printer, styled_stdout, terminal_size, terminal_width};
@@ -2232,6 +2233,7 @@ pub(crate) fn exit_now(code: i32) -> ! {
         restore_terminal();
     }
     lookup::stop_all();
+    login_shell::stop_all();
     std::process::exit(code);
 }
 
@@ -2531,6 +2533,9 @@ fn restore_terminal() {
 }
 
 extern "C" fn restore_and_die(sig: libc::c_int) {
+    // First, because it can take about 10 ms, and other threads go on meanwhile: after the terminal
+    // is restored, the editor could change it again.
+    login_shell::stop_all();
     restore_terminal();
     // SAFETY: `signal` and `raise` are async-signal-safe.
     unsafe {
