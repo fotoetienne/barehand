@@ -243,6 +243,9 @@ pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
 /// Called when the run is over and saved: there is nothing left to cancel, and writing the
 /// result may block on a reader that stopped draining stdout. An ignored `SIGHUP` (`nohup`)
 /// stays ignored.
+///
+/// Also kills the login shells of all sessions, and no session of this process can take a snapshot
+/// of one afterwards. So a library must not call this while it still uses a session.
 #[cfg(unix)]
 pub fn exit_on_signals() {
     exit_on(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
@@ -383,7 +386,8 @@ impl LateSignals {
     }
 
     /// Like that, but a `SIGHUP` ends the process too after a moment. Until then it can be the
-    /// second one of a closed terminal, which must not cut off the last output.
+    /// second one of a closed terminal, which must not cut off the last output. What
+    /// [`exit_on_signals`] says about login shells holds here too.
     pub fn exit_on_signals_after_hangup(&self) {
         self.exit_on_late();
         let later = std::thread::Builder::new().spawn(|| {

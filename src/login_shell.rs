@@ -118,6 +118,17 @@ struct Running {
     dropped: bool,
 }
 
+impl Running {
+    /// Kills the shell with the programs it waits for, also one that it is just starting.
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.as_ref().and_then(ProcessGroupGuard::leader) {
+            running::kill_groups(&[group]);
+        }
+        self.group = None;
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -126,11 +137,7 @@ impl Drop for LoginShell {
     fn drop(&mut self) {
         let mut running = lock(&self.0.running);
         running.dropped = true;
-        #[cfg(unix)]
-        if let Some(group) = running.group.as_ref().and_then(ProcessGroupGuard::leader) {
-            running::kill_groups(&[group]);
-        }
-        running.group = None;
+        running.kill();
     }
 }
 
@@ -537,8 +544,7 @@ impl Build {
                     });
                 }
                 if Instant::now() >= deadline {
-                    // Kills it.
-                    running.group = None;
+                    running.kill();
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok(Ended::Killed);
@@ -664,7 +670,9 @@ mod running {
 
     /// Kills the process groups in `groups` that are more than 1. macOS signals the processes of a
     /// group one after the other, so it can miss one that the shell is just starting. So this tries
-    /// again until nothing in them is alive, for some milliseconds at most. Async-signal-safe.
+    /// again until nothing in them is left to signal, for about 10 ms at most. On Linux, that
+    /// includes a dead shell that was not waited for yet, so there it often takes all that time.
+    /// Async-signal-safe.
     pub(super) fn kill_groups(groups: &[libc::pid_t]) {
         for attempt in 0..TRIES {
             if attempt > 0 {
@@ -1166,6 +1174,15 @@ E
             stop_all();
             let late = LoginShell::new();
             late.start(&cfg, &home);
+            // Its thread got to where it would start the shell.
+            let deadline = Instant::now() + WAIT;
+            while !late.0.ended.is_cancelled() {
+                assert!(
+                    Instant::now() < deadline,
+                    "a login shell started after the end"
+                );
+                std::thread::sleep(TICK);
+            }
             // Nothing is dropped.
             std::process::exit(7);
         }
