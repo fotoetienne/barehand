@@ -1384,7 +1384,12 @@ mod signal_tests {
                         match libc::fork() {
                             0 => libc::_exit(0),
                             -1 => panic!("{}", std::io::Error::last_os_error()),
-                            child => while libc::waitpid(child, std::ptr::null_mut(), 0) < 0 {},
+                            child => {
+                                while libc::waitpid(child, std::ptr::null_mut(), 0) < 0 {
+                                    let e = std::io::Error::last_os_error();
+                                    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+                                }
+                            }
                         }
                     }
                 }
