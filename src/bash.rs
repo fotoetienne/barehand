@@ -103,9 +103,10 @@ pub(crate) fn own_session(cmd: &mut std::process::Command) {
 /// using the terminal from the background, stops its whole process group. That can still reach a
 /// child that is just leaving the group and stop it afterwards. The shell continues only the group,
 /// so the child would never become `cmd`, and `spawn`, which waits for that, would never return.
-/// So these signals do nothing in the child until it is `cmd`, and not only until it has left:
-/// macOS signals the processes of a group one after the other, so one can arrive a bit later. Only
-/// `SIGSTOP`, which `kill` can send, still stops the child.
+/// So these signals do nothing in the child until it calls `exec`, and not only until it has left:
+/// macOS signals the processes of a group one after the other, so one can arrive a bit later. It can
+/// even arrive during `exec`, which brings the default action back, or just after it. Then
+/// [`continue_stopped`] continues the child. Only `SIGSTOP`, which `kill` can send, still stops it.
 ///
 /// With `pre_exec`, the standard library starts `cmd` with `fork` and `exec` instead of the faster
 /// `posix_spawn`, which cannot install a handler in the child.
@@ -115,10 +116,11 @@ fn leave_group(
     leave: impl Fn() -> libc::c_int + Send + Sync + 'static,
 ) {
     use std::os::unix::process::CommandExt as _;
-    const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
     extern "C" fn go_on(_: libc::c_int) {}
+    let started = started_commands();
     let leave_unstopped = move || {
-        // SAFETY: `signal` is async-signal-safe, and the handler does nothing.
+        // SAFETY: `signal`, `getpid`, and `write` are async-signal-safe, and the handler does
+        // nothing. `started` stays open.
         unsafe {
             for sig in STOPS {
                 // `cmd` gets the default action back, but would go on ignoring an ignored signal.
@@ -126,6 +128,10 @@ fn leave_group(
                 if before == libc::SIG_IGN {
                     libc::signal(sig, before);
                 }
+            }
+            if let Some(started) = started {
+                let pid = libc::getpid();
+                libc::write(started, (&raw const pid).cast(), size_of_val(&pid));
             }
         }
         match leave() {
@@ -135,6 +141,113 @@ fn leave_group(
     };
     // SAFETY: it only makes async-signal-safe calls, and does not allocate.
     unsafe { cmd.pre_exec(leave_unstopped) };
+}
+
+/// What stops a process because of its terminal.
+#[cfg(unix)]
+const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+
+/// Where the children that [`leave_group`] prepares write their pids, for a thread that runs
+/// [`continue_stopped`]. `None` if the system has no pipe or thread left.
+#[cfg(unix)]
+fn started_commands() -> Option<std::os::fd::RawFd> {
+    use std::os::fd::AsRawFd as _;
+    static STARTED: std::sync::OnceLock<Option<std::io::PipeWriter>> = std::sync::OnceLock::new();
+    let writer = STARTED.get_or_init(|| {
+        let (reader, writer) = std::io::pipe().ok()?;
+        std::thread::Builder::new()
+            .name("started-commands".into())
+            .spawn(move || continue_stopped(reader))
+            .ok()?;
+        Some(writer)
+    });
+    writer.as_ref().map(|writer| writer.as_raw_fd())
+}
+
+/// Continues each child whose pid comes from `started` when one of [`STOPS`] stops it while it
+/// starts. Such a signal is most likely for the group that it has left, and then nobody else would
+/// continue it. If it is for the child itself, which uses the terminal from the background, the
+/// child only stops a bit later.
+///
+/// If `barehand` is stopped too, so is this thread, and the child goes on when `barehand` does.
+#[cfg(unix)]
+fn continue_stopped(mut started: std::io::PipeReader) {
+    use std::os::fd::AsRawFd as _;
+    const TICK: Duration = Duration::from_millis(10);
+    // Much longer than a signal is on its way. It starts before `exec`, whose end this thread does
+    // not see: if `exec` takes longer than this, a stop that takes effect after it is missed.
+    const WATCHED: Duration = Duration::from_secs(2);
+    // When macOS also gets a `SIGCONT` for a child that does not count as stopped. A stop during
+    // `exec` can leave it suspended even after it was continued, and only another one ends that.
+    // They are few, because a command can have a handler for it.
+    const AGAIN: [Duration; 5] = [
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        WATCHED,
+    ];
+    let mut children: Vec<(libc::pid_t, Duration)> = Vec::new();
+    let mut last = Instant::now();
+    loop {
+        let mut ready = libc::pollfd {
+            fd: started.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = match children.is_empty() {
+            true => -1,
+            false => TICK.as_millis() as libc::c_int,
+        };
+        // SAFETY: `ready` is one valid `pollfd`.
+        let is_ready = unsafe { libc::poll(&raw mut ready, 1, wait) } > 0;
+        // At most one tick, so that the time in which `barehand` is stopped does not count.
+        let passed = last.elapsed().min(TICK);
+        last = Instant::now();
+        children.retain_mut(|(pid, age)| {
+            let before = *age;
+            *age += passed;
+            let is_due = AGAIN.iter().any(|at| before < *at && *at <= *age);
+            continue_child(*pid, cfg!(target_os = "macos") && is_due) && *age < WATCHED
+        });
+        if is_ready {
+            let mut pid = [0; size_of::<libc::pid_t>()];
+            if started.read_exact(&mut pid).is_err() {
+                return;
+            }
+            children.push((libc::pid_t::from_ne_bytes(pid), Duration::ZERO));
+        }
+    }
+}
+
+/// Continues the child `pid` if one of [`STOPS`] has stopped it, and with `always` also if it does
+/// not count as stopped, but not if `SIGSTOP` has stopped it. Returns whether it is still a child of
+/// this process.
+///
+/// Just before the signal, another thread can wait for the child, which frees its pid, or a
+/// `SIGSTOP` can arrive. That is very unlikely, and a stray `SIGCONT` does little harm.
+#[cfg(unix)]
+fn continue_child(pid: libc::pid_t, always: bool) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return false;
+    };
+    // `WNOWAIT` leaves the status to whoever waits for the child.
+    let flags = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: all zeros are a valid `siginfo_t`, which `waitid` fills in if the child is stopped.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, id, &raw mut info, flags) != 0 {
+            return false;
+        }
+        let go_on = match info.si_pid() == pid {
+            true => STOPS.contains(&info.si_status()),
+            false => always,
+        };
+        if go_on {
+            libc::kill(pid, libc::SIGCONT);
+        }
+    }
+    true
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -713,6 +826,65 @@ mod tests {
                 assert!(status.success(), "signal {stop}, own {kind}: {status}");
             }
         }
+    }
+
+    /// Like a stop of the group of `barehand` that arrives when the command already runs.
+    #[test]
+    fn a_stop_that_arrives_after_the_start_does_not_last() {
+        let status_after = |stop, limit| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("0.2");
+            own_group(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            // SAFETY: our own child, which was not waited for yet.
+            unsafe { libc::kill(child.id() as libc::pid_t, stop) };
+            let deadline = Instant::now() + limit;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            None
+        };
+        for stop in STOPS {
+            let status = status_after(stop, Duration::from_secs(30));
+            assert!(status.is_some_and(|s| s.success()), "signal {stop}");
+        }
+        // Nobody sends this one because of the terminal.
+        assert_eq!(status_after(libc::SIGSTOP, Duration::from_secs(1)), None);
+    }
+
+    /// Other commands that start all the time do not delay the `SIGCONT` for a child that does not
+    /// count as stopped.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_burst_of_starts_does_not_delay_the_extra_signals() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "trap 'exit 7' CONT; while :; do sleep 0.01; done"]);
+        own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let started = started_commands().unwrap();
+        // The last of them comes after two seconds.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            // No child has this pid, so it is dropped at once.
+            let pid: libc::pid_t = 0;
+            // SAFETY: `started` stays open, and `pid` is as long as it says.
+            unsafe { libc::write(started, (&raw const pid).cast(), size_of_val(&pid)) };
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(status.and_then(|s| s.code()), Some(7));
     }
 
     /// Starts commands in a process of its own, whose group is stopped and continued again and
